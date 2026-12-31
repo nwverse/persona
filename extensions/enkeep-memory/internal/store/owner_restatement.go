@@ -12,8 +12,7 @@ import (
 
 type OwnerRestatementDecision struct {
 	Blocked               bool
-	NewID, ReleaseAt      string
-	ReleaseDay            string
+	NewID, ReleaseAt, ReleaseDay string
 	Evidence              []entry.Evidence
 }
 
@@ -22,9 +21,7 @@ func (d OwnerRestatementDecision) Apply(e *entry.Entry) (string, bool) {
 		return "", false
 	}
 	e.Evidence, e.Claims, e.ID = d.Evidence, nil, d.NewID
-	if d.ReleaseAt == "" {
-		return d.NewID, false
-	}
+	if d.ReleaseAt == "" { return d.NewID, false }
 	entry.SetOwnerRelease(e, d.ReleaseAt, d.ReleaseDay)
 	return d.NewID, true
 }
@@ -135,10 +132,10 @@ func (s *State) lineageEvidenceKeys(matches []entry.LineageTombstone) (map[strin
 	return keys, nil
 }
 
-func liveRestatementLanding(s *State, e *entry.Entry, exclude string) *entry.Entry {
+func liveRestatementLanding(s *State, e *entry.Entry) *entry.Entry {
 	var best *entry.Entry
 	for id, cand := range s.Entries {
-		if id == exclude || cand == nil || !cand.Live() || norm.Q(cand.Text) != norm.Q(e.Text) ||
+		if cand == nil || !cand.Live() || norm.Q(cand.Text) != norm.Q(e.Text) ||
 			cand.Facet != e.Facet || cand.Grain != e.Grain || cand.Person != e.Person ||
 			entry.ToolErrorKey(cand) != entry.ToolErrorKey(e) || IsCurrentLineageBlocked(cand, cand.ID, s.WrongLineages) {
 			continue
@@ -200,7 +197,7 @@ func CheckOwnerRestatement(s *State, e *entry.Entry, id string, now time.Time, l
 		d.Blocked = true
 		return d
 	}
-	if target := liveRestatementLanding(s, e, ""); target != nil {
+	if target := liveRestatementLanding(s, e); target != nil {
 		d.NewID = target.ID
 		return d
 	}

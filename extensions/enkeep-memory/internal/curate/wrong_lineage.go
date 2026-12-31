@@ -54,9 +54,7 @@ func (c *Curator) retireLegacyWrongLineages() error {
 	for _, id := range sortedKeys(c.St.S.Entries) {
 		if e := c.St.S.Entries[id]; e != nil && e.Status != entry.Retired && markedWrong(e) {
 			spec := store.WrongLineageForEntry(e)
-			if n := len(e.Verdicts); n > 0 {
-				spec.MarkedAt = e.Verdicts[n-1].At
-			}
+			if n := len(e.Verdicts); n > 0 { spec.MarkedAt = e.Verdicts[n-1].At }
 			specs = append(specs, spec)
 		}
 	}

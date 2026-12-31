@@ -4,16 +4,12 @@ import "strings"
 
 const beforeWrongStatus, ownerReleasePrefix = "wrong_status:", "owner_release:"
 
-// SetOwnerRelease records the write instant and owner-local date through which
-// content lineage marks are released for this entry.
 func SetOwnerRelease(e *Entry, at, localDay string) {
 	e.Flags = append(e.Flags, ownerReleasePrefix+at+"|"+localDay)
 }
 
 func OwnerReleaseValue(e *Entry) (string, bool) {
-	if e == nil {
-		return "", false
-	}
+	if e == nil { return "", false }
 	for i := len(e.Flags) - 1; i >= 0; i-- {
 		if value, ok := strings.CutPrefix(e.Flags[i], ownerReleasePrefix); ok {
 			return value, true
@@ -28,10 +24,7 @@ func CopyOwnerRelease(dst, src *Entry) {
 	}
 }
 
-func HasOwnerRelease(e *Entry) bool {
-	_, ok := OwnerReleaseValue(e)
-	return ok
-}
+func HasOwnerRelease(e *Entry) bool { _, ok := OwnerReleaseValue(e); return ok }
 
 // MarkWrong retires the entry and remembers the status that a right verdict
 // should restore. An already retired entry keeps its original retirement.
