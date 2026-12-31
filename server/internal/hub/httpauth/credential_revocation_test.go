@@ -11,8 +11,14 @@ import (
 
 func TestRevokeCredentialRunsInOrderOutsideDetach(t *testing.T) {
 	var steps []string
+	c := &credentials{}
 	d := RevocationDeps{
-		InvalidateSignedDevice:   func(string) { steps = append(steps, "signed") },
+		InvalidateSignedDevice: func(id string) {
+			if !c.DeviceCache.Revoked(id) {
+				t.Fatal("credential cache was not invalidated before signed-link cleanup")
+			}
+			steps = append(steps, "signed")
+		},
 		RevokeFederationIdentity: func(string) { steps = append(steps, "federation") },
 		PreviewDeviceRevoked:     func(string) { steps = append(steps, "preview") },
 		Detach: func(string) (func(), int) {
@@ -29,14 +35,10 @@ func TestRevokeCredentialRunsInOrderOutsideDetach(t *testing.T) {
 		RevokePush:     func(string) { steps = append(steps, "push") },
 		Logf:           func(string, ...any) {},
 	}
-	c := &credentials{}
 	c.RevokeCredential("dev-1", d)
 	want := []string{"signed", "federation", "preview", "detach", "after-detach", "close-clients", "close-links", "peer-unpair", "notify-managers", "push"}
 	if !reflect.DeepEqual(steps, want) {
 		t.Fatalf("revocation order = %v, want %v", steps, want)
-	}
-	if !c.DeviceCache.Revoked("dev-1") {
-		t.Fatal("credential cache was not invalidated before the host effects")
 	}
 }
 

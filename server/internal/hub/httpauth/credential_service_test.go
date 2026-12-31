@@ -98,7 +98,24 @@ func TestDeviceTokenLookupConcurrentRevocation(t *testing.T) {
 			if ok, err := s.RevokeDeviceToken(ctx, id); err != nil || !ok {
 				t.Fatalf("revoke: %v, %v", ok, err)
 			}
-			c.DeviceCache.Revoke(id)
+			c.RevokeCredential(id, RevocationDeps{
+				InvalidateSignedDevice: func(string) {
+					if !c.DeviceCache.Revoked(id) {
+						t.Fatal("credential was not revoked before signed-link cleanup")
+					}
+				},
+				RevokeFederationIdentity: func(string) {},
+				PreviewDeviceRevoked:     func(string) {},
+				Detach: func(string) (func(), int) {
+					return func() {}, 0
+				},
+				AfterDetach:    func() {},
+				CloseLinks:     func(string) int { return 0 },
+				PeerUnpair:     func(string) {},
+				NotifyManagers: func(string) {},
+				RevokePush:     func(string) {},
+				Logf:           func(string, ...any) {},
+			})
 			release()
 			select {
 			case got := <-done:
