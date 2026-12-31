@@ -84,6 +84,8 @@ class AndroidPackageReportTests(unittest.TestCase):
             self.assertEqual(run().returncode, 0)
             for lib in libs:
                 for symbol in ('Java_persona_core_rustcore_NativeBridge_sync', 'persona_core_sync',
+                               'Java_persona_core_rustcore_NativeBridge_projectSidebarChats',
+                               'persona_core_project_sidebar_chats',
                                'Java_persona_core_rustcore_NativeBridge_projectSessionSearch',
                                'persona_core_project_session_search'):
                     lib.write_text(valid + symbol + '\n')

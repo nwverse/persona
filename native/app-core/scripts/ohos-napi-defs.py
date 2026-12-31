@@ -51,6 +51,7 @@ SIGNATURES = {
     "coreProjectAgentViews": [("input", "string")],
     "coreProjectNeedsYou": [("input", "string")],
     "coreProjectEntries": [("input", "string")],
+    "coreProjectSidebarChats": [("input", "string")],
     "coreProjectSessionSearch": [("input", "string")],
     "coreProjectAnswer": [("input", "string")],
     "coreDisplayAnswer": [("label", "string")],

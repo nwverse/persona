@@ -1885,6 +1885,61 @@ static void check_entries(const char *fixtures, const char *manifest_path) {
         "{\"conversation\":\"a\",\"main\":\"a\",\"now\":\"invalid\",\"todos\":[],\"sessions\":[],\"interactions\":[],\"plans\":{},\"feed\":[]}");
 }
 
+/* ---------- sidebar chats: all five sections, including every group's color and ordered IDs ---------- */
+
+static void check_sidebar_chats(const char *fixtures, const char *manifest_path) {
+    const char *domain = "sidebar_chats";
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/sidebar-chats/cases.json", fixtures);
+    JValue *doc = load_json(path);
+    JValue *cases = jget(doc, "cases");
+    JValue *names = load_json(manifest_path);
+    const char *operation = jstr(jget(doc, "operation"));
+    long version = 0;
+    size_t matched = 0;
+    if (!jint(jget(doc, "schema_version"), &version) || version != 1 || !operation || strcmp(operation, domain) ||
+        !cases || cases->kind != J_ARRAY || jcount(cases) != 39 || !names || names->kind != J_ARRAY || jcount(names) != 39) {
+        fail(domain, "manifest", "expected version 1 and exactly 39 sidebar cases and names");
+        goto done;
+    }
+    for (size_t i = 0; i < 39; ++i) {
+        const JValue *c = jat(cases, i);
+        const char *name = jstr(jget(c, "name"));
+        if (!name || !*name || !jequal(jget(c, "name"), jat(names, i))) {
+            fail(domain, "manifest", "case name or order differs");
+            continue;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (jequal(jat(names, i), jat(names, j))) fail(domain, name, "duplicate case");
+        }
+        JValue *actual = project_case(persona_core_project_sidebar_chats, jget(c, "input"));
+        const JValue *expected = jget(c, "expected");
+        if (!actual || !expected || expected->kind != J_OBJECT || jcount(expected) != 5 || !jequal(actual, expected)) {
+            fail(domain, name, "ordered sections differ");
+        } else {
+            ++matched;
+            JValue *wrong = jclone(expected);
+            JValue *group = jat(jget(wrong, "groups"), 0);
+            jpush(jget(group ? group : wrong, group ? "chats" : "recent"), jstring("extra"));
+            if (!wrong || jequal(actual, wrong)) fail(domain, name, "extra row not detected");
+            jfree(wrong);
+        }
+        jfree(actual);
+    }
+    expect_empty(persona_core_project_sidebar_chats, domain, "invalid_utf8", "\xff");
+    expect_empty(persona_core_project_sidebar_chats, domain, "invalid_json", "not JSON");
+    expect_empty(persona_core_project_sidebar_chats, domain, "missing_fields", "{}");
+    expect_empty(persona_core_project_sidebar_chats, domain, "negative_limit",
+        "{\"assistant\":{\"machine_id\":\"hub\"},\"conversations\":[],\"recent_limit\":-1}");
+    expect_empty(persona_core_project_sidebar_chats, domain, "blank_id",
+        "{\"assistant\":{\"machine_id\":\"hub\"},\"conversations\":[{\"machine_id\":\"hub\",\"session_id\":\"\",\"state\":\"idle\"}]}");
+done:
+    if (matched != 39) fail(domain, "cases.json", "incomplete replay");
+    printf("c-abi: sidebar-chats/cases.json %zu/39 complete ordered sections\n", matched);
+    jfree(names);
+    jfree(doc);
+}
+
 /* ---------- session search: one shared inventory and clock, one query at a time ---------- */
 
 static void check_session_search(const char *fixtures, const char *manifest_path) {
@@ -2375,8 +2430,8 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest>\n");
+    if (argc != 5) {
+        fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> <sidebar chats manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -2385,7 +2440,7 @@ int main(int argc, char **argv) {
         "lines/ios/differences.json", "lines/folds.json", "lines/frozen.json", "lines/layout.json",
         "lines/queued.json", "lines/rebuild.json", "lines/structure.json", "lines/tasks.json",
         "lines/wakes.json", "lines/work.json", "wire-envelope/frames.json",
-        "entries/cases.json", "entries/tray/cases.json", "session-search/cases.json",
+        "entries/cases.json", "entries/tray/cases.json", "session-search/cases.json", "sidebar-chats/cases.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -2403,6 +2458,7 @@ int main(int argc, char **argv) {
     check_needs_you(argv[1]);
     check_entries(argv[1], argv[2]);
     check_session_search(argv[1], argv[3]);
+    check_sidebar_chats(argv[1], argv[4]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -2421,6 +2477,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 52+10, session-search 32, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 52+10, session-search 32, sidebar-chats 39, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }
