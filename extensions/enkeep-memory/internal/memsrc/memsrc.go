@@ -5930,10 +5930,18 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 				}
 			}
 		}
-		blockProjectScopes := isGlobal || isGenericProj || (isRuntimeOrObjectScope && universalReading) ||
-			(!ledgerScopeUserOwned(r) && settle.SuppressLegacyProjectBinding("", "", r.Origin, true))
+		legacyProjectScopeReview := !ledgerScopeUserOwned(r) && settle.SuppressLegacyProjectBinding("", "", r.Origin, true)
+		hadLedgerProjectScope := len(projectScopeTags) > 0
+		blockProjectScopes := isGlobal || isGenericProj || (isRuntimeOrObjectScope && universalReading) || legacyProjectScopeReview
 		if blockProjectScopes {
 			projectScopeTags = nil
+		}
+		if legacyProjectScopeReview {
+			for _, s := range r.Subjects {
+				if hasProjectScopePrefix(s) && canonicalRegisteredProjectSlug(s, getProjIndex()) != "" {
+					scopeTags = append(scopeTags, stripLedgerScopePrefixes(s))
+				}
+			}
 		}
 		var enriched []string
 		enrichInput := rawText
@@ -5977,7 +5985,7 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 			switch {
 			case isPersonalLifeSpace(space):
 				ledgerSpaceTrack = append(ledgerSpaceTrack, "life", "生活", TrackLife)
-			case ops || len(projectScopeTags) > 0 || facet == string(entry.Tools) || facet == string(entry.Workflow) || facet == string(entry.World):
+			case ops || hadLedgerProjectScope || facet == string(entry.Tools) || facet == string(entry.Workflow) || facet == string(entry.World):
 				ledgerSpaceTrack = append(ledgerSpaceTrack, TrackWork)
 			}
 		}
