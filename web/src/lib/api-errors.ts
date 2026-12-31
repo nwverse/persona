@@ -418,41 +418,37 @@ function hasRefusalMarker(lower: string): boolean {
   );
 }
 
-/** Extracts balanced top-level JSON objects/arrays in `text`, returning parsed blocks alongside the text outside them. */
+/** Single-pass scan for balanced top-level JSON object/array blocks in `text`, returning parsed blocks and outside text. */
 function extractEmbeddedJson(text: string): { outside: string; values: Array<JsonObject | unknown[]> } | null {
+  const stack: Array<{ close: string; start: number }> = [];
+  const candidates: Array<{ start: number; end: number }> = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"' && stack.length > 0) {
+      inString = true;
+    } else if (ch === "{" || ch === "[") {
+      stack.push({ close: ch === "{" ? "}" : "]", start: i });
+    } else if (stack.length > 0 && ch === stack[stack.length - 1].close) {
+      const top = stack.pop()!;
+      if (stack.length === 0) {
+        candidates.push({ start: top.start, end: i });
+      }
+    }
+  }
   const values: Array<JsonObject | unknown[]> = [];
   const outsideParts: string[] = [];
   let cursor = 0;
   let attempts = 0;
-  for (let start = 0; start < text.length && attempts < 8; start++) {
-    const open = text[start];
-    if (open !== "{" && open !== "[") continue;
-    const close = open === "{" ? "}" : "]";
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-    let end = -1;
-    for (let i = start; i < text.length; i++) {
-      const ch = text[i];
-      if (inString) {
-        if (escaped) escaped = false;
-        else if (ch === "\\") escaped = true;
-        else if (ch === '"') inString = false;
-        continue;
-      }
-      if (ch === '"') {
-        inString = true;
-      } else if (ch === open) {
-        depth++;
-      } else if (ch === close) {
-        depth--;
-        if (depth === 0) {
-          end = i;
-          break;
-        }
-      }
-    }
-    if (end === -1) continue;
+  for (const { start, end } of candidates) {
+    if (attempts >= 8) break;
     attempts++;
     try {
       const parsed: unknown = JSON.parse(text.slice(start, end + 1));
@@ -460,10 +456,9 @@ function extractEmbeddedJson(text: string): { outside: string; values: Array<Jso
         outsideParts.push(text.slice(cursor, start));
         values.push(parsed);
         cursor = end + 1;
-        start = end;
       }
     } catch {
-      // Not valid JSON (e.g. bracketed tags like "[frontier_llm]"); keep scanning.
+      // Not valid JSON (e.g. bracketed tags like "[frontier_llm]"); skip.
     }
   }
   if (values.length === 0) return null;
@@ -471,21 +466,7 @@ function extractEmbeddedJson(text: string): { outside: string; values: Array<Jso
   return { outside: outsideParts.join("\n"), values };
 }
 
-function stringHasDirectSafeguards(val: string, depth: number, directTexts: string[]): boolean {
-  const lower = val.toLowerCase();
-  if (!hasRefusalMarker(lower)) {
-    directTexts.push(lower);
-    return false;
-  }
-  if (depth <= 3 && (val.includes("{") || val.includes("["))) {
-    return classifySafeguardsEvidence(val, depth + 1) === "confirmed";
-  }
-  return true;
-}
-
-function objectHasDirectSafeguards(obj: JsonObject, depth: number, directTexts: string[]): boolean {
-  if (depth > 3) return false;
-  let hasErrorEnvelope = false;
+function hasObjectStopRefusal(obj: JsonObject): boolean {
   for (const [rawKey, val] of Object.entries(obj)) {
     const key = rawKey.toLowerCase();
     if (key === "stop_reason" && typeof val === "string" && val.trim().toLowerCase() === "refusal") {
@@ -498,25 +479,64 @@ function objectHasDirectSafeguards(obj: JsonObject, depth: number, directTexts: 
         }
       }
     }
+  }
+  return false;
+}
+
+function stringHasDirectSafeguards(val: string, depth: number, directTexts: string[]): boolean {
+  if (depth <= 3 && (val.includes("{") || val.includes("["))) {
+    const nested = classifySafeguardsEvidence(val, depth + 1);
+    if (nested === "confirmed") return true;
+    if (nested === "ambiguous") return false;
+  }
+  const lower = val.toLowerCase();
+  if (hasRefusalMarker(lower)) return true;
+  directTexts.push(lower);
+  return false;
+}
+
+function errorEntryHasDirectSafeguards(val: unknown, depth: number, directTexts: string[]): boolean {
+  if (depth > 3) return false;
+  if (typeof val === "string") return stringHasDirectSafeguards(val, depth, directTexts);
+  if (isPlainObject(val)) return objectHasDirectSafeguards(val, depth, directTexts);
+  if (Array.isArray(val)) return val.some((item) => errorEntryHasDirectSafeguards(item, depth + 1, directTexts));
+  return false;
+}
+
+function objectHasDirectSafeguards(obj: JsonObject, depth: number, directTexts: string[]): boolean {
+  if (depth > 3) return false;
+  if (hasObjectStopRefusal(obj)) return true;
+  for (const [rawKey, val] of Object.entries(obj)) {
+    const key = rawKey.toLowerCase();
     if (key === "error") {
-      if (typeof val === "string") {
-        hasErrorEnvelope = true;
-        if (stringHasDirectSafeguards(val, depth + 1, directTexts)) return true;
-      } else if (isPlainObject(val)) {
-        hasErrorEnvelope = true;
-        if (objectHasDirectSafeguards(val, depth + 1, directTexts)) return true;
-      }
+      if (errorEntryHasDirectSafeguards(val, depth + 1, directTexts)) return true;
+    } else if (DIRECT_ERROR_TEXT_KEYS.has(key) && typeof val === "string") {
+      if (stringHasDirectSafeguards(val, depth + 1, directTexts)) return true;
     }
   }
-  // When a structured `error` envelope is present, sibling fields other than `stop_reason` / `stop_details`
-  // (such as `trace`, `input`, or `request`) are diagnostic/echo context rather than the direct failure message.
-  if (!hasErrorEnvelope) {
-    for (const [rawKey, val] of Object.entries(obj)) {
-      const key = rawKey.toLowerCase();
-      if (DIRECT_ERROR_TEXT_KEYS.has(key) && typeof val === "string") {
-        if (stringHasDirectSafeguards(val, depth + 1, directTexts)) return true;
+  return false;
+}
+
+function valueHasAnySafeguards(val: unknown, depth: number, allTexts: string[]): boolean {
+  if (depth > 6 || val === null || val === undefined) return false;
+  if (typeof val === "string") {
+    const lower = val.toLowerCase();
+    if (hasRefusalMarker(lower)) return true;
+    if (depth <= 4 && (val.includes("{") || val.includes("["))) {
+      const embedded = extractEmbeddedJson(val);
+      if (embedded && embedded.values.some((v) => valueHasAnySafeguards(v, depth + 1, allTexts))) {
+        return true;
       }
     }
+    allTexts.push(lower);
+    return false;
+  }
+  if (Array.isArray(val)) {
+    return val.some((item) => valueHasAnySafeguards(item, depth + 1, allTexts));
+  }
+  if (isPlainObject(val)) {
+    if (hasObjectStopRefusal(val)) return true;
+    return Object.values(val).some((child) => valueHasAnySafeguards(child, depth + 1, allTexts));
   }
   return false;
 }
@@ -524,10 +544,12 @@ function objectHasDirectSafeguards(obj: JsonObject, depth: number, directTexts: 
 function classifySafeguardsEvidence(text?: string, depth = 0): SafeguardsEvidence {
   const raw = text ?? "";
   const lower = raw.toLowerCase();
-  if (!hasRefusalMarker(lower)) return "none";
-  if (depth > 3) return "confirmed";
-  const embedded = extractEmbeddedJson(raw);
-  if (!embedded) return "confirmed";
+  const hasJsonDelimiters = raw.includes("{") || raw.includes("[");
+  const rawMarker = hasRefusalMarker(lower);
+  if (!rawMarker && !hasJsonDelimiters) return "none";
+  if (depth > 3) return rawMarker ? "confirmed" : "none";
+  const embedded = hasJsonDelimiters ? extractEmbeddedJson(raw) : null;
+  if (!embedded) return rawMarker ? "confirmed" : "none";
   if (hasRefusalMarker(embedded.outside.toLowerCase())) return "confirmed";
   const directTexts: string[] = [];
   const confirmed = embedded.values.some((value) =>
@@ -538,7 +560,13 @@ function classifySafeguardsEvidence(text?: string, depth = 0): SafeguardsEvidenc
   if (confirmed || (directTexts.length > 0 && hasRefusalMarker(directTexts.join("\n")))) {
     return "confirmed";
   }
-  return "ambiguous";
+  if (rawMarker) return "ambiguous";
+  const allTexts: string[] = [];
+  const anyDecoded = embedded.values.some((value) => valueHasAnySafeguards(value, depth, allTexts));
+  if (anyDecoded || (allTexts.length > 0 && hasRefusalMarker(allTexts.join("\n")))) {
+    return "ambiguous";
+  }
+  return "none";
 }
 
 /** A turn the model's safeguards declined, whichever service says so: the hub's safetyrefusal.Text, held to the same
@@ -554,8 +582,11 @@ function fixCode(
   restricted?: boolean,
   safeguards: SafeguardsEvidence = classifySafeguardsEvidence(s),
 ): string | undefined {
+  if (unrecoverableError(s)) return undefined;
   if (restricted ?? accountRestrictedError(s)) return ACCOUNT_RESTRICTED_CODE;
+  if (agyQuotaLimit(s)) return undefined;
   if (safeguards === "confirmed") return "safeguards";
+  if (safeguards === "ambiguous") return undefined;
   if ((status === 400 || s.includes("not representable")) && TOOL_SEARCH.some((m) => s.includes(m))) return "tool_search_unsupported";
   if (inlineMediaBudgetError(s)) return MEDIA_BUDGET_CODE;
   if (imageLimitError(s)) return IMAGE_LIMIT_CODE;
@@ -668,12 +699,13 @@ function parseAPIErrorWith(text: string | undefined, precomputedRestricted: bool
   const status = extractStatus(body);
   const lower = body.toLowerCase();
   const safeguards = classifySafeguardsEvidence(body);
+  const unconfirmed = safeguards === "ambiguous" && !unrecoverableError(lower) && !restricted && !agyQuotaLimit(lower);
   const [reason, transient] = explain(lower, status, restricted, safeguards);
   return {
     status,
     reason,
     transient,
-    ...(safeguards === "ambiguous" && !restricted ? { unconfirmed: true } : {}),
+    ...(unconfirmed ? { unconfirmed: true } : {}),
     ...responseIds(body),
     code: fixCode(lower, status, restricted, safeguards),
     raw: t,
