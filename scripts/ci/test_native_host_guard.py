@@ -189,31 +189,15 @@ class NativeHosts(unittest.TestCase):
         covered = {path for path, scope, *_ in exact if scope != 'display'}
         self.assertEqual(set(sources) - covered, set())
 
-    def callbacks_that_can_run(self, path, text, scope, control):
-        """For each `control` in the registered `scope`, whether its named onClick holds more than null.
-
-        The guard's own snapshot must record only the runnable ones, under this scope."""
-        source = guard.Source(text, Path(path).suffix[1:])
-        found = []
-        for start, end, name in guard.regions(path, source, CATALOG.builders[path]):
-            if name != scope:
-                continue
-            for index in range(start, end):
-                if source.words[index:index + 2] == [control, '(']:
-                    clicks = [(first + 2, last) for first, last in source.arguments(index + 1)
-                              if source.words[first:first + 2] == ['onClick', '=']]
-                    found.append(any(self.holds_a_callback(source, first, last) for first, last in clicks))
+    def recorded_controls(self, path, text, scope, control):
+        """Return {(action, binding): count} recorded by the live guard for `control` in `scope`."""
         host = f'{CATALOG.location(path, scope)} {scope}'
-        recorded = sum(count for (_, surface, kind, *_), count in
-                       guard.snapshot({path: text}, CATALOG, guard.Source, set()).items()
-                       if kind == control and surface == host)
-        self.assertEqual(recorded, sum(found), f'{path}: {scope}: {control} runnable controls the guard records')
-        return found
-
-    @staticmethod
-    def holds_a_callback(source, index, end):
-        """Delegate to the live guard predicate so tests verify the real implementation."""
-        return guard._has_runnable_callback(source, index, end)
+        return {
+            (action, binding): count
+            for (p, surface, kind, action, binding), count in
+            guard.snapshot({path: text}, CATALOG, guard.Source, set()).items()
+            if p == path and surface == host and kind == control
+        }
 
     def test_android_fold_and_agenda_controls_have_a_callback_that_can_run(self):
         # The guard only records JSectionHeader and JRow when a click or long-click callback can run (#48819).
@@ -226,28 +210,31 @@ class NativeHosts(unittest.TestCase):
         )
         for path, scope, control, value, expected_name in cases:
             source = read(path)
-            host = f'{CATALOG.location(path, scope)} {scope}'
-            real_snap = guard.snapshot({path: source}, CATALOG, guard.Source, set())
-            self.assertEqual(real_snap[(path, host, control, expected_name, '')], 1,
-                             f'{path}: {scope}: {control} exact snapshot entry')
-            self.assertEqual(self.callbacks_that_can_run(path, source, scope, control), [True],
-                             f'{path}: {scope}: {control} needs an onClick that can run')
+            self.assertEqual(
+                self.recorded_controls(path, source, scope, control),
+                {(expected_name, ''): 1},
+                f'{path}: {scope}: {control} exact snapshot entry',
+            )
             click = f'onClick = {value}'
             self.assertEqual(source.count(click), 1)
             for dead in (
                 'null', '(null)', '{}', '({ })', '{ Unit }', '{ -> }', '{ -> Unit }', '{ -> ; Unit ; }',
+                '{ null }', '({ null })', '{ -> null }',
                 'if (enabled) null else null', 'if (enabled) ({}) else null',
+                'if (enabled) { null } else { null }',
                 'if (enabled) null else if (open()) null else null',
+                'null ?: null',
                 'when (enabled) { true -> null; else -> null }',
                 'when (enabled) { true -> ({})\n else -> null }',
                 'when (event.kind) { AgendaKind.Meeting -> null\n AgendaKind.Personal -> null\n else -> null }',
                 'when (x) { is State.A -> null\n is State.B -> null }',
+                'when (x) { is State.A -> { null }\n is State.B -> { null } }',
                 'when (x) { 1, 2 -> null\n 3, 4 -> null }',
                 'when { a -> null\n b && c -> null }',
             ):
                 with self.subTest(control=control, dead=dead):
                     text = source.replace(click, f'onClick = {dead}')
-                    self.assertEqual(self.callbacks_that_can_run(path, text, scope, control), [False])
+                    self.assertEqual(self.recorded_controls(path, text, scope, control), {})
                     snap = guard.snapshot({path: text}, CATALOG, guard.Source, set())
                     self.assertNotIn(path, {p for p, s, *_ in snap if s != 'display'})
                     # Normal compare() permits pure removal/deadening (debt removal), while moved mode flags the loss.
@@ -256,23 +243,34 @@ class NativeHosts(unittest.TestCase):
                     self.assertIn(f'migration loses {control}', '\n'.join(lost))
                     added = guard.compare({path: text}, {path: source}, CATALOG, set())
                     self.assertIn(f'1 new {control}', '\n'.join(added))
-            for live in (
-                'onToggle', '({ onToggle() })', '{ folded = !folded }', 'if (enabled) onToggle else null',
-                'if (enabled) null else ({ folded = !folded })',
-                'if (enabled) null else if (open()) { onToggle } else { null }',
-                'when (enabled) { true -> null; else -> onToggle }',
-                'when (enabled) { true -> ({ folded = !folded })\n else -> null }',
-                'when (event.kind) { AgendaKind.Meeting -> null\n AgendaKind.Personal -> open\n else -> null }',
-                '/* comment */ { folded = !folded }',
+            for live, expected_action in (
+                ('onToggle', 'onToggle'),
+                ('({ onToggle() })', 'onToggle'),
+                ('{ folded = !folded }', ''),
+                ('if (enabled) onToggle else null', 'onToggle'),
+                ('if (enabled) { onToggle } else { null }', 'onToggle'),
+                ('if (enabled) null else ({ folded = !folded })', ''),
+                ('if (enabled) null else if (open()) { onToggle } else { null }', 'onToggle'),
+                ('null ?: onToggle', 'onToggle'),
+                ('when (enabled) { true -> null; else -> onToggle }', 'onToggle'),
+                ('when (enabled) { true -> ({ folded = !folded })\n else -> null }', ''),
+                ('when (event.kind) { AgendaKind.Meeting -> null\n AgendaKind.Personal -> open\n else -> null }', 'open'),
+                ('when (event.kind) { AgendaKind.Meeting -> open\n AgendaKind.Personal -> null\n else -> null }', 'open'),
+                ('when (x) { is A -> open\n is B -> close }', 'open+close'),
+                ('when (x) { 1, 2 -> open\n 3, 4 -> onOther }', 'open+onOther'),
+                ('when { a -> open\n b && c -> null }', 'open'),
+                ('when (x) { a -> null ?: onToggle\n else -> null }', 'onToggle'),
+                ('/* comment */ { folded = !folded }', ''),
             ):
                 with self.subTest(control=control, live=live):
                     text = source.replace(click, f'onClick = {live}')
-                    self.assertEqual(self.callbacks_that_can_run(path, text, scope, control), [True])
-                    snap = guard.snapshot({path: text}, CATALOG, guard.Source, set())
-                    self.assertIn(path, {p for p, s, *_ in snap if s != 'display'})
+                    self.assertEqual(
+                        self.recorded_controls(path, text, scope, control),
+                        {(expected_action, ''): 1},
+                    )
             with self.subTest(control=control, dead='missing'):
                 missing = source.replace(click, 'enabled = true')
-                self.assertEqual(self.callbacks_that_can_run(path, missing, scope, control), [False])
+                self.assertEqual(self.recorded_controls(path, missing, scope, control), {})
                 snap = guard.snapshot({path: missing}, CATALOG, guard.Source, set())
                 self.assertNotIn(path, {p for p, s, *_ in snap if s != 'display'})
                 self.assertEqual(guard.compare({path: source}, {path: missing}, CATALOG, set()), [])
@@ -280,55 +278,79 @@ class NativeHosts(unittest.TestCase):
                 self.assertIn(f'migration loses {control}', '\n'.join(lost))
                 added = guard.compare({path: missing}, {path: source}, CATALOG, set())
                 self.assertIn(f'1 new {control}', '\n'.join(added))
-                # A live control beside it, or elsewhere in the file, is counted separately; only the live one is recorded.
+                # A live control beside it is recorded independently; an unrelated one outside the scope is ignored.
                 other = f'{control}(title, onClick = onExtra)\n'
                 beside = missing.replace(f'    {control}(', f'    {other}    {control}(', 1)
-                self.assertEqual(self.callbacks_that_can_run(path, beside, scope, control), [True, False])
+                self.assertEqual(self.recorded_controls(path, beside, scope, control), {('onExtra', ''): 1})
                 elsewhere = f'{missing}\n@Composable fun Extra() {{ {other} }}\n'
-                self.assertEqual(self.callbacks_that_can_run(path, elsewhere, scope, control), [False])
+                self.assertEqual(self.recorded_controls(path, elsewhere, scope, control), {})
             with self.subTest(control=control, extra=True):
                 extra = source.replace(f'    {control}(', f'    JIconButton(icon, label, onExtra)\n    {control}(', 1)
                 self.blocked(path, source, extra, 'onExtra')
 
     def test_jsectionheader_and_jrow_conditional_callback_identity(self):
-        # Equal-count substitutions must compare the branch callback target, never condition calls or `when`.
-        for expr in (
-            '(onToggle)',
-            'if (enabled) onToggle else null',
-            'if (canRun()) onToggle else null',
-            'when (check()) { true -> onToggle; else -> null }',
-            'when (check()) { true -> onToggle\n else -> null }',
+        # Equal-count substitutions must compare exact branch callback identities, never condition calls or `when`.
+        for expr, expected_after in (
+            ('(onToggle)', 'JRow onOther'),
+            ('if (enabled) onToggle else null', 'JRow onOther'),
+            ('if (enabled) { onToggle } else { null }', 'JRow onOther'),
+            ('if (canRun()) onToggle else null', 'JRow onOther'),
+            ('null ?: onToggle', 'JRow onOther'),
+            ('when (check()) { true -> onToggle; else -> null }', 'JRow onOther'),
+            ('when (check()) { true -> onToggle\n else -> null }', 'JRow onOther'),
+            ('when (event.kind) { AgendaKind.Meeting -> onToggle\n AgendaKind.Personal -> null }', 'JRow onOther'),
+            ('when (x) { 1, 2 -> onToggle\n 3, 4 -> onAlt }', 'JRow onOther+onAlt'),
+            ('when { a -> onToggle\n b && c -> null }', 'JRow onOther'),
+            ('when (x) { a -> onToggle\n close() -> null }', 'JRow onOther'),
         ):
             with self.subTest(expr=expr):
                 before = app_bar(f'JRow(title, onClick = {expr})')
                 after = app_bar(f'JRow(title, onClick = {expr.replace("onToggle", "onOther")})')
-                self.blocked(SCREEN, before, after, 'JRow onOther')
-        # A condition calling an atomic helper (`close()`) must not mask the live branch target (`onOther`).
+                self.blocked(SCREEN, before, after, expected_after)
+        # Condition calling an atomic helper must not mask the live branch target.
         atomic_cond = app_bar('JSectionHeader(title, onClick = if (close()) onOther else null)')
         self.blocked(SCREEN, app_bar(''), atomic_cond, 'JSectionHeader onOther')
+        # An anonymous live branch paired with an atomic branch must NOT be exempted.
+        mixed_anon = app_bar('JSectionHeader(title, onClick = if (enabled) ({ folded = !folded }) else close)')
+        self.blocked(SCREEN, app_bar(''), mixed_anon, '1 new JSectionHeader close')
+        # A purely atomic callback stays exempted.
+        pure_atomic = app_bar('JSectionHeader(title, onClick = close)')
+        self.assertEqual(guard.compare({SCREEN: app_bar('')}, {SCREEN: pure_atomic}), [])
 
     def test_jsectionheader_and_jrow_positional_click_and_long_click_are_guarded(self):
         # JSectionHeader(title, modifier, count, status, trailing, onClick)
         # JRow(title, modifier, subtitle, leadingIcon, leading, value, trailing, onClick, onLongClick)
-        # JRow(modifier, trailing, onClick, onLongClick, ...) { content }
+        # JRow(modifier, trailing, onClick, onLongClick, ..., content)
         for snippet, expected in (
-            ('JRow(Modifier, null, open) { Text(title) }', 'JRow open'),
-            ('JRow(event.key, Modifier, null, null, null, null, null, open)', 'JRow open'),
-            ('JRow(event.key, Modifier, null, null, null, null, null, null, onLong)', 'JRow onLong'),
-            ('JSectionHeader(title, Modifier, null, null, null, callback)', 'JSectionHeader callback'),
-            ('JRow(Modifier, onLongClick = open) { Text(title) }', 'JRow open'),
-            ('JRow(Modifier, onClick = null, onLongClick = open) { Text(title) }', 'JRow open'),
+            ('JRow(Modifier, null, open) { Text(title) }', '1 new JRow open'),
+            ('JRow(Modifier, null, open, onLong, null, false, true, false, Role.Button, contentSlot)', '1 new JRow open'),
+            ('JRow(Modifier, null, open, onLong, null, false, true, false, Role.Button, contentSlot)', '1 new JRow onLongClick onLong'),
+            ('JRow(event.key, Modifier, null, null, null, null, null, open)', '1 new JRow open'),
+            ('JRow(event.key, Modifier, null, null, null, null, null, null, onLong)', '1 new JRow onLongClick onLong'),
+            ('JSectionHeader(title, Modifier, null, null, null, callback)', '1 new JSectionHeader callback'),
+            ('JRow(Modifier, onLongClick = open) { Text(title) }', '1 new JRow onLongClick open'),
+            ('JRow(Modifier, onClick = null, onLongClick = open) { Text(title) }', '1 new JRow onLongClick open'),
+            ('JRow(title, onClick = close, onLongClick = onOther)', '1 new JRow onLongClick onOther'),
         ):
-            with self.subTest(snippet=snippet):
+            with self.subTest(snippet=snippet, expected=expected):
                 self.blocked(SCREEN, app_bar(''), app_bar(snippet), expected)
         for dead in (
             'JRow(Modifier, null, null) { Text(title) }',
+            'JRow(Modifier, null, null, null, null, false, true, false, Role.Button, contentSlot)',
             'JRow(Modifier, null, { -> Unit }, null) { Text(title) }',
             'JRow(event.key, Modifier, null, null, null, null, null, null, { -> })',
             'JSectionHeader(title, Modifier, null, null, null, if (flag) null else null)',
         ):
             with self.subTest(dead=dead):
                 self.assertEqual(guard.compare({SCREEN: app_bar('')}, {SCREEN: app_bar(dead)}), [])
+        # Real dual-callback JRow in AssistantScreen.kt must guard both onClick and onLongClick independently.
+        assistant = 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt'
+        raw = read(assistant)
+        dual = 'onClick = onOpen, onLongClick = openMenu'
+        self.assertEqual(raw.count(dual), 1)
+        self.blocked(assistant, raw, raw.replace(dual, 'onClick = onOpen, onLongClick = onOther'), '1 new JRow onLongClick onOther')
+        lost_long = guard.compare({assistant: raw}, {assistant: raw.replace(dual, 'onClick = onOpen, onLongClick = null')}, CATALOG, set(), moved=(assistant,))
+        self.assertIn('migration loses JRow onLongClick openMenu', '\n'.join(lost_long))
 
     def test_the_android_bots_section_compares_its_fold_and_open_actions(self):
         path = 'android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsBots.kt'

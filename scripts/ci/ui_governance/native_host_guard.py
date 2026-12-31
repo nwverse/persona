@@ -74,13 +74,37 @@ def literal_end(text, match, language):
     raise ValueError('unterminated literal')
 
 
-def scan(text, language, offset=0, *, interpolated=False):
-    """Split code between literals, stopping at the matching delimiter inside an interpolation."""
+def _append_chunk(text, start, end, words, lines, cur_line):
+    if start >= end:
+        return cur_line
+    chunk = text[start:end]
+    if '\n' not in chunk:
+        toks = TOKEN.findall(chunk)
+        if toks:
+            words.extend(toks)
+            lines.extend([cur_line] * len(toks))
+        return cur_line
+    parts = chunk.split('\n')
+    for idx, part in enumerate(parts):
+        if part:
+            toks = TOKEN.findall(part)
+            if toks:
+                words.extend(toks)
+                lines.extend([cur_line + idx] * len(toks))
+    return cur_line + len(parts) - 1
+
+
+def _scan_tokens(text, language, offset=0, *, interpolated=False, line=1):
+    """Split code between literals, tracking 1-based line numbers for every emitted token."""
     words = []
+    lines = []
+    cur_line = line
     pattern = span_pattern(language, interpolated)
     nesting = 1
     while match := pattern.search(text, offset):
-        words.extend(TOKEN.findall(text, offset, match.start()))
+        cur_line = _append_chunk(text, offset, match.start(), words, lines, cur_line)
+        token_start = match.start()
+        token_line = cur_line
         offset = match.end()
         if match[0].startswith('//'):
             continue
@@ -90,6 +114,7 @@ def scan(text, language, offset=0, *, interpolated=False):
                 if end < 0:
                     raise ValueError('unterminated comment')
                 offset = end + 2
+                cur_line += text.count('\n', token_start, offset)
                 continue
             depth = 1
             while depth:
@@ -98,6 +123,7 @@ def scan(text, language, offset=0, *, interpolated=False):
                     raise ValueError('unterminated comment')
                 depth += 1 if marker[0] == '/*' else -1
                 offset = marker.end()
+            cur_line += text.count('\n', token_start, offset)
             continue
         if match['quote']:
             offset = literal_end(text, match, language)
@@ -118,16 +144,25 @@ def scan(text, language, offset=0, *, interpolated=False):
         elif match[0] in (')', '}'):
             nesting -= 1
             if not nesting:
-                return words, offset
-        words.append(text[match.start():offset])
-    words.extend(TOKEN.findall(text, offset))
-    return words, len(text)
+                cur_line += text.count('\n', token_start, offset)
+                return words, lines, offset, cur_line
+        cur_line += text.count('\n', token_start, offset)
+        words.append(text[token_start:offset])
+        lines.append(token_line)
+    cur_line = _append_chunk(text, offset, len(text), words, lines, cur_line)
+    return words, lines, len(text), cur_line
+
+
+def scan(text, language, offset=0, *, interpolated=False):
+    """Split code between literals, stopping at the matching delimiter inside an interpolation."""
+    words, _, end, _ = _scan_tokens(text, language, offset, interpolated=interpolated)
+    return words, end
 
 
 class Source:
     def __init__(self, text, language):
         self.language = language
-        self.words, _ = scan(text, language)
+        self.words, self.lines, _, _ = _scan_tokens(text, language)
         self.ends = closing_tokens(self.words)
         if 2 * len(self.ends) != sum(map(self.words.count, '()[]{}')):
             raise ValueError('unbalanced delimiters')
@@ -318,84 +353,17 @@ def _is_coordinate_tap(words, fields, target):
                for k in range(len(body) - 2))
 
 
-def _consume_dead_expr(source, pos, end):
-    """Consume one Kotlin expression that can never run code beyond null, Unit or empty blocks.
-
-    Returns the index immediately after the consumed dead expression, or None if the token range
-    at ``pos`` is not provably dead. Because every dead expression is self-delimiting,
-    newline-separated ``when`` branches parse identically to semicolon-separated ones.
-    """
-    words = source.words
-    if pos >= end:
-        return None
-    word = words[pos]
-    if word in ('null', 'Unit'):
-        return pos + 1
-    if word == '(':
-        close = source.ends[pos]
-        if close >= end:
-            return None
-        after_inner = _consume_dead_expr(source, pos + 1, close)
-        if after_inner is None:
-            return None
-        while after_inner < close and words[after_inner] == ';':
-            after_inner += 1
-        return close + 1 if after_inner == close else None
-    if word == '{':
-        close = source.ends[pos]
-        if close >= end:
-            return None
-        cursor = pos + 1
-        if words[cursor:cursor + 2] == ['-', '>']:
-            cursor += 2
-        while cursor < close and words[cursor] in (';', 'Unit'):
-            cursor += 1
-        return close + 1 if cursor == close else None
-    if word == 'if':
-        if pos + 1 >= end or words[pos + 1] != '(':
-            return None
-        then_pos = source.ends[pos + 1] + 1
-        after_then = _consume_dead_expr(source, then_pos, end)
-        if after_then is None or after_then >= end or words[after_then] != 'else':
-            return None
-        return _consume_dead_expr(source, after_then + 1, end)
-    if word == 'when':
-        body = source.after(pos + 1, '(')
-        if body >= end or words[body] != '{':
-            return None
-        close = source.ends[body]
-        if close >= end:
-            return None
-        cursor = body + 1
-        while cursor < close:
-            if words[cursor] == ';':
-                cursor += 1
-                continue
-            arrow = cursor
-            while arrow < close and words[arrow:arrow + 2] != ['-', '>']:
-                arrow = source.ends.get(arrow, arrow) + 1
-            if arrow + 2 > close:
-                return None
-            after_val = _consume_dead_expr(source, arrow + 2, close)
-            if after_val is None:
-                return None
-            cursor = after_val
-        return close + 1
-    return None
-
-
-def _has_runnable_callback(source, start, end):
-    """Whether a Kotlin click callback token range can execute something beyond null, Unit or empty blocks."""
-    while start < end and source.words[start] == ';':
-        start += 1
-    if start >= end:
-        return False
-    after = _consume_dead_expr(source, start, end)
-    if after is None:
-        return True
-    while after < end and source.words[after] == ';':
-        after += 1
-    return after != end
+_KT_CONT_AFTER = frozenset({
+    '?', ':', '.', '::', ',', '=', '+', '-', '*', '/', '%', '&', '|', '!',
+    '==', '!=', '<', '>', 'else', 'if', 'when', 'is', 'in', 'as',
+})
+_KT_CONT_BEFORE = frozenset({'.', '::', '?', ':'})
+_JROW_TITLE_ONLY = frozenset({
+    'title', 'subtitle', 'leadingIcon', 'leading', 'value', 'destructive',
+    'subtitleLines', 'titleAccessory', 'changingValue', 'leadingIconTint',
+    'titleLead', 'subtitleMark', 'titleLines',
+})
+_JROW_CONTENT_ONLY = frozenset({'content', 'onClickLabel'})
 
 
 def _strip_outer_parens_span(source, start, end):
@@ -405,6 +373,17 @@ def _strip_outer_parens_span(source, start, end):
         start += 1
         end -= 1
     return start, end
+
+
+def _split_top_elvis(source, start, end):
+    """Return the index of the first top-level Kotlin Elvis `?:` operator in [start, end), or None."""
+    words = source.words
+    pos = start
+    while pos < end:
+        if pos + 1 < end and words[pos:pos + 2] == ['?', ':']:
+            return pos
+        pos = source.ends.get(pos, pos) + 1
+    return None
 
 
 def _find_matching_else(source, then_pos, end):
@@ -425,53 +404,68 @@ def _find_matching_else(source, then_pos, end):
 
 
 def _when_branch_values(source, body, close):
-    """Yield (start, end) spans for branch value expressions in a Kotlin `when { ... }` body."""
+    """Yield (start, end) spans for branch value expressions in a Kotlin `when { ... }` body.
+
+    Uses top-level `->` anchors, `;` separators, and 1-based token line breaks so both dead and live
+    values separate cleanly from multi-token conditions on the following branch.
+    """
     words = source.words
-    cursor = body + 1
-    while cursor < close:
-        if words[cursor] == ';':
-            cursor += 1
+    lines = source.lines
+    arrows = []
+    pos = body + 1
+    while pos < close:
+        if pos + 1 < close and words[pos:pos + 2] == ['-', '>']:
+            arrows.append(pos)
+            pos += 2
             continue
-        arrow = cursor
-        while arrow < close and words[arrow:arrow + 2] != ['-', '>']:
-            arrow = source.ends.get(arrow, arrow) + 1
-        if arrow + 2 > close:
-            yield cursor, close
-            return
+        pos = source.ends.get(pos, pos) + 1
+    for idx, arrow in enumerate(arrows):
         val_start = arrow + 2
-        dead_end = _consume_dead_expr(source, val_start, close)
-        if dead_end is not None and (dead_end >= close or words[dead_end] == ';'):
-            cursor = dead_end
-            continue
-        if dead_end is not None:
-            peek = dead_end
-            while peek < close and words[peek:peek + 2] != ['-', '>'] and words[peek] != ';':
-                peek = source.ends.get(peek, peek) + 1
-            if peek < close and words[peek:peek + 2] == ['-', '>']:
-                cursor = dead_end
-                continue
-        if val_start < close and words[val_start] in ('(', '{'):
-            val_end = source.ends[val_start] + 1
+        limit = arrows[idx + 1] if idx + 1 < len(arrows) else close
+        if idx == len(arrows) - 1:
+            val_end = close
         else:
-            val_end = val_start
-            while val_end < close and words[val_end] != ';':
-                if words[val_end] == 'if' and val_end + 1 < close and words[val_end + 1] == '(':
-                    val_end = source.ends[val_end + 1] + 1
-                    continue
-                if words[val_end] == 'when':
-                    wbody = source.after(val_end + 1, '(')
-                    if wbody < close and words[wbody] == '{':
-                        val_end = source.ends[wbody] + 1
-                        continue
-                if val_end > val_start and words[val_end + 1:val_end + 3] == ['-', '>']:
+            pos = val_start
+            open_ifs = 0
+            prev_end_tok = None
+            prev_word = None
+            val_end = None
+            while pos < limit:
+                word = words[pos]
+                if word == ';':
+                    val_end = pos
                     break
-                val_end = source.ends.get(val_end, val_end) + 1
+                if prev_end_tok is not None and open_ifs == 0 and lines[pos] > lines[prev_end_tok]:
+                    if prev_word not in _KT_CONT_AFTER and word not in _KT_CONT_BEFORE:
+                        val_end = pos
+                        break
+                if word == 'if' and pos + 1 < limit and words[pos + 1] == '(':
+                    open_ifs += 1
+                    prev_end_tok = source.ends[pos + 1]
+                    prev_word = ')'
+                    pos = prev_end_tok + 1
+                    continue
+                if word == 'else' and open_ifs > 0:
+                    open_ifs -= 1
+                end_tok = source.ends.get(pos, pos)
+                prev_end_tok = end_tok
+                prev_word = words[end_tok]
+                pos = end_tok + 1
+            if val_end is None:
+                val_end = limit - 1 if limit > val_start + 1 else limit
+        while val_start < val_end and words[val_start] == ';':
+            val_start += 1
+        while val_end > val_start and words[val_end - 1] == ';':
+            val_end -= 1
         yield val_start, val_end
-        cursor = val_end
 
 
-def _callback_branches(source, start, end):
-    """Yield live (start, end) branch return-value spans for a Kotlin click callback expression."""
+def _callback_branches(source, start, end, *, in_branch=False):
+    """Yield live (start, end) branch return-value spans for a Kotlin click/long-click expression.
+
+    Yields nothing if and only if the expression can never execute anything beyond null, Unit,
+    or empty/all-null branches.
+    """
     words = source.words
     while start < end and words[start] == ';':
         start += 1
@@ -480,35 +474,65 @@ def _callback_branches(source, start, end):
     start, end = _strip_outer_parens_span(source, start, end)
     if start >= end:
         return
-    dead_end = _consume_dead_expr(source, start, end)
-    if dead_end is not None and dead_end == end:
+    elvis = _split_top_elvis(source, start, end)
+    if elvis is not None:
+        yield from _callback_branches(source, start, elvis, in_branch=in_branch)
+        yield from _callback_branches(source, elvis + 2, end, in_branch=in_branch)
+        return
+    if end == start + 1 and words[start] in ('null', 'Unit'):
         return
     if words[start] == 'if' and start + 1 < end and words[start + 1] == '(':
         then_pos = source.ends[start + 1] + 1
         else_pos = _find_matching_else(source, then_pos, end)
         if else_pos is not None:
-            yield from _callback_branches(source, then_pos, else_pos)
-            yield from _callback_branches(source, else_pos + 1, end)
+            yield from _callback_branches(source, then_pos, else_pos, in_branch=True)
+            yield from _callback_branches(source, else_pos + 1, end, in_branch=True)
             return
-        yield from _callback_branches(source, then_pos, end)
+        yield from _callback_branches(source, then_pos, end, in_branch=True)
         return
     if words[start] == 'when':
         body = source.after(start + 1, '(')
-        if body < end and words[body] == '{':
+        if body < end and words[body] == '{' and source.ends[body] == end - 1:
             for val_start, val_end in _when_branch_values(source, body, source.ends[body]):
-                yield from _callback_branches(source, val_start, val_end)
+                yield from _callback_branches(source, val_start, val_end, in_branch=True)
             return
+    if words[start] == '{' and source.ends[start] == end - 1:
+        inner = start + 1
+        inner_end = end - 1
+        while inner < inner_end and words[inner] == ';':
+            inner += 1
+        while inner_end > inner and words[inner_end - 1] == ';':
+            inner_end -= 1
+        if words[inner:inner + 2] == ['-', '>']:
+            inner += 2
+            while inner < inner_end and words[inner] == ';':
+                inner += 1
+            if inner >= inner_end or all(w in (';', 'Unit') for w in words[inner:inner_end]):
+                return
+            if not list(_callback_branches(source, inner, inner_end, in_branch=True)):
+                return
+            yield start, end
+            return
+        if inner >= inner_end or all(w in (';', 'Unit') for w in words[inner:inner_end]):
+            return
+        inner_branches = list(_callback_branches(source, inner, inner_end, in_branch=True))
+        if not inner_branches:
+            return
+        if in_branch and (
+            words[inner] in ('if', 'when', '(')
+            or _split_top_elvis(source, inner, inner_end) is not None
+            or bool(identity(words[inner:inner_end]))
+        ):
+            yield from inner_branches
+            return
+        yield start, end
+        return
     yield start, end
 
 
-def _callback_identity(source, start, end):
-    """Extract callback identity from runnable branch values, ignoring `if`/`when` conditions."""
-    names = []
-    for b_start, b_end in _callback_branches(source, start, end):
-        op = operation(source.words[b_start:b_end])
-        if op:
-            names.append(op)
-    return '+'.join(dict.fromkeys(names))
+def _has_runnable_callback(source, start, end):
+    """Whether a Kotlin click callback token range can execute something beyond null, Unit or empty blocks."""
+    return any(True for _ in _callback_branches(source, start, end))
 
 
 def _kotlin_arg_span(source, start, name, position):
@@ -520,6 +544,67 @@ def _kotlin_arg_span(source, start, name, position):
         elif number == position:
             return first, end
     return None
+
+
+def _is_jrow_content_overload(source, start, after_paren, fields):
+    """Distinguish JRow's content overload (Lists.kt:509) from its title overload (Lists.kt:426)."""
+    words = source.words
+    if words[after_paren:after_paren + 1] == ['{'] or (fields.keys() & _JROW_CONTENT_ONLY):
+        return True
+    if fields.keys() & _JROW_TITLE_ONLY:
+        return False
+    pos_args = [
+        words[first:end]
+        for first, end in source.arguments(start)
+        if not (first + 1 < end and words[first + 1] == '=')
+    ]
+    if not pos_args:
+        return 'title' not in fields
+    arg0 = pos_args[0]
+    if arg0 and (arg0[0] == 'Modifier' or arg0 == ['modifier'] or (len(arg0) >= 2 and arg0[0] == 'modifier' and arg0[1] == '.')):
+        return True
+    if len(pos_args) >= 9 and (
+        pos_args[7] in (['true'], ['false']) or (pos_args[8] and pos_args[8][0] == 'Role')
+    ):
+        return True
+    return False
+
+
+def _jcontrol_actions(source, index, strict=False):
+    """Return one action label per non-atomic runnable gesture on Kotlin JSectionHeader / JRow."""
+    words = source.words
+    atomic = discovery.shell_atomic if strict else discovery.atomic
+    start = index + 1
+    after_paren = source.after(start, '(')
+    if source.language != 'kt' or after_paren == start:
+        return []
+    fields = source.fields(start)
+    if words[start:start + 2] == ['(', '{']:
+        fields.update(source.fields(start + 1))
+    name = identity(fields.get('identity') or fields.get('id') or fields.get('value') or fields.get('navKey') or [])
+    if words[index] == 'JSectionHeader':
+        specs = (('onClick', 5),)
+    elif _is_jrow_content_overload(source, start, after_paren, fields):
+        specs = (('onClick', 2), ('onLongClick', 3))
+    else:
+        specs = (('onClick', 7), ('onLongClick', 8))
+    results = []
+    for arg_name, pos in specs:
+        span = _kotlin_arg_span(source, start, arg_name, pos)
+        if span is None:
+            continue
+        branches = list(_callback_branches(source, *span))
+        if not branches:
+            continue
+        branch_ops = [operation(words[b_start:b_end]) for b_start, b_end in branches]
+        named = list(dict.fromkeys(op for op in branch_ops if op))
+        has_anonymous = any(not op for op in branch_ops)
+        if not has_anonymous and named and all(atomic(op) for op in named):
+            continue
+        action = '+'.join(named)
+        parts = (name, 'onLongClick', action) if arg_name == 'onLongClick' else (name, action)
+        results.append(' '.join(filter(None, parts)))
+    return results
 
 
 def control(source, index, strict=False):
@@ -559,25 +644,8 @@ def control(source, index, strict=False):
         after = end + 1
     # JSectionHeader and JRow are display containers unless given a runnable click or long-click callback (#48819).
     if words[index] in ('JSectionHeader', 'JRow'):
-        if source.language != 'kt' or after_paren == start:
-            return after, None
-        if words[index] == 'JSectionHeader':
-            specs = (('onClick', 5),)
-        elif words[after_paren:after_paren + 1] == ['{'] or 'content' in fields:
-            specs = (('onClick', 2), ('onLongClick', 3))
-        else:
-            specs = (('onClick', 7), ('onLongClick', 8))
-        runnable = []
-        for arg_name, pos in specs:
-            span = _kotlin_arg_span(source, start, arg_name, pos)
-            if span is not None and _has_runnable_callback(source, *span):
-                runnable.append(span)
-        if not runnable:
-            return after, None
-        action = _callback_identity(source, *runnable[0])
-        if atomic(action or words[index]):
-            return after, None
-        return after, ' '.join(filter(None, (name, action)))
+        gestures = _jcontrol_actions(source, index, strict)
+        return after, (gestures[0] if gestures else None)
     # Coordinate picking is a canvas/chart/calendar gesture, not an optional page
     # control. Registered core shell hosts stay strict: never exempt them here.
     if (not strict and words[index] == 'onTapGesture'
@@ -710,6 +778,9 @@ def actions(path, source, start, end, scope, binding='', strict=False):
             if name is not None:
                 yield scope, word, name, binding
             continue
+        elif word in ('JSectionHeader', 'JRow'):
+            for action_name in _jcontrol_actions(source, index, strict):
+                yield scope, word, action_name, binding
         elif word in HOST_CONTROLS or extra_control(word):
             _, name = control(source, index, strict)
             if name is not None:
