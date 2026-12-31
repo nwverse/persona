@@ -458,6 +458,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 		if err != nil {
 			s.logf("load agent archives: %v", err)
 		}
+		archived = s.agentArchives.snapshot.All() // a hub that takes one list: its rows are in it
 	}
 	// A deleted conversation's row is the assistant's, never an archived one: it goes with the rows the apps see.
 	list = s.deletionRows(context.Background(), machine, list, true)

@@ -427,6 +427,42 @@ func TestBookAndClosedRowBotMarks(t *testing.T) {
 	}
 }
 
+// That a chat was seen to be nobody's stands, as whose chat it is does, also when the bots are not read. A bot that it is seen to be of ends
+// it for good. The first word of it is written with the next Flush, however short the last was ago: the manager is told to ask then.
+func TestBookNotesNobodysChats(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chats.json")
+	b, now := OpenBook(path), time.Unix(1_700_000_000, 0)
+	written := func() bool { e, _ := OpenBook(path).Entry("chat"); return e.Nobodys }
+	chat := Entry{Orca: "chat", Agent: "codex", Cwd: "/work/site"}
+	note := func(nobodys bool, bot, name string) Entry {
+		now = now.Add(time.Second)
+		e := chat
+		e.Nobodys, e.BotID, e.Bot = nobodys, orcawire.BotID(bot), name
+		e = b.Note(e, now)
+		b.Flush(now, false)
+		return e
+	}
+	if e := note(false, "", ""); e.Nobodys {
+		t.Errorf("one that nothing is known of: %+v", e)
+	}
+	b.Flush(now, true)
+	if e := note(true, "", ""); !e.Nobodys || !written() {
+		t.Errorf("seen to be nobody's: %+v, written %t", e, written())
+	}
+	if e := note(false, "", ""); !e.Nobodys {
+		t.Errorf("while the bots are not read: %+v", e)
+	}
+	if e := note(true, "", "Helper"); e.Nobodys {
+		t.Errorf("in a bot's workspace: %+v", e)
+	}
+	if e := note(true, "b1", "Helper"); e.Nobodys {
+		t.Errorf("a bot's: %+v", e)
+	}
+	if e := note(true, "", ""); e.Nobodys || e.BotID != "b1" {
+		t.Errorf("once a bot's: %+v", e)
+	}
+}
+
 func mustEntry(t *testing.T, b *Book, orca string) Entry {
 	t.Helper()
 	e, ok := b.Entry(orca)

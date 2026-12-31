@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -871,7 +872,7 @@ func (s *Service) todoRunSessions(ctx context.Context, machine string, want map[
 		s.logf("load agent archives: %v", err)
 	}
 	list, err = todolist.CollectMissingArchivedRows(ctx, list, want, func(callCtx context.Context, sid string) (proto.Session, bool, error) {
-		return s.archivedRow(callCtx, m.ID, sid)
+		return fleetinventory.Unworded(s.agentDirs, m.ID)(s.archivedRow(callCtx, m.ID, sid))
 	}, s.logf)
 	if err != nil {
 		return nil, err

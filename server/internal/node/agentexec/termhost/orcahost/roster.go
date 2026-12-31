@@ -382,9 +382,10 @@ func botStateOfStatus(status string) proto.OrcaBotState {
 // botsTold is what the bots looked like when the manager was last told to read them: what their chats said, by Home Chat
 // (tellBots), and what their own list said (tellItems).
 type botsTold struct {
-	mu    sync.Mutex
-	chats map[string]proto.OrcaBot
-	list  string
+	nobodys map[string]bool // by Persona session, whether an open chat was seen to be no bot's (tellNobodys)
+	mu      sync.Mutex
+	chats   map[string]proto.OrcaBot
+	list    string
 	// open are the chats open in the bots' home folders, by Orca session, and listed those of them worktree.ps lists.
 	open, listed map[string]bool
 }
@@ -415,6 +416,24 @@ func (b *Bridge) botChatsMoved(trees []Worktree) bool {
 func (m *botChatMeta) botHome(w Worktree) bool {
 	_, _, known := m.folderBot(w.Path)
 	return w.BotHome || known
+}
+
+// tellNobodys has the manager ask again whose chats the sessions are that it does not know of (proto.MethodSessionsBots), when a chat was
+// seen to be no bot's that was not before. The book has it by now.
+func (b *Bridge) tellNobodys(nobodys map[string]bool) {
+	news := false
+	b.told.mu.Lock()
+	if b.told.nobodys == nil {
+		b.told.nobodys = map[string]bool{}
+	}
+	for session, is := range nobodys {
+		news = news || is && !b.told.nobodys[session]
+		b.told.nobodys[session] = is
+	}
+	b.told.mu.Unlock()
+	if news {
+		b.local.BotsChanged()
+	}
 }
 
 // tellBots has the manager read the bots again when what their chats say of them is not what it was at the last call: a
