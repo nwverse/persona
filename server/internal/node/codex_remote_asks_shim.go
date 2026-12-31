@@ -300,7 +300,7 @@ func (c *codexRemote) verifyPlan(ctx context.Context, t remoteThread, plan *remo
 		return remoteThreadData{}, err
 	}
 	d := reply.Thread
-	if d.ID != t.id || d.Status.Type != "idle" {
+	if d.ID != t.id || d.Status.Type() != "idle" {
 		return remoteThreadData{}, codexdaemon.ErrPlanSuperseded
 	}
 	var latestID, latestStatus string

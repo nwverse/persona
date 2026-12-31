@@ -97,7 +97,7 @@ func (n *Node) rewindCodex(ctx context.Context, id string, o rewindOpts) (map[st
 	if state.Thread.ID != t.id {
 		return nil, rewindError(rewindMismatch, "The native Codex conversation changed.")
 	}
-	if state.Thread.Status.Type == "active" {
+	if state.Thread.Status.Type() == "active" {
 		return nil, rewindError(rewindBusy, "Wait for Codex to become idle before rewinding.")
 	}
 	turns, err := codexresume.ReadTurns[codexRewindTurn](ctx, codexresume.CallerFunc(c.wire.Call), t.id, codexMethodMissing)

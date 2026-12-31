@@ -46,7 +46,7 @@ func (c *codexRemote) observeUpdateThreads(ctx context.Context) (doctor.UpdateCo
 		for j, turn := range d.Turns {
 			turnStatuses[j] = turn.Status()
 		}
-		status := doctor.ClassifyCodexThreadStatus(d.Status.Type, d.Status.ActiveFlags, turnStatuses)
+		status := doctor.ClassifyCodexThreadStatus(d.Status.Type(), d.Status.ActiveFlags(), turnStatuses)
 		// Keep activity and identity only. Conversation previews, prompts, titles
 		// and transcript paths do not belong in an update receipt.
 		background, revision, err := nodekit.UpdateBackground(ctx, c.wire.Call, id)
