@@ -42,6 +42,13 @@ func TestScopeReadingProbe(t *testing.T) {
 	src := &exitline.ClaimsSource{Mode: "on", Lookup: lookup, HotLookup: store.HotEntryLookup(st.S)}
 	res := exitline.ReadingFromEntriesResolved(src, id, []*entry.Entry{e}, settle.ClaimsContext{})
 	t.Logf("entry facet=%q class=%q origin=%q user=%v members=%d", e.Facet, e.EffectiveMemoryClass(), e.OriginVersion, e.User != nil, len(e.Members))
+	for _, mid := range []string{"j-3a42848559", "j-be9feaddfa", "j-24a066990a"} {
+		if me := lookup(mid); me != nil {
+			t.Logf("lookup %s facet=%q class=%q origin=%q merged=%q", mid, me.Facet, me.EffectiveMemoryClass(), me.OriginVersion, me.MergedInto)
+		} else {
+			t.Logf("lookup %s returned nil", mid)
+		}
+	}
 	for _, g := range res.Reading.Groups {
 		t.Logf("group=%s facet=%q class=%q origin=%q ledger=%v user=%v place=%s basis=%v",
 			g.Group.ID, g.Input.ScopeFacet, g.Input.ScopeMemoryClass, g.Input.ScopeOriginVersion,
