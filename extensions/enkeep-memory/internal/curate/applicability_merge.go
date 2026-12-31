@@ -624,6 +624,49 @@ func RestorePeriodicSidecars(dir string, snaps []PeriodicSidecarSnapshot) error 
 	return nil
 }
 
+// PeriodicSidecarCitationRefs returns all non-empty citation Ref strings
+// contained in a periodic sidecar snapshot so undo can reject restoring any
+// reference belonging to a currently forgotten source (P0-02).
+func PeriodicSidecarCitationRefs(name string, raw []byte) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	isSuggestion := name == PeriodicSuggestionsFile
+	seen := make(map[string]bool)
+	var out []string
+	addRef := func(r string) {
+		r = strings.TrimSpace(r)
+		if r != "" && !seen[r] {
+			seen[r] = true
+			out = append(out, r)
+		}
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if isSuggestion {
+			var rec PeriodicSuggestionRecord
+			if json.Unmarshal([]byte(trimmed), &rec) != nil {
+				continue
+			}
+			for _, c := range rec.Provenance {
+				addRef(c.Ref)
+			}
+			continue
+		}
+		var rec PeriodicEvidenceRecord
+		if json.Unmarshal([]byte(trimmed), &rec) != nil {
+			continue
+		}
+		for _, c := range rec.Provenance {
+			addRef(c.Ref)
+		}
+	}
+	return out
+}
+
 func computeScrubbedSidecar(raw []byte, isSuggestion bool, dropCitation func(c PeriodicCitation) bool, droppedEntryIDs map[string]bool) ([]byte, bool) {
 	lines := strings.Split(string(raw), "\n")
 	var kept []string

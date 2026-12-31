@@ -178,6 +178,10 @@ func buildReplayApplyFixture(t *testing.T) (dir string, ids map[string]string) {
 	if err := st.Save(); err != nil {
 		t.Fatal(err)
 	}
+	// P0-05: destructive replay -apply requires an explicit valid privacy config.
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"history_lane":{"enabled":true,"mode":"pilot","pilot_months":["2025-06"]}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	return dir, ids
 }
 
@@ -389,8 +393,8 @@ func TestHistoryReplayHonorsPrivacyAndForgottenSources(t *testing.T) {
 	if err != nil {
 		t.Fatalf("replay with privacy config: %v", err)
 	}
-	if rep.Report.ModelCalls != 0 || rep.SkippedPrivacy != 2 || rep.Added != 0 {
-		t.Fatalf("expected 2 privacy-skipped entries and 0 added: %+v", rep)
+	if rep.Report.ModelCalls != 0 || rep.SkippedPrivacy != 6 || rep.Added != 0 || rep.Merged != 0 {
+		t.Fatalf("expected all 6 entries skipped fail-closed on changed privacy policy without KB: %+v", rep)
 	}
 	stAfter, err := store.Open(dir)
 	if err != nil {
@@ -881,6 +885,9 @@ func TestHistoryReplayApplyVerifiedIdentityAndCitations(t *testing.T) {
 	if err := st.Save(); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"history_lane":{"enabled":true,"mode":"pilot","pilot_months":["2025-06"]}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	dryRep, err := runHistoryReplayWithOptions(dir, "2025-06", historyReplayOptions{Apply: false})
 	if err != nil {
 		t.Fatalf("replay dry-run: %v", err)
@@ -1328,8 +1335,8 @@ func TestHistoryR2SecurityAndConsistencyRegressions(t *testing.T) {
 
 	t.Run("P1-15_DryRun_Zero_Mutation_On_MissingDirs_And_TempFiles", func(t *testing.T) {
 		dir := t.TempDir()
-		// Seed a leftover pending migration file that Open() would delete, and NO history/ dir.
-		leftover := filepath.Join(dir, "state.split-pending.json")
+		// Seed the actual split pending marker that store.Open() cleans up, and NO history/ dir (P1-21).
+		leftover := filepath.Join(dir, ".split-pending-state.json")
 		if err := os.WriteFile(leftover, []byte(`{"pending":true}`), 0o600); err != nil {
 			t.Fatal(err)
 		}

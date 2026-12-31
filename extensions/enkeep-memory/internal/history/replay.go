@@ -28,16 +28,19 @@ import (
 var ErrStoreMissing = errors.New("history: store is required")
 
 // VerifiedQuoteDigest returns the non-sensitive SHA-256 hex fingerprint of one
-// verified (lineNumber, normalizedQuote) citation pair.
+// verified (lineNumber, segmentedCanonicalQuote) citation pair, preserving
+// ellipsis segment boundaries to match norm.Match semantics (P1-19).
 func VerifiedQuoteDigest(line int, quote string) string {
-	q := norm.Q(quote)
-	if line <= 0 || q == "" {
+	segs := norm.CanonicalSegments(quote)
+	if line <= 0 || len(segs) == 0 {
 		return ""
 	}
 	h := sha256.New()
 	_, _ = h.Write([]byte(strconv.Itoa(line)))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(q))
+	for _, seg := range segs {
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(seg))
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 

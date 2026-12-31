@@ -460,15 +460,26 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 		merged.Evidence = mergedEv
 		// P1-12: only sync Claims coordinates + Seen when pre-merge Claims were
 		// already readable against pre-merge evidence (never re-bless previously
-		// mismatched/unreadable Claims, and preserve Rejected state).
+		// mismatched/unreadable Claims, and preserve Rejected state). Fail closed
+		// if incremental claim build/merge fails so Claims+Evidence never diverge.
 		if preBase != nil && preBase.Claims != nil && !preBase.Claims.Rejected() {
 			if ok, _ := preBase.Claims.ReadableFor(preEv); ok {
-				if deltaClaims, derr := entry.LegacyClaimsWithEvidence(e, e.Evidence, entry.ClaimBirthChannel(e)); derr == nil && deltaClaims != nil {
-					if combined, merr := entry.MergeClaims(preBase.Claims, deltaClaims); merr == nil && combined != nil {
-						combined.SetSeen(mergedEv)
-						merged.Claims = combined
-					}
+				deltaClaims, derr := entry.LegacyClaimsWithEvidence(e, e.Evidence, entry.ClaimBirthChannel(e))
+				if derr != nil {
+					return nil, fmt.Errorf("build incremental claims for entry %s: %w", e.ID, derr)
 				}
+				if deltaClaims == nil {
+					return nil, fmt.Errorf("build incremental claims for entry %s returned nil", e.ID)
+				}
+				combined, merr := entry.MergeClaims(preBase.Claims, deltaClaims)
+				if merr != nil {
+					return nil, fmt.Errorf("merge incremental claims for entry %s: %w", e.ID, merr)
+				}
+				if combined == nil {
+					return nil, fmt.Errorf("merge incremental claims for entry %s returned nil", e.ID)
+				}
+				combined.SetSeen(mergedEv)
+				merged.Claims = combined
 			}
 		}
 		b, merr := json.Marshal(merged)

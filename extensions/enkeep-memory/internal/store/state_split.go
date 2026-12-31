@@ -4105,6 +4105,12 @@ func dropForgottenEvidence(ev []entry.Evidence, forgotten map[string]uint64) []e
 	return out
 }
 
+// RefFromForgottenSource reports whether ref ("<kind>/<id>", or a claims unit of that form) is from a forgotten
+// source.
+func RefFromForgottenSource(ref string, forgotten map[string]uint64) bool {
+	return refFromForgottenSource(ref, forgotten)
+}
+
 // refFromForgottenSource reports whether ref ("<kind>/<id>", or a claims unit of that form) is from a forgotten
 // source.
 func refFromForgottenSource(ref string, forgotten map[string]uint64) bool {

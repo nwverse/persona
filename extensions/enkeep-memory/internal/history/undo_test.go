@@ -236,6 +236,42 @@ func TestUndoJournalPathSafetyAndCorruptionFailClosed(t *testing.T) {
 	if _, err := ReadUndoPayload(hs, &jDowngrade); !errors.Is(err, ErrUndoJournalCorrupt) {
 		t.Fatalf("expected ErrUndoJournalCorrupt on phase downgrade tamper, got %v", err)
 	}
+
+	// P1-07: tampering with CreatedAt on a pending journal without updating MAC
+	// must fail LatestPendingUndoJournal BEFORE sorting/filtering!
+	dirTamper := t.TempDir()
+	hsTamper, err := Open(dirTamper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tOld := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	pOld := DefaultUndoJournalPath(hsTamper, "replay", "old", tOld)
+	pNew := DefaultUndoJournalPath(hsTamper, "replay", "new", tNew)
+	if _, err := CreatePreparedUndoJournal(hsTamper, pOld, &UndoJournal{
+		OpID: "op-old", Op: UndoOpReplay, StoreID: storeID, CreatedAt: tOld.Format(time.RFC3339Nano),
+		AppliedIDs: []string{"h3-old"}, ExpectedPostDigests: []EntryDigest{{ID: "h3-old", Existed: false}},
+	}, &UndoPayload{Snapshots: []EntrySnapshot{{ID: "h3-old", Existed: false}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreatePreparedUndoJournal(hsTamper, pNew, &UndoJournal{
+		OpID: "op-new", Op: UndoOpReplay, StoreID: storeID, CreatedAt: tNew.Format(time.RFC3339Nano),
+		AppliedIDs: []string{"h3-new"}, ExpectedPostDigests: []EntryDigest{{ID: "h3-new", Existed: false}},
+	}, &UndoPayload{Snapshots: []EntrySnapshot{{ID: "h3-new", Existed: false}}}); err != nil {
+		t.Fatal(err)
+	}
+	rawNew, err := os.ReadFile(pNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Backdate CreatedAt on disk without updating MetadataMAC.
+	tamperedRaw := strings.Replace(string(rawNew), tNew.Format(time.RFC3339Nano), "2020-01-01T00:00:00Z", 1)
+	if err := os.WriteFile(pNew, []byte(tamperedRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LatestPendingUndoJournal(hsTamper, UndoOpReplay); !errors.Is(err, ErrUndoJournalCorrupt) {
+		t.Fatalf("expected ErrUndoJournalCorrupt when newer journal CreatedAt was tampered, got %v", err)
+	}
 }
 
 func TestTypedQueueCleanDryRunApplyAndCompact(t *testing.T) {

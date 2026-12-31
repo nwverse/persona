@@ -1607,6 +1607,18 @@ func (c *Claims) ForgetDay(unit, day string) (bool, error) {
 // claims on the same chat and day) intact. A unit's change-day mark is removed
 // only if no coordinate of any era still carries that day on the unit.
 func (c *Claims) ForgetEraDay(era, unit, day string) (bool, error) {
+	return c.pruneEraDay(era, unit, day, false, nil)
+}
+
+// PruneEraDayCoords removes one day of one unit from era coordinates whose
+// ClaimCoord does not match any row in keptEvs on the same (era, unit, day).
+// This keeps same-day multi-speaker claims accurate when one speaker's evidence
+// is withdrawn while another speaker's evidence on the same (ref, day) remains.
+func (c *Claims) PruneEraDayCoords(era, unit, day string, keptEvs []Evidence) (bool, error) {
+	return c.pruneEraDay(era, unit, day, true, keptEvs)
+}
+
+func (c *Claims) pruneEraDay(era, unit, day string, matchCoords bool, keptEvs []Evidence) (bool, error) {
 	if c == nil {
 		return false, nil
 	}
@@ -1618,7 +1630,8 @@ func (c *Claims) ForgetEraDay(era, unit, day string) (bool, error) {
 	if era == "" || unit == "" {
 		return false, nil
 	}
-	n, ok := claimDayNum(claimDay(day))
+	targetDay := claimDay(day)
+	n, ok := claimDayNum(targetDay)
 	if !ok {
 		return false, errors.New("claims: forget day is not a calendar day")
 	}
@@ -1630,6 +1643,25 @@ func (c *Claims) ForgetEraDay(era, unit, day string) (bool, error) {
 			kept = append(kept, g)
 			continue
 		}
+		var keepCoordSet map[ClaimCoord]bool
+		if matchCoords {
+			keepCoordSet = make(map[ClaimCoord]bool)
+			for _, ev := range keptEvs {
+				if strings.TrimSpace(ev.Era) != era || strings.TrimSpace(ev.Ref) != unit || claimDay(ev.Day) != targetDay {
+					continue
+				}
+				row := cleanClaimCoord(ClaimCoord{
+					S: ev.Source, Sp: ev.Space, Ws: ev.Workspace,
+					Cls: string(ev.SessionClass), Au: string(ev.Authority), Ro: ev.Role, Era: ev.Era,
+					Ow: ClaimOwnerProof(ev),
+				})
+				row.RK = ClaimRefKind(unit)
+				if (row.Sp == "" && row.Ws == "") || g.K.R == ReachOneOff {
+					row.T = unit
+				}
+				keepCoordSet[row] = true
+			}
+		}
 		u := g.U[ui]
 		touched := false
 		dayStillPresent := false
@@ -1637,7 +1669,11 @@ func (c *Claims) ForgetEraDay(era, unit, day string) (bool, error) {
 		for _, x := range u.X {
 			d := mustClaimDays(x.D)
 			matchesEra := x.I >= 0 && x.I < len(g.P) && g.P[x.I].Era == era
-			if matchesEra && d.has(n) {
+			dropThis := matchesEra && d.has(n)
+			if dropThis && matchCoords && keepCoordSet[cleanClaimCoord(g.P[x.I])] {
+				dropThis = false
+			}
+			if dropThis {
 				touched = true
 				d = d.remove(n)
 			}

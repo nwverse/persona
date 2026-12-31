@@ -299,10 +299,15 @@ func projectObservationWithOptions(item QueueItem, idx int, o contractObsWire, n
 					role = "assistant"
 				}
 			} else {
+				// P1-20: when LineWho is present, an empty or missing attribution
+				// must never be upgraded to WhoSelf from a model-supplied speaker label.
 				if actualSpeaker := strings.TrimSpace(opts.LineSpeaker[ce.N]); actualSpeaker != "" {
 					speakerLabel = actualSpeaker
 				}
-				who, role = whoFromSpeaker(speakerLabel)
+				_, labelRole := whoFromSpeaker(speakerLabel)
+				if labelRole == "assistant" {
+					role = "assistant"
+				}
 			}
 		} else {
 			if actualSpeaker := strings.TrimSpace(opts.LineSpeaker[ce.N]); actualSpeaker != "" {

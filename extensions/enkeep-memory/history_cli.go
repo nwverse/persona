@@ -28,6 +28,8 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/triage"
 )
@@ -437,6 +439,7 @@ func runHistoryPurge(stateDir string, dryRun bool) (*historyPurgeReport, error) 
 type historyReplayOptions struct {
 	AsOf        string
 	ConfigPath  string
+	KBDir       string
 	Apply       bool
 	UndoJournal string
 	KB          history.KBReader
@@ -479,6 +482,7 @@ func historyReplayCmd(args []string) error {
 	fs := flag.NewFlagSet("history-replay", flag.ContinueOnError)
 	stateDir := fs.String("state", "", "extension data directory containing the history/ sidecar")
 	configPath := fs.String("config", "", "optional extension config JSON for current privacy/block policies")
+	kbDir := fs.String("kb", "", "optional read-only KB directory for zero-model citation and privacy re-verification")
 	month := fs.String("month", "", "archive month to replay, YYYY-MM")
 	asOf := fs.String("as-of", "", "deterministic settlement day YYYY-MM-DD (default: the engine epoch default)")
 	dryRun := fs.Bool("dry-run", false, "preview add/merge/skip counts without writing state.json (default)")
@@ -490,7 +494,7 @@ func historyReplayCmd(args []string) error {
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
 	}
-	if err := rejectExplicitEmptyFlags(fs, "config", "as-of", "undo-journal"); err != nil {
+	if err := rejectExplicitEmptyFlags(fs, "config", "kb", "as-of", "undo-journal"); err != nil {
 		return err
 	}
 	if err := checkDryRunApplyConflict(fs, *dryRun, *apply); err != nil {
@@ -513,6 +517,7 @@ func historyReplayCmd(args []string) error {
 	rep, err := runHistoryReplayWithOptions(dir, m, historyReplayOptions{
 		AsOf:        asOfDay,
 		ConfigPath:  strings.TrimSpace(*configPath),
+		KBDir:       strings.TrimSpace(*kbDir),
 		Apply:       *apply,
 		UndoJournal: strings.TrimSpace(*undoJournal),
 	})
@@ -530,28 +535,36 @@ func runHistoryReplay(stateDir, month, asOf string, dryRun bool) (*historyReplay
 	})
 }
 
-func blockChatsMatchesUnit(blockChats []string, chatID string, raw *history.RawEntry) (blocked bool, unverifiable bool) {
+func blockChatsMatchesUnit(ctx context.Context, kb history.KBReader, blockChats []string, chatID string, raw *history.RawEntry) (blocked bool, unverifiable bool) {
 	if len(blockChats) == 0 {
 		return false, false
 	}
 	if triage.BlockedChat(blockChats, chatID, "") {
 		return true, false
 	}
-	if raw != nil && len(raw.InputMeta) > 0 {
+	// P0-05: InputMeta is a mixed metadata set and cannot prove the current
+	// (or renamed) chat display name is unblocked. Require a live KB lookup.
+	if kb != nil {
+		meta, err := kb.GetChatMeta(ctx, chatID)
+		if err != nil {
+			return false, true
+		}
+		if triage.BlockedChat(blockChats, chatID, meta.Name) {
+			return true, false
+		}
+		return false, false
+	}
+	if raw != nil {
 		for _, tok := range raw.InputMeta {
 			if triage.BlockedChat(blockChats, chatID, tok) {
 				return true, false
 			}
 		}
-		return false, false
 	}
-	// Legacy archive without extraction-time chat display name metadata:
-	// fail closed whenever block_chats is configured because a display-name
-	// rule cannot be proven safe without the chat's display name.
 	return false, true
 }
 
-func filterReplayProjectionForPrivacyAndForget(p *history.UnitProjection, cfg curate.Config, hasEffectivePolicy bool, forgotten map[string]uint64) (*history.UnitProjection, int) {
+func filterReplayProjectionForPrivacyAndForget(ctx context.Context, kb history.KBReader, p *history.UnitProjection, cfg curate.Config, hasEffectivePolicy bool, forgotten map[string]uint64) (*history.UnitProjection, int) {
 	if p == nil {
 		return nil, 0
 	}
@@ -560,26 +573,43 @@ func filterReplayProjectionForPrivacyAndForget(p *history.UnitProjection, cfg cu
 		BlockSenders: cfg.BlockSenders,
 	}
 	activeGuard := history.PrivacyGuardID(cfg.PrivateKeywords, cfg.BlockSenders)
-	// P0-05: if the archive was produced under an active privacy guard but the
-	// caller supplied neither -config nor an on-disk config.json, fail closed.
+	// P0-05: if the archive was produced under an active privacy guard (or we
+	// have no effective policy at all), fail closed.
 	if p.DoneRecord != nil && p.DoneRecord.PrivacyGuard != "" && !hasEffectivePolicy {
 		return nil, len(p.Entries)
 	}
-	// P0-05: check block_chats against both chat ID and extraction-time InputMeta
-	// (including resolved display names), failing closed when display name is missing.
-	if blocked, unverifiable := blockChatsMatchesUnit(cfg.BlockChats, p.Item.Chat, p.ArchivedRaw); blocked || unverifiable {
+	// P0-05: check block_chats against chat ID + current KB display name,
+	// failing closed when current display name cannot be verified.
+	if blocked, unverifiable := blockChatsMatchesUnit(ctx, kb, cfg.BlockChats, p.Item.Chat, p.ArchivedRaw); blocked || unverifiable {
 		return nil, len(p.Entries)
 	}
 	if len(cfg.PrivateKeywords) > 0 && triage.PrivateLine(p.Item.Chat, cfg.PrivateKeywords) {
 		return nil, len(p.Entries)
 	}
-	// P0-05: reuse runtime extraction-time metadata privacy check and policy-drift fail-closed check.
+	// P0-05: reuse runtime extraction-time metadata privacy check.
 	if p.ArchivedRaw != nil && history.ArchivedMetadataMatchesPrivacy(*p.ArchivedRaw, pf) {
 		return nil, len(p.Entries)
 	}
-	if activeGuard != "" && p.DoneRecord != nil && p.DoneRecord.PrivacyGuard != activeGuard {
-		if p.DoneRecord.InputHasContext && (p.ArchivedRaw == nil || len(p.ArchivedRaw.InputMeta) == 0) {
+	// P0-05: when the active privacy policy differs from the archive's policy,
+	// re-verify against live KB source messages & chat metadata; fail closed
+	// if KB is unavailable.
+	policyChanged := p.DoneRecord == nil || p.DoneRecord.PrivacyGuard != activeGuard
+	if activeGuard != "" && policyChanged {
+		if kb == nil || !p.KBVerified {
 			return nil, len(p.Entries)
+		}
+		if day, derr := kb.ReadDay(ctx, p.Item.Chat, p.Item.Day); derr != nil {
+			return nil, len(p.Entries)
+		} else {
+			for _, m := range day.Messages {
+				parsed := norm.Parse(m.N, m.Text)
+				if len(cfg.PrivateKeywords) > 0 && (triage.PrivateLine(m.Text, cfg.PrivateKeywords) || triage.PrivateLine(parsed.Speaker, cfg.PrivateKeywords)) {
+					return nil, len(p.Entries)
+				}
+				if len(cfg.BlockSenders) > 0 && triage.BlockedSender(parsed.Speaker, cfg.BlockSenders) {
+					return nil, len(p.Entries)
+				}
+			}
 		}
 	}
 
@@ -657,6 +687,28 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	if err != nil {
 		return nil, err
 	}
+	// P0-05: destructive -apply requires an explicit valid privacy policy
+	// (-config <path> or <state>/config.json) rather than silent defaults.
+	if opts.Apply && !hasEffectivePolicy {
+		return nil, fmt.Errorf("refusing history-replay -apply: effective privacy policy is required (pass -config <config.json> or provide %s/config.json)", filepath.Base(dir))
+	}
+	// P1-29: wire read-only KBReader from -kb when supplied.
+	kb := opts.KB
+	if kb == nil && strings.TrimSpace(opts.KBDir) != "" {
+		kbPath, kerr := filepath.Abs(filepath.Clean(strings.TrimSpace(opts.KBDir)))
+		if kerr != nil {
+			return nil, fmt.Errorf("resolve -kb path: %w", kerr)
+		}
+		fi, serr := os.Stat(kbPath)
+		if serr != nil || !fi.IsDir() {
+			return nil, fmt.Errorf("-kb must be an existing directory: %w", serr)
+		}
+		fx, ferr := kbsrc.LoadFixture(kbPath)
+		if ferr != nil {
+			return nil, fmt.Errorf("load read-only KB directory: %w", ferr)
+		}
+		kb = history.NewKBSourceAdapter(fx)
+	}
 	var (
 		hs *history.Store
 		st *store.Store
@@ -716,7 +768,7 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	rep, err := history.ReplayArchiveMonth(context.Background(), hs, month, history.ReplayOptions{
 		AsOf:       opts.AsOf,
 		Population: historySlotPopulation{st: st},
-		KB:         opts.KB,
+		KB:         kb,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("replay month %s: %w", month, err)
@@ -783,7 +835,7 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 		pVerified := *p
 		pVerified.Entries = verifiedEntries
 
-		filteredProj, privSkipped := filterReplayProjectionForPrivacyAndForget(&pVerified, fullCfg, hasEffectivePolicy, st.S.ForgottenSources)
+		filteredProj, privSkipped := filterReplayProjectionForPrivacyAndForget(context.Background(), kb, &pVerified, fullCfg, hasEffectivePolicy, st.S.ForgottenSources)
 		out.SkippedPrivacy += privSkipped
 		if filteredProj == nil {
 			continue
@@ -867,21 +919,65 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 		resolvedJournalPath = history.DefaultUndoJournalName("replay", month, now)
 	}
 	snaps := make([]history.EntrySnapshot, 0, len(appliedIDs))
+	expectedPostDigests := make([]history.EntryDigest, 0, len(appliedIDs))
+	var replayAddedCitations []history.PeriodicCitationRef
+	seenAddedCit := make(map[string]bool)
 	for _, id := range appliedIDs {
-		snaps = append(snaps, preSnapshots[id])
+		snap := preSnapshots[id]
+		snaps = append(snaps, snap)
+		fw := finalWrites[id]
+		_, expDig, derr := history.ComputeEntryDigestWithEvidence(fw, fw.Evidence)
+		if derr != nil {
+			st.Unlock()
+			return nil, fmt.Errorf("compute expected post digest for %s: %w", id, derr)
+		}
+		expectedPostDigests = append(expectedPostDigests, history.EntryDigest{
+			ID:      id,
+			Existed: true,
+			Digest:  expDig,
+		})
+		// P1-03: persist the exact history citation diff introduced by replay
+		// BEFORE mutating state.json so replay-undo can clean periodic sidecars
+		// even after a crash following state.json save.
+		preHist := make(map[string]bool)
+		if snap.Existed && snap.Entry != nil {
+			for _, ev := range st.S.EntryEvidence(snap.Entry) {
+				if ev.Era == entry.EraHistory {
+					preHist[withdrawCitationKey(id, ev.Ref, ev.Day)] = true
+				}
+			}
+		}
+		for _, ev := range fw.Evidence {
+			if ev.Era != entry.EraHistory {
+				continue
+			}
+			k := withdrawCitationKey(id, ev.Ref, ev.Day)
+			if !preHist[k] && !seenAddedCit[k] {
+				seenAddedCit[k] = true
+				replayAddedCitations = append(replayAddedCitations, history.PeriodicCitationRef{
+					EntryID: id,
+					Ref:     ev.Ref,
+					Day:     ev.Day,
+					Era:     ev.Era,
+				})
+			}
+		}
 	}
 	opID := history.NewUndoOpID("replay", now)
 	journal := &history.UndoJournal{
-		OpID:       opID,
-		Op:         history.UndoOpReplay,
-		StoreID:    history.ComputeStoreID(st.S.Installed, dir),
-		Month:      month,
-		CreatedAt:  now.Format(time.RFC3339Nano),
-		AppliedIDs: appliedIDs,
+		OpID:                opID,
+		Op:                  history.UndoOpReplay,
+		StoreID:             history.ComputeStoreID(st.S.Installed, dir),
+		Month:               month,
+		CustomName:          customJournal,
+		CreatedAt:           now.Format(time.RFC3339Nano),
+		AppliedIDs:          appliedIDs,
+		ExpectedPostDigests: expectedPostDigests,
 	}
 	payload := &history.UndoPayload{
-		OpID:      opID,
-		Snapshots: snaps,
+		OpID:                 opID,
+		Snapshots:            snaps,
+		ReplayAddedCitations: replayAddedCitations,
 	}
 	journalPath, jerr := history.CreatePreparedUndoJournal(hs, resolvedJournalPath, journal, payload)
 	if jerr != nil {

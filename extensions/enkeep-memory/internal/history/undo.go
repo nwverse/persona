@@ -99,35 +99,52 @@ type SidecarSnapshot struct {
 	Content []byte `json:"content,omitempty"`
 }
 
+// PeriodicCitationRef identifies one history citation reference persisted
+// inside a sealed undo payload so replay-undo can clean periodic sidecars even
+// after a crash following state.json save (P1-03).
+type PeriodicCitationRef struct {
+	EntryID string `json:"entry_id"`
+	Ref     string `json:"ref"`
+	Day     string `json:"day"`
+	Era     string `json:"era,omitempty"`
+}
+
 // UndoPayload is the AES-256-GCM sealed rollback payload stored separately from
 // content-free UndoJournal metadata. It is deleted immediately after metadata
 // transitions to consumed.
 type UndoPayload struct {
-	OpID             string            `json:"op_id"`
-	Op               string            `json:"op"`
-	StoreID          string            `json:"store_id"`
-	Snapshots        []EntrySnapshot   `json:"snapshots"`
-	SidecarSnapshots []SidecarSnapshot `json:"sidecar_snapshots,omitempty"`
+	OpID                 string                `json:"op_id"`
+	Op                   string                `json:"op"`
+	StoreID              string                `json:"store_id"`
+	Snapshots            []EntrySnapshot       `json:"snapshots"`
+	SidecarSnapshots     []SidecarSnapshot     `json:"sidecar_snapshots,omitempty"`
+	ReplayAddedCitations []PeriodicCitationRef `json:"replay_added_citations,omitempty"`
 }
 
 // UndoJournal is the content-free metadata sidecar (<name>.json) for one-step
 // reversible replay or withdrawal operations. It never stores entry text,
 // quotes, or raw model answers.
 type UndoJournal struct {
-	Version        int             `json:"version"`
-	OpID           string          `json:"op_id"`
-	Op             string          `json:"op"`
-	Phase          string          `json:"phase"`
-	StoreID        string          `json:"store_id"`
-	Month          string          `json:"month,omitempty"`
-	CreatedAt      string          `json:"created_at"`
-	CommittedAt    string          `json:"committed_at,omitempty"`
-	UndoneAt       string          `json:"undone_at,omitempty"`
-	AppliedIDs     []string        `json:"applied_ids"`
-	PostDigests    []EntryDigest   `json:"post_digests,omitempty"`
-	SidecarDigests []SidecarDigest `json:"sidecar_digests,omitempty"`
-	SealedFile     string          `json:"sealed_file,omitempty"`
-	MetadataMAC    string          `json:"metadata_mac,omitempty"`
+	Version                int             `json:"version"`
+	OpID                   string          `json:"op_id"`
+	Op                     string          `json:"op"`
+	Phase                  string          `json:"phase"`
+	StoreID                string          `json:"store_id"`
+	Month                  string          `json:"month,omitempty"`
+	CustomName             bool            `json:"custom_name,omitempty"`
+	CreatedAt              string          `json:"created_at"`
+	CommittedAt            string          `json:"committed_at,omitempty"`
+	UndoneAt               string          `json:"undone_at,omitempty"`
+	AppliedIDs             []string        `json:"applied_ids"`
+	ExpectedPostDigests    []EntryDigest   `json:"expected_post_digests,omitempty"`
+	ExpectedSidecarDigests []SidecarDigest `json:"expected_sidecar_digests,omitempty"`
+	PostDigests            []EntryDigest   `json:"post_digests,omitempty"`
+	SidecarDigests         []SidecarDigest `json:"sidecar_digests,omitempty"`
+	EventsAppendedIDs      []string        `json:"events_appended_ids,omitempty"`
+	SealedFile             string          `json:"sealed_file,omitempty"`
+	CleanupPending         bool            `json:"cleanup_pending,omitempty"`
+	CleanupSealedFile      string          `json:"cleanup_sealed_file,omitempty"`
+	MetadataMAC            string          `json:"metadata_mac,omitempty"`
 }
 
 // UndoDir returns <history>/undo.
@@ -627,6 +644,11 @@ func ValidateUndoJournal(j *UndoJournal) error {
 		if _, err := time.Parse(time.RFC3339Nano, j.UndoneAt); err != nil {
 			return fmt.Errorf("%w: invalid undone_at timestamp", ErrUndoJournalCorrupt)
 		}
+		if j.CleanupPending {
+			if err := validateSealedBasename(j.CleanupSealedFile); err != nil {
+				return fmt.Errorf("%w: missing or invalid cleanup_sealed_file", ErrUndoJournalCorrupt)
+			}
+		}
 	} else {
 		if err := validateSealedBasename(j.SealedFile); err != nil {
 			return fmt.Errorf("%w: missing or invalid sealed_file", ErrUndoJournalCorrupt)
@@ -642,33 +664,62 @@ func ValidateUndoJournal(j *UndoJournal) error {
 		}
 		appliedSet[id] = true
 	}
+	if j.Phase == UndoPhasePrepared && len(j.ExpectedPostDigests) > 0 {
+		if err := validateEntryDigestSlice(j.ExpectedPostDigests, appliedSet, "expected_post_digests"); err != nil {
+			return err
+		}
+	}
 	if j.Phase == UndoPhaseCommitted || j.Phase == UndoPhaseUndoing {
 		if len(j.PostDigests) != len(appliedSet) {
 			return fmt.Errorf("%w: post_digests count %d != applied_ids count %d", ErrUndoJournalCorrupt, len(j.PostDigests), len(appliedSet))
 		}
 	}
 	if len(j.PostDigests) > 0 {
-		if len(j.PostDigests) != len(appliedSet) {
-			return fmt.Errorf("%w: post_digests count %d != applied_ids count %d", ErrUndoJournalCorrupt, len(j.PostDigests), len(appliedSet))
-		}
-		seen := make(map[string]bool, len(j.PostDigests))
-		for _, pd := range j.PostDigests {
-			if !appliedSet[pd.ID] || seen[pd.ID] {
-				return fmt.Errorf("%w: post_digests mismatch for id %q", ErrUndoJournalCorrupt, pd.ID)
-			}
-			if pd.Existed && !undoSHA256HexRe.MatchString(pd.Digest) {
-				return fmt.Errorf("%w: invalid post digest for id %q", ErrUndoJournalCorrupt, pd.ID)
-			}
-			seen[pd.ID] = true
+		if err := validateEntryDigestSlice(j.PostDigests, appliedSet, "post_digests"); err != nil {
+			return err
 		}
 	}
-	seenSidecars := make(map[string]bool, len(j.SidecarDigests))
-	for _, sd := range j.SidecarDigests {
+	seenEvents := make(map[string]bool, len(j.EventsAppendedIDs))
+	for _, id := range j.EventsAppendedIDs {
+		if !appliedSet[id] || seenEvents[id] {
+			return fmt.Errorf("%w: events_appended_ids mismatch for id %q", ErrUndoJournalCorrupt, id)
+		}
+		seenEvents[id] = true
+	}
+	if err := validateSidecarDigestSlice(j.SidecarDigests, "sidecar_digest"); err != nil {
+		return err
+	}
+	if err := validateSidecarDigestSlice(j.ExpectedSidecarDigests, "expected_sidecar_digest"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateEntryDigestSlice(digests []EntryDigest, appliedSet map[string]bool, label string) error {
+	if len(digests) != len(appliedSet) {
+		return fmt.Errorf("%w: %s count %d != applied_ids count %d", ErrUndoJournalCorrupt, label, len(digests), len(appliedSet))
+	}
+	seen := make(map[string]bool, len(digests))
+	for _, pd := range digests {
+		if !appliedSet[pd.ID] || seen[pd.ID] {
+			return fmt.Errorf("%w: %s mismatch for id %q", ErrUndoJournalCorrupt, label, pd.ID)
+		}
+		if pd.Existed && !undoSHA256HexRe.MatchString(pd.Digest) {
+			return fmt.Errorf("%w: invalid %s for id %q", ErrUndoJournalCorrupt, label, pd.ID)
+		}
+		seen[pd.ID] = true
+	}
+	return nil
+}
+
+func validateSidecarDigestSlice(digests []SidecarDigest, label string) error {
+	seenSidecars := make(map[string]bool, len(digests))
+	for _, sd := range digests {
 		if strings.TrimSpace(sd.File) == "" || seenSidecars[sd.File] {
-			return fmt.Errorf("%w: invalid or duplicate sidecar_digest file %q", ErrUndoJournalCorrupt, sd.File)
+			return fmt.Errorf("%w: invalid or duplicate %s file %q", ErrUndoJournalCorrupt, label, sd.File)
 		}
 		if sd.Existed && !undoSHA256HexRe.MatchString(sd.Digest) {
-			return fmt.Errorf("%w: invalid sidecar digest for %q", ErrUndoJournalCorrupt, sd.File)
+			return fmt.Errorf("%w: invalid %s for %q", ErrUndoJournalCorrupt, label, sd.File)
 		}
 		seenSidecars[sd.File] = true
 	}
@@ -733,9 +784,10 @@ func ValidateUndoPayload(j *UndoJournal, p *UndoPayload) error {
 	return nil
 }
 
-// CreatePreparedUndoJournal exclusively creates (O_CREATE|O_EXCL) the sealed
-// snapshot file and the content-free prepared metadata journal inside
-// <state>/history/undo/. It refuses to overwrite existing files.
+// CreatePreparedUndoJournal exclusively creates (temp file + fsync + hardlink
+// without overwrite) the sealed snapshot file and the content-free prepared
+// metadata journal inside <state>/history/undo/. It refuses to overwrite
+// existing files and never leaves a half-written .json file on crash (P1-30).
 func CreatePreparedUndoJournal(hs *Store, rawPath string, j *UndoJournal, payload *UndoPayload) (string, error) {
 	if hs == nil {
 		return "", ErrStoreMissing
@@ -756,7 +808,9 @@ func CreatePreparedUndoJournal(hs *Store, rawPath string, j *UndoJournal, payloa
 	payload.OpID = j.OpID
 	payload.Op = j.Op
 	payload.StoreID = j.StoreID
-	sealedName := strings.TrimSuffix(filepath.Base(path), ".json") + ".sealed"
+	// P1-01: derive sealed payload filename solely from the opaque OpID, never
+	// from any caller-supplied custom journal filename.
+	sealedName := j.OpID + ".sealed"
 	j.SealedFile = sealedName
 	if err := ValidateUndoJournal(j); err != nil {
 		return "", err
@@ -784,7 +838,12 @@ func CreatePreparedUndoJournal(hs *Store, rawPath string, j *UndoJournal, payloa
 		return "", err
 	}
 	b = append(b, '\n')
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	// P1-30: write complete payload to a non-.json temp file, fsync, then publish
+	// atomically without overwrite via os.Link.
+	var rnd [4]byte
+	_, _ = rand.Read(rnd[:])
+	tmpPath := filepath.Join(realUndo, fmt.Sprintf(".tmp-%s-%s", j.OpID, hex.EncodeToString(rnd[:])))
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		_ = os.Remove(filepath.Join(realUndo, sealedName))
 		return "", err
@@ -793,7 +852,7 @@ func CreatePreparedUndoJournal(hs *Store, rawPath string, j *UndoJournal, payloa
 	serr := f.Sync()
 	cerr := f.Close()
 	if werr != nil || serr != nil || cerr != nil {
-		_ = os.Remove(path)
+		_ = os.Remove(tmpPath)
 		_ = os.Remove(filepath.Join(realUndo, sealedName))
 		if werr != nil {
 			return "", werr
@@ -803,6 +862,12 @@ func CreatePreparedUndoJournal(hs *Store, rawPath string, j *UndoJournal, payloa
 		}
 		return "", cerr
 	}
+	if lerr := os.Link(tmpPath, path); lerr != nil {
+		_ = os.Remove(tmpPath)
+		_ = os.Remove(filepath.Join(realUndo, sealedName))
+		return "", lerr
+	}
+	_ = os.Remove(tmpPath)
 	if err := syncDir(realUndo); err != nil {
 		return "", err
 	}
@@ -841,39 +906,90 @@ func CommitUndoJournal(hs *Store, path string, j *UndoJournal, at time.Time, pos
 	return UpdateUndoJournal(hs, path, j)
 }
 
-// MarkUndoJournalUndoing transitions a committed/prepared journal to undoing
-// before mutating state.json or periodic sidecars.
+// MarkUndoJournalUndoing transitions a committed or verified prepared journal
+// to undoing before mutating state.json or periodic sidecars. When recovering
+// from prepared, ExpectedPostDigests (and ExpectedSidecarDigests) are promoted
+// to PostDigests (and SidecarDigests) so ValidateUndoJournal remains strict.
 func MarkUndoJournalUndoing(hs *Store, path string, j *UndoJournal) error {
+	if j.Phase == UndoPhasePrepared && len(j.PostDigests) == 0 {
+		if len(j.ExpectedPostDigests) == 0 {
+			return fmt.Errorf("%w: prepared journal missing expected_post_digests for recovery", ErrUndoJournalCorrupt)
+		}
+		j.PostDigests = append([]EntryDigest(nil), j.ExpectedPostDigests...)
+		if len(j.SidecarDigests) == 0 && len(j.ExpectedSidecarDigests) > 0 {
+			j.SidecarDigests = append([]SidecarDigest(nil), j.ExpectedSidecarDigests...)
+		}
+	}
 	j.Phase = UndoPhaseUndoing
 	return UpdateUndoJournal(hs, path, j)
 }
 
+// RecordUndoEventsAppended records entry IDs whose undo events have already been
+// durably appended to the event log so retries after partial failure never
+// duplicate or skip undo events (P1-27).
+func RecordUndoEventsAppended(hs *Store, path string, j *UndoJournal, ids []string) error {
+	seen := make(map[string]bool, len(j.EventsAppendedIDs)+len(ids))
+	for _, id := range j.EventsAppendedIDs {
+		seen[id] = true
+	}
+	for _, id := range ids {
+		if strings.TrimSpace(id) != "" {
+			seen[id] = true
+		}
+	}
+	merged := make([]string, 0, len(seen))
+	for id := range seen {
+		merged = append(merged, id)
+	}
+	sort.Strings(merged)
+	j.EventsAppendedIDs = merged
+	return UpdateUndoJournal(hs, path, j)
+}
+
 // ConsumeUndoJournal atomically marks the journal metadata consumed FIRST
-// (preventing double-undo on crash), then deletes the sealed rollback payload
-// file so zero rollback text/quotes remain on disk.
+// (preventing double-undo on crash) while retaining CleanupPending /
+// CleanupSealedFile until the sealed rollback payload is durably removed (P1-31).
 func ConsumeUndoJournal(hs *Store, path string, j *UndoJournal, at time.Time) error {
 	oldSealed := j.SealedFile
 	j.SealedFile = ""
 	j.Phase = UndoPhaseConsumed
 	j.UndoneAt = at.UTC().Format(time.RFC3339Nano)
+	j.CleanupPending = oldSealed != ""
+	j.CleanupSealedFile = oldSealed
 	if err := UpdateUndoJournal(hs, path, j); err != nil {
 		return err
 	}
-	if oldSealed != "" && validateSealedBasename(oldSealed) == nil {
-		realUndo, err := resolveConfinedUndoDir(hs, false)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(realUndo, oldSealed)
-		if err := checkRegularNoSymlink(target, false); err != nil {
-			return err
-		}
-		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		_ = syncDir(realUndo)
+	if !j.CleanupPending {
+		return nil
 	}
-	return nil
+	return RetryUndoPayloadCleanup(hs, path, j)
+}
+
+// RetryUndoPayloadCleanup finishes deleting a consumed journal's sealed payload
+// file and clears CleanupPending without ever re-executing entry undo (P1-31).
+func RetryUndoPayloadCleanup(hs *Store, path string, j *UndoJournal) error {
+	if j == nil || j.Phase != UndoPhaseConsumed || !j.CleanupPending {
+		return nil
+	}
+	targetName := j.CleanupSealedFile
+	if err := validateSealedBasename(targetName); err != nil {
+		return fmt.Errorf("%w: invalid cleanup_sealed_file", ErrUndoJournalCorrupt)
+	}
+	realUndo, err := resolveConfinedUndoDir(hs, false)
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(realUndo, targetName)
+	if err := checkRegularNoSymlink(target, false); err != nil {
+		return err
+	}
+	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	_ = syncDir(realUndo)
+	j.CleanupPending = false
+	j.CleanupSealedFile = ""
+	return UpdateUndoJournal(hs, path, j)
 }
 
 // ReadUndoJournal loads and validates an undo journal metadata file.
@@ -917,6 +1033,28 @@ func LatestPendingUndoJournal(hs *Store, op string) (string, *UndoJournal, error
 	if err != nil {
 		return "", nil, err
 	}
+	// P1-07: verify MetadataMAC integrity of EVERY candidate journal BEFORE
+	// filtering by op/phase or sorting by CreatedAt, so a tampered timestamp,
+	// op, or phase cannot hide behind or displace a newer valid journal.
+	var key []byte
+	keyPath := filepath.Join(dir, undoKeyFileName)
+	keyRead := false
+	loadKeyOnce := func() ([]byte, error) {
+		if keyRead {
+			return key, nil
+		}
+		keyRead = true
+		if err := checkRegularNoSymlink(keyPath, true); err != nil {
+			return nil, fmt.Errorf("%w: unable to read journal key", ErrUndoJournalCorrupt)
+		}
+		b, err := os.ReadFile(keyPath)
+		if err != nil || len(b) != 32 {
+			return nil, fmt.Errorf("%w: unable to read journal key", ErrUndoJournalCorrupt)
+		}
+		key = b
+		return key, nil
+	}
+
 	type candidate struct {
 		path string
 		name string
@@ -937,6 +1075,14 @@ func LatestPendingUndoJournal(hs *Store, op string) (string, *UndoJournal, error
 			// Fail closed on corrupt journals so a damaged newer journal can
 			// never be silently skipped in favor of an older one.
 			return "", nil, fmt.Errorf("corrupt undo journal %s: %w", de.Name(), rerr)
+		}
+		k, kerr := loadKeyOnce()
+		if kerr != nil {
+			return "", nil, fmt.Errorf("verify undo journal %s: %w", de.Name(), kerr)
+		}
+		wantMAC, merr := computeJournalMAC(k, j)
+		if merr != nil || !undoSHA256HexRe.MatchString(j.MetadataMAC) || !hmac.Equal([]byte(j.MetadataMAC), []byte(wantMAC)) {
+			return "", nil, fmt.Errorf("corrupt undo journal %s: %w: metadata integrity MAC mismatch", de.Name(), ErrUndoJournalCorrupt)
 		}
 		if j.Op != op || j.Phase == UndoPhaseConsumed {
 			continue
