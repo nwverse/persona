@@ -10,6 +10,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // ExternalTodoOpen is the to-do state the external routing treats as live.
@@ -144,7 +145,7 @@ func ExternalTodoTitle(work w.ExternalInboxWork, max int) string {
 	if text == "" {
 		text = work.Summary
 	}
-	return clipExternalRunes(text, max)
+	return textfmt.ClipRunes(text, max)
 }
 
 // ExternalTodoCreate decides whether an external item should create its to-do once the row is known absent. A missing
@@ -175,11 +176,4 @@ func ExternalFeedConversation(target w.ExternalInboxTarget, todoOrigin string, l
 		return main
 	}
 	return todoOrigin
-}
-
-func clipExternalRunes(s string, n int) string {
-	if r := []rune(s); len(r) > n {
-		return string(r[:n])
-	}
-	return s
 }

@@ -192,8 +192,10 @@ func (s *Service) recordExternalDelivery(ctx context.Context, work w.ExternalInb
 	leaderRef := false
 	if dest.Target.Kind == w.ExternalTargetTodo {
 		t, _ = s.todoNow(id)
-		main = s.settings(ctx).Main
 		leaderRef = t.Origin != "" && s.isLeaderRef(t.Origin)
+		if t.Origin == "" || leaderRef {
+			main = s.settings(ctx).Main
+		}
 	}
 	conversation := source.ExternalFeedConversation(dest.Target, t.Origin, leaderRef, main)
 	text := taskapp.ExternalUpdateText(work.ExternalInboxEvent)
