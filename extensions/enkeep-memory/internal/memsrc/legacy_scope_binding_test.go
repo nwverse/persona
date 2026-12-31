@@ -71,7 +71,7 @@ func TestUniversalProjectMarkersClearedOnStandingPageAndSelfCard(t *testing.T) {
 				ent.Subjects = append(ent.Subjects, ProjectScopeSubject("project-alpha"))
 			}
 			wa := wirePoolAttached{where: &settle.WireWhere{Mode: settle.WireModeUnstated}, reviewLegacy: true}
-			ws := &wirePoolState{palette: []wirePoolAttached{wa}, baseTriples: []uint32{1}}
+			ws := &wirePoolState{palette: []wirePoolAttached{wa}, standingIdx: map[string]uint32{ent.ID: 1}}
 			got, _ := applyWirePoolStateAt(ent, ws, 0, true)
 			for _, s := range got.Subjects {
 				if hasProjectScopePrefix(s) {
@@ -97,7 +97,7 @@ func TestWireProjectMarkersFollowFoldReview(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wa := wirePoolAttached{where: &settle.WireWhere{Mode: tc.mode}, reviewLegacy: tc.review}
-			ws := &wirePoolState{palette: []wirePoolAttached{wa}, baseTriples: []uint32{1}}
+			ws := &wirePoolState{palette: []wirePoolAttached{wa}, standingIdx: map[string]uint32{ent.ID: 1}}
 			ent := Entry{ID: "j-synthetic", Subjects: []string{"project-alpha", marker}}
 			got, keep := applyWirePoolStateAt(ent, ws, 0, true)
 			if !keep {
