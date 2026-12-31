@@ -230,8 +230,8 @@ if [ "$lane" = all ] || [ "$lane" = node ]; then
 fi
 if [ "$lane" = all ] || [ "$lane" = node ]; then
   # Mail metadata lives in the composition root, outside the module.json loop.
-  # Build this tag explicitly and check the standard program and the old client routes.
-  if [ -d server/extensions/mail ]; then
+  # Build this tag explicitly and check the metadata switch and the old client routes.
+  if [ -f server/internal/modules/all/mail.go ]; then
     ci_run 'Builds without the mail module' 900 bash -ec 'cd server; t=persona_without_mail; go build -tags "$t" ./...; go test -tags "$t" -count=1 -timeout=6m ./internal/modules/all/... ./internal/mailwire/... ./internal/extmgr/mailhost/...; go test -tags "$t" -count=1 -timeout=6m -run "Mail|Inbox|Connector|SelfSettings|Sent|Recall|Golden|SourceMove" ./internal/extmgr/'
   fi
   # Meeting recording (docs/architecture/core-and-modules.md "Recording"): left out, the server builds and the core's

@@ -310,7 +310,7 @@ func TestManagersCallOffWinsOverAJoin(t *testing.T) {
 	}
 	managersDo(t, h, srv, "POST", "/api/v1/managers", map[string]any{"name": "临时"}, &made)
 	// The join lands between DELETE's look at the roster (installing) and its delete.
-	id, _, tok, err := h.redeemInstallCode(context.Background(), made.Code)
+	id, _, tok, err := h.installCodeService().Redeem(context.Background(), made.Code)
 	if err != nil || id != made.Manager.ID {
 		t.Fatal(err)
 	}

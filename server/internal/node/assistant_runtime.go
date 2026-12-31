@@ -195,6 +195,8 @@ func (n *Node) assistantEnvForRuntimeLease(h *runtimeConn, cwd, session string) 
 	return nodekit.RuntimeEnv(entries), release, bind
 }
 
+type runtimeCacheExecutionKey struct{}
+
 // runtimeSupervisionRole is the task follow-up role the manager resolved for this send (the execution assistant.go
 // hands the runtime path), and whether there is one to go by.
 func runtimeSupervisionRole(ctx context.Context) (assistantwire.SupervisionRole, bool) {

@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/secgate"
@@ -72,7 +73,7 @@ func (n *Node) modelRunCodexCommand(ctx context.Context, launcher string, args [
 		} else {
 			var launchArgs []string
 			var envMap map[string]string
-			bin, launchArgs, envMap, err = n.resolveAuditedCodexRun(mprobe.Probe{File: bin, Shell: envListToMap(env)}, "", dir)
+			bin, launchArgs, envMap, err = n.resolveAuditedCodexRun(mprobe.Probe{File: bin, Shell: nodeassistant.EnvListToMap(env)}, "", dir)
 			if err != nil {
 				return nil, false, err
 			}
@@ -122,7 +123,7 @@ func (n *Node) modelRunCodexCommand(ctx context.Context, launcher string, args [
 		}
 		env = launch.Shell
 		if env == nil {
-			env = envListToMap(os.Environ())
+			env = nodeassistant.EnvListToMap(os.Environ())
 		}
 		for _, key := range launch.Unset {
 			delete(env, key)
@@ -151,7 +152,7 @@ func (n *Node) modelRunCodexCommand(ctx context.Context, launcher string, args [
 
 func (n *Node) resolveAuditedCodexRun(launch mprobe.Probe, bin, dir string) (string, []string, map[string]string, error) {
 	refuse := errors.New("model.run: cannot isolate Codex launcher")
-	env := envListToMap(os.Environ())
+	env := nodeassistant.EnvListToMap(os.Environ())
 	if launch.Shell != nil {
 		env = maps.Clone(launch.Shell)
 	}

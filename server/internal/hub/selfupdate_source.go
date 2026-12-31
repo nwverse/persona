@@ -96,6 +96,18 @@ type (
 	hubNotifier struct{ h *Hub }
 )
 
+func (a hubActivity) OnlineNodes() []string {
+	var out []string
+	for _, m := range a.h.machinesNow() {
+		m.mu.Lock()
+		if m.online {
+			out = append(out, m.cfg.ID)
+		}
+		m.mu.Unlock()
+	}
+	return out
+}
+
 func (a hubActivity) Busy() []busyItem { return a.h.updateBusy() }
 func (a hubActivity) RefusalBusy(refusal error, shown []busyItem) []busyItem {
 	return a.h.idleRefusalBusy(refusal, shown)

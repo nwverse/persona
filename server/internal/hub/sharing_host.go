@@ -68,7 +68,7 @@ func (a sharingHost) OtherOriginChecksValid() bool {
 	}
 	c := *a.h.cfg
 	view := artifactConfigView{cfg: &c, sharingCleared: true}
-	return artifactowner.ValidateConfig(c.Artifacts, view) == nil && c.checkPreview() == nil && c.checkSandboxOrigin() == nil
+	return artifactowner.ValidateConfig(c.Artifacts, view) == nil && c.originSite().CheckPreview() == nil && c.originSite().CheckSandboxOrigin() == nil
 }
 
 func (a sharingHost) HasStore() bool { return a.h.store != nil }

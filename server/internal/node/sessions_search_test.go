@@ -312,7 +312,7 @@ func TestSessionsSearchFindsHitsInACodexAppChatWithNoRollout(t *testing.T) {
 	if sess == nil || sess.Harness != "codex_app" || len(sess.Hits) == 0 || !strings.Contains(sess.Hits[0].Snippet, "marmowave") {
 		t.Fatalf("no hit in the Codex App chat with no rollout: %+v", reply)
 	}
-	n.claudeDirsOwner().SetBlockedAgent([]string{project})
+	testSetBlockedAgent(n, []string{project})
 	if reply, err = n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "marmowave"}); err != nil || len(reply.Sessions) != 0 {
 		t.Fatalf("its folder is blocked: %+v, %v", reply, err)
 	}

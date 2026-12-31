@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram/upgradetest"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/operations/backup"
@@ -190,7 +191,9 @@ func runReferenceManager(ctx context.Context, stop context.CancelFunc, build upd
 	if err := installupgrade.InstallStateAt(cfg.dir).AdmitBuiltin(build.Number); err != nil {
 		return err
 	}
-	target, err := controlledDatabaseTarget(cfg, "manager")
+	target, err := updateprogram.SelectDatabaseTarget(updateprogram.DatabaseTargetConfig{
+		DatabaseURL: cfg.DatabaseURL, ConfigDir: cfg.dir, Topology: updateConfig(cfg).Topology(),
+	}, "manager")
 	if err != nil {
 		return err
 	}

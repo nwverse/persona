@@ -406,6 +406,13 @@ func (c publicContracts) consumerDomain(root fs.FS, file, id string) string {
 	if file == name && m.declares(id) {
 		return owner
 	}
+	if strings.HasSuffix(file, ".py") && !strings.HasSuffix(file, "_test.py") && !strings.HasPrefix(filepath.Base(file), "test_") {
+		src, err := fs.ReadFile(root, file)
+		if err != nil || !pythonHubRPCHandler(string(src), id) {
+			return ""
+		}
+		return owner
+	}
 	if !strings.HasSuffix(file, ".go") || strings.HasSuffix(file, "_test.go") {
 		return ""
 	}
@@ -418,6 +425,68 @@ func (c publicContracts) consumerDomain(root fs.FS, file, id string) string {
 		return ""
 	}
 	return owner
+}
+
+// pythonHubRPCHandler recognizes a Python extension file that binds a hub-to-program
+// RPC method in a `<namespace>_methods = { ..., "<method>": <callable>, ... }` dict
+// (never in comments). This lets Python extensions (such as larkx) serve as valid
+// second-domain evidence for rpc:hub.<namespace>.<method> without weakening the bar.
+func pythonHubRPCHandler(src, id string) bool {
+	callback, hub := strings.CutPrefix(id, "rpc:hub.")
+	if !hub {
+		return false
+	}
+	namespace, method, ok := strings.Cut(callback, ".")
+	if !ok || namespace == "" || method == "" {
+		return false
+	}
+	var cleaned strings.Builder
+	for _, line := range strings.Split(src, "\n") {
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		cleaned.WriteString(line)
+		cleaned.WriteByte('\n')
+	}
+	text := cleaned.String()
+	marker := namespace + "_methods"
+	for {
+		pos := strings.Index(text, marker)
+		if pos < 0 {
+			return false
+		}
+		rest := text[pos+len(marker):]
+		eq := strings.IndexByte(rest, '=')
+		brace := strings.IndexByte(rest, '{')
+		if eq < 0 || brace < 0 || eq > brace {
+			text = rest
+			continue
+		}
+		if strings.TrimSpace(rest[:eq]) != "" || strings.TrimSpace(rest[eq+1:brace]) != "" {
+			text = rest
+			continue
+		}
+		body := rest[brace+1:]
+		end := strings.IndexByte(body, '}')
+		if end < 0 {
+			return false
+		}
+		dictBody := body[:end]
+		for _, quote := range []string{`"` + method + `"`, `'` + method + `'`} {
+			idx := strings.Index(dictBody, quote)
+			if idx < 0 {
+				continue
+			}
+			after := strings.TrimSpace(dictBody[idx+len(quote):])
+			if strings.HasPrefix(after, ":") {
+				val := strings.TrimSpace(after[1:])
+				if val != "" && !strings.HasPrefix(val, "None") && !strings.HasPrefix(val, ",") && !strings.HasPrefix(val, "}") {
+					return true
+				}
+			}
+		}
+		text = body[end+1:]
+	}
 }
 
 // A single direct delegation cannot establish an independent production use.
@@ -1599,5 +1668,35 @@ func (v *Verifier) handleDeploy(ctx context.Context, method string, raw json.Raw
 	if got := twoDomainProblems(root, current, nil, []string{line}, nil, nil); len(got) != 1 ||
 		!strings.Contains(got[0], "independent domains") {
 		t.Fatalf("forwarding-only registration accepted: %q", got)
+	}
+}
+
+func TestTwoDomainPythonHubRPCHandlerEvidence(t *testing.T) {
+	const (
+		id   = "rpc:hub.people_lookup.resolve"
+		file = "schema/extension/people_lookup.schema.json"
+		row  = file + " " + id
+	)
+	root := fstest.MapFS{
+		"extensions/alpha/persona-extension.json": {Data: []byte(`{"id":"alpha"}`)},
+		"extensions/beta/persona-extension.json":  {Data: []byte(`{"id":"beta"}`)},
+		"extensions/alpha/main.go": {Data: []byte(`package main
+import "github.com/nwverse/persona/sdk/go/ext"
+func program() ext.Program {
+	return ext.Program{Namespaces: map[string]ext.Handler{"people_lookup": ext.Methods{"resolve": nil}}}
+}`)},
+		"extensions/beta/src/connector.py": {Data: []byte("class C:\n    def __init__(self):\n        self.people_lookup_methods = {\n            \"resolve\": self._resolve,\n        }\n")},
+	}
+	current := newPublicContracts()
+	current.decl[id] = file
+	line := row + " extensions/alpha/main.go extensions/beta/src/connector.py"
+	if got := twoDomainProblems(root, current, nil, []string{line}, nil, nil); len(got) != 0 {
+		t.Fatalf("python hub RPC evidence rejected: %q", got)
+	}
+	// Comments or None bindings must not count.
+	root["extensions/beta/src/connector.py"] = &fstest.MapFile{Data: []byte("# self.people_lookup_methods = {\"resolve\": fn}\nself.people_lookup_methods = {\"resolve\": None}\n")}
+	if got := twoDomainProblems(root, current, nil, []string{line}, nil, nil); len(got) != 1 ||
+		!strings.Contains(got[0], "independent domains") {
+		t.Fatalf("comment/None python binding accepted: %q", got)
 	}
 }

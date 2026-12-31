@@ -10,6 +10,7 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.SessionListExpired
 import persona.core.contracts.api.TasksApi
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -20,17 +21,31 @@ import java.util.concurrent.atomic.AtomicLong
  * failed. Before, every hint re-read every bound agent's complete row one at a time: with a few agents bound and agents
  * running elsewhere that was most of the app's requests, in the foreground and the background alike, and enough
  * allocation to exhaust the heap.
+ *
+ * An answer without a row settles nothing: the hub gives it for a session that is gone, and for one whose manager is away
+ * or slow (docs/protocol/protocol.md, `session_id=`). Its revision vouches for the list, not for that answer, so no later
+ * change need name the session. It is read again on a reconnect and on later hints, after 1, 2, 4, ... of them: a session
+ * that is gone for good costs a handful of reads however long the app runs. [book] keeps what a row said of being hidden.
  */
-internal class TaskAgentLookup(private val api: TasksApi, scope: CoroutineScope) {
+internal class TaskAgentLookup(private val api: TasksApi, scope: CoroutineScope, private val book: AskerBook? = null) {
     private val rows = MutableStateFlow<Map<SessionKey, Session>>(emptyMap())
     val sessions = rows.asStateFlow()
     private val failed = MutableStateFlow<Map<SessionKey, Exception>>(emptyMap())
     val failures = failed.asStateFlow()
+    private val ended = MutableStateFlow<Set<SessionKey>>(emptySet())
+    /** The agents that were put away for good, as their archived rows say. They are over, and no row of [sessions]. */
+    val archived = ended.asStateFlow()
     private val wanted = MutableStateFlow(emptySet<SessionKey>())
     private val invalidations = Channel<Unit>(Channel.CONFLATED)
     private val generation = AtomicLong()
+    /** Those the hub gave no row of, and when each is read again. */
+    private var missing = emptyMap<SessionKey, Missing>()
+    private val reconnected = AtomicBoolean()
     /** The revision the rows are known to hold, for the watch it was read for; null: read every agent again. */
     private var checkpoint: Pair<Long, String>? = null
+
+    /** Read again after [left] more hints, and then after twice as many. */
+    private data class Missing(val after: Int = 1, val left: Int = after)
 
     init {
         scope.launch {
@@ -42,6 +57,7 @@ internal class TaskAgentLookup(private val api: TasksApi, scope: CoroutineScope)
                     continue
                 }
                 var since = checkpoint?.takeIf { it.first == epoch }?.second
+                val again = reconnected.getAndSet(false)
                 val changes = try { api.sessionChanges(since) }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: SessionListExpired) {
@@ -51,21 +67,32 @@ internal class TaskAgentLookup(private val api: TasksApi, scope: CoroutineScope)
                 }
                 catch (_: Exception) {
                     // A changes read that failed is retried from the same revision on the next hint.
-                    if (since != null) continue
+                    if (since != null) { if (again) reconnected.set(true); continue }
                     null
                 }
                 // Only bound agents the changes name, and those whose last read failed, until one succeeds (#6524:
-                // watched metadata recovers on invalidations); an unchanged agent read before is not read again.
+                // watched metadata recovers on invalidations), or gave no row; an unchanged agent read before is not read again.
                 val retry = failed.value.keys
-                val reread = if (since != null && changes != null) {
-                    keys.filterTo(mutableSetOf()) { it in changes.touched || it in retry }
+                val touched = changes?.touched?.takeIf { since != null }
+                val reread = if (touched != null) {
+                    keys.filterTo(mutableSetOf()) { it in touched || it in retry || missing[it]?.let { gone -> again || gone.left <= 1 } == true }
                 } else keys
                 val next = if (reread == keys) mutableMapOf() else rows.value.filterKeysTo(mutableMapOf()) { it in keys }
                 val errors = if (reread == keys) mutableMapOf() else failed.value.filterKeysTo(mutableMapOf()) { it in keys && it !in reread }
+                val over = ended.value.filterTo(mutableSetOf()) { it in keys && it !in reread }
+                val without = missing.filterKeys { it in keys && it !in reread }.mapValuesTo(mutableMapOf()) { (_, gone) -> gone.copy(left = gone.left - 1) }
                 for (key in reread) {
                     next.remove(key)
+                    val asked = book?.ask() ?: 0
                     try {
-                        api.taskAgent(key)?.takeIf { it.key == key }?.let { next[key] = it }
+                        val row = api.knownAgent(key)?.takeIf { it.key == key }
+                        if (row?.deleted == true) book?.forget(key) else if (row != null) book?.read(row, asked)
+                        when {
+                            // Named by the list or on a new connection it starts over, else it waits twice as long as before.
+                            row == null -> without[key] = missing[key]?.takeIf { touched != null && !again && key !in touched }?.let { Missing(it.after * 2) } ?: Missing()
+                            row.isArchivedAgent || row.deleted -> over += key
+                            else -> next[key] = row
+                        }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
@@ -75,8 +102,10 @@ internal class TaskAgentLookup(private val api: TasksApi, scope: CoroutineScope)
                     }
                 }
                 if (generation.get() == epoch && wanted.value == keys) {
-                    rows.value = next
+                    missing = without
+                    ended.value = over
                     failed.value = errors
+                    rows.value = next
                     checkpoint = changes?.let { epoch to it.revision }
                 }
             }
@@ -89,10 +118,18 @@ internal class TaskAgentLookup(private val api: TasksApi, scope: CoroutineScope)
         wanted.value = keys.toSet()
         rows.value = rows.value.filterKeys { it in keys }
         failed.value = failed.value.filterKeys { it in keys }
+        ended.value = ended.value.filterTo(mutableSetOf()) { it in keys }
         refresh()
     }
 
-    fun refresh() { invalidations.trySend(Unit) }
+    /** The hub's list changed, or [connected] says that the connection is back: what gave no row before may have one now. */
+    fun refresh(connected: Boolean = false) {
+        if (connected) reconnected.set(true)
+        invalidations.trySend(Unit)
+    }
+
+    /** Whether nothing says how [key] is: it is followed, and has no row, not even an archived one. */
+    fun unconfirmed(key: SessionKey): Boolean = key in wanted.value && key !in rows.value && key !in ended.value
 
     private suspend fun baseline() = try { api.sessionChanges(null) }
     catch (cancelled: CancellationException) { throw cancelled }
