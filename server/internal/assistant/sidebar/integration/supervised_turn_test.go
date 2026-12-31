@@ -20,10 +20,23 @@ func TestSupervisedTurnSnapshotAndResync(t *testing.T) {
 	store.todos = []db.TodoRow{
 		{ID: "live", Title: "Check document", Origin: "parent", CreatedAt: now, UpdatedAt: now},
 		{ID: "closed", Title: "Earlier attempt", Origin: "parent", CreatedAt: now, UpdatedAt: now, DoneAt: &now, DoneBy: db.DoneByCancelled},
+		{ID: "unstarted", Title: "Check later", Origin: "idle", Priority: "low", CreatedAt: now, UpdatedAt: now},
+		{ID: "unlinked", Title: "Earlier work", Origin: "released", CreatedAt: now, UpdatedAt: now},
 	}
-	store.supervision = []db.TodoSupervisionRow{{TodoID: "live", Supervisor: "parent"}, {TodoID: "closed", Supervisor: "parent", State: "cancelled"}}
+	store.supervision = []db.TodoSupervisionRow{
+		{TodoID: "live", Supervisor: "parent"}, {TodoID: "closed", Supervisor: "parent", State: "cancelled"},
+		{TodoID: "unstarted", Supervisor: "idle"}, {TodoID: "unlinked", Supervisor: "released"},
+	}
+	// A persisted legacy dispatch may have a linked Agent and no task stage.
+	store.agents = []db.TodoAgentRow{
+		{TodoID: "live", MachineID: "box", SessionID: "worker", LinkedAt: now},
+		{TodoID: "unlinked", MachineID: "box", SessionID: "old-worker", LinkedAt: now, ReleasedAt: &now},
+		{TodoID: "unlinked", MachineID: "box", SessionID: "unlinked-worker", LinkedAt: now, DismissedAt: &now},
+	}
 	d := &inventory{Devices: devices.New(devices.Options{}), rows: map[string][]proto.Session{"box": {
 		{MachineID: "box", SessionID: "parent", Assistant: true, Cwd: "/home/me/.persona/assistant", Title: "Request", Status: proto.StatusDone, UpdatedAt: now, LastText: "Work started"},
+		{MachineID: "box", SessionID: "idle", Assistant: true, Cwd: "/home/me/.persona/assistant", Title: "Backlog", Status: proto.StatusIdle, UpdatedAt: now},
+		{MachineID: "box", SessionID: "released", Assistant: true, Cwd: "/home/me/.persona/assistant", Title: "Earlier request", Status: proto.StatusIdle, UpdatedAt: now},
 	}}}
 	h := &preserveHub{hub: &hub{changed: make(chan struct{}, 1), devices: []assistantwire.Device{{ID: "box", Home: "/home/me"}}}}
 	svc := assistant.New(assistant.Options{ID: "assistant", Hub: h, Devices: d, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}, Logf: t.Logf})
@@ -35,12 +48,19 @@ func TestSupervisedTurnSnapshotAndResync(t *testing.T) {
 	svc.FleetEvent(ctx, assistantwire.EventFleetSessionsResync, []byte(`{"machine_id":"box"}`))
 	snapshot := getAssistantSnapshot(t, svc, "/api/v1/assistant")
 	for name, rows := range map[string][]proto.Session{"snapshot": snapshot.Conversations, "published": h.published("box")} {
-		row := indexBySessionID(t, name, rows)["parent"]
+		byID := indexBySessionID(t, name, rows)
+		row := byID["parent"]
 		if row.State != proto.StateWorking || !row.BackgroundWorking || row.Status != proto.StatusDone || row.Work == nil || row.Work.Running != 1 {
 			t.Fatalf("%s: id=%q status=%s state=%s background=%v work=%+v", name, row.SessionID, row.Status, row.State, row.BackgroundWorking, row.Work)
 		}
 		if name == "published" && (row.View() == nil || row.View().Phase != "working") {
 			t.Fatalf("published view=%+v", row.View())
+		}
+		for _, id := range []string{"idle", "released"} {
+			row := byID[id]
+			if row.State != proto.StateIdle || row.Status != proto.StatusIdle || row.BackgroundWorking || row.BackgroundWaiting || row.Work == nil || row.Work.Running != 1 {
+				t.Fatalf("%s: id=%q status=%s state=%s background=%t waiting=%t work=%+v", name, id, row.Status, row.State, row.BackgroundWorking, row.BackgroundWaiting, row.Work)
+			}
 		}
 	}
 }

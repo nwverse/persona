@@ -161,7 +161,7 @@ Persona enforces the following boundaries against parent-domain cookie tossing:
 - **`__Host-` prefix over HTTPS**: every cookie the hub accepts over HTTPS uses the `__Host-` prefix (`Secure`, `Path=/`, no `Domain` attribute), which browsers refuse to accept from any sibling subdomain:
   - Hub admin session (`server/internal/hub/admin_auth.go`, `server/internal/hub/httpauth/admin_service.go`, `server/internal/compat/legacy.go`): `__Host-persona_admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, host-only; [admin.md](../operations/admin.md) ("Admin password and sessions")).
   - Web shell selection (`server/internal/hub/web_shells.go`, `web/src/views/settings/WebShellPicker.tsx`, `web/src/sw.ts`): `__Host-persona_web_shell` (`Secure`, `SameSite=Lax`, `Path=/`, host-only; [extensions.md](../extensions/extensions.md) ("Web shells")).
-  - Published-page owner sign-in, on the publishing origin only (`server/internal/hub/artifacts_state.go`): `__Host-persona_owner` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, host-only, 30-day sliding expiry; [web-publishing.md](web-publishing.md) ("Owner sign-in")). The hub passes this one cookie, by its exact name, only to a page's `__persona/` and `__state/` routes and drops every other cookie a page sets; a request with two of them is a visitor. A plain-HTTP loopback publishing origin in development uses `persona_owner_dev` (`HttpOnly`, `SameSite=Lax`, `Path=/`).
+  - Published-page owner sign-in, on the publishing origin only (`server/internal/hub/artifacts/artifacts_state.go`): `__Host-persona_owner` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, host-only, 30-day sliding expiry; [web-publishing.md](web-publishing.md) ("Owner sign-in")). The hub passes this one cookie, by its exact name, only to a page's `__persona/` and `__state/` routes and drops every other cookie a page sets; a request with two of them is a visitor. A plain-HTTP loopback publishing origin in development uses `persona_owner_dev` (`HttpOnly`, `SameSite=Lax`, `Path=/`).
 - **Duplicate cookie names fail closed**: cookie readers inspect `r.CookiesNamed(...)` instead of first-match `r.Cookie(...)`. If a request carries more than one cookie with the active relevant name (in any order, in one or multiple `Cookie` headers), it is treated as tampered: hub admin treats the request as signed out (`401` / `logged_in: false`), and web shell selection falls back to the built-in Web UI.
 - **Upgrade migration**:
   - Hub admin over TLS checks `__Host-persona_admin` first and reads legacy TLS names (`persona_admin_tls`, then the pre-cutover TLS alias) only when `__Host-persona_admin` is absent, so already-signed-in admins are not logged out by an upgrade. This fallback is safe because admin cookie values are 256-bit server-issued secrets verified against Postgres, and once `__Host-persona_admin` is present, tossed legacy cookies are ignored. Sign-in writes only the canonical name; sign-out clears both `__Host-persona_admin` (`Path=/`) and legacy names (`Path=/api/v1/admin/`).
@@ -1403,6 +1403,18 @@ in `server/internal/nodecmd/machine_probe.go`. The probe methods share one provi
   rewritten to an IP literal, this path cannot bind the connection to the validated address. Full network-layer
   connection binding is the responsibility of the in-app remote browser (PR2).
   The hub answers `node_outdated` for a node that does not announce the capability.
+- The in-app remote browser (cross-machine link routing PR2) extends the existing preview routes instead of adding
+  routes: `previeworigin` validates a `url` + `allow_private_network` request with `internal/netaddr`, gates it on
+  the node's `preview_url_v1` capability, audits only scheme/host/port through the machine audit store, and relays
+  `preview.open` with the URL mode parameters. On the node, `node/preview/local` runs separate Persona-managed
+  browser Hosts and profiles (`persona/remote-browser/strict` and `persona/remote-browser/private-allowed`, each
+  0700 with parent/child symlink and owner checks, no downloads, own idle timeout and tab ceiling) behind a
+  loopback policy proxy with a random per-instance Basic credential (never on the Chromium command line; answered
+  over CDP only for `Proxy` auth challenges) whose dialer re-checks the resolved IP before connect, plus CDP
+  navigation/popup checks; the dev-server preview path and its profile are unchanged. The web rule engine and
+  governed picker add the optional `open_mode: in_app` on `open_machine` rules (decision kind `app`) gated on
+  the machine list's optional `preview_url` field; URL previews require the own registered full-device credential,
+  and policy or outdated-node refusals to WebSocket upgrades arrive as one structured error frame.
 
 ### Resident session execution
 

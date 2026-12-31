@@ -29,7 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/machinecards/codexinventory"
 	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
-	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps/phonefallback"
@@ -109,8 +109,7 @@ type Hub struct {
 	fsWatchEpochDeferred atomic.Bool
 	fsWatchForceMu       sync.Mutex
 	fsWatchForceByID     map[string]bool
-	push                 *Pusher
-	gradingReconcile     pushGradingLayerReconciler
+	push                 *push.Pusher
 	agentWork            agentWork    // whether the manager is there to ask (agents_link.go)
 	store                Store        // nil in unit tests: nothing is persisted
 	lockTests            lockTestWake // wakes the lock test dispatcher when a test is scheduled (locktest.go)
@@ -449,34 +448,13 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.loadUserLang(ctx)
 	h.loadPhoneTools()
 	h.loadPhonePrimary(ctx)
+	h.push = push.NewPusher(h.pushConfig(database)) // before the loops below, which read it
 	if err := h.startPhoneWrites(ctx); err != nil {
 		return err
 	}
-	h.push = newPusher(cfg.dir, h.store, h.logf)
-	h.push.quiesce = &h.quiesce
-	h.push.cardWrites = pushapp.NewCardWriter(database, h.push.writeGate(), h.logf)
-	h.push.revoked = h.devtok.devices.Revoked
-	h.push.web = newWebPusher(h.store, h.logf) // browsers' subscriptions and the VAPID key, in the hub's settings (#7459)
-	h.push.web.quiesce = &h.quiesce
-	h.push.web.revoked = h.devtok.devices.Revoked
-	h.push.web.drQuarantined = h.admin.dr.Quarantined
-	h.push.traffic = h.recordTraffic
-	h.push.desktopOnline = h.desktopOnline
-	h.push.desktopOpen = h.desktopOpen
-	h.push.hubID = h.hubID
-	h.push.userLang = h.userLang
-	h.push.userLoc = h.userLocation
 	h.defaultOwnerForBroadcast(ctx) // whose time zone that is: read once now, for two seconds at most, afterwards only in the background (lastDefaultOwner)
-	h.push.attention = h.attentionMode
-	h.push.privateOnly = cfg.Security.PrivateNetworkOnly // own APNs key only, sealed (push.go relayed, push_send.go)
-	h.push.devicesChanged = func() {
-		go h.fleetClientsChanged()
-		h.phoneToolsChanged()
-	} // a phone that takes MCP forms by push (fleet_link.go)
-	h.push.onZeroAccepted = h.pushZeroAccepted // zero-acceptance alert push report to originating manager
-	h.push.drQuarantined = h.admin.dr.Quarantined
 	go h.projectReviewOwnerLoop(ctx)
-	go h.push.maintenanceLoop(ctx)
+	go h.push.MaintenanceLoop(ctx)
 	h.artifactOwner().LoadPause(ctx)
 	go h.artifactOwner().MaintenanceLoop(ctx)
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
@@ -542,10 +520,10 @@ func (h *Hub) closeDatabaseAfterWorkers(cancel context.CancelFunc, closeDatabase
 		if h.quiesce.switching.Load() {
 			ctx = withQuiesceHeld(ctx)
 		}
-		return h.push.mirrorSent(ctx)
+		return h.push.MirrorSent(ctx)
 	})
-	if h.push != nil && h.push.cardWrites != nil {
-		_ = h.shutdown.step(h, "card delivery attempts", h.push.cardWrites.Close)
+	if h.push != nil {
+		_ = h.shutdown.step(h, "card delivery attempts", h.push.CloseCardWrites)
 	}
 	closed := h.shutdown.step(h, "close database", closeDatabase)
 	return errors.Join(hello, nodes, handover, push, closed)
@@ -944,7 +922,7 @@ func (h *Hub) connectedPhoneIDsLocked() map[string]bool {
 // requestPhoneWake selects a provider and asks iOS to wake it without waiting for a connection.
 // It reports whether a provider can be woken, including when a recent request throttles this push.
 func (h *Hub) requestPhoneWake(name string) bool {
-	if !h.push.ready() {
+	if !h.push.Ready() {
 		return false
 	}
 	hints := h.phoneDeviceHints()
@@ -1009,7 +987,7 @@ func (h *Hub) requestPhoneWake(name string) bool {
 		return false
 	}
 	if len(wakeIDs) > 0 {
-		h.push.wakeDevices("tool", wakeIDs)
+		h.push.WakeDevices("tool", wakeIDs)
 	}
 	return true
 }

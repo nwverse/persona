@@ -353,18 +353,24 @@ var (
 // http:// or cloudenv context, and Go lays string constants out back to back in rodata, so even the canonical dotted
 // literal can read as an intranet address in the compiled binaries.
 var (
-	metadataCanonicalIPv4 = netip.AddrFrom4([4]byte{169, 254, 169, 254}) // AWS/GCE/Azure/Alibaba etc.
-	metadataTencentIPv4   = netip.AddrFrom4([4]byte{169, 254, 0, 23})    // Tencent Cloud
-	metadataAlibabaIPv4   = netip.AddrFrom4([4]byte{100, 100, 100, 200}) // Alibaba Cloud
-	metadataScalewayIPv4  = netip.AddrFrom4([4]byte{169, 254, 42, 42})   // Scaleway
+	metadataCanonicalIPv4  = netip.AddrFrom4([4]byte{169, 254, 169, 254}) // AWS/GCE/Azure/Alibaba etc.
+	metadataTencentIPv4    = netip.AddrFrom4([4]byte{169, 254, 0, 23})    // Tencent Cloud
+	metadataAlibabaIPv4    = netip.AddrFrom4([4]byte{100, 100, 100, 200}) // Alibaba Cloud
+	metadataScalewayIPv4   = netip.AddrFrom4([4]byte{169, 254, 42, 42})   // Scaleway
+	metadataAzureIPv4      = netip.AddrFrom4([4]byte{168, 63, 129, 16})   // Azure WireServer / host agent endpoint
+	metadataOracleIPv4     = netip.AddrFrom4([4]byte{192, 0, 0, 192})     // Oracle Cloud Infrastructure Classic
+	metadataECSTaskIPv4    = netip.AddrFrom4([4]byte{169, 254, 170, 2})   // AWS ECS task metadata
+	metadataECSTaskAltIPv4 = netip.AddrFrom4([4]byte{169, 254, 170, 23})  // AWS ECS task metadata (alternate endpoint)
+	metadataAWSEKSIPv6     = netip.MustParseAddr("fd00:ec2::23")          // AWS EKS Pod Identity
+	metadataOracleIPv6     = netip.MustParseAddr("fd00:c1::a9fe:a9fe")    // Oracle Cloud Infrastructure IPv6
+	metadataScalewayIPv6   = netip.MustParseAddr("fd00:42::42")           // Scaleway IPv6
+	metadataAkamaiIPv6     = netip.MustParseAddr("fd00:a9fe:a9fe::1")     // Akamai / Linode IPv6
+	metadataAlibabaIPv6    = netip.MustParseAddr("fd00:100::100:200")     // Alibaba Cloud IPv6
 )
 
-// isMetadataAddr covers the well-known cloud instance-metadata endpoints. The link-local 169.254/16 range is
-// treated as private by the generic classifier; these exact metadata addresses are always hard-blocked.
-func isMetadataAddr(addr netip.Addr) bool {
-	if addr.Is4In6() {
-		addr = addr.Unmap()
-	}
+// metadataAddrExact reports whether addr itself is a well-known cloud instance-metadata endpoint. It must not
+// inspect transition prefixes; embeddedIPv4Addr handles those separately.
+func metadataAddrExact(addr netip.Addr) bool {
 	switch {
 	case addr == metadataCanonicalIPv4: // AWS/GCE/Azure/Alibaba etc.
 		return true
@@ -374,21 +380,104 @@ func isMetadataAddr(addr netip.Addr) bool {
 		return true
 	case addr == metadataScalewayIPv4: // Scaleway
 		return true
+	case addr == metadataAzureIPv4: // Azure WireServer / host agent endpoint
+		return true
+	case addr == metadataOracleIPv4: // Oracle Cloud Infrastructure Classic
+		return true
+	case addr == metadataECSTaskIPv4: // AWS ECS task metadata
+		return true
+	case addr == metadataECSTaskAltIPv4: // AWS ECS task metadata (alternate endpoint)
+		return true
 	case addr == netip.MustParseAddr("fd00:ec2::254"): // AWS IPv6 metadata
 		return true
+	case addr == metadataAWSEKSIPv6: // AWS EKS Pod Identity
+		return true
 	case addr == netip.MustParseAddr("fd20:ce::254"): // GCE IPv6 metadata
+		return true
+	case addr == metadataOracleIPv6: // Oracle Cloud Infrastructure IPv6
+		return true
+	case addr == metadataScalewayIPv6: // Scaleway IPv6
+		return true
+	case addr == metadataAkamaiIPv6: // Akamai / Linode IPv6
+		return true
+	case addr == metadataAlibabaIPv6: // Alibaba Cloud IPv6
 		return true
 	}
 	return false
 }
 
-func isPrivateishAddr(addr netip.Addr) bool {
+// embeddedIPv4Addr gives the IPv4 address an IPv6 transition address carries, in the forms whose layout is fixed:
+// NAT64 well-known prefix (64:ff9b::/96), 6to4 (2002::/16), Teredo (2001::/32), IPv4-compatible (::/96) and
+// IPv4-translated (::ffff:0:0:0/96). This mirrors extension egress's configured-route guard. Not the NAT64
+// local-use prefix (64:ff9b:1::/48): where the IPv4 address sits there cannot be told from the address.
+func embeddedIPv4Addr(addr netip.Addr) (netip.Addr, bool) {
+	if !addr.IsValid() || !addr.Is6() || addr.Is4In6() {
+		return netip.Addr{}, false
+	}
+	b := addr.As16()
+	zero := func(s []byte) bool {
+		for _, v := range s {
+			if v != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	last := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+	switch {
+	case b[0] == 0x20 && b[1] == 0x02: // 6to4: the IPv4 address is bits 16 to 48
+		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
+	case b[0] == 0x20 && b[1] == 0x01 && zero(b[2:4]): // Teredo: client IPv4 address, inverted, as the last 32 bits
+		return netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]}), true
+	case b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && zero(b[4:12]): // NAT64 well-known
+		return last, true
+	case zero(b[0:12]): // IPv4-compatible (::/96): nothing may stand before the IPv4 address
+		return last, true
+	case zero(b[0:8]) && b[8] == 0xff && b[9] == 0xff && b[10] == 0x00 && b[11] == 0x00: // IPv4-translated
+		return last, true
+	}
+	return netip.Addr{}, false
+}
+
+// isMetadataAddr covers the well-known cloud instance-metadata endpoints, including an IPv4 metadata address
+// carried inside an IPv6 transition address. The link-local 169.254/16 range is treated as private by the generic
+// classifier; these exact metadata addresses are always hard-blocked regardless of allowPrivate.
+func isMetadataAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
 	if addr.Is4In6() {
 		addr = addr.Unmap()
 	}
+	if metadataAddrExact(addr) {
+		return true
+	}
+	if v4, ok := embeddedIPv4Addr(addr); ok {
+		return metadataAddrExact(v4)
+	}
+	return false
+}
+
+func privateishAddrDirect(addr netip.Addr) bool {
 	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() ||
 		cgnatPrefix.Contains(addr) || thisNetworkPrefix.Contains(addr)
+}
+
+func isPrivateishAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	if addr.Is4In6() {
+		addr = addr.Unmap()
+	}
+	if privateishAddrDirect(addr) {
+		return true
+	}
+	if v4, ok := embeddedIPv4Addr(addr); ok {
+		return privateishAddrDirect(v4)
+	}
+	return false
 }
 
 // parseStrictIP parses a canonical IP literal. ok=false means the host is a DNS name. A host that clearly attempts an
@@ -469,4 +558,37 @@ func allDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+// CheckAddr applies the metadata and private-network policy to one resolved IP address. It is the network-level
+// guard a forwarding proxy runs on the address it is about to connect to (net.Dialer.Control), so a DNS answer that
+// changed after Validate, or a redirect the browser followed, is still refused before any TCP connection is made.
+// Cloud metadata addresses are refused regardless of allowPrivate.
+func CheckAddr(addr netip.Addr, allowPrivate bool) error {
+	if !addr.IsValid() {
+		return ErrPrivateBlocked
+	}
+	if addr.Is4In6() {
+		addr = addr.Unmap()
+	}
+	switch {
+	case isMetadataAddr(addr):
+		return ErrMetadataBlocked
+	case isPrivateishAddr(addr) && !allowPrivate:
+		return ErrPrivateBlocked
+	}
+	return nil
+}
+
+// MethodError maps a Validate or CheckAddr failure to the stable link routing code the hub and node report.
+func MethodError(err error) string {
+	switch {
+	case errors.Is(err, ErrMetadataBlocked):
+		return "link_metadata_blocked"
+	case errors.Is(err, ErrPrivateBlocked):
+		return "link_private_network_blocked"
+	case errors.Is(err, ErrInvalidURL):
+		return "link_url_invalid"
+	}
+	return ""
 }

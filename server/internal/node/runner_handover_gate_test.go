@@ -53,7 +53,8 @@ func TestRunnerHandoverGateAnnouncesSessionHost(t *testing.T) {
 			withHandoverReport(t, &sessionhost.Report{Update: "u-gate", Generation: 3, Outcome: sessionhost.OutcomeCommitted,
 				Before: 1, Reattached: 1, DigestBefore: "sha256:example", DigestAfter: "sha256:example", Missing: []sessionhost.ConvID{}})
 
-			n := &Node{handsOn: newResidentShare().kept, updater: gateTestUpdater(t)}
+			n := &Node{handsOn: newResidentShare().kept}
+			n.SetUpdater(gateTestUpdater(t))
 
 			if ok, reason := n.updater.Capability(); !ok {
 				t.Fatalf("test updater cannot update: %s", reason)
@@ -110,7 +111,8 @@ func TestHandoverReportIsACopy(t *testing.T) {
 		Missing: []sessionhost.ConvID{"11111111-2222-3333-4444-555555555555"}}
 	withHandoverReport(t, kept)
 
-	n := &Node{handsOn: newResidentShare().kept, updater: gateTestUpdater(t)}
+	n := &Node{handsOn: newResidentShare().kept}
+	n.SetUpdater(gateTestUpdater(t))
 
 	r := n.handoverReport()
 	if r == nil || r == kept || len(r.Missing) != 1 {

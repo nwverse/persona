@@ -22,8 +22,8 @@ type retainedStateHead struct {
 // ObserveRetainedInventory checks retained session records for unresolved work, observes their assistant child trees,
 // and returns the same digest over the raw retained records and observed children.
 func ObserveRetainedInventory(ctx context.Context, target nodeclient.UpdateInventoryTarget,
-	states map[string]json.RawMessage, isCodex func(id, launcher string) bool,
-	subagentDir func(id string) string) (string, error) {
+	states map[string]json.RawMessage,
+	subagentDir func(id, launcher string) (dir string, byCodex bool)) (string, error) {
 	children := map[string]any{}
 	for id, raw := range states {
 		var head retainedStateHead
@@ -37,10 +37,10 @@ func ObserveRetainedInventory(ctx context.Context, target nodeclient.UpdateInven
 		if !identity.IsAssistantDirOf(head.Cwd, target.Manager) {
 			continue
 		}
-		if isCodex(id, head.Launcher) {
+		directory, byCodex := subagentDir(id, head.Launcher)
+		if byCodex {
 			continue
 		}
-		directory := subagentDir(id)
 		if directory == "" {
 			return "", errors.New("retained assistant child inventory path unavailable")
 		}

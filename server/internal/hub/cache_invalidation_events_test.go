@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -112,7 +113,7 @@ func TestCacheInvalidationEventsOnHubMutations(t *testing.T) {
 	// 5. Credential revocation invalidates both caches after clearing hub state.
 	drain(phoneEvents)
 	drain(deviceEvents)
-	h.revoked("cred-1")
+	h.devtok.devices.RevokeCredential("cred-1", h.revocationDeps())
 	await(phoneEvents, "fleet.phone_tools_changed after revoked")
 	await(deviceEvents, "fleet.devices_changed after revoked")
 

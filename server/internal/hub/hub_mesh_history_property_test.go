@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/rand/v2"
+
 	"net"
 	"net/netip"
 	"os"
@@ -21,9 +21,11 @@ import (
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+
 	"github.com/nwverse/persona/server/internal/mdns"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
+	"math/rand/v2"
 )
 
 func historyHub(id string, store Store) *Hub {
@@ -271,11 +273,11 @@ func TestMeshHistory(t *testing.T) {
 			if err := h.store.CreateDeviceToken(t.Context(), token, hashToken(key)); err != nil {
 				t.Fatal(err)
 			}
-			if _, ok, err := h.lookupToken(t.Context(), key); err != nil || !ok {
+			if _, ok, err := h.devtok.devices.Resolve[principal](t.Context(), key, h.credentialLookupDeps()); err != nil || !ok {
 				t.Fatalf("new pairing: %v", err)
 			}
 			for _, previous := range retired[mid] {
-				if _, ok, err := h.lookupToken(t.Context(), previous); err != nil || ok {
+				if _, ok, err := h.devtok.devices.Resolve[principal](t.Context(), previous, h.credentialLookupDeps()); err != nil || ok {
 					t.Fatalf("reused machine %s revived a previous generation", mid)
 				}
 			}
@@ -283,7 +285,7 @@ func TestMeshHistory(t *testing.T) {
 			if n, err := h.revokeComputer(t.Context(), mid); err != nil || n != 1 {
 				t.Fatalf("retire %s: %d %v", mid, n, err)
 			}
-			if _, ok, err := h.lookupToken(t.Context(), key); err != nil || ok {
+			if _, ok, err := h.devtok.devices.Resolve[principal](t.Context(), key, h.credentialLookupDeps()); err != nil || ok {
 				t.Fatalf("retired pairing: %v", err)
 			}
 		}

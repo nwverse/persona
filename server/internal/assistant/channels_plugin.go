@@ -52,7 +52,7 @@ func (s *Service) channelSendFrom(ctx context.Context, id string, reply channel.
 	return err
 }
 func (p channelPorts) WorkPending(ctx context.Context, session string) bool {
-	return p.s.ensureTodosLoaded(ctx) != nil || p.s.todos.supervises(session, p.s.briefingHolds)
+	return p.s.ensureTodosLoaded(ctx) != nil || p.s.todos.supervises(session, p.s.briefingHolds, p.s.tasks.starts.InFlight)
 }
 func (s *Service) channelLocalRoot(ctx context.Context, machine string) channelimages.Root {
 	if d, ok := s.device(ctx, machine); ok && d.Kind == "local" {

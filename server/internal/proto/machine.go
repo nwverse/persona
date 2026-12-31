@@ -65,6 +65,9 @@ type Machine struct {
 	NodeIncompatible string `json:"node_incompatible,omitempty"`
 	// SessionImagePreview is available through this hub on nodes that announced it.
 	SessionImagePreview bool `json:"session_image_preview,omitempty"`
+	// PreviewURL is the node's in-app remote URL browser (preview_url_v1): preview.open accepts url and
+	// allow_private_network (docs/web/preview.md "Remote URL browser"). Older nodes omit it.
+	PreviewURL bool `json:"preview_url,omitempty"`
 	// SessionClear reports whether the connected node can clear a terminal session. Older peers omit it.
 	SessionClear SessionClearSupport `json:"session_clear,omitempty"`
 	// Deploying: the hub is installing its own node build there (POST …/deploy); DeployError: why the last one failed.

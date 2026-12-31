@@ -165,7 +165,7 @@ func testManagedClaudeWithNode(t *testing.T, setup string, ordinaryLaunch bool) 
 		rc = `: > "$HOME/rc-ran"` + "\nexport PATH=" + shellQuote(shellBin) + `:"$PATH"` + "\n"
 	}
 	if secgate.OpGuardActive(n.dir) {
-		wantPath = prependPathList(wantPath, secgate.OpGuardBinDir(n.dir))
+		wantPath = secgate.PrependPathList(wantPath, secgate.OpGuardBinDir(n.dir))
 	}
 	t.Setenv("FIXTURE_EXPECTED_PATH", wantPath)
 	writeFile(t, filepath.Join(home, ".zshrc"), rc)

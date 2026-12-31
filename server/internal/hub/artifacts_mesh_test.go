@@ -32,9 +32,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/hub/artifactrules"
 	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
 	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/node"
@@ -66,10 +66,9 @@ func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *ar
 			logger:  log.New(io.Discard, "", 0),
 			byID:    map[string]*Machine{},
 			clients: map[*client]struct{}{},
-			push:    newPusher(dir, nil, func(string, ...any) {}),
 			store:   st,
 		})
-		h.push.hubID = h.hubID
+		testPush(h)
 		h.public.id = id
 		setAdmin(h, AdminConfig{Access: accessAny})
 

@@ -32,16 +32,13 @@ import { BlockShareContext, type BlockShareHandler } from "../../ui/block-share"
 import { CardConversation, CardItem } from "../../ui/AssistantCard";
 import { cardReply } from "../../lib/card-reply";
 import { CardReplyPlaces } from "../../lib/card-reply-place";
-import { InjectedHint, LoopTick, MergedBubble, PeerMessage } from "../shell/chat/Messages";
-import { ModelChangeDivider } from "./ModelChangeDivider";
+import { InjectedHint, MergedBubble } from "../shell/chat/Messages";
 import { ReplyModelLabel } from "./ReplyModel";
 import type { ReplyModel } from "../../lib/model-change";
-import { CardReplyNote, EngineSwitchDivider } from "../after-paint";
-import { SideRequestFrame } from "./SideRequestLabel";
+import { CardReplyNote, EngineSwitchDivider, ForwardBlock, ForwardCards, LoopTick, ModelChangeDivider, PeerMessage, SideRequestFrame } from "../after-paint";
 import { ContextGroup } from "./ContextGroup";
 import type { InlineBubbleContent } from "./InlineUserBubble";
 import type { LatestPlan } from "./latest-plan";
-import { ForwardBlock, ForwardCards } from "./ForwardCard";
 import { AttachedPhotos } from "./LazyPhotos";
 import { useFullText } from "./FullText";
 import { LazyFileCards, LazyReplyFiles } from "./LazyFileCards";

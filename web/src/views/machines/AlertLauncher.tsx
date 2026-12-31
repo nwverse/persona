@@ -263,7 +263,7 @@ export function LauncherSection({ machine, records, onRecords, onReload }: { mac
         <p className="text-meta leading-relaxed text-ink-2">{t("machines-alerts.launcher_why")}</p>
       </SheetPart>
       <SheetPart part="do">
-        <h4 className="mb-1 text-meta font-medium text-ink">{t("machines-alerts.launcher_alternatives")}</h4>
+        <h4 className="mb-1 text-submeta font-medium text-ink-3">{t("machines-alerts.launcher_alternatives")}</h4>
         {activeList === undefined && <DiagnosisLoading label={t("machines-alerts.launcher_loading")} />}
         {activeList === null && <p className="text-meta text-ink-3">{t("machines-alerts.launcher_list_failed")}</p>}
         {activeList && (healthy.length ? (

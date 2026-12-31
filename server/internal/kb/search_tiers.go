@@ -108,14 +108,13 @@ func (q *aliasQuery) hasAll(lowered string) bool {
 // original or derived layer. Only the curation's distilled project/topic pages are derived; every other searched
 // file is a primary record or a per-source profile.
 func searchLayerOf(rel string) int {
-	if isProjectLogShardRel(rel) {
-		return layerDerived
+	kind, rest, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	if kind != KindProject && kind != KindTopic {
+		return layerOriginal
 	}
-	parts := strings.Split(filepath.ToSlash(rel), "/")
-	if len(parts) == 3 && (parts[0] == KindProject || parts[0] == KindTopic) {
-		if parts[2] == "summary.md" || parts[2] == "log.md" {
-			return layerDerived
-		}
+	_, page, _ := strings.Cut(rest, "/")
+	if page == "summary.md" || page == "log.md" || strings.HasPrefix(page, projectLogArchiveDir+"/") && isProjectLogShardRel(rel) {
+		return layerDerived
 	}
 	return layerOriginal
 }
@@ -251,7 +250,7 @@ func (s *tieredScan) stopped() bool {
 		s.stats.noteInterrupted()
 		return true
 	}
-	return false
+	return s.stats != nil && s.stats.interrupted.Load()
 }
 
 // Each stage owns its ranking and coverage. A match retires weaker
@@ -346,7 +345,11 @@ func (p *searchPlan) consume(rel string, t *findText, rank bool) {
 }
 
 func (s *tieredScan) hits(report *searchReport, coverage *searchCoverage) []tieredHit {
-	var hits []tieredHit
+	n := 0
+	for _, b := range s.buckets {
+		n += len(b.hits)
+	}
+	hits := slices.Grow([]tieredHit(nil), n)
 	for _, b := range s.buckets {
 		hits = append(hits, b.hits...)
 	}
@@ -375,7 +378,12 @@ func (p *searchPlan) finish(report searchReport, coverage *searchCoverage) searc
 // across a zone change, and index workers only read this table.
 func (s *tieredScan) rankDays(days []*dirEnt) {
 	s.dayRanks = make(map[string]time.Time)
+	last := ""
 	for _, d := range days {
+		if d.name == last { // the days come sorted by date, one run of files for each
+			continue
+		}
+		last = d.name
 		if _, seen := s.dayRanks[d.name]; !seen {
 			s.dayRanks[d.name] = s.calendarRank(strings.TrimSuffix(d.name, ".md"))
 		}
@@ -405,13 +413,16 @@ func (d *scanDocument) prepare(s *tieredScan) bool {
 	}
 	d.checked = true
 	rel, t := d.rel, d.text
-	d.decoded = &hitJSON{}
+	// Stub checks, source dates and bodyless IDs only decode item records.
+	if sourceItem(rel) {
+		d.decoded = &hitJSON{}
+	}
 	if !s.linkedTextVisible(rel, t.raw) || strings.HasPrefix(rel, KindDoc+"/") && isUntitledDocStubContentDecoded(rel, t.raw, d.decoded) {
 		return false
 	}
 	d.metadata = visibleSearchMetadata(rel, t.raw, s.skips)
-	if d.metadata == "" {
-		d.decoded = &hitJSON{done: true}
+	if d.metadata == "" && d.decoded != nil {
+		*d.decoded = hitJSON{done: true}
 	}
 	kind, entity := searchEntity(rel)
 	at := s.visibleRecency(rel, t.stat, d.metadata, d.decoded)
@@ -630,6 +641,11 @@ func (e *Engine) searchTieredCoveredWithScrub(ctx context.Context, coverage *sea
 			return md && strings.HasPrefix(id, KindDoc+"/") && deny(id+".json")
 		}
 	}
+	stats := searchStatsFromContext(ctx)
+	if stats == nil {
+		stats = newSearchRunStats()
+		ctx = contextWithSearchStats(ctx, stats)
+	}
 	var used directoryUse
 	ctx = context.WithValue(ctx, directoryUseKey{}, &used)
 	report := e.searchTieredOnce(ctx, epoch, coverage, query, kindFilter, messages, limit, skipPath, scrubText, skipExtraDirs, skip...)
@@ -643,7 +659,8 @@ func (e *Engine) searchTieredCoveredWithScrub(ctx context.Context, coverage *sea
 	if revoked {
 		searchStatsFromContext(ctx).noteInterrupted()
 	}
-	if revoked || epoch != e.Store.search.purgeEpoch.Load() {
+	if stats.interrupted.Load() || revoked || stale || ctx.Err() != nil || epoch != e.Store.search.purgeEpoch.Load() {
+		searchStatsFromContext(ctx).noteInterrupted()
 		if coverage != nil {
 			*coverage = searchCoverage{maxCount: coverage.maxCount, ids: []string{}, outward: coverage.outward}
 		}
@@ -671,13 +688,14 @@ func (e *Engine) searchTieredOnce(ctx context.Context, epoch uint64, coverage *s
 	var extraDirs []string
 	if kindFilter == "" && !skipExtraDirs {
 		for _, dir := range e.ExtraDirs {
-			readable, unanswered := e.extraDirAnswers(dir)
-			if readable {
-				extraDirs = append(extraDirs, dir)
+			started := time.Now()
+			readable, unanswered := e.extraDirAnswers(ctx, dir)
+			searchStatsFromContext(ctx).walkDone(started, 0)
+			if unanswered || !readable {
+				searchStatsFromContext(ctx).noteInterrupted()
+				return report
 			}
-			if unanswered {
-				report.SkippedExtraDirs++
-			}
+			extraDirs = append(extraDirs, dir)
 		}
 	}
 
@@ -839,6 +857,9 @@ func (e *Engine) SearchTieredResultsContextOutcome(ctx context.Context, query, k
 	rep := e.searchTieredCovered(ctx, nil, query, kind, messages, hitLimit, skipPath, skip...)
 	reason, cause = classifySearchStop(ctx.Err(), stats.interrupted.Load(), len(rep.Hits), false)
 	e.logSlowSearch(stats, len(rep.Hits), int(stats.matched.Load()), reason, cause)
+	if kbwire.SearchStopIsIncomplete(reason) {
+		return nil, reason, cause, searchFailure(ctx)
+	}
 	if len(rep.Hits) == 0 {
 		return nil, reason, cause, nil
 	}
@@ -899,10 +920,11 @@ func (e *Engine) SearchTieredResultsContextOutcome(ctx context.Context, query, k
 	}
 	if ctx.Err() != nil && reason == kbwire.SearchStopComplete {
 		reason, cause = classifySearchStop(ctx.Err(), true, len(out), false)
+		return nil, reason, cause, searchFailure(ctx)
 	}
 	// A purge may also land during metadata lookup or grouping.
 	if epoch != e.Store.search.purgeEpoch.Load() {
-		return nil, reason, cause, nil
+		return nil, kbwire.SearchStopIncomplete, kbwire.SearchCauseUnknown, memorypurge.ErrRevoked
 	}
 	return out, reason, cause, nil
 }
@@ -945,17 +967,9 @@ func formatScopedSearch(rep searchReport, kind string) string {
 }
 
 // FormatSearchReport renders a tiered report in the kb_search tool's existing "path: line" style, with a stable
-// source-layer tag on every hit and notices for unanswered extra directories and relaxed matching.
+// source-layer tag on every hit and a notice for relaxed matching.
 func FormatSearchReport(report searchReport) string {
 	var b strings.Builder
-	switch report.SkippedExtraDirs {
-	case 0:
-	case 1:
-		fmt.Fprintf(&b, "[skipped] 1 extra notes folder did not answer within %s; its notes were not searched.\n", extraDirProbeBudget)
-	default:
-		fmt.Fprintf(&b, "[skipped] %d extra notes folders did not answer within %s; their notes were not searched.\n",
-			report.SkippedExtraDirs, extraDirProbeBudget)
-	}
 	if report.Hybrid {
 		fmt.Fprintln(&b, "[fallback] related results ranked using local terms, aliases and subwords.")
 	} else if report.Fallback {

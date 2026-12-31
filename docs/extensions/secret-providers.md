@@ -527,7 +527,7 @@ completely untouched:
    after interactive rc files in `codex-start`). Only non-prompting `--version`, `-v`, `version`, and `whoami` are
    delegated to the real `op` binary; every other call is refused immediately with bilingual guidance naming the
    non-prompting channels below.
-3. **Claude Code PreToolUse hook (`server/internal/node/op_gate.go`)**: Retained on macOS as an immediate pre-execution
+3. **Claude Code PreToolUse hook (`server/internal/node/secgate/secrets/op_gate.go`)**: Retained on macOS as an immediate pre-execution
    check for Claude Code Bash calls, aligned with the same tool names.
 
 ### Turning the guard off on a computer

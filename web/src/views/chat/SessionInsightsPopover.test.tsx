@@ -12,6 +12,7 @@ import type { Item, Session } from "../../lib/types";
 import enLocale from "../../i18n/locales/en/chat-sessioninsights.json";
 import jaLocale from "../../i18n/locales/ja/chat-sessioninsights.json";
 import zhHansLocale from "../../i18n/locales/zh-Hans/chat-sessioninsights.json";
+import { INSPECTOR_COLORS } from "./ContextInspector";
 import { ContextMeter } from "./ContextMeter";
 import { SessionInsightsPopover } from "./SessionInsightsPopover";
 
@@ -1309,5 +1310,79 @@ describe("Issue #37790 context clarity, unattributed gray segment, hints, and i1
     } finally {
       await initI18n(prev);
     }
+  });
+
+  it("shows the unattributed legend row before Send order, applies warning color at high usage, and gives every split bucket a distinct semantic token", async () => {
+    const splitKeys = ["system_and_rules", "skills", "tools_and_mcp", "injections", "conversation", "tool_outputs"] as const;
+    const colors = splitKeys.map((k) => INSPECTOR_COLORS[k]);
+    expect(new Set(colors).size).toBe(splitKeys.length);
+    expect(INSPECTOR_COLORS.system_and_rules).not.toBe(INSPECTOR_COLORS.conversation);
+    for (const color of colors) {
+      expect(color).not.toMatch(/#[0-9a-f]{3,8}/i);
+    }
+
+    const anchor = { current: host };
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          agent: "agy",
+          context_tokens: 489_000,
+          context_window: 500_000,
+          context_breakdown: {
+            source: "estimated",
+            system_and_rules: 40_000,
+            tools_and_mcp: 30_000,
+            conversation: 120_000,
+            tool_outputs: 200_000,
+          },
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-insights-expand]")!.click());
+    const inspector = document.querySelector("[data-context-inspector]")!;
+    const usage = inspector.querySelector<HTMLElement>("[data-inspector-usage]")!;
+    expect(usage.textContent).toContain("489K / 500K (98%)");
+    expect(usage.className).toContain("text-orange");
+
+    const unattributedRow = inspector.querySelector<HTMLElement>("[data-inspector-unattributed-row]")!;
+    const orderGroup = inspector.querySelector<HTMLElement>("[data-inspector-order-group]")!;
+    expect(unattributedRow).not.toBeNull();
+    expect(unattributedRow.tagName).toBe("DIV");
+    expect(unattributedRow.querySelector("button")).toBeNull();
+    expect(unattributedRow.querySelector(".bg-ink-3")).not.toBeNull();
+    expect(unattributedRow.getAttribute("title")).toBe(t("chat-sessioninsights.breakdown_unattributed_hint"));
+    expect(unattributedRow.textContent).toContain(t("chat-sessioninsights.breakdown_unattributed"));
+    expect(unattributedRow.textContent).toContain("99K");
+    expect(unattributedRow.compareDocumentPosition(orderGroup) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // When all tokens are attributed and usage is in the ok tier, omit the unattributed row and keep text-ink.
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          context_tokens: 100_000,
+          context_window: 500_000,
+          context_breakdown: {
+            source: "exact",
+            system_and_rules: 20_000,
+            tools_and_mcp: 10_000,
+            conversation: 30_000,
+            tool_outputs: 40_000,
+          },
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    const okInspector = document.querySelector("[data-context-inspector]")!;
+    const okUsage = okInspector.querySelector<HTMLElement>("[data-inspector-usage]")!;
+    expect(okUsage.className).toContain("text-ink");
+    expect(okUsage.className).not.toContain("text-orange");
+    expect(okInspector.querySelector("[data-inspector-unattributed-row]")).toBeNull();
   });
 });

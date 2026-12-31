@@ -79,7 +79,7 @@ import { FileTiles } from "../../chat/FileTiles";
 import { cx, EASE, Spinner, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { ContextChips, ContextChipList } from "../../link/ContextChips";
-import { ForwardBars } from "../../chat/ForwardCard";
+import { ForwardBars } from "../../after-paint";
 import { ComposerDictation, dictationAvailable } from "../../chat/ComposerDictation";
 import { useDictationConfig } from "../../../lib/dictation-config";
 import { ComposerField, preloadInlineField } from "../../chat/ComposerField";

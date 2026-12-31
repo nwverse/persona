@@ -37,6 +37,8 @@ export interface Machine {
   herdr_version?: string;
   node_version?: string;
   session_image_preview?: boolean;
+  /** The node's in-app remote URL browser (preview_url_v1). Older hubs omit it. */
+  preview_url?: boolean;
   /** Clear Context support on this computer. Older hubs omit the field. */
   session_clear?: SessionClearSupport;
   node_mismatch?: boolean;
@@ -125,7 +127,11 @@ export interface MeshHub {
   name: string;
   online?: boolean;
   self?: boolean;
+  center?: boolean;
   endpoints?: string[];
+  tls_port?: number;
+  fp?: string;
+  fp_next?: string;
 }
 
 /** A plan or task list a folded call wrote (the hub keeps it with the fold, transcript.foldTaskSnapshots): `replace:

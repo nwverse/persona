@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/update"
@@ -53,7 +54,7 @@ func (u *updater) hubPorts(h *Hub) updateprogram.HubPorts {
 		Activity: hubActivity{h}, Writers: hubWriters{h}, Notifier: hubNotifier{h}, Clients: h,
 		Store: func() updateprogram.SettingsStore { return h.store }, Config: func() updateprogram.HubConfig { return updateConfig(h.cfg) },
 		Version: func() string { return h.version }, Build: func() update.Build { return h.build }, Logf: h.logf, Lang: h.userLang,
-		RequestLang: h.requestLang, Requester: upgradeRequestedBy, CheckObjectKeys: checkUniqueObjectKeys, Lifetime: func() context.Context { return h.deployCtx }, Process: h.process, Layers: h.layerInputs,
+		RequestLang: h.requestLang, Requester: upgradeRequestedBy, CheckObjectKeys: push.CheckUniqueObjectKeys, Lifetime: func() context.Context { return h.deployCtx }, Process: h.process, Layers: h.layerInputs,
 		Source: h.updateSource, SelfUpdates: h.selfUpdates, Admission: h.admissionPolicy,
 		ManagerPlatforms: h.developmentManagerPlatforms, ComputerPlatforms: h.developmentComputerPlatforms,
 		Slot: func() *hubedge.Slot { return h.slot }, ControlPath: ControlPath,
@@ -67,7 +68,7 @@ func (u *updater) hubPorts(h *Hub) updateprogram.HubPorts {
 			if h.push == nil {
 				return nil
 			}
-			return h.push.mirrorSent(ctx)
+			return h.push.MirrorSent(ctx)
 		},
 		NodesDue: h.queueDevicesConfig,
 		ReloadLocalNode: func(ctx context.Context, home string, services serviceFinder, m *update.Manifest) error {
@@ -112,7 +113,7 @@ func (w hubWriters) Resume()                                  { w.h.resumeDevelo
 
 func (n hubNotifier) Broadcast(view updateView) { n.h.broadcast(newHubUpdateEvent(view)) }
 func (n hubNotifier) Push(title, body string) {
-	n.h.push.send(map[string]any{"aps": map[string]any{
+	n.h.push.Send(map[string]any{"aps": map[string]any{
 		"alert": map[string]any{"title": title, "body": body}, "sound": "default", "thread-id": "hub_update",
 	}}, "hub_update", nil)
 }

@@ -97,7 +97,13 @@ func recordingProgram(tb testing.TB, e *kb.Engine, model summarywriter.ModelComp
 func recordingBridge(tb testing.TB, e *kb.Engine) *kbport.Client {
 	tb.Helper()
 	adapter := kbdocadapt.New(e)
-	ln, err := net.Listen("unix", filepath.Join(tb.TempDir(), "kb.sock"))
+	// Use a short directory name for the Unix socket so long test names + custom TMPDIR never exceed Linux's 108-byte sun_path limit.
+	sockDir, err := os.MkdirTemp("", "rec-")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	ln, err := net.Listen("unix", filepath.Join(sockDir, "kb.sock"))
 	if err != nil {
 		tb.Fatal(err)
 	}

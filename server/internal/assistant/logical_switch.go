@@ -68,7 +68,10 @@ type mainHandoff struct {
 	OpenTodos         string                     `json:"open_todos,omitempty"`
 	WorkflowProtocols string                     `json:"workflow_protocols,omitempty"`
 	Partial           bool                       `json:"partial,omitempty"`
-	Recent            []struct {
+	// HistoryMissing marks a genuine source read failure or incomplete stored history, as opposed to Partial's
+	// routine compact-budget bounding while the full history remains reachable.
+	HistoryMissing bool `json:"history_missing,omitempty"`
+	Recent         []struct {
 		Role string `json:"role"`
 		Text string `json:"text"`
 	} `json:"recent,omitempty"`
@@ -1777,15 +1780,16 @@ func renderLogicalHandoff(language string, h mainHandoff, text string) string {
 		Language: language, FromLauncher: h.FromLauncher, FromModel: h.FromModel,
 		Previous: prompts.EngineHandoffTranscript{Engine: h.FromEngine, Session: h.NativeSessionID, Path: h.TranscriptPath},
 		Older:    h.Older,
-		Summary:  h.Summary, Recent: turns, OpenTodos: h.OpenTodos, WorkflowProtocols: h.WorkflowProtocols, Partial: h.Partial, Text: text,
+		Summary:  h.Summary, Recent: turns, OpenTodos: h.OpenTodos, WorkflowProtocols: h.WorkflowProtocols, Partial: h.Partial, HistoryMissing: h.HistoryMissing, Text: text,
 	})
 }
 
 // appendTrailingToolTurns appends bounded text-only completed tool outputs from the tail of items
 // so a fresh segment preserves finished work without repeating completed actions.
 func appendTrailingToolTurns(h *mainHandoff, items []proto.Item) {
-	tail, partial := segmentrotate.TrailingCompletedToolTurns(items)
-	h.Partial = h.Partial || partial
+	tail, capped, incomplete := segmentrotate.TrailingCompletedToolTurns(items)
+	h.Partial = h.Partial || capped
+	h.HistoryMissing = h.HistoryMissing || incomplete
 	for _, t := range tail {
 		h.Recent = append(h.Recent, struct {
 			Role string `json:"role"`
@@ -1856,6 +1860,7 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.Lo
 			h.setPreviousSession(a, target, mainHandoff{})
 			h.Older = s.logicalHistory().OlderReferences(ctx, c, a, "")
 			h.Partial = true
+			h.HistoryMissing = true
 			h.SummarySource = proto.HandoffSummaryNone
 			h.SummaryFallback = "source machine offline"
 			if history, ok := s.store().(conversationHistoryStore); ok {
@@ -1877,7 +1882,7 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.Lo
 		if !reference {
 			return h, err
 		}
-		h = mainHandoff{Partial: true}
+		h = mainHandoff{Partial: true, HistoryMissing: true}
 	}
 	row, _ := s.session(ctx, c.MachineID, c.SessionID)
 	h.FromLauncher, h.FromModel = logicalhistory.HandoffExecution(row, c, nil)
@@ -1940,8 +1945,9 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.Lo
 	}
 	appendTrailingToolTurns(&h, page.Items)
 	h.FromLauncher, h.FromModel = logicalhistory.HandoffExecution(row, c, page.Items)
-	summaryTurns, summaryPartial := segmentrotate.SummaryTurns(page.Items, 120000)
-	h.Partial = h.Partial || summaryPartial || page.Partial || (page.HasMore != nil && *page.HasMore)
+	summaryTurns, summaryTruncated, summaryIncomplete := segmentrotate.SummaryTurns(page.Items, 120000)
+	h.Partial = h.Partial || summaryTruncated || page.Partial || (page.HasMore != nil && *page.HasMore)
+	h.HistoryMissing = h.HistoryMissing || summaryIncomplete || page.Partial
 	payload := map[string]any{"previous_summary": previousSummary, "history": summaryTurns}
 	if h.FromLauncher != "" || h.FromModel != "" {
 		payload["previous_execution"] = map[string]string{"launcher": h.FromLauncher, "model": h.FromModel}

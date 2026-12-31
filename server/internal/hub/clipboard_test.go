@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 // The clipboard's routes (#3064) are for full credentials: the watch's answer-only token never reaches the manager
@@ -17,10 +18,10 @@ func TestClipboardRoutesNeedFullCredentials(t *testing.T) {
 		{http.MethodGet, "/api/v1/machines/mac/clipboard/settings"},
 		{http.MethodPut, "/api/v1/machines/mac/clipboard/settings"},
 	} {
-		if allowed(watch, rq[0], rq[1]) {
+		if httpauth.Allowed(watch.Role, rq[0], rq[1]) {
 			t.Errorf("an answer-only device may %s %s", rq[0], rq[1])
 		}
-		if !allowed(principal{Role: roleFull}, rq[0], rq[1]) {
+		if !httpauth.Allowed(roleFull, rq[0], rq[1]) {
 			t.Errorf("a full device may not %s %s", rq[0], rq[1])
 		}
 	}

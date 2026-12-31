@@ -35,7 +35,6 @@ func (orcaLocal) NewID() string             { return newUUID() }
 
 func (h *orcaHost) launchable(pane host.PaneRef) bool { return h.Launchable(pane) }
 
-func orcaLaunchPath(path string) string    { return orcahost.LaunchPath(path) }
 func orcaCanAutoRegister(path string) bool { return orcahost.CanAutoRegister(path, realPath) }
 
 // backendAgentCwd is the working directory to attest for a backend launch.
@@ -102,16 +101,13 @@ const orcaScreenRefresh = 250 * time.Millisecond
 func (h *orcaHost) ScreenRefresh() time.Duration { return orcaScreenRefresh }
 
 func (orcaLocal) ResumeThread(pid int) (string, error) {
-	argv, err := orcaUpdateArgv(pid)
+	argv, err := processArgv(pid)
 	if err != nil {
 		return "", err
 	}
 	_, thread := doctor.UpdateRemoteResume(argv)
 	return thread, nil
 }
-
-// orcaUpdateArgv reads a process's kernel argv for the update inventory's Orca read (tests swap in a fake table).
-var orcaUpdateArgv = updateProcessArgv
 
 // orcaUpdateRead: Orca is one of the configured hosts, so the update inventory reads it (SnapshotForUpdate), its chats
 // included.
@@ -137,9 +133,6 @@ func (orcaLocal) AddWorktree(ctx context.Context, dir string, args ...string) (s
 func (orcaLocal) WorktreeError(ctx context.Context, key string, args ...i18n.Args) error {
 	return composerError(ctx, key, args...)
 }
-
-func findGitRoot(path string) (string, error) { return orcahost.FindGitRoot(path) }
-func isInsideOrEqual(sub, base string) bool   { return orcahost.IsInsideOrEqual(sub, base) }
 
 func branchCheckedOutAt(ctx context.Context, dir, branch string) (string, error) {
 	return managedworkspace.BranchCheckedOutAt(ctx, dir, branch, git)

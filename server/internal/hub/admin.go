@@ -530,7 +530,9 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 		HubNameOf:     h.hubNameOf,
 		ShortID:       shortID,
 
-		Revoked:         h.revoked,
+		Revoked: func(id string) {
+			h.devtok.devices.RevokeCredential(id, h.revocationDeps())
+		},
 		SendRevocations: func(to []string) { h.peerComponent().SendRevocations(to) },
 		NewlyReachable: func(old, v any) []string {
 			var ov *federation.TopologyView

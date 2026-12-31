@@ -10708,19 +10708,82 @@ type SupervisorProjectionProgress struct {
 	At       time.Time `json:"at"`
 }
 
+// SpaceSupervisorProjectionExecution: whether a Space supervisor has active work.
+// It has three values: SpaceSupervisorProjectionExecutionDefault (absent from the JSON),
+// SpaceSupervisorProjectionExecutionTrue and SpaceSupervisorProjectionExecutionFalse.
+type SpaceSupervisorProjectionExecution uint8
+
+const (
+	// SpaceSupervisorProjectionExecutionDefault: absent.
+	SpaceSupervisorProjectionExecutionDefault SpaceSupervisorProjectionExecution = iota
+	// SpaceSupervisorProjectionExecutionTrue: true.
+	SpaceSupervisorProjectionExecutionTrue
+	// SpaceSupervisorProjectionExecutionFalse: false.
+	SpaceSupervisorProjectionExecutionFalse
+)
+
+// IsZero reports SpaceSupervisorProjectionExecutionDefault, which omitzero leaves out of the JSON.
+func (v SpaceSupervisorProjectionExecution) IsZero() bool {
+	return v == SpaceSupervisorProjectionExecutionDefault
+}
+
+// Or is the boolean v says, or absent when v is the default.
+func (v SpaceSupervisorProjectionExecution) Or(absent bool) bool {
+	switch v {
+	case SpaceSupervisorProjectionExecutionTrue:
+		return true
+	case SpaceSupervisorProjectionExecutionFalse:
+		return false
+	}
+	return absent
+}
+
+// MarshalJSON writes true or false; SpaceSupervisorProjectionExecutionDefault is null (a field tagged omitzero leaves
+// it out instead).
+func (v SpaceSupervisorProjectionExecution) MarshalJSON() ([]byte, error) {
+	switch v {
+	case SpaceSupervisorProjectionExecutionDefault:
+		return []byte("null"), nil
+	case SpaceSupervisorProjectionExecutionTrue:
+		return []byte("true"), nil
+	case SpaceSupervisorProjectionExecutionFalse:
+		return []byte("false"), nil
+	}
+	return nil, errors.New("SpaceSupervisorProjectionExecution: not one of its three values")
+}
+
+// UnmarshalJSON reads true or false, and null as absent; anything else fails.
+func (v *SpaceSupervisorProjectionExecution) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*v = SpaceSupervisorProjectionExecutionDefault
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err != nil {
+		return err
+	}
+	*v = SpaceSupervisorProjectionExecutionFalse
+	if b {
+		*v = SpaceSupervisorProjectionExecutionTrue
+	}
+	return nil
+}
+
 // SpaceSupervisorProjection: optional directions/tree space_supervisors row. Privacy hides name, task details and
-// progress; opaque identity and aggregate state remain. Missing array means no space supervisor projection on older
-// hubs.
+// progress. Opaque identity and aggregate state remain. Running retains the legacy working signal, including
+// background waits. Optional executing reports active work. Clients fall back to running when executing is absent.
+// Missing array means no space supervisor projection on older hubs.
 type SpaceSupervisorProjection struct {
-	ID        SupervisorProjectionID        `json:"id"`
-	Name      string                        `json:"name"`
-	Scope     SupervisorProjectionScope     `json:"scope"`
-	SpaceSlug string                        `json:"space_slug"`
-	Private   bool                          `json:"private,omitempty"`
-	Counts    SupervisorProjectionCounts    `json:"counts"`
-	Running   bool                          `json:"running"`
-	Tasks     []SupervisorProjectionTask    `json:"tasks"`
-	Progress  *SupervisorProjectionProgress `json:"progress,omitempty"`
+	ID        SupervisorProjectionID             `json:"id"`
+	Name      string                             `json:"name"`
+	Scope     SupervisorProjectionScope          `json:"scope"`
+	SpaceSlug string                             `json:"space_slug"`
+	Private   bool                               `json:"private,omitempty"`
+	Counts    SupervisorProjectionCounts         `json:"counts"`
+	Running   bool                               `json:"running"`
+	Executing SpaceSupervisorProjectionExecution `json:"executing,omitzero"`
+	Tasks     []SupervisorProjectionTask         `json:"tasks"`
+	Progress  *SupervisorProjectionProgress      `json:"progress,omitempty"`
 }
 
 type ScopedSupervisorProjection struct {

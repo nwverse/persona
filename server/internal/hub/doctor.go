@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubhealth"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -397,9 +398,9 @@ func (d *doctorReport) pushRoutes(ctx context.Context, get func(context.Context,
 		return // the checks before said whether the hub answers at all
 	}
 	var body struct {
-		Direct  bool            `json:"direct"`
-		Devices []pushDevice    `json:"devices"`
-		Web     []webPushListed `json:"web"`
+		Direct  bool              `json:"direct"`
+		Devices []push.DeviceView `json:"devices"`
+		Web     []push.Listed     `json:"web"`
 	}
 	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body)
 	resp.Body.Close()
@@ -418,9 +419,9 @@ func (d *doctorReport) pushRoutes(ctx context.Context, get func(context.Context,
 	directN, relayN := 0, 0
 	for _, dev := range body.Devices {
 		switch dev.Push.Route {
-		case pushDirect:
+		case push.RouteDirect:
 			directN++
-		case pushRelay:
+		case push.RouteRelay:
 			relayN++
 		}
 	}
@@ -442,7 +443,7 @@ func (d *doctorReport) pushRoutes(ctx context.Context, get func(context.Context,
 	}
 	bad := 0
 	for _, dev := range body.Devices {
-		if dev.Push.Route == pushNone || dev.Push.Reason == pushFailed {
+		if dev.Push.Route == push.RouteNone || dev.Push.Reason == push.RouteFailed {
 			bad++
 		}
 	}
@@ -460,7 +461,7 @@ func (d *doctorReport) pushRoutes(ctx context.Context, get func(context.Context,
 			name = i18n.T(l, "hub-doctor.device_kind", i18n.Args{"name": name, "kind": dev.Kind})
 		}
 		d.note(i18n.T(l, "hub-doctor.item_detail", i18n.Args{"item": name, "detail": pushRouteLine(l, dev.Push)}))
-		if dev.Push.Reason == pushRelayFailed && relayRefusalDetail(dev.Push.Detail) {
+		if dev.Push.Reason == push.ReasonRelayFail && relayRefusalDetail(dev.Push.Detail) {
 			d.next = append(d.next, i18n.T(l, "hub-doctor.push_relay_next"))
 		}
 	}
@@ -470,7 +471,7 @@ var relayRefusalDetail = hubhealth.RelayRefusalDetail
 
 // webPushRoutes reports the browsers with Web Push (#7459), when there are any: through which push service, and
 // whether the last push went out or the subscription was made with an earlier key.
-func (d *doctorReport) webPushRoutes(web []webPushListed) {
+func (d *doctorReport) webPushRoutes(web []push.Listed) {
 	if len(web) == 0 {
 		return
 	}
@@ -515,24 +516,24 @@ func (d *doctorReport) route(iface, source string) {
 var doctorRouteInterfaces = hubhealth.DoctorRouteInterfaces
 
 // pushRouteLine is a device's way in `hub doctor`'s words, in l.
-func pushRouteLine(l i18n.Lang, r pushRoute) string {
+func pushRouteLine(l i18n.Lang, r push.Route) string {
 	var route string
 	switch r.Route {
-	case pushDirect:
+	case push.RouteDirect:
 		route = i18n.T(l, "hub-doctor.push_route_direct")
-	case pushRelay:
+	case push.RouteRelay:
 		route = i18n.T(l, "hub-doctor.push_route_relay")
 	default:
 		route = i18n.T(l, "hub-doctor.push_route_none")
 	}
 	switch r.Reason {
-	case pushNoToken:
+	case push.ReasonNoToken:
 		return i18n.T(l, "hub-doctor.push_reason_no_token", i18n.Args{"route": route})
-	case pushRelayFailed:
+	case push.ReasonRelayFail:
 		return i18n.T(l, "hub-doctor.push_reason_relay_failed", i18n.Args{"route": route, "detail": r.Detail})
-	case pushNoRelay:
+	case push.ReasonNoRelay:
 		return i18n.T(l, "hub-doctor.push_reason_no_relay", i18n.Args{"route": route})
-	case pushFailed:
+	case push.RouteFailed:
 		if r.FailedAt != nil {
 			return i18n.T(l, "hub-doctor.push_reason_failed_at", i18n.Args{"route": route, "detail": r.Detail,
 				"at": r.FailedAt.UTC().Format("01-02 15:04 UTC")})

@@ -287,7 +287,7 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
       <header className={MACHINES_HEADER_CLASS}>
         {/* host-owned sidebar navigation toggle */}
         <IconButton icon="sidebar" label={t("machines.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
-        <h1 className="text-[14px] font-semibold text-ink">{t("machines.title")}</h1>
+        <h1 className="text-card-title font-semibold text-ink">{t("machines.title")}</h1>
         <div className="flex-1" />
         {pagePinPlacement.showPin && <PinPageButton pageKey="machines" data-ui-placement={NAVIGATION_PIN_TO_SIDEBAR} />}
         {machines.length > 0 && canAdd && add}

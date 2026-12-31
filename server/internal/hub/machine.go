@@ -264,6 +264,7 @@ func (m *Machine) snapshot() proto.Machine {
 	}
 	s.Online, s.Error = m.online || warm, m.err
 	s.SessionImagePreview = m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionImagePreview)
+	s.PreviewURL = m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.PreviewURL)
 	if m.lastSeen.After(s.LastSeen) { // the session lists the hub got since the manager's last report
 		s.LastSeen = m.lastSeen
 	}
@@ -438,14 +439,14 @@ func (m *Machine) session(id string) (proto.Session, bool) {
 }
 
 func (m *Machine) setArchived(manager string, list []proto.Session) {
-	m.takeArchivedList(nil, manager, list, false)
+	m.takeArchivedList(nil, manager, assistantwire.FleetArchived{Sessions: list})
 }
 func (m *Machine) setArchivedList(manager string, list []proto.Session, incomplete bool) {
-	m.takeArchivedList(nil, manager, list, incomplete)
+	m.takeArchivedList(nil, manager, assistantwire.FleetArchived{Sessions: list, Incomplete: incomplete})
 }
-func (m *Machine) takeArchivedList(epoch *byte, manager string, list []proto.Session, incomplete bool) {
+func (m *Machine) takeArchivedList(epoch *byte, manager string, p assistantwire.FleetArchived) {
 	m.mu.Lock()
-	sessioncache.TakeArchived(&m.archived, &m.archivedAt, &m.archivedBy, &m.archivedList, epoch, manager, list, incomplete)
+	sessioncache.TakeArchived(&m.archived, &m.archivedAt, &m.archivedBy, &m.archivedList, epoch, manager, p)
 	m.mu.Unlock()
 }
 func (m *Machine) applyArchivedPatch(epoch *byte, manager string, p assistantwire.FleetArchivedPatch) (bool, bool) {
@@ -530,7 +531,7 @@ func (m *Machine) setSessionListState(list []proto.Session, raws []string, incom
 		}
 	}
 	if incomplete {
-		list, raws, m.archived, m.archivedAt = sessioncache.MergeIncompleteMachineLists(list, raws, m.sessions, m.archived, m.archivedAt)
+		list, raws, m.archived, m.archivedAt = sessioncache.MergeIncompleteMachineLists(list, raws, m.archivedList.Without(m.sessions), m.archived, m.archivedAt)
 		m.archivedList.Reset()
 	}
 	if len(m.deletedConversations) > 0 {
@@ -927,6 +928,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		}
 		if p.ToSeq != nil {
 			last = max(last, *p.ToSeq)
+		}
+		if p.CommittedToSeq != nil && *p.CommittedToSeq < last {
+			last = max(0, *p.CommittedToSeq)
 		}
 		m.mu.Lock()
 		reset := (p.FromSeq != nil && *p.FromSeq == 0) || (p.History != "" && p.History != m.lastHistory[p.SessionID])

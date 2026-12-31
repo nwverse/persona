@@ -1094,7 +1094,7 @@ function body(p: Panel, onClose: () => void, leaving?: boolean) {
       // keyed by the conversation, not the message: switching pinned anchors keeps the panel mounted without remounting
       return <PinnedMessagePanel key={`${p.mid}/${p.sid}`} panel={p} onClose={onClose} />;
     case "preview":
-      return <PreviewPanel key={`${p.mid}/${p.sid}/${p.port ?? ""}${p.path ?? ""}`} mid={p.mid} sid={p.sid} cwd={p.cwd} port={p.port} path={p.path} onClose={onClose} />;
+      return <PreviewPanel key={`${p.mid}/${p.sid}/${p.port ?? ""}${p.path ?? ""}${p.url ?? ""}${p.allowPrivateNetwork ? ":private" : ""}/${p.sourceMid ?? ""}/${p.sourceSid ?? ""}`} mid={p.mid} sid={p.sid} cwd={p.cwd} port={p.port} path={p.path} url={p.url} allowPrivateNetwork={p.allowPrivateNetwork} sourceMid={p.sourceMid} sourceSid={p.sourceSid} onClose={onClose} />;
     case "usage":
       return <UsagePanel key="usage" onClose={onClose} />;
     case "screen":

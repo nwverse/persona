@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -141,8 +142,20 @@ func storyGoal(t Todo) assistantwire.TodoStoryText {
 	if t.Brief == nil || strings.TrimSpace(t.Brief.Goal) == "" {
 		return out
 	}
-	out.Text, out.Known = t.Brief.Goal, true
-	out.Evidence = append(out.Evidence, assistantwire.TodoStoryEvidence{Kind: assistantwire.TodoStoryEvidenceBrief, Ref: storyBriefRef(t)})
+	if !inboxautoagent.GuardrailDerived(t.Brief.Goal) {
+		out.Text, out.Known = t.Brief.Goal, true
+		out.Evidence = append(out.Evidence, assistantwire.TodoStoryEvidence{Kind: assistantwire.TodoStoryEvidenceBrief, Ref: storyBriefRef(t)})
+		return out
+	}
+	// The once-written brief goal came from the auto-start guardrail wrapper, not the user. An existing clean
+	// to-do title is the next trusted business goal; otherwise the goal stays unknown rather than reading
+	// the raw prompt or notes back as a goal.
+	title := strings.TrimSpace(t.Title)
+	if title == "" || inboxautoagent.GuardrailDerived(title) {
+		return out
+	}
+	out.Text, out.Known = title, true
+	out.Evidence = append(out.Evidence, assistantwire.TodoStoryEvidence{Kind: assistantwire.TodoStoryEvidenceTask, Ref: "todo:" + string(t.ID) + "/title"})
 	return out
 }
 

@@ -29,7 +29,8 @@ extension Interaction {
         if kind == .elicitation {
             return elicitation?.isURL == true ? String(localized: "MCP Link Needs You") : String(localized: "MCP Form Needs You")
         }
-        if let name = agentName(session: session) {
+        // A bot asks under its own name, whichever agent it runs (#50237).
+        if let name = botName ?? session?.botName ?? agentName(session: session) {
             switch kind {
             case .question: return String(localized: "\(name) Has a Question")
             case .permission: return String(localized: "\(name) Is Waiting for Your Approval")

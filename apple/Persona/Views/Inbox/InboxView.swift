@@ -1174,7 +1174,7 @@ struct InboxPage: View {
 
     private func agentRow(_ ix: Interaction) -> some View {
         Button { open(ix) } label: {
-            InboxAgentRow(interaction: ix, machine: model.machine(ix.machineRef), machineName: model.machine(ix.machineRef)?.title ?? ix.machineID)
+            InboxAgentRow(interaction: ix, session: ix.bot == nil ? nil : model.session(ix.sessionKey), machine: model.machine(ix.machineRef), machineName: model.machine(ix.machineRef)?.title ?? ix.machineID)
         }
         .buttonStyle(.plain)
         .disabled(picked != nil)

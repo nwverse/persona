@@ -10,6 +10,7 @@ import {
   type LinkRoutingConfig,
   type LinkRoutingConfigInput,
   type LinkRoutingRule,
+  type LinkRoutingOpenMode,
   type LinkRoutingRuleInput,
   type LinkRoutingRuleKind,
 } from "./link-routing-wire";
@@ -19,6 +20,7 @@ const CONFIG_PATH = "/link-routing/config";
 
 export interface RememberRuleInput {
   action?: LinkRoutingRuleKind;
+  openMode?: LinkRoutingOpenMode;
   targetMachineId?: MachineID | string;
   browserId?: string;
   profileId?: string;
@@ -165,6 +167,7 @@ function ruleIdentityKey(rule: LinkRoutingRule): string {
   return JSON.stringify([
     ruleScopeKey(rule),
     rule.action,
+    rule.open_mode ?? "browser",
     rule.target_machine_id ?? "",
     rule.browser_id ?? "",
     rule.profile_id ?? "",
@@ -181,6 +184,7 @@ export async function rememberLinkRoutingRule(fields: RememberRuleInput): Promis
     id,
     priority: fields.priority ?? 0,
     action: fields.action ?? "open_machine",
+    ...(fields.openMode ? { open_mode: fields.openMode } : {}),
     ...(fields.targetMachineId ? { target_machine_id: fields.targetMachineId as MachineID } : {}),
     ...(fields.browserId ? { browser_id: linkRoutingBrowserID(fields.browserId) } : {}),
     ...(fields.profileId ? { profile_id: linkRoutingProfileID(fields.profileId) } : {}),

@@ -25,9 +25,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/hub/artifactrules"
 	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
 	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -1051,7 +1051,7 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 	})
 	member.peerComponent().SetLink("center-hub", link)
 	member.mesh.view.Store(federation.NewTopologyView("member-hub", map[string]*federation.ViewHub{"center-hub": {Next: "center-hub", Reachable: true}}))
-	memberHandler := member.routes()
+	memberHandler := testPush(member).routes()
 
 	// Member hub serves published site via mesh forward to center Hub.
 	mReq := httptest.NewRequest(http.MethodGet, "https://pages.example.com"+sitePath, nil)

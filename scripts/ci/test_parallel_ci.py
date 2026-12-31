@@ -174,7 +174,7 @@ class ServerModuleBuildsTests(unittest.TestCase):
 
             seen = []
 
-            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None):
+            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None, env=None):
                 seen.append(cmd)
                 return mock.Mock(returncode=0, stdout=f"OK {' '.join(cmd)}\n")
 
@@ -217,7 +217,7 @@ class ServerModuleBuildsTests(unittest.TestCase):
 
             seen = []
 
-            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None):
+            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None, env=None):
                 seen.append(cmd)
                 if "persona_without_beta" in cmd and cmd[1] == "build":
                     return mock.Mock(returncode=2, stdout="compile error in beta\n")
@@ -257,9 +257,11 @@ class ServerBuildSubLanesTests(unittest.TestCase):
                 p.write_text("{}", encoding="utf-8")
 
             seen = []
+            seen_envs = []
 
-            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None):
+            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None, env=None):
                 seen.append(cmd)
+                seen_envs.append((cmd[:2], env))
                 return mock.Mock(returncode=0, stdout="ok\n")
 
             prev_cwd = os.getcwd()
@@ -274,9 +276,9 @@ class ServerBuildSubLanesTests(unittest.TestCase):
 
             build_cmd = next(cmd for cmd in seen if cmd[:2] == ["go", "build"])
             test_cmd = next(cmd for cmd in seen if cmd[:2] == ["go", "test"])
-            self.assertEqual(build_cmd[build_cmd.index("-p") + 1], str(smb.DEFAULT_SINGLE_MODULE_GO_PROCS))
+            self.assertEqual(build_cmd[build_cmd.index("-p") + 1], str(smb.DEFAULT_SINGLE_MODULE_OVERLAP_GO_PROCS))
             self.assertIn("-ldflags=-w", build_cmd)
-            self.assertEqual(test_cmd[test_cmd.index("-p") + 1], str(smb.DEFAULT_SINGLE_MODULE_GO_PROCS))
+            self.assertEqual(test_cmd[test_cmd.index("-p") + 1], str(smb.DEFAULT_SINGLE_MODULE_OVERLAP_GO_PROCS))
             self.assertIn("-ldflags=-w", test_cmd)
 
     def test_module_build_cli_shard_and_archguard_only_modes(self):
@@ -290,7 +292,7 @@ class ServerBuildSubLanesTests(unittest.TestCase):
 
             seen = []
 
-            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None):
+            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None, env=None):
                 seen.append(cmd)
                 return mock.Mock(returncode=0, stdout="ok\n")
 
@@ -341,7 +343,6 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             full_build = trace("build")
             non_module_sub_lanes = (
                 "build-compile",
-                "build-windows",
                 "build-tags",
                 "build-smoke",
                 "build-core-sample",
@@ -354,9 +355,26 @@ class ServerBuildSubLanesTests(unittest.TestCase):
                 self.assertTrue(rows, f"{sub} scheduled no steps")
                 split_rows.extend(rows)
 
-            full_non_module = [row for row in full_build if row[0] != "Builds without each module"]
+            sharded_full_labels = {"Builds without each module", "Server vet", "Windows node build and vet"}
+            full_non_module = [row for row in full_build if row[0] not in sharded_full_labels]
             self.assertEqual(sorted(split_rows), sorted(full_non_module))
             self.assertEqual(len({row[0] for row in split_rows}), len(split_rows))
+
+            for idx in range(1, 4):
+                vet_rows = trace(f"build-vet-{idx}")
+                self.assertEqual(len(vet_rows), 1)
+                self.assertEqual(vet_rows[0][0], f"Server vet ({idx}/3)")
+                self.assertIn(f"server-vet.py --shard {idx}/3", vet_rows[0][2])
+
+            win_build_rows = trace("build-windows")
+            self.assertEqual(len(win_build_rows), 1)
+            self.assertEqual(win_build_rows[0][0], "Windows node build")
+            self.assertIn("GOOS=windows GOARCH=amd64 go build -ldflags=-w ./...", win_build_rows[0][2])
+            for idx in range(1, 4):
+                wvet_rows = trace(f"build-windows-vet-{idx}")
+                self.assertEqual(len(wvet_rows), 1)
+                self.assertEqual(wvet_rows[0][0], f"Windows node vet ({idx}/3)")
+                self.assertIn(f"server-vet.py --goos windows --goarch amd64 --shard {idx}/3", wvet_rows[0][2])
 
             for idx in range(1, 11):
                 mod_rows = trace(f"build-modules-{idx}")
@@ -422,6 +440,103 @@ class ServerBuildSubLanesTests(unittest.TestCase):
         self.assertIn('*(f"./cmd/{program}" for program in PROGRAMS)', text)
         self.assertIn("prepare_containers", text)
         self.assertIn("core_edition.sh", text)
+        self.assertIn("_make_work_dir", text)
+        self.assertIn("run_core_install_and_checks", text)
+        self.assertIn("run_full_install_and_checks", text)
+        self.assertIn("client_ip=core.ip", text)
+        self.assertIn("client_ip=full.ip", text)
+
+    def test_server_vet_lpt_partition_covers_every_package_disjointly(self):
+        spec = importlib.util.spec_from_file_location("server_vet_under_test", ROOT / "scripts/ci/server-vet.py")
+        sv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sv)
+
+        stream = (
+            '{"ImportPath":"example/a","GoFiles":["a.go","b.go"],"TestGoFiles":["a_test.go"]}\n'
+            '{"ImportPath":"example/b","GoFiles":["b.go"],"XTestGoFiles":["b1_test.go","b2_test.go","b3_test.go"]}\n'
+            '{"ImportPath":"example/c","GoFiles":["c.go"]}\n'
+            '{"ImportPath":"example/d","GoFiles":["d1.go","d2.go"]}\n'
+            '{"ImportPath":"example/e","GoFiles":["e1.go","e2.go","e3.go","e4.go","e5.go"]}\n'
+        )
+        pkgs = sv.parse_go_list_json(stream)
+        self.assertEqual(dict(pkgs), {"example/a": 3, "example/b": 4, "example/c": 1, "example/d": 2, "example/e": 5})
+
+        buckets = sv.partition_packages(pkgs, 3)
+        self.assertEqual(len(buckets), 3)
+        flat = [p for b in buckets for p in b]
+        self.assertEqual(sorted(flat), ["example/a", "example/b", "example/c", "example/d", "example/e"])
+        self.assertEqual(len(flat), len(set(flat)))
+        # LPT assigns weights 5, 4, 3 to buckets 0, 1, 2; then 2 -> bucket 2 (load 5), 1 -> bucket 1 (load 5).
+        weights = dict(pkgs)
+        self.assertEqual([sum(weights[p] for p in b) for b in buckets], [5, 5, 5])
+        # Determinism check.
+        self.assertEqual(buckets, sv.partition_packages(list(reversed(pkgs)), 3))
+
+        with self.assertRaises(ValueError):
+            sv.parse_shard("0/3")
+        with self.assertRaises(ValueError):
+            sv.parse_shard("4/3")
+        with self.assertRaises(ValueError):
+            sv.parse_shard("bad")
+
+    def test_core_install_site_isolates_requests_by_client_ip(self):
+        spec = importlib.util.spec_from_file_location("core_install_under_test", ROOT / "scripts/ci/core-install.py")
+        ci_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ci_mod)
+
+        site = object.__new__(ci_mod.Site)
+        site.lock = ci_mod.threading.Lock()
+        site.asked = [
+            ("172.18.0.3", "/dl/core-personad-linux-amd64.gz"),
+            ("172.18.0.4", "/dl/personad-linux-amd64.gz"),
+            ("172.18.0.3", "/dl/core-SHA256SUMS"),
+            ("172.18.0.4", "/dl/SHA256SUMS"),
+        ]
+        self.assertEqual(site.since(0, client_ip="172.18.0.3"), ["/dl/core-personad-linux-amd64.gz", "/dl/core-SHA256SUMS"])
+        self.assertEqual(site.since(0, client_ip="172.18.0.4"), ["/dl/personad-linux-amd64.gz", "/dl/SHA256SUMS"])
+        self.assertEqual(len(site.since(0)), 4)
+
+    def test_core_smoke_and_samples_skip_dwarf_and_overlap_postgres(self):
+        smoke_text = (ROOT / "scripts/ci/core-only-smoke.py").read_text(encoding="utf-8")
+        self.assertIn('["go", "build", "-ldflags=-w"]', smoke_text)
+        self.assertIn('["go", "test", "-ldflags=-w", "-vet=off"', smoke_text)
+        self.assertIn("concurrent.futures.ThreadPoolExecutor", smoke_text)
+        for sample_name in ("core-sample.py", "schedule-sample.py"):
+            text = (ROOT / "scripts/ci" / sample_name).read_text(encoding="utf-8")
+            self.assertIn('("personad", "persona-hub", "persona-manager")', text)
+            self.assertIn("concurrent.futures.ThreadPoolExecutor", text)
+
+    def test_gofmt_runs_chunks_in_parallel_preserving_sorted_output(self):
+        import contextlib
+        import io
+        spec = importlib.util.spec_from_file_location("gofmt_under_test", ROOT / "scripts/ci/gofmt.py")
+        gofmt_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gofmt_mod)
+        with tempfile.TemporaryDirectory(prefix="persona-gofmt-par-") as tmp_str:
+            root = Path(tmp_str)
+            files = []
+            for idx in range(250):
+                p = root / f"f{idx:03d}.go"
+                p.write_text("package p\n", encoding="utf-8")
+                files.append(str(p))
+
+            def fake_run(argv, **_):
+                # Report the first file of each chunk so output order proves deterministic ordering.
+                return subprocess.CompletedProcess(argv, 0, argv[2] + "\n", "")
+
+            buf = io.StringIO()
+            with mock.patch.object(gofmt_mod, "run_command", side_effect=fake_run), \
+                    contextlib.redirect_stdout(buf):
+                rc = gofmt_mod.main(files)
+            self.assertEqual(rc, 1)
+            self.assertEqual(
+                buf.getvalue().splitlines(),
+                [
+                    f"gofmt: needs formatting (run gofmt -w): {files[0]}",
+                    f"gofmt: needs formatting (run gofmt -w): {files[100]}",
+                    f"gofmt: needs formatting (run gofmt -w): {files[200]}",
+                ],
+            )
 
 
 if __name__ == "__main__":

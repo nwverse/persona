@@ -120,6 +120,11 @@ extension ChatView {
             }
         }
         #endif
+        .background {
+            if style == .dev, host == nil, !backgroundActivity {
+                BotChatWatcher(key: key, opened: opened, ui: botUI, open: openBotChat)
+            }
+        }
         #if os(iOS)
         .task(id: "\(key.path)|\(session != nil)") { takeAgentMenuDestination() }
         #endif
@@ -902,6 +907,24 @@ extension ChatView {
             model.chatSwitched[opened] = next == opened ? nil : next
             #endif
         }
+    }
+
+    /// Another chat of the bot's, shown in place: the page keeps its way back, and what was typed stays with the chat it
+    /// was typed in. One no list has yet (just started, or closed) is read by itself.
+    func openBotChat(_ next: SessionKey) {
+        // The page of a closed chat stands over the Home Chat's and only has to go; any other host has its own way there.
+        if let host { return host.openInAgents(next) }
+        // A closed chat is a side session of the Home Chat (#50238): shown over it, as from anywhere else.
+        if let parent = model.sideParent(of: next) {
+            switchTo(parent)
+            #if os(iOS)
+            model.chatSwitched[opened] = parent == opened ? nil : parent // said also when the page was on it already
+            #endif
+            sideUI.shown = next
+            return
+        }
+        switchTo(next)
+        if model.latest(next) == nil { Task { await model.refreshSessionDetail(next) } }
     }
 
     var preferHerdrTabName: Bool {

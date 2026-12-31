@@ -139,7 +139,7 @@ func (n *Node) startEffortRemote(ctx context.Context, home, endpoint, exe string
 		}
 		cmd.Dir = daemonDir
 		env := append(append(cmd.Environ(), pane...), codexStartMarker, "CODEX_HOME="+home)
-		env = withOpGuardEnv(env, n.dir)
+		env = secgate.WithOpGuardEnv(env, n.dir)
 		cmd.Env = append(env, daemonExtraEnv...)
 		cmd.WaitDelay = time.Second
 		if err := cmd.Run(); err != nil {

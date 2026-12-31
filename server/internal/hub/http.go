@@ -30,7 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/hub/artifactrules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
@@ -162,8 +162,8 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	})
 	api.HandleFunc("GET /api/v1/ops/{id}", h.getClientOp)
 	register(h.fleetRoutesRelayed, h.phoneWriteRoutes, h.phonePrimaryRoutes, h.deviceRoutes)
-	push.RegisterRoutes(api, h.pushDeviceDeps())
-	push.RegisterWebPushRoutes(api, h.webPushDeps())
+	push.RegisterRoutes(api, h.push.DeviceRoutes())
+	push.RegisterWebPushRoutes(api, h.push.WebRoutes(webPushCredential))
 	register(h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
 	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingLegacyRoutes)
 	push.RegisterGradingRoutes(api, h.pushGradingDeps())
@@ -178,13 +178,16 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 			return h.withMachine(func(w http.ResponseWriter, r *http.Request, m *Machine) {
 				fn(w, r, httpauth.MachineAdapter(m.call, m.announces))
 			})
-		}, func(r *http.Request) bool { return userDeviceWrite(principalOf(r.Context())) }, func(r *http.Request, mid string) string { return principalOf(r.Context()).ID + "|" + mid }, func(r *http.Request, mid, action string, raw []byte) {
-			h.machineAudit(r.Context(), mid, action, trustActor(principalOf(r.Context())), raw)
-		}, callErr))
+		}, func(r *http.Request) bool { return userDeviceWrite(principalOf(r.Context())) }, func(r *http.Request, mid string) string { return principalOf(r.Context()).ID + "|" + mid }, h.auditRequest, callErr))
 	})
 	previeworigin.RegisterRoutes(api, h.previewDeps())
 	register(h.managerRoutes, h.linkRoutes, h.publicRoutes, h.androidAppRoutes, h.peerRoutes, h.runtimeCLIRoutes)
 	register(h.componentRoutes)
+}
+
+// auditRequest records a security-sensitive machine action as the actor behind the request's credential.
+func (h *Hub) auditRequest(r *http.Request, id, action string, raw []byte) {
+	h.machineAudit(r.Context(), id, action, trustActor(principalOf(r.Context())), raw)
 }
 
 func (h *Hub) outerLayers(routes http.Handler) http.Handler {
@@ -300,7 +303,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			p, ok, p.extOpens, p.extScope, sure = h.authorizeExtension(r.Context(), tok, r)
 		} else {
 			var err error
-			if p, ok, err = h.lookupToken(r.Context(), tok); err != nil {
+			if p, ok, err = h.devtok.devices.Resolve[principal](r.Context(), tok, h.credentialLookupDeps()); err != nil {
 				// A store failure must not cause paired apps to forget valid credentials.
 				retryAfter(w, 5*time.Second)
 				h.securityError(w, r, http.StatusServiceUnavailable, codeTokenStoreUnavailable, 0)
@@ -396,7 +399,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			if !h.authorizeReadOnly(w, r, p) {
 				return
 			}
-		} else if p.ptc == nil && !allowed(p, r.Method, r.URL.Path) { // ptc_: already held to its routes above
+		} else if p.ptc == nil && !httpauth.Allowed(p.Role, r.Method, r.URL.Path) { // ptc_: already held to its routes above
 			msg := "this device can only read and answer"
 			if p.Role == roleLink || p.Role == roleLinkPair {
 				msg = "a Persona Link credential only opens its machine's link"

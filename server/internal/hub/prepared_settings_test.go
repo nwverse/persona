@@ -334,8 +334,8 @@ func TestHubSelfSettingRechecksCurrentProposalAfterClarification(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := newTestHub(t)
-				h.push.store = newGradingStore()
-				if err := h.push.setPushGrading(context.Background(), false); err != nil {
+				testPush(h)
+				if err := h.push.SetGrading(context.Background(), false); err != nil {
 					t.Fatal(err)
 				}
 				h.askVia = nil
@@ -382,7 +382,7 @@ func TestHubSelfSettingRechecksCurrentProposalAfterClarification(t *testing.T) {
 				}
 				if externalChange {
 					// Another path turns the switch on after the off→on card was prepared.
-					if err := h.push.setPushGrading(context.Background(), true); err != nil {
+					if err := h.push.SetGrading(context.Background(), true); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -397,11 +397,11 @@ func TestHubSelfSettingRechecksCurrentProposalAfterClarification(t *testing.T) {
 					t.Fatalf("apply bus result = %#v", raw)
 				}
 				if externalChange {
-					if !out.Stale || out.Text != "" || !h.push.pushGradingOn() {
-						t.Fatalf("stale Hub setting result = %+v, switch=%v", out, h.push.pushGradingOn())
+					if !out.Stale || out.Text != "" || !h.push.GradingOn() {
+						t.Fatalf("stale Hub setting result = %+v, switch=%v", out, h.push.GradingOn())
 					}
-				} else if out.Stale || !strings.Contains(out.Text, "true") || !h.push.pushGradingOn() {
-					t.Fatalf("fresh Hub setting result = %+v, switch=%v", out, h.push.pushGradingOn())
+				} else if out.Stale || !strings.Contains(out.Text, "true") || !h.push.GradingOn() {
+					t.Fatalf("fresh Hub setting result = %+v, switch=%v", out, h.push.GradingOn())
 				}
 			})
 		})

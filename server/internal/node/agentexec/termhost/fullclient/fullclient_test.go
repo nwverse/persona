@@ -312,7 +312,7 @@ func TestFullClientEventsForOtherClientsAreIgnored(t *testing.T) {
 
 func TestFullClientWithoutAHerdrSessionIsUnsupported(t *testing.T) {
 	hosts := herdrHosts(&herdr.Client{Bin: fakeFullHerdrBin(t, fullIdle), Socket: "/not/a/session.sock"})
-	m := NewManager(&Views{}, NewLink(nil, hosts, scrub.NewSecretScrubber()), testSite{})
+	m := NewManager(&Views{}, NewLink(nil, hosts, scrub.NewSecretScrubber().ReadOnly()), testSite{})
 	_, err := m.Open(context.Background(), json.RawMessage(`{"client_id":"c","cols":80,"rows":24}`))
 	if err == nil || !strings.HasPrefix(err.Error(), "unsupported") {
 		t.Fatalf("open = %v", err)

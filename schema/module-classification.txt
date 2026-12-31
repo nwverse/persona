@@ -900,9 +900,9 @@ go server/internal/herdr core
 go server/internal/herdrcore core
 go server/internal/host core
 go server/internal/hub core
-go server/internal/hub/artifactrules core
 go server/internal/hub/artifacts core
 go server/internal/hub/artifacts/app core
+go server/internal/hub/artifacts/rules core
 go server/internal/hub/clientop core
 go server/internal/hub/clientop/clientoptest core
 go server/internal/hub/clientop/integration core
@@ -1052,6 +1052,7 @@ go server/internal/node/agentexec/claude/claudemodels core
 go server/internal/node/agentexec/claude/desktop core
 go server/internal/node/agentexec/claude/inputbox core
 go server/internal/node/agentexec/claude/peer core
+go server/internal/node/agentexec/claude/ultracode core
 go server/internal/node/agentexec/codex core
 go server/internal/node/agentexec/codex/appdb core
 go server/internal/node/agentexec/codex/codexask core
@@ -1181,6 +1182,7 @@ go server/internal/node/secgate core
 go server/internal/node/secgate/cmdrules core
 go server/internal/node/secgate/inboxpolicy core
 go server/internal/node/secgate/readonlyreport core
+go server/internal/node/secgate/secrets core
 go server/internal/node/secgate/taskboundary core
 go server/internal/node/sessionexec core
 go server/internal/node/sessionexec/assistant core
