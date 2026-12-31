@@ -63,6 +63,68 @@ fn a_synthetic_projection_cannot_commit_a_partial_line_or_an_overlapping_fold() 
 }
 
 #[test]
+fn bounded_fold_watermarks_choose_the_largest_complete_prefix() {
+    for mask in 0..64 {
+        let rows: Vec<_> = (1..=6).map(|seq| {
+            if mask & (1 << (seq - 1)) != 0 {
+                json!({"seq":seq, "id":seq.to_string(), "fold":{"through_seq":seq+1, "retained_from_seq":(seq-1).max(1)}})
+            } else {
+                json!({"seq":seq, "id":seq.to_string()})
+            }
+        }).collect();
+        let list = items(&json!(rows).to_string());
+        for watermark in 0..=7 {
+            let want = (0..=watermark)
+                .rev()
+                .find(|&cut| (1..=6).all(|seq| mask & (1 << (seq - 1)) == 0 || cut < (seq - 1).max(1) || cut > seq))
+                .unwrap();
+            let (prefix, cursor) = cache_window::committed(&list, watermark);
+            assert_eq!((prefix.len(), cursor), (want.min(6) as usize, want));
+        }
+    }
+}
+
+#[test]
+fn launch_chains_stop_at_the_first_missing_dependency() {
+    for mask in 0..64 {
+        let mut rows = Vec::new();
+        for i in 0..8 {
+            rows.push(json!({"id":format!("q{i}"), "seq":3*i+1, "role":"user", "kind":"text"}));
+            if i > 0 && i <= 6 && mask & (1 << (i - 1)) != 0 {
+                rows.push(json!({"id":format!("r{i}"), "seq":3*i+2, "task":{"kind":"agent","tool_use_id":format!("t{}", i-1)}}));
+            }
+            rows.push(json!({"id":format!("c{i}"), "seq":3*i+3, "kind":"tool_use", "tool_name":"Agent", "tool_use_id":format!("t{i}")}));
+        }
+        let floor = (0..6).rev().find(|i| mask & (1 << i) == 0).map_or(0, |i| i + 1);
+        let list = items(&json!(rows).to_string());
+        assert_eq!(cache_window::tail(&list)[0].id, format!("q{floor}"));
+    }
+}
+
+#[test]
+fn private_views_at_any_depth_and_card_fence_boundaries() {
+    for depth in 0..12 {
+        for private in [true, false] {
+            let mut view = json!({"copy":{"sensitive":private}});
+            for _ in 0..depth {
+                view = json!({"rows":[view]});
+            }
+            for marker in ["```", "~~~~"] {
+                let card = format!("{marker}persona-view\r\n{view}\r\n{marker}");
+                let can_save = |text: &str| {
+                    cache_window::may_persist(&items(
+                        &json!([{"id":"c", "role":"assistant", "text":text}]).to_string(),
+                    ))
+                };
+                assert_eq!(can_save(&card), !private);
+                assert!(can_save(&format!("`````markdown\n{card}\n`````")));
+                assert_eq!(can_save(&format!("`````markdown\n{card}\n`````\n{card}")), !private);
+            }
+        }
+    }
+}
+
+#[test]
 fn bounded_question_and_line_sequences_keep_the_exact_suffix() {
     // All short interleavings of genuine questions, queued input, wakes and assistant lines. The oracle
     // selects whole sequence groups, independently of the implementation's item-level cursors.

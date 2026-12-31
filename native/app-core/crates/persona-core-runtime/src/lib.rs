@@ -508,10 +508,9 @@ impl Worker {
                     Err(error) => return self.reject(error),
                 };
                 state.key = self.storage.pin(&chat);
-                if state.key.is_some()
-                    && let Some(previous) = self.chats.get(&chat)
-                {
-                    self.storage.freeze(&chat, previous);
+                if state.key.is_some() && self.chats.contains_key(&chat) {
+                    // Finish the previous cache generation, never drain its list ops into the new snapshot.
+                    self.retire_chat(&chat);
                 }
                 self.chats.insert(chat.clone(), state);
                 self.publish(&chat);
@@ -521,7 +520,7 @@ impl Worker {
             Action::RemoveScope { id } => self.remove_scope(&id),
             Action::OpenChatStored { chat } => {
                 if self.chats.contains_key(&chat) {
-                    self.close_chat(&chat);
+                    self.retire_chat(&chat);
                 }
                 let key = self.storage.pin(&chat);
                 let mut state = key

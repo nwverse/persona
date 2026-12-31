@@ -413,7 +413,14 @@ fn magic_crc_kind_bincode_and_item_faults_preserve_one_copy_until_success() {
 
 #[test]
 fn partial_mismatched_and_newer_directories_are_not_adopted_but_content_versions_are_disposable() {
-    for fault in ["absent", "invalid", "scope", "envelope_version", "content_version"] {
+    for fault in [
+        "absent",
+        "invalid",
+        "scope",
+        "envelope_version",
+        "newer_content",
+        "content_version",
+    ] {
         let dir = Sandbox::new();
         {
             let rt = dir.runtime();
@@ -431,7 +438,12 @@ fn partial_mismatched_and_newer_directories_are_not_adopted_but_content_versions
             "absent" => fs::remove_file(&manifest).unwrap(),
             "invalid" => fs::write(&manifest, b"{").unwrap(),
             _ => {
-                value[fault] = if fault == "scope" { "other".into() } else { 2.into() };
+                match fault {
+                    "newer_content" => value["content_version"] = 2.into(),
+                    "content_version" => value["content_version"] = 0.into(),
+                    "scope" => value["scope"] = "other".into(),
+                    _ => value[fault] = 2.into(),
+                }
                 fs::write(&manifest, value.to_string()).unwrap();
             }
         }
@@ -456,6 +468,124 @@ fn partial_mismatched_and_newer_directories_are_not_adopted_but_content_versions
             assert_eq!(fs::read(dir.path(CHAT_FILE)).unwrap(), tail);
             assert_eq!(fs::read(dir.path("snapshot.bin.tmp")).unwrap(), b"partial");
         }
+    }
+}
+
+#[test]
+fn first_tick_not_a_stale_snapshot_anchors_the_first_save() {
+    let dir = Sandbox::new();
+    let rt = dir.runtime();
+    save(&rt, "", "queued");
+    tick(&rt, 10_000);
+    tick(&rt, 10_001);
+    assert!(!dir.path(LAUNCH).exists());
+    tick(&rt, 10_002);
+    assert_eq!(restore(&rt, "").unwrap().saved_at_unix, 10_002);
+}
+
+#[test]
+fn a_failed_cleanup_does_not_turn_a_committed_launch_into_a_retry_loop() {
+    let dir = Sandbox::new();
+    let rt = dir.runtime();
+    tick(&rt, 100);
+    fs::create_dir(dir.path("snapshot.bin.corrupt-1")).unwrap();
+    fs::write(dir.path("snapshot.bin.tmp"), b"earlier failed cleanup").unwrap();
+    save(&rt, "", "saved");
+    tick(&rt, 102);
+    let bytes = fs::read(dir.path(LAUNCH)).unwrap();
+    save(&rt, "", "later");
+    tick(&rt, 105);
+    assert_eq!(fs::read(dir.path(LAUNCH)).unwrap(), bytes);
+    tick(&rt, 162);
+    assert_eq!(restore(&rt, "").unwrap().sessions_json, launch("later").sessions_json);
+}
+
+#[test]
+fn a_verified_but_uncacheable_replacement_never_replays_stale_or_falsely_empty_history() {
+    let dir = Sandbox::new();
+    let rt = dir.runtime();
+    for (items, committed) in [
+        (r#"[{"id":"synthetic","seq":1}]"#, Some(0)),
+        (r#"[{"id":"private","seq":1,"tool_views":[{"no_cache":true}]}]"#, None),
+    ] {
+        seed(&rt, CHAT);
+        assert_eq!(open(&rt, CHAT).ops.len(), 1);
+        send(
+            &rt,
+            Action::Chat {
+                chat: CHAT.into(),
+                event: ChatEvent::Latest {
+                    batch: WireBatch {
+                        items_json: items.into(),
+                        history: Some("new".into()),
+                        to_seq: Some(1),
+                        committed_to_seq: committed,
+                        has_more: Some(false),
+                        ..Default::default()
+                    },
+                },
+            },
+        );
+        flush(&rt);
+        assert!(!dir.path(CHAT_FILE).exists());
+        let cold = open(&rt, CHAT);
+        assert!(!cold.loaded_once && cold.ops.is_empty() && cold.history.is_none());
+    }
+}
+
+#[test]
+fn bounded_reopens_do_not_mix_pending_lists_cursors_or_failed_writes() {
+    for mask in 0..16 {
+        let dir = Sandbox::new();
+        let rt = dir.runtime();
+        open(&rt, CHAT);
+        let tmp = dir.path(CHAT_FILE).with_added_extension("tmp");
+        if mask & 1 != 0 {
+            fs::create_dir(&tmp).unwrap();
+        }
+        latest(&rt, CHAT, &format!("[{RAW}]"), 1, None);
+        if mask & 2 != 0 {
+            settle(&rt);
+        }
+        if mask & 4 != 0 {
+            close(&rt, CHAT);
+        }
+        let replacement = if mask & 8 != 0 {
+            r#"[{"id":"manual","seq":2}]"#
+        } else {
+            "[]"
+        };
+        send(
+            &rt,
+            Action::OpenChat {
+                chat: CHAT.into(),
+                snapshot: ChatSnapshot {
+                    items_json: replacement.into(),
+                    ..Default::default()
+                },
+            },
+        );
+        settle(&rt);
+        let patch: ChatPatch = wire::decode(&rt.drain(CHAT)).unwrap();
+        assert_eq!(patch.ops.len(), usize::from(mask & 8 != 0));
+        assert!(
+            patch
+                .ops
+                .iter()
+                .all(|op| matches!(op, ListOp::Insert { id, index: 0, .. } if id == "manual"))
+        );
+        if mask & 1 != 0 {
+            fs::remove_dir(tmp).unwrap();
+        }
+        flush(&rt);
+        let stored = open(&rt, CHAT);
+        assert_eq!(stored.ops.len(), usize::from(mask & 1 == 0));
+        assert!(
+            stored
+                .ops
+                .iter()
+                .all(|op| matches!(op, ListOp::Insert { id, .. } if id == "first"))
+        );
     }
 }
 

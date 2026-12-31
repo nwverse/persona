@@ -199,7 +199,8 @@ Two independent version axes, matching how the platforms already work:
    `DELETE FROM items` migrations and iOS's folder-name bumps. No migration code for cache payloads.
 2. **Content version** (semantic, like iOS's `chats-v19` history). Several of iOS's bumps were not layout changes
    but "the hub now words this item differently" (v6, v10, v18, v19). The core must reproduce those invalidations:
-   the manifest carries `content_version`, and the launch/chat payloads are dropped when it moves. The parent plan's
+   the manifest carries `content_version`. On upgrade, drop older launch/chat payloads before publishing the new
+   manifest. On downgrade, treat newer contents as a miss without modifying the scope (Q10). The parent plan's
    rule applies: the content version is bumped whenever the item structure or the text the hub gives an item
    changes, and the bump is recorded in the manifest's history the way the `chats-vN` comment records it today.
 

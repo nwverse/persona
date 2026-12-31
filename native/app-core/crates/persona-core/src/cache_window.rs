@@ -236,31 +236,39 @@ fn public_view(raw: &str, depth: u8) -> bool {
 }
 
 fn public_cards(text: &str) -> bool {
-    let mut lines = text.split(['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}']);
+    use crate::apple_text::trim_whitespaces;
+    let mut lines = text.split(['\n', '\r', '\u{b}', '\u{c}', '\u{0085}', '\u{2028}', '\u{2029}']);
     while let Some(line) = lines.next() {
-        let line = line.trim_start();
-        let Some(ch @ ('`' | '~')) = line.chars().next() else {
-            continue;
-        };
-        let run = line.chars().take_while(|c| *c == ch).count();
-        if run < 3 {
+        let opening = line.trim_start_matches(' ');
+        if line.len() - opening.len() > 3 {
             continue;
         }
-        let Some(lang) = line[run..].split_whitespace().next() else {
+        let Some(ch @ ('`' | '~')) = opening.chars().next() else {
             continue;
         };
-        if !lang.eq_ignore_ascii_case("persona-view") && !lang.eq_ignore_ascii_case("persona-card") {
+        let run = opening.chars().take_while(|c| *c == ch).count();
+        let info = trim_whitespaces(&opening[run..]);
+        if run < 3 || (ch == '`' && info.contains('`')) {
             continue;
         }
+        let lang = info.split([' ', '\t']).next().unwrap_or_default();
+        let is_card = lang.eq_ignore_ascii_case("persona-view") || lang.eq_ignore_ascii_case("persona-card");
         let mut body = String::new();
+        // Track ordinary code fences too: a Markdown example of a card is not an actual view.
         loop {
-            let Some(line) = lines.next() else { return false };
-            let trimmed = line.trim();
-            if trimmed.len() >= run && trimmed.chars().all(|c| c == ch) {
+            let Some(line) = lines.next() else { return !is_card };
+            let closing = line.trim_start_matches(' ');
+            let trimmed = trim_whitespaces(closing);
+            if line.len() - closing.len() <= 3 && trimmed.len() >= run && trimmed.chars().all(|c| c == ch) {
                 break;
             }
-            body.push_str(line);
-            body.push('\n');
+            if is_card {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        if !is_card {
+            continue;
         }
         let Ok(view) = serde_json::from_str::<&serde_json::value::RawValue>(&body) else {
             return false;

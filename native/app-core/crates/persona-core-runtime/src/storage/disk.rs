@@ -65,7 +65,10 @@ fn manifest(path: &Path, id: &str) -> io::Result<Option<Manifest>> {
         return Err(foreign());
     }
     let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| foreign())?;
-    if manifest.scope != id || manifest.envelope_version != ENVELOPE_VERSION {
+    if manifest.scope != id
+        || manifest.envelope_version != ENVELOPE_VERSION
+        || manifest.content_version > CONTENT_VERSION
+    {
         return Err(foreign());
     }
     Ok(Some(manifest))
@@ -83,6 +86,8 @@ fn atomic(path: &Path, header: &[u8], payload: &[u8]) -> io::Result<()> {
     let parent = directory(path.parent().ok_or_else(foreign)?)?;
     regular(path)?;
     let tmp = path.with_added_extension("tmp");
+    // The exclusive lease makes a regular leftover ours, even after a failed cleanup in this process.
+    remove_file(&tmp)?;
     let mut file = File::create_new(&tmp)?;
     let result = (|| {
         file.write_all(header)?;
@@ -248,16 +253,40 @@ impl Disk {
     pub fn write(&mut self, kind: Kind, name: &str, value: &impl Serialize) -> io::Result<()> {
         self.prepare(kind)?;
         let path = self.path(kind, name);
-        let bytes = wire::encode(value);
-        if kind == Kind::Launch && bytes.len() as u64 + cache_format::HEADER_LEN as u64 > MAX_READ {
+        let size = bincode::serialized_size(value).map_err(|_| foreign())?;
+        if size > MAX_READ - cache_format::HEADER_LEN as u64 {
             return Err(foreign());
         }
+        let bytes = wire::encode(value);
         atomic(&path, &cache_format::encode_header(kind, &bytes), &bytes)?;
+        // The replacement is durable. Housekeeping failure must not undo the throttle or retry this write.
         if kind == Kind::Chat {
-            self.ledger.touch(name, &File::open(&path)?)?;
-            self.evict()?;
+            if File::open(&path)
+                .and_then(|file| self.ledger.touch(name, &file))
+                .is_err()
+            {
+                super::diagnostic("chat accounting");
+            }
+            if self.evict().is_err() {
+                super::diagnostic("eviction");
+            }
         }
-        remove_file(&path.with_added_extension("corrupt-1"))
+        if remove_file(&path.with_added_extension("corrupt-1")).is_err() {
+            super::diagnostic("quarantine cleanup");
+        }
+        Ok(())
+    }
+
+    /// A verified replacement with no committed data or an uncacheable view invalidates an older history.
+    pub fn discard_chat(&mut self, name: &str) -> io::Result<()> {
+        self.prepare(Kind::Chat)?;
+        let path = self.path(Kind::Chat, name);
+        if regular(&path)? {
+            fs::remove_file(path)?;
+            directory(&self.root.join("chats"))?.sync_all()?;
+        }
+        self.ledger.remove(name);
+        Ok(())
     }
 
     /// A bad envelope, bincode value or item list takes the same quarantine path. An OS error is not evidence

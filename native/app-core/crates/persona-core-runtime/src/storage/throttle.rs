@@ -4,8 +4,13 @@ use crate::wire::LaunchSnapshot;
 
 #[derive(Default)]
 pub(super) struct Throttle {
-    pending: Option<(i64, LaunchSnapshot)>,
+    pending: Option<(Option<i64>, LaunchSnapshot)>,
     last_write: Option<i64>,
+}
+
+fn deadline(now: i64, last_write: Option<i64>) -> i64 {
+    let first = now.saturating_add(2);
+    last_write.map_or(first, |last| first.max(last.saturating_add(60)))
 }
 
 impl Throttle {
@@ -14,15 +19,18 @@ impl Throttle {
             *latest = snapshot;
             return;
         }
-        let first = clock.unwrap_or(snapshot.saved_at_unix).saturating_add(2);
-        let due = self.last_write.map_or(first, |last| first.max(last.saturating_add(60)));
+        // A snapshot can be older than the request. Only ticks establish time, never restored metadata.
+        let due = clock.map(|now| deadline(now, self.last_write));
         self.pending = Some((due, snapshot));
     }
 
     pub fn ready(&mut self, now: Option<i64>, force: bool) -> Option<&LaunchSnapshot> {
         let (due, snapshot) = self.pending.as_mut()?;
-        if !force && now.is_none_or(|now| now < *due) {
-            return None;
+        if !force {
+            let now = now?;
+            if now < *due.get_or_insert_with(|| deadline(now, self.last_write)) {
+                return None;
+            }
         }
         if let Some(now) = now {
             snapshot.saved_at_unix = now;

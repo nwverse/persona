@@ -70,6 +70,11 @@ impl Storage {
         }
         let disk = &mut self.scopes.get_mut(scope)?.disk;
         let name = format!("{}__{}.bin", component(machine), component(session));
+        // Reserve room for the longest suffix on the mobile filesystems. Unrepresentable keys remain memory-only;
+        // never truncate an identifier into a different chat's file or fail an unrelated scope's flush.
+        if name.len() + ".corrupt-1".len() > 255 {
+            return None;
+        }
         disk.ledger.pins.insert(name.clone());
         Some(Key {
             scope: scope.to_owned(),
@@ -170,7 +175,7 @@ impl PendingTail {
         let items = self.frozen.as_deref().unwrap_or(&chat.published);
         let (committed, covered) = cache_window::committed(items, self.snapshot.covered);
         let tail = cache_window::tail(committed);
-        if !cache_window::may_persist(tail) {
+        if committed.is_empty() || !cache_window::may_persist(tail) {
             return None;
         }
         let mut snapshot = self.snapshot.clone();
@@ -258,10 +263,21 @@ impl Worker {
         self.host.changed(version);
     }
 
-    pub(super) fn close_chat(&mut self, chat: &str) {
+    /// A re-open starts a new patch generation without temporarily losing the active pin. In particular,
+    /// do not attach an old, failed write to the new reducer or append to an undrained list from the old one.
+    pub(super) fn retire_chat(&mut self, chat: &str) -> Option<Key> {
         self.write_chat(chat);
         self.storage.dirty.remove(chat);
-        if let Some(key) = self.chats.remove(chat).and_then(|c| c.key)
+        let key = self.chats.remove(chat).and_then(|c| c.key);
+        let mut patches = lock(&self.shared.patches);
+        patches.chats.remove(chat);
+        patches.woken.remove(chat);
+        patches.drained.remove(chat);
+        key
+    }
+
+    pub(super) fn close_chat(&mut self, chat: &str) {
+        if let Some(key) = self.retire_chat(chat)
             && let Some(scope) = self.storage.scopes.get_mut(&key.scope)
         {
             scope.disk.ledger.pins.remove(&key.name);
@@ -269,10 +285,6 @@ impl Worker {
                 diagnostic("eviction");
             }
         }
-        let mut patches = lock(&self.shared.patches);
-        patches.chats.remove(chat);
-        patches.woken.remove(chat);
-        patches.drained.remove(chat);
     }
 
     fn write_chat(&mut self, chat: &str) -> bool {
@@ -282,12 +294,16 @@ impl Worker {
         if let Some(state) = self.chats.get(chat)
             && let Some(key) = state.key.as_ref()
             && let Some(scope) = self.storage.scopes.get_mut(&key.scope)
-            && let Some(snapshot) = tail.snapshot(state)
-            && scope.disk.write(Kind::Chat, &key.name, &snapshot).is_err()
         {
-            // Retain the pending candidate for the next explicit flush, without retrying on every action.
-            diagnostic("chat write");
-            return false;
+            let result = match tail.snapshot(state) {
+                Some(snapshot) => scope.disk.write(Kind::Chat, &key.name, &snapshot),
+                None => scope.disk.discard_chat(&key.name),
+            };
+            if result.is_err() {
+                // Retain the pending candidate for the next explicit flush, without retrying on every action.
+                diagnostic("chat write");
+                return false;
+            }
         }
         self.storage.dirty.remove(chat);
         true

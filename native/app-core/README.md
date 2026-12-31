@@ -29,7 +29,9 @@ directory lease leaves the store unavailable. Remove the scope before deleting i
 pending work, open sessions and undrained patches for that scope only. Do not reuse a retired pairing generation.
 
 - `OpenChatStored { chat }` uses `scope|machine/session` or `machine/session` for the empty scope. The last `|`
-  separates the opaque prefix, so it can include a pairing path. Missing or corrupt entries publish the same empty
+  separates the opaque prefix, so it can include a pairing path. The host must choose keys whose encoded names fit
+  the filesystem (255 bytes including the quarantine suffix); longer names stay memory-only, never truncated.
+  Missing or corrupt entries publish the same empty
   state as `OpenChat` with a default snapshot. `OpenChat` always takes its caller's bytes, even when a file exists.
   A restore is not proof of coverage: normal reconnect and gap actions still own sync. Only complete, verified
   reducer updates are eligible to replace a tail. Closing a chat saves pending changes before unpinning it.
@@ -37,20 +39,21 @@ pending work, open sessions and undrained patches for that scope only. Do not re
   starting sync. The worker prepares the encoded `LaunchPatch`; a nonzero version and absent snapshot is a completed
   miss, version zero means no result is pending. Each scope has one independently consumed slot, separate from chat
   drains. The host retains responsibility for the embedded JSON schemas and must supply cacheable data only, never
-  credentials. Keep the native session envelopes intact. The reader refuses files above 64 MiB before allocation;
-  an oversized launch save fails without replacing the previous file.
+  credentials. Keep the native session envelopes intact. For safety, no cache file can be read or written above
+  64 MiB. This check refuses the replacement without trimming or overwriting the previous file.
 - Dispatch `Tick { now_unix }` before `SaveLaunch` and at the deadlines. The first pending request fixes the deadline
   at the later of now + 2 s or the last successful write + 60 s. Further requests only replace the value. The last
-  host tick stamps the actual write; before the first tick the host's `saved_at_unix` is the fallback. Dispatch
+  host tick stamps the actual write. A save queued before the first tick waits two seconds from that tick; an
+  immediate flush with no clock keeps the host's `saved_at_unix`. Dispatch
   `FlushStorage` on backgrounding, before closing the handle. A queue `flush` alone waits but never advances time or
   forces a launch write. An explicit storage flush reports failure via a content-free rejection.
 
 `persona_core::cache_window` and `cache_format` do no IO. Each binary file contains `PCACHE01`, kind, little-endian
 payload CRC32 and the existing fixed-width bincode representation. Rebuild only the JSON array delimiters, never an
-item. A candidate containing private tool views, private cards or unfinished cards is not saved: serializing a
-redacted copy would break byte preservation. A 6 MiB encoded chat drops image items once if exceeded; even larger
-text is not trimmed again. The worker
-writes at idle, close or flush and at least every 32 actions during a burst. It syncs the temp file and renames it
+item. A verified replacement with no committed items, private tool views or unsafe cards invalidates any previous
+file: serializing a redacted copy would break byte preservation. An encoded chat over 6 MiB drops image items once;
+text is not trimmed again. The worker writes at idle, close or flush and at least every 32 actions during a burst.
+It syncs the temp file and renames it
 before syncing the parent directory. One `.corrupt-1` per target survives until the next successful write. The worker
 indexes chat sizes once, maintains recency on reads and writes, and sorts eviction candidates only over 32 MiB per
 scope. Pins can temporarily exceed budget; unpinning retries eviction. Launch data is not a candidate.
@@ -433,7 +436,7 @@ values and the open cells for #6871.
 | Apple XCFramework and real-C XCTest | `native/app-core/scripts/build-apple.sh`, then `xcrun swift test --package-path apple/Packages/PersonaCore -Xswiftc -warnings-as-errors` | macOS and Xcode; no physical phone is needed. On Linux with a Linux Apple toolchain the script builds the device and arm64 simulator slices without the macOS one (#16944), so the XCTest run still needs a Mac. `DEVELOPER_DIR=<Xcode 26.0.1>/Contents/Developer scripts/ci/apple.sh packages` checks the minimum compiler when that Xcode is installed. Other Xcode versions must be labelled "26.0 not verified". |
 | Apple launch, stream, scroll and ten-open/close memory | `scripts/app/perf-test.sh` covers only its listed frame/hitch suites. A launch and ten-open/close memory entry is not yet implemented; do not infer those results from it. | Physical-iPhone evidence is **blocked: no physical device** (maintainer decision, 2026-11-14); do not wait for it. An owned simulator and named optimized build may still supply reference data. App Launch / Allocations / Animation Hitches are the procedures for a later device; an XCFramework or archive is not a download-size measurement. |
 | HarmonyOS API 26 library | `OHOS_SDK_NATIVE=<API 26 native SDK> native/app-core/scripts/build-ohos.sh` | An installed API 26 native SDK, the Rust OHOS target and populated offline Cargo cache are still required. The script derives `OHOS_NDK_HOME` (which `napi-build-ohos` reads) from the directory that holds the SDK's `native` directory. With a stub SDK layout the build compiles the release closure and stops at the link step; an actual link has not been run. Host registry tests do not link the device NAPI. |
-| ArkTS codec and wire corpus against the real core, on the host | `scripts/ci/core.sh` builds the helper and runs `harmony/tests/core-host/replay.test.mjs` and `transport.test.mjs`. Locally: `cd native/app-core && cargo build --locked -p persona-core-ohos --example host_replay`, then `PERSONA_CORE_HOST_REPLAY=$PWD/target/debug/examples/host_replay node --test '../harmony/tests/core-host/*.test.mjs'` (Node.js 22.15+). | ArkTS-encoded actions drive the real runtime through `persona-core-ohos`'s registry, and ArkTS decodes the effects and patches: 38 cases / 94 steps, plus 56 values built independently in Rust whose bytes must match in both directions. It caught `u32` fields being written and read as 8 bytes (#7485). The wire corpus is also replayed through the transport decoder with byte-identical items, and representative `WirePayload` actions are compared with hand-built `WireBatch` actions. Host evidence only: no NAPI library, HAP or device; callbacks arrive as records, not thread-safe functions. |
+| ArkTS codec and wire corpus against the real core, on the host | `scripts/ci/core.sh` builds the helper and runs `harmony/tests/core-host/replay.test.mjs` and `transport.test.mjs`. Locally: `cd native/app-core && cargo build --locked -p persona-core-ohos --example host_replay`, then `PERSONA_CORE_HOST_REPLAY=$PWD/target/debug/examples/host_replay node --test '../harmony/tests/core-host/*.test.mjs'` (Node.js 22.15+). | ArkTS-encoded actions drive the real runtime through `persona-core-ohos`'s registry, and ArkTS decodes the effects and patches: 38 cases / 94 steps, plus independent samples of every chat, sync and storage type whose bytes must match in both directions. It caught `u32` fields being written and read as 8 bytes (#7485). The wire corpus is also replayed through the transport decoder with byte-identical items, and representative `WirePayload` actions are compared with hand-built `WireBatch` actions. Host evidence only: no NAPI library, HAP or device; callbacks arrive as records, not thread-safe functions. |
 | HarmonyOS real-NAPI replay | `devecocli build --modules entry@ohosTest`, then install and run `aa test` with `coreReplay 1`; exact arguments are in `harmony/README.md`. | **Blocked: no physical device** (maintainer decision, 2026-11-14); do not wait for it. A future API 26/HDC environment must also have DevEco CLI and the native SDK. HAP linking, real NAPI callbacks, device timing and packaged increment remain unmeasured. |
 
 Physical-device cells are no longer prerequisites for the next milestones. They stay explicitly blocked above rather than
