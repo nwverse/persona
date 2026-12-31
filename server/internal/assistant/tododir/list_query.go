@@ -13,11 +13,12 @@ import (
 
 // ListQuery holds normalized local filters, including parsed bounds in the caller’s local time.
 type ListQuery struct {
-	depth, view, status, kind, conversation, waitingKind, project, query string
-	before, after                                                        time.Time
-	limit                                                                int
-	overdue                                                              bool
-	withAgents                                                           *bool
+	depth, view, status, kind, conversation, project, query string
+	waitingKind                                             assistantwire.TodoJourneyWaitingKind
+	before, after                                           time.Time
+	limit                                                   int
+	overdue                                                 bool
+	withAgents                                              *assistantwire.OptionalBool
 }
 
 func (q ListQuery) View() string         { return q.view }
@@ -29,7 +30,7 @@ func (q ListQuery) Conversation() string { return q.conversation }
 func (q ListQuery) MatchesRow(depth, waitingKind string, done, failedStart, concern bool) bool {
 	return (q.depth == "" || q.depth == depth) &&
 		!(q.status == "open" && done && !failedStart || q.status == "done" && !done) &&
-		(q.waitingKind == "" || q.waitingKind == waitingKind) &&
+		(q.waitingKind == "" || string(q.waitingKind) == waitingKind) &&
 		(q.kind == "" || (q.kind == db.KindConcern) == concern)
 }
 
@@ -41,12 +42,14 @@ func (q ListQuery) MatchesDue(by time.Time, hasDue bool) bool {
 }
 
 func (q ListQuery) OverdueOnly() bool { return q.overdue }
+
 func (q ListQuery) AgentFilter() (bool, bool) {
 	if q.withAgents == nil {
 		return false, false
 	}
-	return *q.withAgents, true
+	return bool(*q.withAgents), true
 }
+
 func (q ListQuery) MatchesText(title, notes string) bool {
 	return q.query == "" || strings.Contains(strings.ToLower(title+"\n"+notes), q.query)
 }
@@ -56,17 +59,17 @@ func ParseListQuery(args json.RawMessage, self string, now time.Time, loc *time.
 		Depth string `json:"depth"`
 		View  string `json:"view"`
 
-		Status         string `json:"status"`
-		DueBefore      string `json:"due_before"`
-		DueAfter       string `json:"due_after"`
-		Overdue        bool   `json:"overdue"`
-		WithAgents     *bool  `json:"with_agents"`
-		Query          string `json:"query"`
-		Project        string `json:"project"`
-		Kind           string `json:"kind"`
-		ConversationID string `json:"conversation_id"`
-		WaitingKind    string `json:"waiting_kind"`
-		Limit          int    `json:"limit"`
+		Status         string                      `json:"status"`
+		DueBefore      string                      `json:"due_before"`
+		DueAfter       string                      `json:"due_after"`
+		Overdue        bool                        `json:"overdue"`
+		WithAgents     *assistantwire.OptionalBool `json:"with_agents"`
+		Query          string                      `json:"query"`
+		Project        string                      `json:"project"`
+		Kind           string                      `json:"kind"`
+		ConversationID string                      `json:"conversation_id"`
+		WaitingKind    string                      `json:"waiting_kind"`
+		Limit          int                         `json:"limit"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return ListQuery{}, fmt.Errorf("arguments: %w", err)
@@ -124,7 +127,7 @@ func ParseListQuery(args json.RawMessage, self string, now time.Time, loc *time.
 	}
 	return ListQuery{
 		depth: a.Depth, view: a.View, limit: a.Limit, project: strings.TrimSpace(a.Project),
-		status: status, kind: kind, waitingKind: waitingKind, conversation: convID,
+		status: status, kind: kind, waitingKind: assistantwire.TodoJourneyWaitingKind(waitingKind), conversation: convID,
 		before: before, after: after, overdue: a.Overdue, withAgents: a.WithAgents, query: a.Query,
 	}, nil
 }
