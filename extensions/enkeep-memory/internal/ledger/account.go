@@ -1810,7 +1810,7 @@ func resolveMergeDrops(s *State, keep *LedgerRule, dropIDs []string, automatic, 
 		if reason != "" {
 			label := ""
 			if d != nil {
-				label = "「" + clipRunes(d.Text, 20) + "」"
+				label = "「" + clipRunes(strings.ReplaceAll(strings.TrimSpace(d.Text), "\n", " "), 20) + "」"
 			}
 			skipped = append(skipped, label+reason+"（"+did+"）")
 			if reason == "是硬规矩" {
@@ -1819,7 +1819,7 @@ func resolveMergeDrops(s *State, keep *LedgerRule, dropIDs []string, automatic, 
 			continue
 		}
 		seen[d.ID] = true
-		merged = append(merged, "「"+clipRunes(d.Text, 20)+"」（"+d.ID+"）")
+		merged = append(merged, "「"+clipRunes(strings.ReplaceAll(strings.TrimSpace(d.Text), "\n", " "), 20)+"」（"+d.ID+"）")
 		out = append(out, d)
 	}
 	report := strings.Join(skipped, "；")
@@ -1846,7 +1846,7 @@ type MergeOptions struct {
 func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactText, exception string, poles []Pole, asOfDay string, opts ...MergeOptions) error {
 	keep := s.Resolve(keepID)
 	if keep == nil || keep.Status == StatusRetired {
-		return fmt.Errorf("ledger merge: keep rule %q not found", keepID)
+		return fmt.Errorf("保留规矩 %q 不存在或已退役", keepID)
 	}
 	var opt MergeOptions
 	if len(opts) > 0 {
@@ -1862,7 +1862,7 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 	drops, report := resolveMergeDrops(s, keep, dropIDs, automatic, opt.NamedHard)
 	for _, d := range drops {
 		if !sameExecutorAllowlist(keep.Executors, d.Executors) {
-			return fmt.Errorf("merge: rules %s and %s have different who limits; set them to the same value with who first", keep.ID, d.ID)
+			return fmt.Errorf("合并失败：%s 与 %s 的执行范围不同，请先统一 who 设置", keep.ID, d.ID)
 		}
 	}
 	mergedCount := 0

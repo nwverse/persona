@@ -3005,7 +3005,9 @@ func (c *Curator) applyHighLeverage(p *store.Proposal, ch Change, run string, du
 			ls := c.loadLedger()
 			changed := false
 			switch {
-			case ch.Action == "merge" && len(ch.MergeRules) > 0:
+			case ch.Action == "merge" && len(ch.MergeRules) == 0:
+				return errors.New("合并提议没有待合并的规矩")
+			case ch.Action == "merge":
 				if err := ls.MergeRules(ch.RuleID, ch.MergeRules, ch.TargetText, "", "", nil, today,
 					ledger.MergeOptions{Actor: "user", Report: result}); err != nil {
 					return err

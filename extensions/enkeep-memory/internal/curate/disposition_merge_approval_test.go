@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -65,8 +66,12 @@ func TestUserApprovedMergeProposalMovesSupervisorDecidedRules(t *testing.T) {
 			}
 			c := newMergeApprovalCurator(t, keep, drop)
 			p := approvedMergeProposal(t, keep.ID, drop.ID)
-			if _, err := c.apply(context.Background(), p, "accept", false, "synthetic-run", true); err != nil {
+			msg, err := c.apply(context.Background(), p, "accept", false, "synthetic-run", true)
+			if err != nil {
 				t.Fatal(err)
+			}
+			if msg != "已合入" {
+				t.Fatalf("full merge result=%q, want 已合入", msg)
 			}
 			if p.Status != "accepted" {
 				t.Fatalf("proposal status=%q", p.Status)
@@ -128,6 +133,8 @@ func TestUserApprovedMergeWithNoActualMergeStaysPending(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			keep := mergeApprovalRule("lr-skip-keep")
+			keep.SupervisorDecidedAt = "2026-12-30T00:00:00Z"
+			keepRevision := keep.Revision
 			drop := mergeApprovalRule("lr-skip-drop")
 			if tc.edit != nil {
 				tc.edit(drop)
@@ -150,6 +157,10 @@ func TestUserApprovedMergeWithNoActualMergeStaysPending(t *testing.T) {
 			if gotProposal.Status != "pending" || gotProposal.Decided != "" || gotProposal.ApplyLog != "" {
 				t.Fatalf("failed no-op proposal was marked decided: %+v", gotProposal)
 			}
+			gotKeep := c.loadLedger().Rules[keep.ID]
+			if gotKeep.Revision != keepRevision || gotKeep.SupervisorDecidedAt != keep.SupervisorDecidedAt {
+				t.Fatalf("failed merge changed keep revision/decision: %+v", gotKeep)
+			}
 			if drop != nil {
 				gotRule := c.loadLedger().Rules[drop.ID]
 				if gotRule.Status != drop.Status || gotRule.MergedInto != "" {
@@ -166,11 +177,12 @@ func TestUserApprovedMergeWithNoActualMergeStaysPending(t *testing.T) {
 func TestUserApprovedPartialMergeReportsBothSets(t *testing.T) {
 	keep := mergeApprovalRule("lr-partial-keep")
 	merged := mergeApprovalRule("lr-partial-merged")
+	merged.Text = "\n已合并规矩的中文正文内容超过二十个字符用于检查截断"
 	hard := mergeApprovalRule("lr-partial-hard")
 	hard.Status = ledger.StatusHard
 	edited := mergeApprovalRule("lr-partial-edited")
 	edited.UserEdited = true
-	edited.Text = "Synthetic user wording that must survive"
+	edited.Text = "已编辑规矩的中文正文内容超过二十个字符且必须保持完整"
 	c := newMergeApprovalCurator(t, keep, merged, hard, edited)
 	p := approvedMergeProposal(t, keep.ID, merged.ID, hard.ID, edited.ID)
 	c.St.S.Proposals = append(c.St.S.Proposals, p)
@@ -179,8 +191,14 @@ func TestUserApprovedPartialMergeReportsBothSets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mergedPrefix := string([]rune(strings.ReplaceAll(strings.TrimSpace(merged.Text), "\n", " "))[:19]) + "…"
+	editedPrefix := string([]rune(strings.ReplaceAll(strings.TrimSpace(edited.Text), "\n", " "))[:19]) + "…"
+	if !utf8.ValidString(msg) || strings.Contains(msg, "\n") {
+		t.Fatalf("merge report is not single-line valid UTF-8: %q", msg)
+	}
 	for _, want := range []string{
-		"已合并：「" + string([]rune(merged.Text)[:19]) + "…",
+		"已合并：「" + mergedPrefix,
+		"「" + editedPrefix + "」是你改过的（" + edited.ID + "）",
 		merged.ID,
 		"是硬规矩（" + hard.ID + "）",
 		"是你改过的（" + edited.ID + "）",
@@ -203,4 +221,53 @@ func TestUserApprovedPartialMergeReportsBothSets(t *testing.T) {
 		st.Rules[edited.ID].Text != edited.Text {
 		t.Fatalf("user-edited rule was changed: %+v", st.Rules[edited.ID])
 	}
+}
+
+func TestUserApprovedEmptyMergeStaysPendingAndKeepsRule(t *testing.T) {
+	keep := mergeApprovalRule("lr-empty-merge-keep")
+	c := newMergeApprovalCurator(t, keep)
+	p := approvedMergeProposal(t, keep.ID)
+	c.St.S.Proposals = append(c.St.S.Proposals, p)
+
+	_, err := c.Decide(context.Background(), p.ID, "accept", "")
+	if err == nil || !strings.Contains(err.Error(), "没有待合并的规矩") {
+		t.Fatalf("empty merge error=%v", err)
+	}
+	gotProposal := c.St.S.Proposal(p.ID)
+	if gotProposal.Status != "pending" || gotProposal.Decided != "" || gotProposal.ApplyLog != "" {
+		t.Fatalf("empty merge proposal was decided: %+v", gotProposal)
+	}
+	gotKeep := c.loadLedger().Rules[keep.ID]
+	if gotKeep.Status != ledger.StatusActive || gotKeep.Revision != keep.Revision || gotKeep.MergedInto != "" {
+		t.Fatalf("empty merge changed keep: %+v", gotKeep)
+	}
+}
+
+func TestUserApprovedMergeReportsSameAndDuplicateSources(t *testing.T) {
+	t.Run("drop equals keep", func(t *testing.T) {
+		keep := mergeApprovalRule("lr-same-keep")
+		c := newMergeApprovalCurator(t, keep)
+		p := approvedMergeProposal(t, keep.ID, keep.ID)
+		c.St.S.Proposals = append(c.St.S.Proposals, p)
+		_, err := c.Decide(context.Background(), p.ID, "accept", "")
+		if err == nil || !strings.Contains(err.Error(), "与保留规矩相同（"+keep.ID+"）") {
+			t.Fatalf("same-rule merge error=%v", err)
+		}
+	})
+
+	t.Run("duplicate source", func(t *testing.T) {
+		keep := mergeApprovalRule("lr-dup-keep")
+		drop := mergeApprovalRule("lr-dup-drop")
+		c := newMergeApprovalCurator(t, keep, drop)
+		p := approvedMergeProposal(t, keep.ID, drop.ID, drop.ID)
+		c.St.S.Proposals = append(c.St.S.Proposals, p)
+		msg, err := c.Decide(context.Background(), p.ID, "accept", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(msg, "已合并：") || !strings.Contains(msg, "未合并：") ||
+			!strings.Contains(msg, "重复来源（"+drop.ID+"）") {
+			t.Fatalf("duplicate-source report=%q", msg)
+		}
+	})
 }
