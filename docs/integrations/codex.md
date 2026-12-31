@@ -938,7 +938,8 @@ Elsewhere the host's prompt goes in unchanged (`server/internal/node/codex_windo
 - Unit tests: `screen/codex_test.go` (recorded screens, 0.153.4 / 0.163.0 / 0.174.0, `screen/testdata/codex-*`), `transcript/codexask_test.go` (rollout recognition, both schemas,
   partial answers, direct typing, old desktop replies, TRAE CLI), `node/codexask_test.go` (keys and input for every UI state on fake herdr, no keys on refusal),
   `node/codex_submit_test.go` (terminal submission confirmation, uncertain outcomes, retry deduplication and matching-draft preservation),
-  `hub/pushburst/codexcards_test.go` (list additions / removals, restoring cards after failed answers, silent reconnect, push titles).
+  `assistant/fleet_cards_test.go` (`TestCodexCardsFollowTheNodesList` for list additions / removals, `TestCodexCardAnswerRefused` for restoring cards after failed answers, `TestCodexCardsRelistedQuietly` for silent reconnect),
+  `hub/pushburst/codexcards_test.go` (`TestCodexPushTitles`, `TestPaseoTraeCLIPushTitles` for push titles).
 - Real Codex: `scripts/test/test-codex.sh` (`docs/operations/testing.md`, "Codex integration") starts Codex in isolated herdr, asks questions and requests approvals, with one case per UI state and multiple turns each.
 - App: `CodexCardsTests` (mock `MOCK_CODEX=1`), light / dark screenshots.
 
