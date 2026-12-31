@@ -14,6 +14,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import host_bash  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test"))
+import fake_exe  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).with_name("prebuilt_artifacts.py")
@@ -28,9 +30,9 @@ COMMIT = "a" * 40
 
 
 def make_fake_go(directory: Path, revision: str = COMMIT, modified: str = "false") -> Path:
-    go_bin = directory / "go"
-    go_bin.write_text(
-        f"#!{BASH}\n"
+    return fake_exe.write(
+        directory / "go",
+        "#!/bin/sh\n"
         'if [ "$1" = version ] && [ "$2" = -m ]; then\n'
         '  printf "binary: go1.27.1\\n"\n'
         f'  printf "\\tbuild\\tvcs.revision={revision}\\n"\n'
@@ -39,10 +41,7 @@ def make_fake_go(directory: Path, revision: str = COMMIT, modified: str = "false
         "fi\n"
         'echo "unexpected go invocation: $*" >&2\n'
         "exit 99\n",
-        encoding="utf-8",
     )
-    go_bin.chmod(0o755)
-    return go_bin
 
 
 def build_fixture_bundle(
@@ -54,10 +53,9 @@ def build_fixture_bundle(
     bundle = root / "bundle"
     (bundle / "bin").mkdir(parents=True)
     bin_shas: dict[str, str] = {}
-    for name, content in (binaries or {"personad-linux-amd64": b"#!/bin/sh\nexit 0\n"}).items():
+    for name, content in (binaries or {"personad-linux-amd64": b"ELF-fixture-binary\n"}).items():
         target = bundle / "bin" / name
         target.write_bytes(content)
-        target.chmod(0o755)
         bin_shas[name] = hashlib.sha256(content).hexdigest()
     manifest = {
         "schema_version": 1,
@@ -85,8 +83,8 @@ class PrebuiltArtifactsTests(unittest.TestCase):
             bundle = build_fixture_bundle(
                 root,
                 binaries={
-                    "personad-linux-amd64": b"#!/bin/sh\necho ok\n",
-                    "persona-manager-linux-amd64": b"#!/bin/sh\necho mgr\n",
+                    "personad-linux-amd64": b"ELF-personad-ok\n",
+                    "persona-manager-linux-amd64": b"ELF-manager-ok\n",
                 },
                 web_files={"index.html": "<html>ok</html>", "assets/main-12345678.js": "console.log(1);"},
             )
@@ -102,7 +100,7 @@ class PrebuiltArtifactsTests(unittest.TestCase):
                 go_bin=str(fake_go),
             )
             self.assertEqual(manifest["commit"], COMMIT)
-            self.assertEqual((dest_bin / "personad-linux-amd64").read_bytes(), b"#!/bin/sh\necho ok\n")
+            self.assertEqual((dest_bin / "personad-linux-amd64").read_bytes(), b"ELF-personad-ok\n")
             self.assertTrue(bool(stat.S_IMODE((dest_bin / "personad-linux-amd64").stat().st_mode) & 0o111))
             self.assertEqual((dest_web / "index.html").read_text(encoding="utf-8"), "<html>ok</html>")
             self.assertEqual(mod.tree_digest(dest_web), manifest["web_tree_digest"])
@@ -218,9 +216,10 @@ class PrebuiltArtifactsTests(unittest.TestCase):
             # Shadow npm with a trap that fails if deploy.sh attempts a local web build.
             tools = root / "tools"
             tools.mkdir()
-            trap_npm = tools / "npm"
-            trap_npm.write_text(f"#!{BASH}\necho 'npm should not run with --prebuilt-dir' >&2\nexit 99\n", encoding="utf-8")
-            trap_npm.chmod(0o755)
+            fake_exe.write(
+                tools / "npm",
+                "#!/bin/sh\necho 'npm should not run with --prebuilt-dir' >&2\nexit 99\n",
+            )
 
             run_env = {
                 "PATH": f"{tools}:/usr/local/bin:/usr/bin:/bin",
