@@ -172,6 +172,7 @@ type PlanTask struct {
 	rolePrompt string
 	// roleInitial: this start launched Stage 0 itself, so its linked session must not receive the prompt twice.
 	roleInitial bool
+	roleStage   *assistantwire.RolePipelineStage
 	// Host: where the task's Agent starts, as task_plan named it: agy (the computer's Antigravity companion, which has
 	// no terminal) or one of the computer's engine hosts. "" lets the hub choose: the companion for an agy launcher it
 	// runs, else the computer's default host (start_host.go, #13447).
