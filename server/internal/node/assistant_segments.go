@@ -1,12 +1,11 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
@@ -19,44 +18,8 @@ func (n *Node) workspaceRuntime(h *runtimeConn, launcher string) bool {
 	return h != nil && agy.IsBuiltinRuntimeLauncher(h.id(), launcher) && h.agent() == launcher && h.assistant() && !h.isDaemon() && !h.remoteAgent() && (n.isBuiltinAgyRuntime(h) || h.localAgyRuntime())
 }
 
-// recordSegmentInput records a positively accepted logical client_msg_id on
-// sessionID so assistant.segment.input can reconcile a lost RPC reply without
-// tagging relay or internal transcript items as owner messages.
-func (n *Node) recordSegmentInput(sessionID, clientMsgID string) {
-	if sessionID == "" || clientMsgID == "" {
-		return
-	}
-	n.assistantExec().Segments().Record(sessionID, clientMsgID)
-	if n.state != nil {
-		n.state.RememberSegmentInput(sessionID, clientMsgID)
-	}
-}
-
-func (n *Node) segmentInputAccepted(sessionID, clientMsgID string) bool {
-	if sessionID == "" || clientMsgID == "" {
-		return false
-	}
-	if n.assistantExec().Segments().Accepted(sessionID, clientMsgID) {
-		return true
-	}
-	if n.state != nil {
-		if st, ok := n.state.Get(sessionID); ok && slices.Contains(st.SegmentInputs(), clientMsgID) {
-			return true
-		}
-	}
-	return false
-}
-
-// flushSegmentInputs folds receipts accepted before state.load completed into
-// loaded session records so they are persisted via state.put.
-func (n *Node) flushSegmentInputs() {
-	if n.state == nil {
-		return
-	}
-	pending := n.assistantExec().Segments().Snapshot()
-	for sid, ids := range pending {
-		n.state.MergeSegmentInputs(sid, ids)
-	}
+func (n *Node) segmentOps() nodeassistant.Segments {
+	return nodeassistant.NewSegments(n.assistantExec(), &n.processes, n.recoveries(), n)
 }
 
 func (n *Node) assistantSegment(ctx context.Context, method string, raw json.RawMessage) (any, error) {
@@ -64,77 +27,66 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 	if json.Unmarshal(raw, &p) != nil {
 		return nil, errors.New("invalid segment parameters")
 	}
-	if method == "assistant.segment.retire" {
-		id, _ := p["session_id"].(string)
-		return nodeassistant.W122SegmentRetire(w122SegmentDeps{n}, n.state, ctx, id, nodeassistant.SegmentEpochParam(p["segment_epoch"]), nodeassistant.SegmentEpochParam(p["superseded_at_epoch"]))
-	}
-	if method == "assistant.segment.restore" {
-		id, _ := p["session_id"].(string)
-		return nodeassistant.W122SegmentRestore(w122SegmentDeps{n}, n.state, ctx, id, nodeassistant.SegmentEpochParam(p["segment_epoch"]))
+
+	id, _ := p["session_id"].(string)
+	epoch := nodeassistant.SegmentEpochParam(p["segment_epoch"])
+	switch method {
+	case "assistant.segment.retire":
+		return n.segmentOps().Retire(ctx, n.state, id, epoch, nodeassistant.SegmentEpochParam(p["superseded_at_epoch"]))
+	case "assistant.segment.restore":
+		return n.segmentOps().Restore(ctx, n.state, id, epoch)
 	}
 	launcher, _ := p["launcher"].(string)
-	if method == "assistant.segment.check" {
-		agent := ""
-		runtime := n.assistantRuntime(launcher)
-		if runtime == nil {
-			if provider, known := n.managed.Launcher(launcher); n.ownSegments(launcher) {
-				agent = launcher
-			} else if known {
-				agent = provider.AgentType()
-			} else if !proto.IsExternalLauncher(launcher) {
-				agent = n.segmentShellAgent(ctx, launcher)
-				if _, ok := n.cli(agent).(segmentRuntime); ok {
-					runtime = n.assistantRuntime(launcher) // the probe has found whose launcher it is
-				}
-			} else {
-				var err error
-				if agent, err = n.assistantAgent(ctx, launcher); err != nil {
-					return nil, err
-				}
+	if method != "assistant.segment.check" {
+		if _, workspace := p["empty_prepare"]; workspace {
+			h := n.assistantRuntime(launcher)
+			if !n.workspaceRuntime(h, launcher) {
+				return nil, errors.New("workspace runtime unavailable")
 			}
+			ctx = context.WithValue(ctx, workspaceRuntimeKey{}, h)
 		}
-		engine := proto.AssistantExecutionIdentity(agent, "", "", launcher)
-		policy := n.ownSegments(agent)
-		registered := policy
-		if h := runtime; h != nil {
-			registered = true
-			h.mu.Lock()
-			agent = h.hello.Agent
-			if agent == "" {
-				agent = h.hello.Runtime
-			}
-			for _, l := range h.hello.Launchers {
-				if l.Name == launcher && l.Agent != "" {
-					agent = l.Agent
-					break
-				}
-			}
-			engine = proto.AssistantExecutionIdentity(agent, proto.SourceRuntime, h.hello.Runtime, launcher)
-			h.mu.Unlock()
-			policy = h.supervisionPolicy()
-		}
-		if engine == "" || !registered {
-			return nil, refusal("unknown_engine", i18n.T(i18n.From(ctx), "assistant-conversation_segments.unknown_engine"), nil)
-		}
-		result := map[string]any{"engine": engine, "registered": registered, "supervision_policy": policy, "prepare": true}
-		if n.workspaceRuntime(runtime, launcher) && agent == launcher {
-			result["empty_prepare"] = proto.WorkspaceEmptyPrepare
-		}
-		if id, _ := p["resume_session"].(string); id != "" {
-			if r, ok := n.cli(agent).(segmentRuntime); ok && r.resumesSegment(ctx, runtime, launcher, id) {
-				result["resume_session"] = id
-			}
-		}
-		return result, nil
+		return n.segmentOps().Request(ctx, method, p, n.state, &n.echoes, n.handleMethod, n.guestPaths(nil).OwnerPath)
 	}
-	if _, workspace := p["empty_prepare"]; workspace {
-		h := n.assistantRuntime(launcher)
-		if !n.workspaceRuntime(h, launcher) {
-			return nil, errors.New("workspace runtime unavailable")
+	agent := ""
+	runtime := n.assistantRuntime(launcher)
+	if runtime == nil {
+		if provider, known := n.managed.Launcher(launcher); n.ownSegments(launcher) {
+			agent = launcher
+		} else if known {
+			agent = provider.AgentType()
+		} else if !proto.IsExternalLauncher(launcher) {
+			agent = n.segmentShellAgent(ctx, launcher)
+			if _, ok := n.cli(agent).(segmentRuntime); ok {
+				runtime = n.assistantRuntime(launcher) // the probe has found whose launcher it is
+			}
+		} else {
+			var err error
+			if agent, err = n.assistantAgent(ctx, launcher); err != nil {
+				return nil, err
+			}
 		}
-		ctx = context.WithValue(ctx, workspaceRuntimeKey{}, h)
 	}
-	return nodeassistant.SegmentRequest(ctx, method, p, n.state, n.handleMethod, n.assistantExec().Segments().Start, n.segmentInputAccepted, n.echoes.AcceptedRecord, n.guestPaths(nil).OwnerPath)
+	var backend nodeassistant.SegmentBackend
+	if h := runtime; h != nil {
+		h.mu.Lock()
+		runtimeName := h.hello.Runtime
+		agent = cmp.Or(h.hello.Agent, runtimeName)
+		for _, l := range h.hello.Launchers {
+			if l.Name == launcher && l.Agent != "" {
+				agent = l.Agent
+				break
+			}
+		}
+		h.mu.Unlock()
+		backend = nodeassistant.RuntimeSegment(agent, launcher, runtimeName, h.supervisionPolicy(), n.workspaceRuntime(runtime, launcher) && agent == launcher)
+	} else {
+		backend = nodeassistant.LocalSegment(agent, launcher, n.ownSegments(agent))
+	}
+	resume, _ := p["resume_session"].(string)
+	return backend.Check(ctx, resume, func(id string) bool {
+		r, ok := n.cli(agent).(segmentRuntime)
+		return ok && r.resumesSegment(ctx, runtime, launcher, id)
+	})
 }
 
 // preparesSegments is a CLI the node prepares and retires segments of in processes of its own.
@@ -189,79 +141,33 @@ func (c agyCLI) segmentWork(h *runtimeConn, id string) (turn, background bool) {
 // metadata is behind or an idle ACP worker was reaped. With no active companion work and no external terminal holding the
 // conversation, the session is at rest.
 func (c agyCLI) segmentSettled(id, status string) (string, bool) {
-	if status != proto.StatusUnknown && !steerrest.AtRest(status) {
-		return "", false
-	}
-	if _, _, held := c.n.agyOpenIn(id); held {
-		return "", false
-	}
-	if status == proto.StatusUnknown {
-		status = proto.StatusIdle
-	}
-	return status, true
+	return nodeassistant.CompanionRest(status, func() bool { _, _, held := c.n.agyOpenIn(id); return held })
 }
 
-// w122SegmentDeps adapts the node state store, execution directory and runtime
-// registry to the assistant subpackage segment ports.
-type w122SegmentDeps struct{ n *Node }
+func (n *Node) segmentHasInteraction(id string) bool {
+	return n.hasPendingInteraction(id) || n.activeAskTable().Active(id)
+}
 
-func (d w122SegmentDeps) W122SegmentsRetire(id string) (func(), bool) {
-	return d.n.assistantExec().Segments().Retire(id)
+func (n *Node) SegmentPending(id string) (interaction, compacting bool) {
+	return n.segmentHasInteraction(id), n.runtimes.activeCompaction(id) != nil
 }
-func (d w122SegmentDeps) W122SegmentsRestore(id string) (func(), bool) {
-	return d.n.assistantExec().Segments().Restore(id)
-}
-func (d w122SegmentDeps) W122WritesTryTake(id string) (func(), bool) {
-	return d.n.execution().Writes().TryTake(id)
-}
-func (d w122SegmentDeps) W122LifeTryTake(id string) (func(), bool) {
-	return d.n.assistantExec().Life().TryTake(id)
-}
-func (d w122SegmentDeps) W122SegmentHasInteraction(id string) bool {
-	return d.n.segmentHasInteraction(id)
-}
-func (d w122SegmentDeps) W122InputIdle(id string) bool { return d.n.execution().Input().Idle(id, 0) }
-func (d w122SegmentDeps) W122ActiveCompaction(id string) bool {
-	return d.n.runtimes.activeCompaction(id) != nil
-}
-func (d w122SegmentDeps) W122ProcessSession(id string) *nodeassistant.Process {
-	d.n.mu.Lock()
-	defer d.n.mu.Unlock()
-	return d.n.processes.Session(id)
-}
-func (d w122SegmentDeps) W122RefreshCodexTasks(ctx context.Context, p *nodeassistant.Process) {
+
+func (n *Node) RefreshSegmentTasks(ctx context.Context, p *nodeassistant.Process) {
 	refreshCodexTasks(ctx, p, true, false)
 }
-
-// WithIdleProcess verifies the generation under N and the process/connection locks, then runs the store commit once.
-// The Owner lock only guards the table lookup; N spans the comparison, HoldIdle and commit so a replacement cannot slip
-// between them. A busy or replaced process returns false and commit is not called.
-func (d w122SegmentDeps) WithIdleProcess(id string, process *nodeassistant.Process, commit func()) bool {
-	d.n.mu.Lock()
-	defer d.n.mu.Unlock()
-	if d.n.processes.Session(id) != process {
-		return false
-	}
-	if process == nil {
-		commit()
-		return true
-	}
-	release, idle := process.HoldIdle()
-	defer release()
-	if !idle {
-		return false
-	}
-	commit()
-	return true
+func (n *Node) SegmentRetired(ctx context.Context, id string) {
+	n.cancelAssistantRecovery(id)
+	go n.SendHeld(context.WithoutCancel(ctx), id)
 }
-func (d w122SegmentDeps) W122RuntimeState(id string) nodeassistant.W122SegmentRuntimeState {
-	h, _, _ := d.n.runtimes.belongs(id)
+
+func (n *Node) SegmentRuntime(id string) nodeassistant.W122SegmentRuntimeState {
+	h, _, _ := n.runtimes.belongs(id)
 	if h == nil {
 		return nodeassistant.W122SegmentRuntimeState{}
 	}
 	row, listed := h.row(id)
 	turn, background, settled := false, false, func(_, status string) (string, bool) { return status, steerrest.AtRest(status) }
-	if r, ok := d.n.cli(h.agent()).(segmentRuntime); ok {
+	if r, ok := n.cli(h.agent()).(segmentRuntime); ok {
 		turn, background = r.segmentWork(h, id)
 		settled = r.segmentSettled
 	}
@@ -271,8 +177,4 @@ func (d w122SegmentDeps) W122RuntimeState(id string) nodeassistant.W122SegmentRu
 		}
 		return settled(id, row.Status)
 	})
-}
-func (d w122SegmentDeps) W122CancelRecovery(id string) { d.n.cancelAssistantRecovery(id) }
-func (d w122SegmentDeps) W122SendHeld(ctx context.Context, id string) {
-	go d.n.sendHeld(context.WithoutCancel(ctx), id)
 }

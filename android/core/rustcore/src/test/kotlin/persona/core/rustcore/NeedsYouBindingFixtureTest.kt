@@ -49,6 +49,23 @@ class NeedsYouBindingFixtureTest {
         println("JNI Needs You host replay: ${cases.size} complete results")
     }
 
+    @Test fun mixedOffsetsOrderRowsByInstantThroughJni() {
+        val case = cases.single { it.getValue("name").jsonPrimitive.content == "rows_go_oldest_first" }
+        // The last card is one nanosecond after the dialog despite its earlier local date.
+        var input = case.getValue("input").toString()
+        for ((original, replacement) in mapOf(
+            "2026-11-10T08:00:00Z" to "2024-03-01T00:00:00.123Z",
+            "2026-11-10T08:05:00Z" to "2024-03-01T08:00:00.123456+08:00",
+            "2026-11-10T08:10:00Z" to "2024-02-29T18:30:00.123456001-05:30",
+        )) {
+            check(original in input) { "Missing fixture timestamp: $original" }
+            input = input.replace(original, replacement)
+        }
+        assertEquals(case.getValue("expected"), Json.parseToJsonElement(NativeBridge.projectNeedsYou(input)))
+        assertEquals("", NativeBridge.projectNeedsYou(input.replace("+08:00", "+24:00")))
+        assertEquals("", NativeBridge.projectNeedsYou(input.replace("-05:30", "-05:60")))
+    }
+
     @Test fun malformedSnapshotAndWrongHeaderAreRejected() {
         val case = cases.single { it.getValue("name").jsonPrimitive.content == "a_held_card_is_listed_but_counts_nowhere" }
         val actual = Json.parseToJsonElement(NativeBridge.projectNeedsYou(case.getValue("input").toString()))

@@ -1,12 +1,11 @@
-// Load the production registry and generated codecs. Substitute only device APIs, with the same asynchronous
-// structured-clone boundary as the session snapshot tasks. Tests supply the NAPI functions they exercise.
-import { registerHooks, stripTypeScriptTypes } from 'node:module';
+// Load the production NativeCore registry in a host test. Tests supply only the native functions they exercise.
 import { readFileSync } from 'node:fs';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { resolveArkTSImport } from '../support/arkts-import.mjs';
 
 registerHooks({
   resolve(specifier, context, next) {
-    if (specifier === 'libpersona_core_ohos.so') return { url: 'host-native-core:', shortCircuit: true };
+    if (specifier === 'libpersona_core_ohos.so') return { url: 'core-host-native:', shortCircuit: true };
     if (context.parentURL?.endsWith('/NativeCore.ets')) {
       if (specifier === '@kit.BasicServicesKit') return { url: 'host-clock:', shortCircuit: true };
       if (specifier === '@kit.ArkTS') return { url: new URL('../support/session-snapshot-taskpool.mjs', import.meta.url).href, shortCircuit: true };
@@ -20,7 +19,7 @@ registerHooks({
     return next(specifier, context);
   },
   load(url, context, next) {
-    if (url === 'host-native-core:') return { format: 'module', shortCircuit: true, source: 'export default {};' };
+    if (url === 'core-host-native:') return { format: 'module', shortCircuit: true, source: 'export default {};' };
     if (url === 'host-clock:') return { format: 'module', shortCircuit: true,
       source: 'export const systemDateTime = { TimeType: { STARTUP: 1 }, getUptime: () => 1234 };' };
     if (!url.endsWith('.ets') && !url.endsWith('.ts')) return next(url, context);
@@ -28,6 +27,7 @@ registerHooks({
     return { format: 'module', shortCircuit: true, source: stripTypeScriptTypes(source, { mode: 'transform' }) };
   },
 });
-
 export const { default: native } = await import('libpersona_core_ohos.so');
 export const registry = await import('../../entry/src/main/ets/platform/NativeCore.ets');
+export const { registerNativeCoreProjections, resetNativeCoreProjections } = registry;
+export const { getCoreProjections, registerCoreProjections, hasCoreProjection } = await import('../../entry/src/main/ets/core/CoreProjections.ts');

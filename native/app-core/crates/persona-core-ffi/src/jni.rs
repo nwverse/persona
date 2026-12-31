@@ -296,6 +296,25 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectNeedsYou<'
     .unwrap_or_default()
 }
 
+/// Assistant entry rows and counts. Debug/test only; no Release Android entry point or UI switch.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectEntries<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let projection = persona_core_domain::entries::project(&serde_json::from_str(&input).ok()?).ok()?;
+        env.new_string(serde_json::to_string(&projection).ok()?).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
 /// Projects a session_state or hub_state fixture through the same pure host adapter as ArkTS. Debug/test only: no
 /// Release Android export, production adapter or persisted client state.
 #[cfg(not(feature = "release-android"))]

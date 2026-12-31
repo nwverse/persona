@@ -39,7 +39,7 @@ const (
 )
 
 // Verify the exact revision sent by state.put before changing the terminal or consuming a resume. wrote gets it before that check.
-func (n *Node) saveStopCause(ctx context.Context, id string, cause proto.StopCause, wrote ...func(at int64, was proto.StopCause)) error {
+func (n *Node) SaveStopCause(ctx context.Context, id string, cause proto.StopCause, wrote ...func(at int64, was proto.StopCause)) error {
 	if cause == proto.StopUser {
 		n.noteAgyStopped(id) // an agy pane's conversation is listed as stopped next (agystopped.go)
 	}
@@ -142,7 +142,7 @@ func (n *Node) noteGatewayStop(s *proto.Session) {
 	if _, live := n.agent(s.SessionID); live {
 		return
 	}
-	pane, kept := n.keptPane(s.SessionID)
+	pane, kept := n.reclaimer().KeptPane(s.SessionID)
 	if !kept {
 		return
 	}
@@ -178,7 +178,7 @@ func (n *Node) supervisorResumeAllowed(id, mode, launcher string) error {
 	}
 	if cause == proto.StopUsageLimit || cause == proto.StopTransientError {
 		st, _ := n.state.Get(id)
-		pane, kept := n.keptPane(id)
+		pane, kept := n.reclaimer().KeptPane(id)
 		if !kept || st.Pane() != pane.PaneID {
 			return refusal("resume_not_allowed", "The original terminal was closed or changed; use the owner's Resume.", nil)
 		}

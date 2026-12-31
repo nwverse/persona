@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	skydive "github.com/nwverse/persona/server/internal/skydive"
+	skydive "github.com/nwverse/persona/server/internal/skydive/contract"
 )
 
 func TestModeClosedSetAndParse(t *testing.T) {
@@ -311,4 +311,21 @@ func TestConcurrentTransitionsRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 	c.EmergencyStop("race")
+}
+
+func TestSkydivePrepareModeStopsLocallyBeforeHubRequest(t *testing.T) {
+	call := NewCall(skydive.Capabilities{}, false, skydive.ModeAutopilot, 7, 3, DefaultVideoLimits(), nil)
+	cancelled := false
+	done := call.RegisterInFlight(func() { cancelled = true })
+	defer done()
+	if _, err := call.PrepareMode(`{"mode":"emergency_stop"}`); err == nil || cancelled {
+		t.Fatalf("missing machine should leave the active call alone, err=%v cancelled=%v", err, cancelled)
+	}
+	req, err := call.PrepareMode(`{"machine_id":" primary ","machine":"alternate","mode":"emergency_stop","reason":"owner"}`)
+	if err != nil || req.Machine != "primary" || req.Reason != "owner" || req.Mode != skydive.ModeEmergencyStop {
+		t.Fatalf("stop request = %+v, err=%v", req, err)
+	}
+	if !cancelled || call.Snapshot().Phase != skydive.PhaseStopped {
+		t.Fatal("stop must cancel the batch and latch before returning the hub request")
+	}
 }

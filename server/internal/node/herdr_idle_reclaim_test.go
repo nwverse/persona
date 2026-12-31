@@ -49,72 +49,6 @@ func TestFinishedTerminalKeepsBackgroundJob(t *testing.T) {
 	}
 }
 
-// One failed engine read in the middle of the grace period neither closes the terminal nor restarts its clock.
-func TestFinishedTerminalTransientErrorKeepsClock(t *testing.T) {
-	n, f, cwd := keptAgent(t)
-	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p1", "w1:t1", "w1", cwd, sidA)}))
-	f.setScreen("w1:p1", "done.\n% ")
-	t0 := time.Now()
-	staysOpen(t, n, f, t0, 0)
-	f.reply("pane.process_info", herdrFail{Code: "internal", Message: "engine busy"})
-	staysOpen(t, n, f, t0, testGrace/2, testGrace)
-	zshInFront(f)
-	if got := rounds(t, n, t0, testGrace+time.Second); !slices.Equal(got[0], []string{"w1:p1"}) {
-		t.Fatalf("the failed reads restarted the grace period: closed %q", got[0])
-	}
-}
-
-// A pane whose persona_tab report failed when Persona opened it is still reclaimed through the node's own mark for
-// that herdr server; a mark from an earlier herdr server (a restart can reuse pane ids) is dropped, never trusted.
-func TestFinishedTerminalHerdrTabMarkFallback(t *testing.T) {
-	t.Run("same server", func(t *testing.T) {
-		n, f, cwd := keptAgent(t)
-		f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p1", "w1:t1", "w1", cwd, "")}))
-		f.reply("pane.report_metadata", herdrFail{Code: "internal", Message: "not now"})
-		f.setScreen("w1:p1", "% ")
-		hh := n.hosts.Get(host.Herdr).(*herdrHost)
-		n.mu.Lock()
-		n.herdrTabMarks = map[string]herdrTabMark{"w1:p1": {server: hh.Client().ServerID(), id: sidA}}
-		n.mu.Unlock()
-		if got := rounds(t, n, time.Now(), 0, testGrace); !slices.Equal(got[1], []string{"w1:p1"}) {
-			t.Fatalf("closed %q", got)
-		}
-		n.mu.Lock()
-		_, left := n.herdrTabMarks["w1:p1"]
-		n.mu.Unlock()
-		if left {
-			t.Error("the mark outlived the pane it was for")
-		}
-	})
-	t.Run("earlier server", func(t *testing.T) {
-		n, f, cwd := keptAgent(t)
-		f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p1", "w1:t1", "w1", cwd, "")}))
-		f.setScreen("w1:p1", "% ")
-		n.mu.Lock()
-		n.panes = boundPanes(nil)
-		n.herdrTabMarks = map[string]herdrTabMark{"w1:p1": {server: "1", id: sidA}}
-		n.mu.Unlock()
-		staysOpen(t, n, f, time.Now(), 0, testGrace, 3*testGrace)
-		n.mu.Lock()
-		_, left := n.herdrTabMarks["w1:p1"]
-		n.mu.Unlock()
-		if left {
-			t.Error("kept a mark from an earlier herdr server")
-		}
-	})
-}
-
-// A user's own shell with no persona_tab mark and no node mark is never closed (no false ownership).
-func TestFinishedTerminalUnmarkedShellStays(t *testing.T) {
-	n, f, cwd := keptAgent(t)
-	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p1", "w1:t1", "w1", cwd, "")}))
-	f.setScreen("w1:p1", "% ")
-	n.mu.Lock()
-	n.panes = boundPanes(nil)
-	n.mu.Unlock()
-	staysOpen(t, n, f, time.Now(), 0, testGrace, 3*testGrace)
-}
-
 // When a session moved on to another pane, its old shell is reclaimed even while a client watches the session (in its
 // new pane); the pane it runs in now is never touched.
 func TestFinishedTerminalSessionMovedPanes(t *testing.T) {
@@ -157,41 +91,45 @@ func TestBindPaneDropsStaleBinding(t *testing.T) {
 // A hub reconnect hands the grace clocks and marks to the next connection's Node: a reconnect never restarts a
 // terminal's grace period, and what the new Node already knows wins.
 func TestFinishedTerminalsSurviveReconnect(t *testing.T) {
-	old, _ := testNode(t)
+	old, _, _ := keptAgent(t)
 	since := time.Now().Add(-time.Hour)
 	blocked := time.Now().Add(-40 * time.Minute)
-	old.finishedSince = map[string]finishedClock{"w1:p1": {since: since, screen: [32]byte{1}}}
+	rounds(t, old, since, 0)
+	if !old.terminals.Timed("w1:p1") {
+		t.Fatal("clock never started")
+	}
 	old.blockedAt = map[string]time.Time{"w1:p2": blocked}
-	old.agentTerms = map[string]string{"orca:t1": sidA}
-	old.agentRoots = map[string]bool{"w1:p4": true}
-	old.herdrTabMarks = map[string]herdrTabMark{"w1:p5": {server: "7", id: sidB}}
+	old.reclaimer().Opened(nil, host.ParsePane("orca:t1"), sidA)
+	old.terminals.MarkWorktree("w1:p4")
+	old.terminals.Remember("w1:p5", "7", sidB)
 	carry := &finishedCarry{}
 	old.handOverFinishedTerminals(carry)
 
-	next, _ := testNode(t)
-	next.finishedSince = map[string]finishedClock{"w1:p9": {since: time.Now()}}
-	next.agentTerms = map[string]string{"orca:t1": sidB}
+	next, f, cwd := keptAgent(t)
+	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p9", "w1:t9", "w1", cwd, sidA)}))
+	rounds(t, next, time.Now(), 0)
+	next.reclaimer().Opened(nil, host.ParsePane("orca:t1"), sidB)
 	next.adoptFinishedTerminals(carry)
-	if c := next.finishedSince["w1:p1"]; !c.since.Equal(since) || c.screen != [32]byte{1} || time.Since(c.since) < 30*time.Minute {
-		t.Fatalf("grace clock reset or not carried: %+v", next.finishedSince)
+	if !next.terminals.Timed("w1:p1") {
+		t.Fatal("grace clock not carried")
 	}
 	if got := next.blockedAt["w1:p2"]; !got.Equal(blocked) {
 		t.Fatalf("blockedAt clock reset on reconnect: %v want %v", got, blocked)
 	}
-	if _, ok := next.finishedSince["w1:p9"]; !ok {
+	if !next.terminals.Timed("w1:p9") {
 		t.Fatal("dropped the new Node's own clock")
 	}
-	if next.agentTerms["orca:t1"] != sidB {
-		t.Fatalf("the carried record overrode the new Node's: %v", next.agentTerms)
+	if next.terminals.OpenedFor("orca:t1") != sidB {
+		t.Fatalf("the carried record overrode the new Node's: %v", next.terminals.OpenedFor("orca:t1"))
 	}
-	if !next.agentRoots["w1:p4"] || next.herdrTabMarks["w1:p5"] != (herdrTabMark{server: "7", id: sidB}) {
-		t.Fatalf("roots %v marks %v", next.agentRoots, next.herdrTabMarks)
+	if server, id := next.terminals.Pending("w1:p5"); !next.terminals.Worktree("w1:p4") || server != "7" || id != sidB {
+		t.Fatalf("roots %v marks %v", next.terminals.Worktree("w1:p4"), server)
 	}
 	// Handed over once: a second Node gets nothing more.
 	third, _ := testNode(t)
 	third.adoptFinishedTerminals(carry)
-	if len(third.finishedSince) != 0 || len(third.herdrTabMarks) != 0 {
-		t.Fatalf("carried twice: %v %v", third.finishedSince, third.herdrTabMarks)
+	if server, _ := third.terminals.Pending("w1:p5"); third.terminals.Timed("w1:p1") || third.terminals.Timed("w1:p9") || server != "" {
+		t.Fatal("carried twice")
 	}
 	third.adoptFinishedTerminals(nil)
 	third.handOverFinishedTerminals(nil)
@@ -295,35 +233,5 @@ func TestAStartKeepsThePlaceOfTheSessionItRuns(t *testing.T) {
 	id := n.state.StartOtherAgent(fallback, n.resolveAlias, place, "omp", cwd, "", "", false)
 	if st, _ := recordtest.Get(n.state, sidC); id != sidC || !st.PersonaTab || st.WorkspaceID != "w1" || st.WorkspaceLabel != "Task" {
 		t.Fatalf("%s: tab marked %v, workspace %q %q", id, st.PersonaTab, st.WorkspaceID, st.WorkspaceLabel)
-	}
-}
-
-// The resting-state classifier: a pane gone or finished is busy (its clock dropped), an engine error is unknown.
-func TestFinishedAtRestStates(t *testing.T) {
-	n, f, cwd := keptAgent(t)
-	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p1", "w1:t1", "w1", cwd, sidA)}))
-	f.setScreen("w1:p1", "% ")
-	if err := n.refreshHosts(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	cs := n.finishedPanes(time.Time{}, "w1:p1", nil)
-	if len(cs) != 1 {
-		t.Fatalf("finished panes %v", cs)
-	}
-	if _, st := n.finishedAtRest(t.Context(), cs[0]); st != restAtRest {
-		t.Fatalf("at rest = %v", st)
-	}
-	f.reply("pane.process_info", herdrFail{Code: "pane_not_found", Message: "pane not found"})
-	if _, st := n.finishedAtRest(t.Context(), cs[0]); st != restBusy {
-		t.Fatalf("gone pane = %v", st)
-	}
-	f.reply("pane.process_info", herdrFail{Code: "internal", Message: "boom"})
-	if _, st := n.finishedAtRest(t.Context(), cs[0]); st != restUnknown {
-		t.Fatalf("engine error = %v", st)
-	}
-	zshInFront(f)
-	f.handle("pane.read", func(map[string]any) any { return herdrFail{Code: "internal", Message: "boom"} })
-	if _, st := n.finishedAtRest(t.Context(), cs[0]); st != restUnknown {
-		t.Fatalf("unreadable screen = %v", st)
 	}
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -45,11 +46,11 @@ func TestHerdrTabRecordOnMove(t *testing.T) {
 		}
 	})
 	hh := n.hosts.Get(host.Herdr).(*herdrHost)
-	n.updatePersonaTabOnSessionMove(t.Context(), hh, pane, sidA, sidB)
+	n.reclaimer().MoveTab(t.Context(), hh, pane, sidA, sidB)
 	if moved != 1 {
 		t.Fatalf("the move wrote the new id %d times, want 1", moved)
 	}
-	n.updatePersonaTabOnSessionMove(t.Context(), hh, pane, sidA, sidB)
+	n.reclaimer().MoveTab(t.Context(), hh, pane, sidA, sidB)
 	if moved != 1 {
 		t.Fatalf("the re-entrant move wrote %d times, want 0 more", moved-1)
 	}
@@ -59,7 +60,7 @@ func TestHerdrTabRecordOnMove(t *testing.T) {
 func shellPane(pane, tab, ws, cwd, session string) map[string]any {
 	p := map[string]any{"pane_id": pane, "tab_id": tab, "workspace_id": ws, "cwd": cwd}
 	if session != "" {
-		p["tokens"] = map[string]any{personaTabToken: session}
+		p["tokens"] = map[string]any{reclaim.TabToken: session}
 	}
 	return p
 }

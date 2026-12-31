@@ -21,7 +21,6 @@ import (
 var publishedAutoHandoffExtensions = []string{
 	"github",
 	"imessage",
-	"knowledge-history",
 	"mail",
 	"recording",
 }

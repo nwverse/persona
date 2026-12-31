@@ -21,7 +21,6 @@ import (
 var autohandoffMarketIDs = []string{
 	githubHandoffID,
 	imessageExtensionID,
-	"knowledge-history",
 	mailID,
 	"recording",
 }

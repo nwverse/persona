@@ -8,13 +8,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/proto"
-	skydivecore "github.com/nwverse/persona/server/internal/skydive"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 	skydivectl "github.com/nwverse/persona/server/internal/skydive/controller"
 )
 
@@ -116,40 +115,7 @@ func (s *Service) AuthorizeBatch(machine string, batch proto.ControlBatch) error
 // ValidateBatch enforces the static DSL, protected-app and secret-plaintext boundaries before a batch reaches the
 // node. Secret fills stay on the existing zero-plaintext fill ticket and are refused here.
 func ValidateBatch(app string, batch proto.ControlBatch) error {
-	if err := batch.Validate(); err != nil {
-		return &skydivecore.Error{Code: skydivecore.CodeBatchInvalid, Message: err.Error()}
-	}
-	if app != "" && (protectedapps.Is(app, app) || protectedapps.IsProtectedOrVaultApp(app, app)) {
-		return &skydivecore.Error{Code: skydivecore.CodeProtectedApp, Message: "protected apps cannot receive control batches"}
-	}
-	for _, step := range batch.Steps {
-		if stepHasSecretPlaintext(step) {
-			return &skydivecore.Error{Code: skydivecore.CodeSecretPlaintext, Message: "secret references and plaintext fills are refused in ControlBatch; use the existing fill ticket"}
-		}
-	}
-	return nil
-}
-
-func stepHasSecretPlaintext(step proto.ControlBatchStep) bool {
-	for _, text := range []string{step.Query, step.Title, step.Expected} {
-		if hasSecretMarker(text) {
-			return true
-		}
-	}
-	if step.Action != nil {
-		if hasSecretMarker(step.Action.Text) || hasSecretMarker(step.Action.Key) {
-			return true
-		}
-	}
-	if step.Fallback != nil {
-		return stepHasSecretPlaintext(*step.Fallback)
-	}
-	return false
-}
-
-func hasSecretMarker(s string) bool {
-	low := strings.ToLower(strings.TrimSpace(s))
-	return strings.Contains(low, "op://") || strings.Contains(low, "secret://") || strings.HasPrefix(low, "onepassword:")
+	return skydivectl.ValidateBatch(app, batch)
 }
 
 // RunBatch authorizes and runs one ControlBatch through the host seam. On human_preempted it immediately applies the
@@ -184,29 +150,29 @@ func (s *Service) RunBatch(ctx context.Context, machine, session, conversation, 
 // ManagerHost adapts the extmgr root's machine, capability and computer.call facts to Host. The root supplies the
 // callbacks, so this package never imports the manager or duplicates approval, lease and protected-app checks.
 type ManagerHost struct {
-	Capable func(machine string) bool
-	Facts   func(machine string) (ok bool, reason string)
-	Backend func(machine string) (backend string, failClosed bool, reason string)
-	Batch   func(ctx context.Context, machine, session, conversation, app string, batch proto.ControlBatch) ([]byte, error)
+	capable func(machine string) bool
+	facts   func(machine string) (ok bool, reason string)
+	backend func(machine string) (backend string, failClosed bool, reason string)
+	batch   func(ctx context.Context, machine, session, conversation, app string, batch proto.ControlBatch) ([]byte, error)
 }
 
 // NewManagerService returns a Service backed by the extmgr root's callbacks.
 func NewManagerService(capable func(string) bool, facts func(string) (bool, string), backend func(string) (string, bool, string), batch func(context.Context, string, string, string, string, proto.ControlBatch) ([]byte, error)) *Service {
-	return NewService(ManagerHost{Capable: capable, Facts: facts, Backend: backend, Batch: batch})
+	return NewService(ManagerHost{capable: capable, facts: facts, backend: backend, batch: batch})
 }
 
 func (h ManagerHost) SkydiveCapable(machine string) bool {
-	return h.Capable != nil && h.Capable(machine)
+	return h.capable != nil && h.capable(machine)
 }
 
 // RunControlBatch routes one authorized ControlBatch through the existing computer.call channel with the
 // persona_native backend. Protected apps, missing capabilities, a non-native backend or a node refusal fail closed;
 // nothing falls back to cua/lcu and no secret material crosses this path.
 func (h ManagerHost) RunControlBatch(ctx context.Context, machine, session, conversation, app string, batch proto.ControlBatch) (BatchOutcome, error) {
-	if ok, reason := h.Facts(machine); !ok {
+	if ok, reason := h.facts(machine); !ok {
 		return BatchOutcome{Code: skydivecore.CodeSkydiveUnavail, Reason: reason}, errors.New(reason)
 	}
-	backend, failClosed, reason := h.Backend(machine)
+	backend, failClosed, reason := h.backend(machine)
 	if failClosed || backend != nodeproto.PersonaControlBackend {
 		if reason == "" {
 			reason = "persona_native batch backend is unavailable"
@@ -216,7 +182,7 @@ func (h ManagerHost) RunControlBatch(ctx context.Context, machine, session, conv
 	if app != "" && (protectedapps.Is(app, app) || protectedapps.IsProtectedOrVaultApp(app, app)) {
 		return BatchOutcome{Code: skydivecore.CodeProtectedApp, Reason: "protected app refused"}, errors.New("protected app refused")
 	}
-	output, err := h.Batch(ctx, machine, session, conversation, app, batch)
+	output, err := h.batch(ctx, machine, session, conversation, app, batch)
 	if err != nil {
 		return BatchOutcome{Code: skydivecore.CodeSkydiveUnavail, Reason: err.Error()}, err
 	}

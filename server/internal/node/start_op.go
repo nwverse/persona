@@ -659,7 +659,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 	}
 	if n.effectiveStopCause(p.ResumeSessionID).AllowsSupervisorResume() {
 		// Consume the old stop before starting: a failed/interrupted resume is not another confirmed idle stop.
-		if err := n.saveStopCause(ctx, p.ResumeSessionID, proto.StopUnknown); err != nil {
+		if err := n.SaveStopCause(ctx, p.ResumeSessionID, proto.StopUnknown); err != nil {
 			return nil, err
 		}
 	}
@@ -926,7 +926,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 	}
 	result, err = n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 	if err == nil && s != nil && mark.pane != "" {
-		if target := n.taskTerminalReceipt(ctx, s, mark); target != nil {
+		if target := n.reclaimer().TaskReceipt(ctx, n, s, mark.pane, mark.token); target != nil {
 			result.(map[string]any)["task_terminal"] = target
 		}
 	}

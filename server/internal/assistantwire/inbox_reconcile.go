@@ -37,14 +37,16 @@ type InboxReconcileUndoHandle struct {
 
 // InboxReconcileResult is the structured JSON result returned by inbox_reconcile.
 type InboxReconcileResult struct {
-	Action      InboxReconcileAction      `json:"action"`
-	ItemID      ExternalInboxItemID       `json:"item_id"`
-	Changed     bool                      `json:"changed"`
-	Done        bool                      `json:"done"`
-	DoneBy      string                    `json:"done_by,omitempty"`
-	Version     string                    `json:"version,omitempty"`
-	ReconcileID InboxReconcileID          `json:"reconcile_id,omitempty"`
-	Reason      string                    `json:"reason,omitempty"`
-	Evidence    string                    `json:"evidence,omitempty"`
-	Undo        *InboxReconcileUndoHandle `json:"undo,omitempty"`
+	Action      InboxReconcileAction `json:"action"`
+	ItemID      ExternalInboxItemID  `json:"item_id"`
+	Changed     bool                 `json:"changed"`
+	Done        bool                 `json:"done"`
+	DoneBy      string               `json:"done_by,omitempty"`
+	Version     string               `json:"version,omitempty"`
+	ReconcileID InboxReconcileID     `json:"reconcile_id,omitempty"`
+	Reason      string               `json:"reason,omitempty"`
+	Evidence    string               `json:"evidence,omitempty"`
+	// Warning carries a non-blocking reminder for a closure that left a known obligation outstanding.
+	Warning string                    `json:"warning,omitempty"`
+	Undo    *InboxReconcileUndoHandle `json:"undo,omitempty"`
 }

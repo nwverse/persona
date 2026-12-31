@@ -71,9 +71,9 @@ func (n *Node) sessionFromKnownProcessIn(pane string, liveByPID map[int]claudePr
 	return n.sessionOfPIDIn(pane, c.pid, liveByPID)
 }
 
-// sessionOfPID is the session the claude with pid runs, from its sessions/<pid>.json; with the file gone the pane's pid
+// SessionOfPID is the session the claude with pid runs, from its sessions/<pid>.json; with the file gone the pane's pid
 // is forgotten, and the next look at the pane finds it again.
-func (n *Node) sessionOfPID(pane string, pid int) string {
+func (n *Node) SessionOfPID(pane string, pid int) string {
 	return n.sessionOfPIDIn(pane, pid, nil)
 }
 
@@ -186,9 +186,7 @@ func (n *Node) bindPaneSeen(pane, id string, seen func() time.Time) {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		prev := n.panes.Bind(n.paneGrants(), pane, id)
-		if mark := n.agentTerms[pane]; prev != "" && prev != id && mark == prev && host.ParsePane(pane).Kind == host.Orca {
-			delete(n.agentTerms, pane)
-		}
+		n.terminals.Rebound(pane, prev, id)
 		if prev == id || n.processes.Has(id) {
 			record(time.Time{})
 		} else {

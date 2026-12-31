@@ -478,7 +478,7 @@ func TestARecordKeepsThePaneItsSessionLeft(t *testing.T) {
 	n.bindPaneSeen(pane, sidA, time.Now) // the user took the assistant's conversation into a terminal
 	recordtest.Edit(n.state, sidA, func(v *recordtest.Row) bool { v.PersonaTab = true; return true })
 	n.bindPaneSeen(pane, sidB, time.Now)
-	n.updatePersonaTabOnSessionMove(t.Context(), n.hosts.Get(host.Herdr).(*herdrHost), pane, sidA, sidB)
+	n.reclaimer().MoveTab(t.Context(), n.hosts.Get(host.Herdr).(*herdrHost), pane, sidA, sidB)
 	if st, _ := recordtest.Get(n.state, sidB); !st.PersonaTab {
 		t.Error("the tab's mark did not go on to the session that has it now")
 	}

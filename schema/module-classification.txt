@@ -59,7 +59,6 @@ module captures
 go server/extensions/engines-extra/... engines-extra
 go server/extensions/github/... github
 go server/extensions/imessage/... imessage
-go server/extensions/knowledge-history/... knowledge-history
 go server/extensions/lark/... lark
 go server/extensions/mail/... mail
 go server/extensions/recording/... recording
@@ -1079,6 +1078,7 @@ go server/internal/node/agentexec/termhost/orca core
 go server/internal/node/agentexec/termhost/orcahost core
 go server/internal/node/agentexec/termhost/orcahost/orcaisotest core
 go server/internal/node/agentexec/termhost/orcahost/orcawire core
+go server/internal/node/agentexec/termhost/reclaim core
 go server/internal/node/agentexec/termhost/xtermkeys core
 go server/internal/node/agentexec/terminaldetectors core
 go server/internal/node/agentexec/usageledger core
@@ -1279,7 +1279,7 @@ go server/internal/shareproof core
 go server/internal/shareproxy core
 go server/internal/shellcmd core
 go server/internal/shellread core
-go server/internal/skydive core
+go server/internal/skydive/contract core
 go server/internal/skydive/controller core
 go server/internal/slowlinksoak core
 go server/internal/softfail core
@@ -1310,6 +1310,7 @@ go server/internal/testkit/decisionrelay core
 go server/internal/testkit/fakeexe core
 go server/internal/testkit/managerweb core
 go server/internal/testkit/runnerexit core
+go server/internal/testkit/voicetest core
 go server/internal/textfmt core
 go server/internal/textlang core
 go server/internal/timelinewire core

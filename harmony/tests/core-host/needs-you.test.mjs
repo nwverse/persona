@@ -4,7 +4,6 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { hostAgentViews, hostNeedsYou } from '../agent-view-core.mjs';
 import { startCore } from './host.mjs';
-import { native, registry } from './native-core-loader.mjs';
 
 const { version, cases } = JSON.parse(readFileSync(new URL('../../../spec/fixtures/needs-you/cases.json', import.meta.url), 'utf8'));
 const names = [
@@ -50,6 +49,7 @@ test('ArkTS host: 18 complete Agents Needs You projections and negative controls
     assert.notDeepEqual(actual, { ...expected, header: expected.header + 1 }, `${c.name}: wrong header`);
   }
   for (const bad of [{}, [], { ...cases[0].input, interactions: [{}] },
+    { ...cases[0].input, sessions: [{ ...cases[0].input.sessions[0], state_since: '2026-11-10T08:00:00+25:00' }] },
     { ...cases[0].input, sessions: [{ machine_id: 'm', session_id: '' }] }]) {
     await assert.rejects(host.projection('needs_you', bad), /needs_you:/);
   }
@@ -57,9 +57,9 @@ test('ArkTS host: 18 complete Agents Needs You projections and negative controls
   await host.end();
 });
 
-// The synchronous host helper sends the exact payload emitted by the consumer to Rust.
-const { registerNativeCoreProjections, resetNativeCoreProjections } = registry;
-const { registerCoreProjections, hasCoreProjection } = await import('../../entry/src/main/ets/core/CoreProjections.ts');
+// Load the production registry and consumer. Only the native module is substituted.
+const { native, registerNativeCoreProjections, resetNativeCoreProjections, registerCoreProjections, hasCoreProjection } =
+  await import('./native-core-loader.mjs');
 const { ResourceRow } = await import('../../entry/src/main/ets/models/Wire.ets');
 const { agentAttentionCards, waitingAgentBadgeTally } = await import('../../entry/src/main/ets/models/AgentAttention.ets');
 
@@ -167,6 +167,25 @@ test('HarmonyOS: registered old-hub badge reaches Rust, never overrides sent vie
     assert.ok(payload.sessions.every(s => !('title' in s) && !('cwd' in s)));
     assert.deepEqual(result, { count: c.expected.badge, botHomes: canonical(c).bot_homes ?? 0 }, c.name);
   }
+  // The last card is one nanosecond after the dialog despite its earlier local date.
+  const ordered = cases.find(c => c.name === 'rows_go_oldest_first');
+  const mixed = structuredClone(ordered.input);
+  mixed.sessions[1].state_since = '2024-03-01T08:00:00.123456+08:00';
+  mixed.sessions[1].updated_at = '2024-02-29T18:30:01-05:30';
+  mixed.interactions[0].created_at = '2024-02-29T18:30:00.123456001-05:30';
+  mixed.interactions[1].created_at = '2024-03-01T00:00:00.123Z';
+  // Neither a held child dialog nor an earlier display copy should change the expected rows.
+  mixed.sessions.push(
+    { machine_id: 'studio', session_id: 'parent', state: 'working' },
+    { machine_id: 'studio', session_id: 'child', state: 'needs_you', folded_under: 'parent' },
+  );
+  mixed.interactions.push(
+    { id: 'held', machine_id: 'studio', session_id: 'child', kind: 'screen', delegating: true },
+    { ...mixed.interactions[0], id: 'copy', answer_delivery: 'queued', created_at: '2024-02-29T23:59:59Z' },
+  );
+  response = undefined;
+  assert.deepEqual(tally(mixed), { count: 3, botHomes: 0 });
+  assert.deepEqual(response, ordered.expected, 'registered hook orders mixed zones by instant');
   assert.equal(fallbacks, 1, 'no silent fallback on a valid snapshot');
   response = undefined;
   const sent = structuredClone(cases[0].input);

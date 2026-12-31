@@ -13,7 +13,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
 test-support = ["persona-core-runtime/test-support"]
-# Android Release excludes debug/test projections (sort, answer and Needs You) and sync comparison entry points.
+# Exclude debug/test JNI projections and the entries and sync replay exports from Android Release libraries.
 release-android = []
 
 [dependencies]
