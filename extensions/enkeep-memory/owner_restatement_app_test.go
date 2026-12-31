@@ -26,12 +26,22 @@ func rootObserveOwner(t *testing.T, a *app, text, day string, n int, quote strin
 
 func rootObserveOwnerRows(t *testing.T, a *app, text, day string, rows map[int]string) string {
 	t.Helper()
+	return rootObserveOwnerRowsWithDomain(t, a, text, day, "", rows)
+}
+
+func rootObserveOwnerWorkRows(t *testing.T, a *app, text, day string, rows map[int]string) string {
+	t.Helper()
+	return rootObserveOwnerRowsWithDomain(t, a, text, day, "work", rows)
+}
+
+func rootObserveOwnerRowsWithDomain(t *testing.T, a *app, text, day, domain string, rows map[int]string) string {
+	t.Helper()
 	evs := make([]entry.Evidence, 0, len(rows))
 	for n, quote := range rows {
 		evs = append(evs, rootOwnerEvidence(day, n, quote))
 	}
 	in := &entry.Entry{
-		Facet: entry.Interaction, Grain: entry.Action, Text: text, Status: entry.Candidate, Domain: "work",
+		Facet: entry.Interaction, Grain: entry.Action, Text: text, Status: entry.Candidate, Domain: domain,
 		Evidence: evs,
 	}
 	a.c.St.Lock()
@@ -39,7 +49,7 @@ func rootObserveOwnerRows(t *testing.T, a *app, text, day string, rows map[int]s
 	return a.c.Observe(in, "test-run")
 }
 
-func recallOwnerIDs(t *testing.T, a *app, query string, itemIDs ...string) []string {
+func recallOwnerIDs(t *testing.T, a *app, query, sessionID string, itemIDs ...string) []string {
 	t.Helper()
 	a.c.St.Lock()
 	a.c.Publish()
@@ -47,7 +57,7 @@ func recallOwnerIDs(t *testing.T, a *app, query string, itemIDs ...string) []str
 	a.rebuildRecallIndexAfterPublish(a.c.Live.Snapshot().State)
 
 	raw, err := json.Marshal(memsrc.RecallRequest{
-		Contribution: memorySourceID, SessionID: "sess-owner-restatement", Trigger: "turn_open",
+		Contribution: memorySourceID, SessionID: sessionID, Trigger: "turn_open",
 		Domain: "work", Query: query, ItemIDs: itemIDs,
 	})
 	if err != nil {
@@ -81,7 +91,7 @@ func TestOwnerRestatementListAndRecallThenRemarkBlocksAgain(t *testing.T) {
 	a, _ := newDispositionApp(t, nil)
 	a.c.Loc = time.UTC
 	a.c.Now = func() time.Time { return time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC) }
-	text := "deployment notes concise factual"
+	text := "Keep deployment notes concise and factual"
 	oldID := rootObserveOwner(t, a, text, "2026-12-28", 1, text)
 	if oldID == "" {
 		t.Fatal("initial observation rejected")
@@ -210,14 +220,14 @@ func TestOwnerRestatementRealRecallSameDayAndNextDay(t *testing.T) {
 				t.Fatalf("drain old mark ok=%v err=%v", ok, err)
 			}
 
-			newID := rootObserveOwnerRows(t, a, text, day, map[int]string{
+			newID := rootObserveOwnerWorkRows(t, a, text, day, map[int]string{
 				2: text + " latest wording",
 				3: text + " another direct wording",
 			})
 			if newID == "" || newID == oldID {
 				t.Fatalf("restatement ID=%q old=%q", newID, oldID)
 			}
-			ids := recallOwnerIDs(t, a, text, newID)
+			ids := recallOwnerIDs(t, a, text, "sess-before", newID)
 			if !containsID(ids, newID) {
 				t.Fatalf("real recall omitted released restatement %s: %v", newID, ids)
 			}
@@ -232,7 +242,7 @@ func TestOwnerRestatementRealRecallSameDayAndNextDay(t *testing.T) {
 			if ok, err := a.c.TryDrainLiveDelta(); err != nil || !ok {
 				t.Fatalf("drain remark ok=%v err=%v", ok, err)
 			}
-			ids = recallOwnerIDs(t, a, text, newID)
+			ids = recallOwnerIDs(t, a, text, "sess-after", newID)
 			if containsID(ids, newID) || containsID(ids, oldID) {
 				t.Fatalf("real recall returned a blocked lineage after remark: %v", ids)
 			}
@@ -252,11 +262,11 @@ func TestOwnerRestatementLaterLedgerRejectionBlocksEntry(t *testing.T) {
 	if ok, err := a.c.TryDrainLiveDelta(); err != nil || !ok {
 		t.Fatal(err)
 	}
-	newID := rootObserveOwnerRows(t, a, text, "2026-12-30", map[int]string{
+	newID := rootObserveOwnerWorkRows(t, a, text, "2026-12-30", map[int]string{
 		2: text + " restated",
 		3: text + " again",
 	})
-	if ids := recallOwnerIDs(t, a, text, newID); !containsID(ids, newID) {
+	if ids := recallOwnerIDs(t, a, text, "sess-before", newID); !containsID(ids, newID) {
 		t.Fatalf("real recall omitted released restatement before later ledger rejection: %v", ids)
 	}
 	a.syncLedgerRejection("lr-later", nil, text, "user", "2026-12-31", "later", "op")
@@ -271,7 +281,7 @@ func TestOwnerRestatementLaterLedgerRejectionBlocksEntry(t *testing.T) {
 		t.Fatal("new entry missing from primary state")
 	}
 	t.Logf("ledger=%d wrong=%d", len(ledgerTS), len(st.WrongLineages))
-	ids := recallOwnerIDs(t, a, text, newID)
+	ids := recallOwnerIDs(t, a, text, "sess-ledger-after", newID)
 	if containsID(ids, newID) {
 		t.Fatalf("real recall returned restatement blocked by later ledger rejection: %v", ids)
 	}
