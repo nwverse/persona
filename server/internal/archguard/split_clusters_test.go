@@ -269,7 +269,8 @@ var movedClusters = []struct {
 	// The discovery helpers now share node/mcpcatalog with the startup Persona-MCP recovery state (#35329). W8-2c
 	// (#33387) folded node/claudemodelpick into node/agentexec/modelswitch/claudemodelpick.
 	{"node", "node/agentexec/modelswitch/claudemodelpick", nil, nil},
-	{"node", "node/mcpcatalog", nil, nil},
+	// The Agent MCP exposure policy (agent_mcp_policy.go) moved whole into it (#33387).
+	{"node", "node/mcpcatalog", []string{"agent_mcp_policy"}, nil},
 	// Codex Desktop queue/Windows pipe (#32992), in-place rewrite (#32987) and recycled spare (#32756) extracted while the
 	// many retained codex_desktop*.go / codex root files and assistant.go stay as wiring. W8-2c (#33387) deleted the
 	// node/codexdesktop compatibility shell: callers now import the implementation directly at node/agentexec/codex/codexdesktop.
@@ -1294,7 +1295,7 @@ var movedClusters = []struct {
 	// If-Match / key query parsers and their bounds, ReturnTo validation, online-status and document-navigation
 	// predicates, the caller permission rules, the state JSON projections, the HTML head-insertion runtime injector
 	// and the secret-content scanner moved from artifacts_state.go, artifacts_inject.go and artifacts_scan.go into
-	// hub/artifactrules, a library with no Host. artifacts_inject.go and artifacts_scan.go are deleted outright, so
+	// hub/artifacts/rules, a library with no Host. artifacts_inject.go and artifacts_scan.go are deleted outright, so
 	// their file prefixes are locked too. Lane H5 then moved the whole artifacts_bundle.go ingestion pipeline
 	// (MIME allowlist, credential/path hygiene, absolute-asset warnings, file/manifest validation, content digest,
 	// ZIP top-level unwrap and safe extraction) into the same package; artifacts_bundle.go is deleted and its prefix
@@ -1302,7 +1303,7 @@ var movedClusters = []struct {
 	// DTOs and routing, and calls the package through its exported entry points. The bundle pipeline now uses
 	// artifactrules.File directly (the root artifactFileInput record is gone); only the rate-limit ingress tests
 	// stay in artifacts_bundle_test.go.
-	{"hub", "hub/artifactrules", []string{"artifacts_inject", "artifacts_scan", "artifacts_bundle"}, []string{
+	{"hub", "hub/artifacts/rules", []string{"artifacts_inject", "artifacts_scan", "artifacts_bundle"}, []string{
 		"isArtifactPlatformPath", "artifactPublishingMethodAllowed", "artifactPublishingWriteRoute",
 		"artifactOwnerCookieName", "onlyArtifactOwnerCookie", "artifactOwnerSID", "setArtifactOwnerCookie",
 		"artifactOwnerCookie", "artifactOwnerDevCookie", "artifactStateHeader",

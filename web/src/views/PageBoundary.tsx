@@ -19,8 +19,8 @@ export class PageBoundary extends Component<{
   page: string;
   onError?: () => void;
   stalledPhase?: FirstScreenPhase | null;
-}, { error: unknown }> {
-  state = { error: null as unknown };
+}, { error: unknown; reloading?: boolean }> {
+  state: { error: unknown; reloading?: boolean } = { error: null };
 
   static getDerivedStateFromError(error: unknown) {
     return { error };
@@ -55,6 +55,7 @@ export class PageBoundary extends Component<{
     if (!this.state.error) return this.props.stalledPhase === undefined
       ? this.props.children
       : <>{null}<div className="relative min-h-0 flex-1">{this.props.children}</div></>;
+    if (this.state.reloading) return null;
     const recovery = this.state.error;
     const stalled = recovery instanceof FirstScreenStallRecovery;
     const error = stalled ? null : recovery;

@@ -178,55 +178,86 @@ def build_packages(work, env, update_url):
     full_env = dict(env, CGO_ENABLED="0", GOOS="linux", GOARCH=ARCH)
     core_env = dict(env, LDFLAGS=ldflags)
 
-    # Build the full edition (publish.sh's go build line) and the core edition.
-    # Full compiles first so every shared non-module Go package populates GOCACHE before core_edition.sh builds the
-    # core-tagged binaries, avoiding duplicate parallel compilation of identical packages on a shared runner.
+    # Build the full edition (publish.sh's go build line) first so every shared non-module Go package populates
+    # GOCACHE before core_edition.sh compiles the core-tagged binaries (running both `go build`s concurrently
+    # duplicates shared package compilation and increased build_packages from ~162s to ~213s in run 52925845915).
     # Passing all ./cmd/<program> targets to one `go build -o <dir>/` invocation shares the Go package graph load and
-    # links every binary in parallel.
+    # links every binary in parallel; full gzip/manifest then overlaps with core compilation.
     stage = work / "full/stage"
     stage.mkdir(parents=True)
+    gzip_level = os.environ.get("PERSONA_CI_GZIP_LEVEL", "-1")
+
+    t_full_start = time.monotonic()
     must(["go", "build", "-tags", tags, "-trimpath", "-ldflags", ldflags, "-o", str(stage) + "/",
           *(f"./cmd/{program}" for program in PROGRAMS)],
          900, "build full edition programs", cwd=SERVER, env=full_env)
+    full_build_s = time.monotonic() - t_full_start
     for program in PROGRAMS:
         shutil.move(str(stage / program), str(full / f"{program}-{PLAT}"))
 
+    # Pack both editions in parallel: core_edition.sh pack verifies the core binaries and cross-checks full/bin
+    # (never modifying full), while pack_full gzips the full binaries and writes full/latest.json. Pass an empty
+    # full-manifest path only after pack_full writes full/latest.json; instead, pack_full overlaps with build_core,
+    # and once build_core finishes, pack_core runs right away with full already packed.
     def pack_full():
+        t1 = time.monotonic()
         binaries = sorted(full.iterdir())
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(binaries)) as gz_pool:
-            list(gz_pool.map(lambda binary: must(["gzip", "-n", "-9", "-k", str(binary)], 300, "gzip"), binaries))
+            list(gz_pool.map(lambda binary: must(["gzip", "-n", gzip_level, "-k", str(binary)], 300, "gzip"), binaries))
         host = str(full / f"personad-{PLAT}")
         # Informal CI install harness (v0.0.0-ci-* packages), not a release path:
         # it does not run `personad release policy-check` or publish.sh's gates.
         must([host, "release", "manifest", "--dir", str(full), "--version", version, "--build", build, "--commit", commit,
               "--out", str(full / "latest.json")], 300, "the full manifest", cwd=ROOT, env=env)
+        return time.monotonic() - t1
 
     def build_core():
+        t0 = time.monotonic()
         # The core edition: the release's own script, which also checks the two editions against each other.
         must([str(ROOT / "scripts/release/core_edition.sh"), "build", str(core), f"linux/{ARCH}"], 900,
              "build the core edition", cwd=ROOT, env=core_env)
+        return time.monotonic() - t0
 
-    # Overlap full gzip/manifest generation with core compilation.
+    def pack_core():
+        t_core_pack = time.monotonic()
+        # Use fast gzip compression inside this disposable local-loopback CI harness (default release packing keeps -9).
+        pack_env = dict(env, PERSONA_CORE_GZIP_LEVEL=gzip_level)
+        must([str(ROOT / "scripts/release/core_edition.sh"), "pack", str(core), version, build, commit, "release", str(full)],
+             600, "pack the core edition", cwd=ROOT, env=pack_env)
+        return time.monotonic() - t_core_pack
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         pack_future = pool.submit(pack_full)
         core_future = pool.submit(build_core)
-        pack_future.result()
-        core_future.result()
-
-    must([str(ROOT / "scripts/release/core_edition.sh"), "pack", str(core), version, build, commit, "release", str(full)],
-         600, "pack the core edition", cwd=ROOT, env=env)
-    # One flat directory, as the site serves it.
+        core_build_s = core_future.result()
+        full_pack_s = pack_future.result()
+    core_pack_s = pack_core()
+    print(f"build_packages timing: full_build={full_build_s:.1f}s full_pack={full_pack_s:.1f}s "
+          f"core_build={core_build_s:.1f}s core_pack={core_pack_s:.1f}s", flush=True)
+    # One flat directory, as the site serves it (hardlink .gz files instead of copying ~150 MB across the same fs).
     site = work / "site"
     (site / "dl").mkdir(parents=True)
+    def _link_or_copy(src, dst):
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+
+    gz_files = sorted(full.glob("*.gz"))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(gz_files))) as hpool:
+        digests = list(hpool.map(sha256, gz_files))
     sums = []
-    for gz in sorted(full.glob("*.gz")):
-        shutil.copy2(gz, site / "dl" / gz.name)
-        sums.append(f"{sha256(gz)}  {gz.name}\n")
+    for gz, digest in zip(gz_files, digests):
+        _link_or_copy(gz, site / "dl" / gz.name)
+        sums.append(f"{digest}  {gz.name}\n")
     (site / "dl/SHA256SUMS").write_text("".join(sums))
     (site / "dl/VERSION").write_text(version + "\n")
     shutil.copy2(full / "latest.json", site / "dl/latest.json")
     for f in sorted((core / "dl").iterdir()):
-        shutil.copy2(f, site / "dl" / f.name)
+        if f.name.endswith(".gz"):
+            _link_or_copy(f, site / "dl" / f.name)
+        else:
+            shutil.copy2(f, site / "dl" / f.name)
     must([sys.executable, str(ROOT / "scripts/persona_identity.py"), "--render-installer", str(ROOT / "scripts/deploy/install.sh"),
           str(site / "install.sh"), update_url], 60, "render install.sh", cwd=ROOT, env=env)
     return {"version": version, "build": int(build), "commit": commit, "site": site, "full": full, "core": core / "bin"}
@@ -522,15 +553,34 @@ def main():
         check('"ok":true' in r.stdout.replace(" ", ""), f"health: {r.stdout[:200]}")
         check(r.stdout.strip().splitlines()[-1] == "core", f"the edition file says {r.stdout.strip().splitlines()[-1]!r}")
         check("modules: loaded none" in r.stdout, "the manager's module list")
-        for program in HUB_PROGRAMS:
+        def _verify_core_program(program):
             got = core.copy_out(f"/root/.persona/bin/{program}", work / f"installed-core-{program}")
             check(sha256(got) == sha256(release["core"] / f"{program}-{PLAT}"), f"the installed {program} is not the core edition's build")
             check(has_core_tag(got, env), f"the installed {program} lacks {CORE_TAG}")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS)) as vpool:
+            list(vpool.map(_verify_core_program, HUB_PROGRAMS))
         version = core.must("~/.persona/bin/personad version -v", "personad version")
         check(version.splitlines()[0] == release["version"] and f"channel release, build {release['build']}" in version,
               f"personad version -v: {version!r}")
+        def wait_hello_features(machine, seconds=30):
+            def probe():
+                code, body, _ = api(machine, "GET", "/api/v1/health")
+                if code != 0:
+                    return None
+                try:
+                    data = json.loads(body)
+                except json.JSONDecodeError:
+                    return None
+                feats = set(data.get("features") or [])
+                return feats if "modules" in feats else None
+            return wait_for("the hello modules marker", seconds, probe)
+
         health = json.loads(r.stdout.splitlines()[0])
         features = set(health.get("features") or [])
+        if "modules" not in features:
+            # The manager prints `modules: loaded none` slightly before its bus hello reaches the hub's /api/v1/health
+            # feature set; wait briefly for that handshake instead of flaking on a tight poll window.
+            features = wait_hello_features(core, 30)
         check("modules" in features, "the hello lacks the modules marker")
         built_in = {p.parent.name for p in (SERVER / "internal/modules").glob("*/module.json")}
         module_flags = sorted(f for f in features if f.startswith("module.") and f.removeprefix("module.") in built_in)
@@ -587,6 +637,9 @@ def main():
         print("installer: a second run without --core kept the core edition", flush=True)
 
         # 4. The full edition from the same directory: the same commands without --core.
+        # Stop the core container first so its background update poller cannot hit /dl/core-latest.json while we
+        # record the full install's own HTTP requests on the shared Site.
+        docker("rm", "--force", "--volumes", core.name, timeout=60)
         shutil.copy2(release["full"] / "latest.json", dl / "latest.json")
         mark = site.mark()
         install(full, blocks, site_url, database("persona_full"), "full edition", edit=lambda s: s.replace(" --core", ""))
@@ -599,9 +652,11 @@ def main():
             raise Failed("the checks never passed on the full edition:\n" + documented_checks(full, False).stderr[-800:] + "\n" + full.log())
         loaded = re.search(r"modules: loaded (.+)", r.stdout)
         check(loaded and loaded.group(1).strip() != "none", f"the full edition's manager loaded {loaded.group(1) if loaded else '?'}")
-        for program in HUB_PROGRAMS:
+        def _verify_full_program(program):
             got = full.copy_out(f"/root/.persona/bin/{program}", work / f"installed-full-{program}")
             check(sha256(got) == sha256(release["full"] / f"{program}-{PLAT}"), f"the installed {program} is not the full edition's build")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS)) as vpool:
+            list(vpool.map(_verify_full_program, HUB_PROGRAMS))
         mark = site.mark()
         code, body, err = api(full, "POST", "/api/v1/hub/update/check")
         check(code == 0, f"the full hub's update check failed: {err.strip()[-400:]}")

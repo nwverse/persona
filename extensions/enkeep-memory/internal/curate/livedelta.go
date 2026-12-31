@@ -137,6 +137,10 @@ func (c *Curator) wrongLineageTombstones(includePending bool) []entry.LineageTom
 	return tombstones
 }
 
+func (c *Curator) wrongLineageBlocks(e *entry.Entry, id string, includePending bool) bool {
+	return store.IsCurrentLineageBlocked(e, id, c.wrongLineageTombstones(includePending))
+}
+
 // wrongLineageDecision checks persisted corrections and, for ordinary writes,
 // corrections that arrived while the primary store was busy.
 func (c *Curator) wrongLineageDecision(e *entry.Entry, id string, includePending bool) store.OwnerRestatementDecision {

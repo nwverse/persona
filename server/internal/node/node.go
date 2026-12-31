@@ -43,6 +43,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
@@ -52,6 +53,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/fullclient"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -70,6 +72,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
+	archiveops "github.com/nwverse/persona/server/internal/node/machineops/local/archive"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -123,8 +126,9 @@ type Node struct {
 	runtimeItemsFlights      runtimeItemsFlightGroup
 	runtimeUserInputsFlights runtimeUserInputsFlightGroup
 	runtimeBackfillGate      runtimereg.ReadGate // yields bulk runtime backfills to foreground reads/watches (runtimeunlisted.go)
-	// usageDirs resolves the directories the usage names, while this connection's manager keeps them (usage_dirs.go).
-	usageDirs usageDirsOn
+	// usageDirs is the ledger-owned slot for the directory book while this
+	// connection's manager keeps directory attribution (usage_dirs.go).
+	usageDirs usageledger.DirBookHolder
 
 	// Only the manager's initial node.info can negotiate source delivery on this connection.
 	sourceSend            atomic.Pointer[bool]
@@ -320,6 +324,7 @@ type Node struct {
 	panePIDs            map[string]panePID                      // pane -> its claude pid (machines without herdr's claude integration)
 	processSessions     map[string]string                       // pane -> session its claude process last named (panes_bind.go)
 	codexPanePIDs       map[string]codexPanePID                 // pane -> its running codex pid (codex_terminal_modes.go)
+	codexPanes          codexhome.PaneTracker                   // codex pane appearances, restarts, and guessed rows
 	paneSeen            map[string]time.Time                    // claude pane without a host session id -> first seen (zero: there when node started)
 	settings            modelpool.Settings                      // the one mode/effort/model/confirmation ledger (modes.go)
 	ultracodes          map[string]*ultracodeState              // independent Claude ultracode workflow book (ultracode.go)
@@ -372,18 +377,17 @@ type Node struct {
 
 	assistantManagerID atomic.Pointer[string] // nil: unknown; empty: explicitly unowned
 
-	oldCache         map[string]codexhistory.OpaqueEntry // opaque-id hits and misses, bounded by directory stamps and a one-minute TTL
-	takeovers        codexTakeovers
-	claudeTakeovers  claudeTakeovers
-	usageWindowsOnce sync.Once
-	usageWindows     *orchestrator.Windows // subscription rate-limit windows (agentexec/usagequota, #2432)
-	machineID        string
-	channelStarts    channelStartBook        // receipts for plugin-channel first turns
-	echoes           transcriptindex.EchoLog // sends tied to their transcript lines (echo.go)
-	goalSync         codexGoalSyncBook       // one pause/resume attempt per task wait generation (codex_goal_sync.go)
-	withdraws        withdrawState           // messages Claude Code took back before answering them (withdrawn.go)
-	cx               codexCards              // Codex questions and approvals listed to the hub (codexask.go)
-	forked           map[string]bool         // sessions "Branch to new chat" made (fork.go): listed however short they are
+	oldCache        map[string]codexhistory.OpaqueEntry // opaque-id hits and misses, bounded by directory stamps and a one-minute TTL
+	takeovers       codexTakeovers
+	claudeTakeovers claude.TakeoverBook[claude.TakeoverPlan]
+	usageWindows    orchestrator.WindowsHolder // subscription rate-limit windows owner (agentexec/usagequota, #2432)
+	machineID       string
+	channelStarts   channelStartBook        // receipts for plugin-channel first turns
+	echoes          transcriptindex.EchoLog // sends tied to their transcript lines (echo.go)
+	goalSync        codexGoalSyncBook       // one pause/resume attempt per task wait generation (codex_goal_sync.go)
+	withdraws       withdrawState           // messages Claude Code took back before answering them (withdrawn.go)
+	cx              codexCards              // Codex questions and approvals listed to the hub (codexask.go)
+	forked          map[string]bool         // sessions "Branch to new chat" made (fork.go): listed however short they are
 	// forked background supervision round session id -> base supervisor id (assistant_round.go)
 	// ccPlugins: Persona's Claude Code plugin in the sessions outside Persona's terminals that loaded it (ccplugin.go).
 	ccPlugins ccPluginRegistry
@@ -398,15 +402,14 @@ type Node struct {
 	machineFilesOnce  sync.Once
 	machineFiles      *filelocal.Files // file operations and knowledge (machineops/local)
 	machineEditorOnce sync.Once
-	machineEditor     *filelocal.Editor  // rename/move/trash/restore owner (machineops/local)
-	machineMaker      *filelocal.Maker   // mkdir/write/zip/copy/chmod owner (machineops/local)
-	archiveStreams    archiveStreamCache // bounded in-memory cursors for file.archive_entry (file_archive.go)
+	machineEditor     *filelocal.Editor // rename/move/trash/restore owner (machineops/local)
+	machineMaker      *filelocal.Maker  // mkdir/write/zip/copy/chmod owner (machineops/local)
+	archiveStreams    archiveops.Cache  // bounded in-memory cursors for file.archive_entry (machineops/local/archive)
 	systemInfo        machineops.SystemInfo
 	health            machineops.HealthMonitor // disks and limits near exhaustion, read with the samples (machine_health.go)
 
-	// Streaming uploads and test hooks for machine file browser (machine_files_write.go).
-	mfUps                        machineFileUploads
-	machineFileUploadMaxBytes    int64  // test override (0 = proto.MachineFileUploadMaxBytes)
+	// Streaming upload registry for the machine file browser (machineops/local).
+	mfUploads                    filelocal.UploadRegistry
 	machineFileWriteBeforeVerify func() // test hook invoked before pre-rename re-verification
 	machineFilePreviewAfterRead  func() // test hook invoked after preview read before post-read stat verification
 	copyBeforeTreeHook           func() // test hook invoked in copyOne before copyTree
@@ -509,11 +512,10 @@ type Node struct {
 	streams *streams.Mux
 	preview previewlocal.Host
 
-	// paneClaudes: when the outside-claude list first saw each claude whose environment names an engine pane, by pid
-	// (claudeInPane's grace while its engine has not reported it yet).
-	paneClaudes map[int]claude.PaneGraceSeen
+	// paneClaudes owns the grace clock for claudes whose environment names an engine pane.
+	paneClaudes claude.PaneGraceBook
 	// workspaceDirs avoids resolving every listed session directory every second.
-	workspaceDirs workspaceDirectoryCache
+	workspaceDirs localws.SessionDirectoryCache
 
 	// fileUse: when each parsed transcript in files was last asked for (a counter), to drop the least recently used.
 
@@ -719,7 +721,7 @@ func New(version string, args ...any) (*Node, error) {
 		}
 	}
 	n.sessionScope = scope
-	if wd, werr := n.workRoots.Dir(home, dir); werr != nil {
+	if wd, werr := n.workRoots.DirForStartup(home, dir); werr != nil {
 		return nil, werr
 	} else if wd != "" {
 		if n.offLimitsResolved(wd) != nil {
@@ -879,8 +881,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer n.preview.Close()
 	defer n.endScreenLinks()
 	defer n.streams.CloseAll()
-	defer n.mfUps.reg.AbortAll()
-	defer n.archiveStreams.closeAll()
+	defer n.mfUploads.AbortAll()
+	defer n.archiveStreams.CloseAll()
 	defer n.fullViews().CloseAll() // none of the web's full herdr clients outlives this hub connection
 	defer func() {
 		if n.handsOn == nil {

@@ -174,7 +174,7 @@ class ServerModuleBuildsTests(unittest.TestCase):
 
             seen = []
 
-            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None):
+            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None, env=None):
                 seen.append(cmd)
                 return mock.Mock(returncode=0, stdout=f"OK {' '.join(cmd)}\n")
 
@@ -188,8 +188,22 @@ class ServerModuleBuildsTests(unittest.TestCase):
                 os.chdir(prev_cwd)
 
             self.assertEqual(rc, 0)
-            self.assertIn(["go", "build", "-p", "3", "-tags", "persona_without_alpha", "./..."], seen)
-            self.assertIn(["go", "test", "-p", "3", "-tags", "persona_without_beta_one", "-count=1", "-timeout=4m", "./internal/modules/all/..."], seen)
+            self.assertIn(["go", "build", "-p", "3", "-ldflags=-w", "-tags", "persona_without_alpha", "./..."], seen)
+            self.assertIn(
+                [
+                    "go",
+                    "test",
+                    "-p",
+                    "3",
+                    "-ldflags=-w",
+                    "-tags",
+                    "persona_without_beta_one",
+                    "-count=1",
+                    "-timeout=4m",
+                    "./internal/modules/all/...",
+                ],
+                seen,
+            )
             self.assertEqual(seen[-1], ["go", "test", "-count=1", "-timeout=4m", "./internal/archguard"])
 
     def test_failure_in_any_module_returns_nonzero_and_skips_archguard(self):
@@ -203,7 +217,7 @@ class ServerModuleBuildsTests(unittest.TestCase):
 
             seen = []
 
-            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None):
+            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None, env=None):
                 seen.append(cmd)
                 if "persona_without_beta" in cmd and cmd[1] == "build":
                     return mock.Mock(returncode=2, stdout="compile error in beta\n")
@@ -226,12 +240,46 @@ class ServerBuildSubLanesTests(unittest.TestCase):
     def test_module_build_sharding_partitions_every_module_once(self):
         modules = [f"mod-{i:02d}" for i in range(10)]
         seen = []
-        for idx in range(1, 6):
-            slice_i = smb.select_shard(modules, (idx, 5))
-            self.assertEqual(len(slice_i), 2)
+        for idx in range(1, 11):
+            slice_i = smb.select_shard(modules, (idx, 10))
+            self.assertEqual(len(slice_i), 1)
             seen.extend(slice_i)
         self.assertEqual(sorted(seen), modules)
         self.assertEqual(len(set(seen)), len(modules))
+
+    def test_single_module_shard_uses_higher_default_go_procs(self):
+        with tempfile.TemporaryDirectory(prefix="persona-smb-single-") as tmp_str:
+            root = Path(tmp_str)
+            server_dir = root / "server"
+            for mod in ("alpha", "beta"):
+                p = server_dir / "internal/modules" / mod / "module.json"
+                p.parent.mkdir(parents=True)
+                p.write_text("{}", encoding="utf-8")
+
+            seen = []
+            seen_envs = []
+
+            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None, env=None):
+                seen.append(cmd)
+                seen_envs.append((cmd[:2], env))
+                return mock.Mock(returncode=0, stdout="ok\n")
+
+            prev_cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                clean_env = {k: v for k, v in os.environ.items() if not k.startswith("CI_SERVER_MODULE_")}
+                with mock.patch.object(smb.subprocess, "run", side_effect=fake_run), \
+                        mock.patch.dict(os.environ, clean_env, clear=True):
+                    self.assertEqual(smb.main(["--shard", "1/2", "--skip-archguard"]), 0)
+            finally:
+                os.chdir(prev_cwd)
+
+            build_cmd = next(cmd for cmd in seen if cmd[:2] == ["go", "build"])
+            test_cmd = next(cmd for cmd in seen if cmd[:2] == ["go", "test"])
+            self.assertEqual(build_cmd[build_cmd.index("-p") + 1], str(smb.DEFAULT_SINGLE_MODULE_OVERLAP_GO_PROCS))
+            self.assertIn("-ldflags=-w", build_cmd)
+            self.assertEqual(test_cmd[test_cmd.index("-p") + 1], str(smb.DEFAULT_SINGLE_MODULE_OVERLAP_GO_PROCS))
+            self.assertIn("-ldflags=-w", test_cmd)
 
     def test_module_build_cli_shard_and_archguard_only_modes(self):
         with tempfile.TemporaryDirectory(prefix="persona-smb-shard-") as tmp_str:
@@ -244,7 +292,7 @@ class ServerBuildSubLanesTests(unittest.TestCase):
 
             seen = []
 
-            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None):
+            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None, env=None):
                 seen.append(cmd)
                 return mock.Mock(returncode=0, stdout="ok\n")
 
@@ -312,10 +360,10 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             self.assertEqual(sorted(split_rows), sorted(full_non_module))
             self.assertEqual(len({row[0] for row in split_rows}), len(split_rows))
 
-            for idx in range(1, 6):
+            for idx in range(1, 11):
                 mod_rows = trace(f"build-modules-{idx}")
                 self.assertEqual(len(mod_rows), 1)
-                self.assertIn(f"--shard {idx}/5 --skip-archguard", mod_rows[0][2])
+                self.assertIn(f"--shard {idx}/10 --skip-archguard", mod_rows[0][2])
             arch_rows = trace("build-archguard")
             self.assertEqual(len(arch_rows), 1)
             self.assertIn("--archguard-only", arch_rows[0][2])
@@ -376,6 +424,46 @@ class ServerBuildSubLanesTests(unittest.TestCase):
         self.assertIn('*(f"./cmd/{program}" for program in PROGRAMS)', text)
         self.assertIn("prepare_containers", text)
         self.assertIn("core_edition.sh", text)
+
+    def test_core_smoke_and_samples_skip_dwarf_and_overlap_postgres(self):
+        smoke_text = (ROOT / "scripts/ci/core-only-smoke.py").read_text(encoding="utf-8")
+        self.assertIn('["go", "build", "-ldflags=-w"]', smoke_text)
+        self.assertIn('["go", "test", "-ldflags=-w", "-vet=off"', smoke_text)
+        self.assertIn("concurrent.futures.ThreadPoolExecutor", smoke_text)
+        for sample_name in ("core-sample.py", "schedule-sample.py"):
+            text = (ROOT / "scripts/ci" / sample_name).read_text(encoding="utf-8")
+            self.assertIn('("personad", "persona-hub", "persona-manager")', text)
+            self.assertIn("concurrent.futures.ThreadPoolExecutor", text)
+
+    def test_gofmt_runs_chunks_in_parallel_preserving_sorted_output(self):
+        import contextlib
+        import io
+        import gofmt as gofmt_mod
+        with tempfile.TemporaryDirectory(prefix="persona-gofmt-par-") as tmp_str:
+            root = Path(tmp_str)
+            files = []
+            for idx in range(250):
+                p = root / f"f{idx:03d}.go"
+                p.write_text("package p\n", encoding="utf-8")
+                files.append(str(p))
+
+            def fake_run(argv, **_):
+                # Report the first file of each chunk so output order proves deterministic ordering.
+                return subprocess.CompletedProcess(argv, 0, argv[2] + "\n", "")
+
+            buf = io.StringIO()
+            with mock.patch.object(gofmt_mod, "run_command", side_effect=fake_run), \
+                    contextlib.redirect_stdout(buf):
+                rc = gofmt_mod.main(files)
+            self.assertEqual(rc, 1)
+            self.assertEqual(
+                buf.getvalue().splitlines(),
+                [
+                    f"gofmt: needs formatting (run gofmt -w): {files[0]}",
+                    f"gofmt: needs formatting (run gofmt -w): {files[100]}",
+                    f"gofmt: needs formatting (run gofmt -w): {files[200]}",
+                ],
+            )
 
 
 if __name__ == "__main__":
