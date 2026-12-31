@@ -872,6 +872,7 @@ go server/internal/extmgr/moduleslot core
 go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/nodeslots core
 go server/internal/extmgr/outboundhooks core
+go server/internal/extmgr/outwardpreview core
 go server/internal/extmgr/outwardwrite core
 go server/internal/extmgr/owneraction core
 go server/internal/extmgr/procdrain core
@@ -1083,6 +1084,7 @@ go server/internal/node/agentexec/t3code/status core
 go server/internal/node/agentexec/t3code/visit core
 go server/internal/node/agentexec/t3code/visit/t3codevisittest core
 go server/internal/node/agentexec/termhost core
+go server/internal/node/agentexec/termhost/fullclient core
 go server/internal/node/agentexec/termhost/herdr core
 go server/internal/node/agentexec/termhost/herdr/classic core
 go server/internal/node/agentexec/termhost/hostproc core
