@@ -55,6 +55,7 @@ registerHooks({
           export const nativeMemoryOptimizer = { handleMemoryLevel() {} };
           export const registerNativeCoreProjections = () => [];
           export const registerNativeCoreContinuity = () => true;
+          export const registerNativeCoreSync = () => true;
           export const registerNativeCoreStorage = () => true;
           export const registerNativeScreenVideoDecoder = () => {};
           export const clearNativeCoreCaches = () => {};

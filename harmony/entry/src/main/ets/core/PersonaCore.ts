@@ -1,6 +1,10 @@
 import native from 'libpersona_core_ohos.so';
-import type { Action, ChatPatch, CoreConfig, Effect, LaunchPatch } from './rustcore/WireTypes';
-import { decodeChatPatch, decodeEffect, decodeLaunchPatch, encodeAction, encodeCoreConfig } from '../generated/Wire';
+import type { Action, ChatPatch, CoreConfig, Effect, LaunchPatch, SyncCommand, SyncReply } from './rustcore/WireTypes';
+import {
+  decodeChatPatch, decodeEffect, decodeLaunchPatch, decodeSyncReply, encodeAction, encodeCoreConfig, encodeSyncCommand
+} from '../generated/Wire';
+
+export type SyncExecutor = (handle: number, bytes: Uint8Array) => Promise<Uint8Array>;
 
 export interface CoreHost {
   changed(version: number): void;
@@ -52,6 +56,15 @@ export class PersonaCore {
     const view = new PersonaCore();
     view.handle = handle;
     return view;
+  }
+
+  /** The executor must run the blocking registry call off the UI thread. Never publish a retired reply. */
+  async sync(command: SyncCommand, execute: SyncExecutor): Promise<SyncReply> {
+    const handle = this.handle;
+    if (handle === null) throw new Error('core is closed');
+    const bytes = await execute(handle, encodeSyncCommand(command));
+    if (this.handle !== handle) throw new Error('core is closed');
+    return decodeSyncReply(bytes);
   }
 
   dispatch(action: Action): boolean {

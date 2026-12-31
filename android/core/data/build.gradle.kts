@@ -23,6 +23,7 @@ dependencies {
     implementation(project(":core:contracts"))
     implementation(project(":core:domain"))
     implementation(project(":core:rustcore"))
+    debugImplementation(project(":core:hub"))
     api(project(":core:inbox"))
     implementation(libs.androidx.core)
     implementation(libs.room.runtime)

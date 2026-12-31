@@ -270,7 +270,7 @@ func TestMeetingAgentBusFanoutIsolationAndFilters(t *testing.T) {
 	waitUntil(t, 2*time.Second, func() bool {
 		fastMu.Lock()
 		defer fastMu.Unlock()
-		return len(fastSeen) >= 8
+		return len(fastSeen) >= 9
 	})
 	select {
 	case ev := <-shareCh:

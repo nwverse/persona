@@ -2,11 +2,15 @@ package taskapp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/todo/queuedplans"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -17,7 +21,26 @@ type PlanTaskSettlementStore interface {
 	LinkTodoAgentForPlanTask(context.Context, string, string, string, string, string, string, string, string, string, bool, time.Time, string, int, string, ...*db.TodoRun) ([]string, error)
 }
 
-// AdmissionRecovery remembers only failed claims across startup passes.
+// AdmissionWrite preserves a failed conditional write for the next sweep.
+func AdmissionWrite(saved bool) error {
+	if !saved {
+		return errors.New("admission write did not commit")
+	}
+	return nil
+}
+
+// SettlementReadError preserves best-effort checks for unclaimed starts.
+func SettlementReadError(err, missing error, claimed, keyed bool) error {
+	if errors.Is(err, missing) && (claimed || keyed) {
+		return db.ErrStartAttemptSuperseded
+	}
+	if claimed {
+		return err
+	}
+	return nil
+}
+
+// AdmissionRecovery remembers only unfinished claims across startup passes.
 // A new manager takes a fresh snapshot on its first pass.
 type AdmissionRecovery struct {
 	done    atomic.Bool
@@ -33,8 +56,18 @@ type admissionClaim struct {
 
 func (r *AdmissionRecovery) Load() bool { return r.done.Load() }
 
+// Tracks lets the ordinary sweep handle a closure outside the startup snapshot,
+// even while a different machine has not answered. Avoid waiting behind node I/O.
+func (r *AdmissionRecovery) Tracks(plan string, index int, todo, snapshot string) bool {
+	if !r.mu.TryLock() {
+		return true
+	}
+	defer r.mu.Unlock()
+	return r.pending[admissionClaim{plan, todo, index, snapshot}]
+}
+
 // VisitAdmission runs the recovery action only for a claim from the first pass.
-type VisitAdmission func(plan string, index int, todo string, snapshot string, apply func() bool)
+type VisitAdmission func(plan string, index int, todo string, snapshot string, apply func() error)
 
 func (r *AdmissionRecovery) Recover(scan func(VisitAdmission)) error {
 	r.mu.Lock()
@@ -44,18 +77,20 @@ func (r *AdmissionRecovery) Recover(scan func(VisitAdmission)) error {
 	}
 	pending := make(map[admissionClaim]bool)
 	var failures []error
-	scan(func(plan string, index int, todo string, snapshot string, apply func() bool) {
+	scan(func(plan string, index int, todo string, snapshot string, apply func() error) {
 		key := admissionClaim{plan, todo, index, snapshot}
 		if r.pending != nil && !r.pending[key] {
 			return
 		}
-		if !apply() {
+		if err := apply(); err != nil {
 			pending[key] = true
-			failures = append(failures, errors.New("could not recover admission claim for "+todo))
+			if !errors.Is(err, startfailure.ErrStillPending) {
+				failures = append(failures, fmt.Errorf("could not recover admission claim for %s: %w", todo, err))
+			}
 		}
 	})
 	r.pending = pending
-	r.done.Store(len(failures) == 0)
+	r.done.Store(len(pending) == 0)
 	return errors.Join(failures...)
 }
 
@@ -119,4 +154,43 @@ func ClaimTarget(sent bool, machine string, since, queued, now time.Time) (strin
 		since = queued
 	}
 	return machine, since
+}
+
+// QueuedAssignments keeps ambiguous execution bindings nil, including two matching tasks in one plan.
+func QueuedAssignments[P, T any](plans []P, started func(P) ([]T, bool), binding func(*T) (string, bool)) map[string]*T {
+	out := make(map[string]*T)
+	for _, plan := range plans {
+		tasks, ok := started(plan)
+		if !ok {
+			continue
+		}
+		for i := range tasks {
+			id, queued := binding(&tasks[i])
+			if !queued || id == "" {
+				continue
+			}
+			if _, found := out[id]; found {
+				out[id] = nil
+			} else {
+				out[id] = &tasks[i]
+			}
+		}
+	}
+	return out
+}
+
+// QueuedAssignmentsForIDs matches the single-ID store query, which counts distinct
+// plans and keeps the first matching task within each plan.
+func QueuedAssignmentsForIDs[T any](ctx context.Context, store any, ids []string, decode func(db.TaskPlanRow) []T) (map[string]*T, error) {
+	st, ok := store.(interface {
+		TaskPlansQueuedForTodos(context.Context, []string) ([]db.TaskPlanRow, error)
+	})
+	if !ok || len(ids) == 0 {
+		return map[string]*T{}, nil
+	}
+	rows, err := st.TaskPlansQueuedForTodos(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	return queuedplans.Unique(rows, ids, func(row db.TaskPlanRow) json.RawMessage { return row.Tasks }, decode), nil
 }

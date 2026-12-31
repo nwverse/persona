@@ -136,6 +136,12 @@ on paged items. If an earlier-page read first sees the change, discard the old s
 replacement's latest page. Fold ranges have no history field, so keep the request's owner through delivery.
 Exercise both orders in which the page and the replacement WebSocket batch can arrive.
 
+## Replace the retry owner when a network path changes (#51872)
+
+A path change invalidates the pending dial's epoch. Drop its retry lease as well. Seed a new driver with the current
+path, including offline startup, and replace an unowned retry if recovery and a socket failure cross. A live route
+with writes can defer replacement; a dead one still needs a retry. Test both orders with a retained voice socket.
+
 ## Size socket limits per stream, not per read
 
 The Hub's session list on `/api/v1/ws` grows with the fleet and can pass 1 MiB in one event; a client-wide 1 MiB

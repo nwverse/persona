@@ -281,6 +281,7 @@ pub unsafe extern "C" fn persona_core_drain_launch(
 /// Send one SyncCommand to the worker and wait for the matching SyncReply. See `persona_core.h`.
 /// # Safety
 /// `core` is an opaque runtime ID or null. `command` is valid for `length` bytes during this call.
+#[cfg(not(all(target_os = "android", feature = "release-android")))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn persona_core_sync(
     core: *mut PersonaCore,

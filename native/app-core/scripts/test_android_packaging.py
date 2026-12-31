@@ -65,6 +65,33 @@ class AndroidPackageReportTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'unexpected native library'):
                     runner.verify_test_libraries(apk, not attribution)
 
+    def test_release_guard_rejects_sync_exports_in_either_abi_and_missing_abi(self):
+        guard_path = ROOT / 'native/app-core/scripts/check-android-sort-shadow.py'
+        valid = '\n'.join(sorted(guard.RELEASE_JNI)) + '\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            readelf = root / 'readelf'
+            readelf.write_text('#!/bin/sh\nwhile IFS= read -r line; do printf "%s\\n" "$line"; done < "$3"\n')
+            readelf.chmod(0o700)
+            libs = [root / abi / 'libpersona_core.so' for abi in report.ABIS]
+
+            def run():
+                return subprocess.run(['python3', '-I', str(guard_path), str(root), str(readelf)], capture_output=True, text=True)
+
+            for lib in libs:
+                lib.parent.mkdir()
+                lib.write_text(valid)
+            self.assertEqual(run().returncode, 0)
+            for lib in libs:
+                for symbol in ('Java_persona_core_rustcore_NativeBridge_sync', 'persona_core_sync'):
+                    lib.write_text(valid + symbol + '\n')
+                    result = run()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(symbol, result.stdout)
+                lib.write_text(valid)
+            libs[0].unlink()
+            self.assertNotEqual(run().returncode, 0)
+
     def test_elf_machine_and_every_load_alignment_are_required(self):
         data = bytearray(0x100)
         data[:8] = b'\x7fELF\x02\x01\x01\x00'

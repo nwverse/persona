@@ -1,4 +1,9 @@
 import native from 'libpersona_core_ohos.so';
+import { systemDateTime } from '@kit.BasicServicesKit';
+import { taskpool } from '@kit.ArkTS';
+import { registerSyncCoreFactory } from '../core/CoreSyncDriver';
+import type { SyncCoreClient } from '../core/CoreSyncDriver';
+import type { SyncCommand, SyncReply } from '../core/rustcore/WireTypes';
 import {
   hasContinuityCoreFactory,
   registerContinuityCoreFactory
@@ -217,4 +222,39 @@ export function registerNativeCoreStorage(): boolean {
   registerStorageCoreFactory(null, eraseCoreDirectory);
   storageDiagnostic('unavailable');
   return false;
+}
+
+// Only the handle and owned command bytes cross isolates. The runtime registry is process-wide.
+@Concurrent
+function runSync(handle: number, bytes: Uint8Array): Uint8Array {
+  return native.coreSync(handle, bytes);
+}
+
+async function executeSync(handle: number, bytes: Uint8Array): Promise<Uint8Array> {
+  return await taskpool.execute(new taskpool.Task(runSync, handle, bytes)) as Uint8Array;
+}
+
+class NativeSyncClient implements SyncCoreClient {
+  private readonly core = new PersonaCore();
+
+  open(): void {
+    // A sync-only runtime never dispatches chat actions or receives wakes.
+    this.core.open({ changed: (): void => {}, run: (): void => {} });
+  }
+
+  now(): number { return systemDateTime.getUptime(systemDateTime.TimeType.STARTUP); }
+  sync(command: SyncCommand): Promise<SyncReply> { return this.core.sync(command, executeSync); }
+  close(): void { this.core.close(); }
+}
+
+export function registerNativeCoreSync(): boolean {
+  registerSyncCoreFactory(null);
+  try {
+    if (typeof native.coreSync !== 'function' || typeof native.coreCreate !== 'function' ||
+      typeof native.coreConfig !== 'function' || typeof native.coreClose !== 'function') return false;
+    registerSyncCoreFactory((): SyncCoreClient => new NativeSyncClient());
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
