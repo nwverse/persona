@@ -117,7 +117,11 @@ App Shortcut phrase.
   out (`IntentPicker.waiting`, #5257), by the tab badges' rule (`TabBadges.place`): Persona's own cards count; a quiet
   task's agent's (the hub's `quiet`, #1731) and a muted agent's (itself or its space unless turned back on, from each
   group's `GET /api/v1/mutes`, or the hub's `muted` stamp on the card) are skipped. So is one of a folder the user hides,
-  by the hub's row or by what the app knows where the hub has none (`IntentSupport.waiting`, #51949). A blocked bot's card
+  by the hub's row or by what the app knows where the hub has none (`IntentSupport.waiting`, #51949). Where neither the first
+  card's chat nor the one it is folded under has a row, the hub is asked for them by id first (`IntentPicker.checkingFirst`,
+  at most three reads). Without an answer that card stays the first: Siri says that it waits, not what it asks, and sends
+  the user to the app. If it turns out to be hidden, the next one is read out, and approved from the next request on. If the
+  hub has no row either, Siri reads the card out as before and does not approve it. A blocked bot's card
   counts, and is neither read out nor settled; where only such cards wait, both intents say to handle it in Orca. So Siri
   never approves a card other than the one it just read out.
 - `permission` → `{allow:true}`; `plan` → `{approve:true, mode:"acceptEdits"}`, as the notification and Live Activity buttons

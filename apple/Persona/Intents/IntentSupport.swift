@@ -290,9 +290,10 @@ nonisolated enum IntentPicker {
     }
 
     /// `shown`, once the hub was asked by id (`ask`) about the first card where neither its chat nor the one it is folded under has a row:
-    /// Siri neither reads out nor settles what may be of a folder the user hides. A hidden one leaves, and the next is the first. Without an
-    /// answer the card stays the first and is only said to wait. Where the hub has no row either, it is read out as ever, but one that is
-    /// folded is not settled, for nobody knows the chat it would be shown under. Each chat is asked for once, and `limit` of them in all.
+    /// Siri neither reads out nor settles what may be of a folder the user hides. Without an answer the card stays the first and is only said
+    /// to wait. A hidden one leaves, and the next is read out, but not settled in the same breath: Siri may just have spoken of the other.
+    /// Where the hub has no row either, the card is read out as ever, but one that is folded is not settled, for nobody knows the chat it
+    /// would be shown under. Each chat is asked for once, and `limit` of them in all.
     @MainActor static func checkingFirst(_ interactions: [Interaction], rows: [Session], sessions: [Session], mutes: [String: Pins],
                                          hidden: (SessionKey) -> Bool, limit: Int = 3,
                                          ask: @MainActor (SessionKey) async -> APIClient.CardSession) async -> [Interaction] {
@@ -314,7 +315,10 @@ nonisolated enum IntentPicker {
                 if places.count > 1 { cards[at].requiresReview = true }
                 return cards
             }
+            let count = cards.count
             cards.removeAll { card in CardVisibility.hides(card) { marks[$0] ?? (hidden($0) ? true : nil) } }
+            guard cards.count < count, let next = waiting(cards, sessions: sessions, mutes: mutes).first else { return cards }
+            for i in cards.indices where cards[i].uid == next.uid { cards[i].requiresReview = true }
         }
         return cards
     }

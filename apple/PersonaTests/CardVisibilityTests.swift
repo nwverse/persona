@@ -68,14 +68,14 @@ import Testing
         func far(_ chat: String = "far", at second: Int = 1, under parent: String? = nil) throws -> Interaction { try card(chat, at: second, under: parent) }
         struct Ask { let name: String, cards: [Interaction], answers: [String: APIClient.CardSession], asked: [String], counted: Int, first: String, says: Bool, settles: Bool }
         let cases = [
-            Ask(name: "hidden", cards: [try far()], answers: ["far": hidden], asked: ["far"], counted: 1, first: "ix-open", says: true, settles: true),
+            Ask(name: "hidden", cards: [try far()], answers: ["far": hidden], asked: ["far"], counted: 1, first: "ix-open", says: true, settles: false),
             Ask(name: "shown", cards: [try far()], answers: ["far": shown], asked: ["far"], counted: 2, first: "ix-far", says: true, settles: false),
             Ask(name: "no row", cards: [try far()], answers: ["far": .none], asked: ["far"], counted: 2, first: "ix-far", says: true, settles: false),
             Ask(name: "no answer", cards: [try far()], answers: [:], asked: ["far"], counted: 2, first: "ix-far", says: false, settles: false),
-            Ask(name: "folded, hidden itself", cards: [try far(under: "p")], answers: ["far": hidden], asked: ["far"], counted: 1, first: "ix-open", says: true, settles: true),
+            Ask(name: "folded, hidden itself", cards: [try far(under: "p")], answers: ["far": hidden], asked: ["far"], counted: 1, first: "ix-open", says: true, settles: false),
             Ask(name: "folded, shown itself", cards: [try far(under: "p")], answers: ["far": shown], asked: ["far"], counted: 2, first: "ix-far", says: true, settles: true),
             Ask(name: "folded under a hidden one", cards: [try far(under: "p"), try far("two", at: 2, under: "p")], answers: ["far": .none, "p": hidden],
-                asked: ["far", "p"], counted: 1, first: "ix-open", says: true, settles: true),
+                asked: ["far", "p"], counted: 1, first: "ix-open", says: true, settles: false),
             Ask(name: "folded under a shown one", cards: [try far(under: "p")], answers: ["far": .none, "p": shown], asked: ["far", "p"], counted: 2, first: "ix-far", says: true, settles: true),
             Ask(name: "folded, no row of either", cards: [try far(under: "p")], answers: ["far": .none, "p": .none], asked: ["far", "p"], counted: 2, first: "ix-far", says: true, settles: false),
             Ask(name: "folded, no answer for the other", cards: [try far(under: "p")], answers: ["far": .none], asked: ["far", "p"], counted: 2, first: "ix-far", says: false, settles: false),
@@ -96,6 +96,9 @@ import Testing
             let says = PersonaStatusIntent.text(sessions: rows, interactions: cards, mutes: [:])
             #expect(says.contains("asks in \(target.sessionID)") == c.says && says.components(separatedBy: "asks in").count == (c.says ? 2 : 1), "\(c.name)")
         }
+        // The one before was known to be hidden from the start: the next has been read out, and may be settled.
+        let next = await IntentPicker.checkingFirst([open, try far()], rows: rows, sessions: rows, mutes: [:], hidden: { $0.sessionID == "far" }) { _ in .failed }
+        #expect(next == [open] && ApproveFirstIntent.resolution(for: open) != nil)
     }
 
     // MARK: The watch
