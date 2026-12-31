@@ -676,8 +676,16 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 	}
 	runTag := cmdName + ":" + j.OpID
 	st.Lock()
-	curMonth, _ := st.EventsFileMonth()
-	curSize, _ := st.EventsFileSize()
+	curMonth, merr := st.EventsFileMonth()
+	if merr != nil && !os.IsNotExist(merr) {
+		st.Unlock()
+		return nil, fmt.Errorf("read events.jsonl month before undo: %w", merr)
+	}
+	curSize, serr := st.EventsFileSize()
+	if serr != nil && !os.IsNotExist(serr) {
+		st.Unlock()
+		return nil, fmt.Errorf("stat events.jsonl before undo: %w", serr)
+	}
 	var (
 		effectiveOffset int64
 		effectiveMonth  string
@@ -688,8 +696,23 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 		effectiveMonth = j.UndoEventsFileMonth
 		effectiveDigest = j.UndoEventsBaseDigest
 	} else if !recoveringPrepared && !wasUndoing {
-		// Fresh committed -> undoing transition: record current active log boundary.
-		dig, _ := st.EventsBoundaryDigest(curSize)
+		// Fresh committed -> undoing transition: ensure trailing newline on a
+		// valid EOF event missing '\n' before capturing the boundary digest.
+		if curSize > 0 {
+			if repaired, terr := st.RepairEventTailFrom(0); terr != nil {
+				st.Unlock()
+				return nil, fmt.Errorf("repair events.jsonl tail before capturing undo boundary: %w", terr)
+			} else if repaired {
+				if sz2, serr2 := st.EventsFileSize(); serr2 == nil {
+					curSize = sz2
+				}
+			}
+		}
+		dig, derr := st.EventsBoundaryDigest(curSize)
+		if derr != nil && !os.IsNotExist(derr) {
+			st.Unlock()
+			return nil, fmt.Errorf("digest events.jsonl boundary before undo: %w", derr)
+		}
 		if rerr := history.RecordUndoPhaseEventsBase(hs, jp, j, curSize, curMonth, dig); rerr != nil {
 			st.Unlock()
 			return nil, fmt.Errorf("record undo events base offset: %w", rerr)
@@ -703,7 +726,11 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 		effectiveMonth = j.EventsFileMonth
 		effectiveDigest = j.EventsBaseDigest
 	} else {
-		dig, _ := st.EventsBoundaryDigest(curSize)
+		dig, derr := st.EventsBoundaryDigest(curSize)
+		if derr != nil && !os.IsNotExist(derr) {
+			st.Unlock()
+			return nil, fmt.Errorf("digest events.jsonl boundary before undo: %w", derr)
+		}
 		if rerr := history.RecordUndoPhaseEventsBase(hs, jp, j, curSize, curMonth, dig); rerr != nil {
 			st.Unlock()
 			return nil, fmt.Errorf("record undo events base offset: %w", rerr)
@@ -716,7 +743,12 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 	if (effectiveMonth != "" && curMonth != effectiveMonth) || curSize < effectiveOffset {
 		rotated = true
 	} else if effectiveOffset > 0 {
-		if ok, merr := st.MatchesEventsBoundary(effectiveOffset, effectiveDigest); merr != nil || !ok {
+		ok, berr := st.MatchesEventsBoundary(effectiveOffset, effectiveDigest)
+		if berr != nil && !os.IsNotExist(berr) {
+			st.Unlock()
+			return nil, fmt.Errorf("verify events.jsonl boundary before undo: %w", berr)
+		}
+		if !ok {
 			rotated = true
 		}
 	}

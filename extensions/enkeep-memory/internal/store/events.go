@@ -408,6 +408,7 @@ func (s *Store) RepairEventTailFrom(minOffset int64, wantDigest ...string) (bool
 	offset := minOffset
 	goodEnd := minOffset
 	sawBad := false
+	needTrailingNL := false
 	for {
 		line, rerr := br.ReadBytes('\n')
 		if len(line) > 0 {
@@ -422,14 +423,17 @@ func (s *Store) RepairEventTailFrom(minOffset int64, wantDigest ...string) (bool
 				}
 			} else {
 				var ev entry.Event
-				isValid := hasNL && json.Unmarshal(trimmed, &ev) == nil
+				validJSON := json.Unmarshal(trimmed, &ev) == nil
 				if sawBad {
-					if isValid || json.Unmarshal(trimmed, &ev) == nil {
+					if validJSON {
 						return false, errors.New("events.jsonl has middle corruption followed by valid event(s); refusing tail truncation")
 					}
-				} else if isValid {
+				} else if validJSON {
 					offset += int64(len(line))
 					goodEnd = offset
+					if !hasNL {
+						needTrailingNL = true
+					}
 				} else {
 					sawBad = true
 				}
@@ -441,6 +445,18 @@ func (s *Store) RepairEventTailFrom(minOffset int64, wantDigest ...string) (bool
 		if rerr != nil {
 			return false, rerr
 		}
+	}
+	if !sawBad && needTrailingNL {
+		if _, err := f.Seek(0, io.SeekEnd); err != nil {
+			return false, err
+		}
+		if _, err := f.Write([]byte{'\n'}); err != nil {
+			return false, err
+		}
+		if err := f.Sync(); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	if !sawBad || goodEnd >= size {
 		return false, nil
