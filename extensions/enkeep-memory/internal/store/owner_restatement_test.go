@@ -19,6 +19,19 @@ func TestCheckRestatementWithoutEvidenceIDsOnLaterDay(t *testing.T) {
 	}
 }
 
+func TestReleasedRReadScenarios(t *testing.T) {
+	e := &entry.Entry{ID: "i-r", LedgerRef: "lr-old", Text: "synthetic released requirement"}
+	entry.SetOwnerRelease(e, "2026-11-01T10:00:00Z", "2026-11-01")
+	oldLedger := entry.LineageTombstone{LedgerRef: "lr-old", MarkedAt: "2026-10-31T10:00:00Z"}
+	if IsCurrentLineageBlocked(e, e.ID, []entry.LineageTombstone{oldLedger}) {
+		t.Fatal("released R with old ledger ref became blocked after 30 days")
+	}
+	laterText := entry.LineageTombstone{TextFingerprint: e.Text, MarkedAt: "2026-12-03T10:00:00Z"}
+	if !IsCurrentLineageBlocked(e, e.ID, []entry.LineageTombstone{laterText}) {
+		t.Fatal("later same-text mark did not block released R")
+	}
+}
+
 func TestTombstoneMarkDayUsesOwnerLocationAcrossMidnight(t *testing.T) {
 	loc, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {

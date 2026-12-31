@@ -406,6 +406,32 @@ func slicesContainsString(xs []string, want string) bool {
 	return false
 }
 
+func TestReleasedRUnchangedByOldEvidenceOrRelay(t *testing.T) {
+	h := newOwnerRestatementHarness(t, time.UTC)
+	h.seedOld(1)
+	h.markWrong(true)
+	r := h.observe("2026-12-03", 2, h.quote, "chats/persona-main")
+	before := h.entry(r)
+	evCount, evLen := before.Count, len(before.Evidence)
+
+	incoming := func(ev entry.Evidence) *entry.Entry {
+		return &entry.Entry{Facet: entry.Interaction, Grain: entry.Action, Text: h.quote, Status: entry.Candidate, Evidence: []entry.Evidence{ev}}
+	}
+	oldEv := ownerEvidence("chats/persona-main", h.oldDay, 1, h.quote, entry.WhoSelf)
+	relayEv := ownerEvidence("chats/persona-main", "2026-12-03", 3, h.quote, "person:other")
+	h.st.Lock()
+	oldID := h.c.Observe(incoming(oldEv), "test-run")
+	relayID := h.c.Observe(incoming(relayEv), "test-run")
+	h.st.Unlock()
+	if oldID != "" || relayID != "" {
+		t.Fatalf("old evidence id=%q relay id=%q was admitted", oldID, relayID)
+	}
+	after := h.entry(r)
+	if after.Count != evCount || len(after.Evidence) != evLen {
+		t.Fatalf("R changed count %d->%d evidence %d->%d", evCount, after.Count, evLen, len(after.Evidence))
+	}
+}
+
 func TestDailyTwoSegmentsReusePendingRestatement(t *testing.T) {
 	h := newOwnerRestatementHarness(t, time.UTC)
 	h.seedOld(1)
@@ -442,6 +468,24 @@ func TestDailyTwoSegmentsReusePendingRestatement(t *testing.T) {
 	}
 	if live != 1 {
 		t.Fatalf("live same-text entries=%d, want 1", live)
+	}
+}
+
+func TestBlockedNewClassStandaloneForReleasedAction(t *testing.T) {
+	h := newOwnerRestatementHarness(t, time.UTC)
+	const parentText = "Keep release checks complete"
+	parent := &entry.Entry{ID: "old-blocked-parent", Facet: entry.Interaction, Grain: entry.Class, Text: parentText, Object: "release"}
+	ts := store.WrongLineageForEntry(parent)
+	a := &entry.Entry{ID: "released-action", Facet: entry.Interaction, Grain: entry.Action, Text: "Ship the release", Status: entry.Candidate}
+	entry.SetOwnerRelease(a, "2026-12-03T10:00:00Z", "2026-12-03")
+	h.st.Lock()
+	h.st.S.Entries[a.ID] = a
+	h.st.S.WrongLineages = []entry.LineageTombstone{ts}
+	run := &store.Run{ID: "run-standalone", Counts: map[string]int{}}
+	h.c.newClass(a, &consNew{Text: parentText}, map[string]string{}, run)
+	h.st.Unlock()
+	if got := h.entry(a.ID); got == nil || !slicesContainsString(got.Flags, flagStandalone) {
+		t.Fatalf("released action was not kept standalone: %+v", got)
 	}
 }
 
