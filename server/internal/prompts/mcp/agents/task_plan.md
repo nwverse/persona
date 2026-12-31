@@ -1,6 +1,6 @@
 Auto:main/lead,readonly,user_requested,preapproved;else/owner_step:开始.Queued!=started.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work. task-plan.md Speed:standard/fast/ultrafast.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
 
-wait_seconds observes only one immediate task dispatch inline ≤50s:completed(this input's reply),question(pending interaction_id),timeout/cancelled/unavailable/interrupted/failed,known input/session IDs. 0/omit=only receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes timeout,no wrong reply{{template "shared/mcp_language" .}}
+wait_seconds observes only one immediate task dispatch inline ≤50s:completed(this input's reply),question(pending interaction_id),timeout/cancelled/unavailable/interrupted/failed,known input/session IDs. 0/omit=only receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out, no wrong reply{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -49,7 +49,7 @@ wait_seconds observes only one immediate task dispatch inline ≤50s:completed(t
           "agent_notes": {{template "shared/agent_notes_schema" .}},
           "skip_project_memory": {
             "type": "boolean",
-            "description": "default false;no project/direction memory prompt"
+            "description": "default false; no project/direction memory in prompt"
           },
 {{if .ExecutionPools}}          "pool": {
             "type": "string",
@@ -232,7 +232,7 @@ wait_seconds observes only one immediate task dispatch inline ≤50s:completed(t
           },
           "tier": {
             "type": "string",
-            "description": "{{if .CollaborationRoles}}Worker collaboration role handle. Omit to use the default role.{{else}}preset;speed overrides{{end}}"
+            "description": "{{if .CollaborationRoles}}Worker collaboration role handle. Omit to use the default role.{{else}}preset;speed wins{{end}}"
           },
           "speed": {"type": "string", "enum": ["standard", "fast", "ultrafast"]},
           "effort": {

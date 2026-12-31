@@ -3733,7 +3733,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Auto:main/lead,readonly,user_requested,preapproved;else/owner_step:开始.Queued!=started.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work. task-plan.md Speed:standard/fast/ultrafast.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s:completed(this input's reply),question(pending interaction_id),timeout/cancelled/unavailable/interrupted/failed,known input/session IDs. 0/omit=only receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes timeout,no wrong reply\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Auto:main/lead,readonly,user_requested,preapproved;else/owner_step:开始.Queued!=started.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work. task-plan.md Speed:standard/fast/ultrafast.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s:completed(this input's reply),question(pending interaction_id),timeout/cancelled/unavailable/interrupted/failed,known input/session IDs. 0/omit=only receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out, no wrong reply\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3828,7 +3828,7 @@
               },
               "skip_project_memory": {
                 "type": "boolean",
-                "description": "default false;no project/direction memory prompt"
+                "description": "default false; no project/direction memory in prompt"
               },
               "pool": {
                 "type": "string",
@@ -4264,7 +4264,7 @@
               },
               "tier": {
                 "type": "string",
-                "description": "preset;speed overrides"
+                "description": "preset;speed wins"
               },
               "speed": {
                 "type": "string",
