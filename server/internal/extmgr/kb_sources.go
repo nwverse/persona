@@ -125,12 +125,11 @@ func (h *Manager) kbSourcesCall(ctx context.Context, p assistantwire.AppCall) (j
 		}
 		if p.Method == assistantwire.ConnectorsDocTitle {
 			out = map[string]any{"title": kbwire.DocTitle(ctx, is.ItemSource(), a.URL, a.Account)}
+			break
 		}
 		var items []kbwire.Item
 		items, err = is.ItemSource().Items(ctx)
-		if items == nil {
-			items = []kbwire.Item{}
-		}
+		items = append([]kbwire.Item{}, items...)
 		out = assistantwire.KBItems{Items: items}
 	}
 	if err != nil {
