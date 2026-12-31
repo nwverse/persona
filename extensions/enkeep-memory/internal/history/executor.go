@@ -831,9 +831,11 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 					if privReadErr != nil {
 						// R5-P1-1: never persist transient I/O or corrupt-archive
 						// read failures as permanent privacy-skip markers; fail
-						// closed for this round only and report the error.
+						// closed for this round only (report count + error) so
+						// subsequent rounds retry cleanly once the error clears.
 						addError("privacy check archive %s: %v", key, privReadErr)
 						policySkipped[key] = true
+						scanUnsafeArchiveSkips++
 						continue
 					}
 					if unsafe {

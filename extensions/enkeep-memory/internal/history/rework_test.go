@@ -1587,13 +1587,14 @@ func TestR5_P1_1_PrivacyScanRepairsTornTailAndNeverPersistsTransientReadError(t 
 		cfg.MaxUnitsPerRun = 10
 		cfg.MemorySample = func() int64 { return 10 }
 
-		// Round 1: transient error fails closed (0 replayed, 0 committed) AND writes ZERO privacy skips!
+		// Round 1: transient error fails closed (0 replayed, 0 committed, error reported)
+		// AND writes ZERO persistent privacy-skip.jsonl markers so Round 2 retries!
 		rep1, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: flakyKB, Queue: hs.TypedQueue(), Config: cfg})
 		if err != nil {
 			t.Fatalf("Round 1 RunExecute: %v", err)
 		}
-		if rep1.Replayed != 0 || rep1.Committed != 0 || rep1.SkippedUnsafeArchive != 0 || len(rep1.Errors) == 0 {
-			t.Fatalf("R5-P1-1 violation: transient read error should fail closed with error, not unsafe skip; rep1=%+v", rep1)
+		if rep1.Replayed != 0 || rep1.Committed != 0 || len(rep1.Errors) == 0 {
+			t.Fatalf("R5-P1-1 violation: transient read error should fail closed with error; rep1=%+v", rep1)
 		}
 		ps := hs.PrivacySkips()
 		if err := ps.Load(); err != nil {
