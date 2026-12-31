@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiError, setToken } from "../../lib/api";
 import { resetBotBlockedForTests } from "../../lib/bot-blocked";
-import { botNews, bots } from "../../lib/bot-shut";
+import { botNews, bots, shut } from "../../lib/bot-shut";
 import type { AgentSession } from "../../lib/agents";
 import { storePageDraft } from "../../lib/drafts";
 import { keepFailed, update } from "../../lib/outbox";
@@ -72,6 +72,22 @@ it("has the row that said so read by its id when it is told to try again, as no 
   await act(async () => host.querySelector("button")!.click());
   await vi.waitFor(() => expect([...bots]).toEqual([]));
   expect(asked.some((url) => url.endsWith("/agents/sessions/bot_hand:endpoint"))).toBe(true);
+});
+
+it("asks once for a chat whose bot was open again before this was drawn, and not for one that only a refusal closed", async () => {
+  const chat = { machine_id: "m1", session_id: "side", title: "Login page", bot: { id: "b1", name: "Helper" } };
+  const bot = { botId: "b1", machineId: "m1", status: "idle" } as AgentSession["bot"], id = "bot_a:endpoint";
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => { asked.push(decodeURIComponent(url)); const sessions = url.includes("session_id=side") ? [chat] : []; return Response.json({ sessions, total: sessions.length, remove: [], has_more: false, revision: "s1" }); }));
+  botNews({ chats: [{ ...chat }] });
+  botNews({ refused: "/sessions/m1/other/items" });
+  botNews({ rows: [{ id, bot: { ...bot!, blocked: true } }] });
+  botNews({ rows: [{ id, bot }] });
+  resetBotBlockedForTests(); // a reload before the chat had its row
+  await draw(<BlockedBot mid="m1" sid="other" />);
+  expect(asked).toEqual([]);
+  await draw(<BlockedBot mid="m1" sid="side" />);
+  await vi.waitFor(() => expect([...shut.keys()]).toEqual(["m1/other"]));
+  expect(asked.filter((url) => url.includes("session_id=side"))).toHaveLength(1);
 });
 
 it("takes the place of a side panel of that chat, and of no other", async () => {

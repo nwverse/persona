@@ -8,7 +8,7 @@
 // A chat waits for more: a row of its own that came after, or its bot's row naming it.
 import { changedListeners, personalSessions, type AgentSession } from "./agents";
 import { api, enc, onCredentialChange } from "./api";
-import { botNews, bots, hearBotNews, restoreShut, shut, shutChanged, shutKey, type BotNews } from "./bot-shut";
+import { again, botNews, bots, hearBotNews, restoreShut, shut, shutChanged, shutKey, type BotNews } from "./bot-shut";
 import { removeStoredValue, storeValue } from "./compatibility";
 import { changeInteraction, interactionByID, listenedChats } from "./store";
 import type { Interaction } from "./types";
@@ -36,16 +36,21 @@ function drop(id: string) {
 /** Closes a chat or a row for `bot`, or opens it without one; whether that changed anything. */
 function mark(what: string, bot?: string): boolean {
   back.delete(what);
+  const waited = again.delete(what);
   if (bot === undefined) return shut.delete(what);
-  if (shut.has(what) && (shut.get(what) || !bot)) return false; // which bot it is can come later
+  if (shut.has(what) && (shut.get(what) || !bot)) return waited; // which bot it is can come later
   shut.set(what, bot);
   return true;
 }
 
-/** The bot is open again, and with it the chats that a list had before that. */
+/** The bot is open again: its rows, and the chats that a list had before that. Its other chats wait for a row of their own. */
 function reopen(bot: string): boolean {
   if (!bots.delete(bot)) return false;
-  for (const chat of [...back]) if (shut.get(chat) === bot) mark(chat);
+  for (const [what, of] of [...shut]) {
+    if (of !== bot) continue;
+    if (isRow(what) || back.has(what)) mark(what);
+    else again.add(what);
+  }
   return true;
 }
 
@@ -71,6 +76,7 @@ function noteRows(rows: Extract<BotNews, { rows: unknown }>["rows"]) {
       if (!key || was) continue;
       bots.add(key);
       changed = true;
+      for (const chat of [...again]) if (shut.get(chat) === key) again.delete(chat);
       for (const [chat, of] of botOf) if (of === key) mark(chat, key);
       continue;
     }
@@ -150,7 +156,7 @@ personalSessions.setBaselineListener((rows) => void readRows(rows));
 
 function save() {
   try {
-    if (bots.size + shut.size) storeValue(shutKey(), JSON.stringify([[...bots].slice(-KEPT), [...shut].slice(-KEPT)]));
+    if (bots.size + shut.size) storeValue(shutKey(), JSON.stringify([[...bots].slice(-KEPT), [...shut].slice(-KEPT), [...again].slice(-KEPT)]));
     else removeStoredValue(shutKey());
   } catch {
     // a full or private storage: this page's memory has it
