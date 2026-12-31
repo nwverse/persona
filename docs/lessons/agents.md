@@ -3290,3 +3290,10 @@ message by what it says and when, not by its place or number, and let one in dou
 - A sweep that finds nothing proves nothing about a source that the made-up data does not have. The stand-in agent wrote no
   transcript, and a sandbox below the system's temporary folder has no Codex home for the node. Check first that each sample is told
   while no rule is set.
+- What is kept of a file by its size and time may only be what the file says. The full-text search kept the decision whether a session may
+  be found as well, and that goes by the rules, the filters and the kept sessions too. So a chat first searched for under a rule stayed
+  lost after the lift, and one searched for before the rule stayed found (#51852). Try both orders, and touch no file in between.
+- One Codex thread has another session id in each Codex home. Take every id from where the lists take it (`codexhome.SourceID`), and
+  give the made-up computer more than one home.
+- An archive record is looked up by a row's `aliases` too, and written back under the row's own key. Carry over what the found record
+  knew, unless the row is another tool's: a fork, or a session that went on elsewhere, is no chat of the first owner's.

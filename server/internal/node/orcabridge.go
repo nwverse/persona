@@ -196,7 +196,7 @@ func (orcaBridgeLocal) StartID(requested string) string {
 func (n *Node) orcaBotCall(ctx context.Context, method string, raw json.RawMessage) (_ any, _ error, done bool) {
 	dirs := n.claudeDirsOwner()
 	if !strings.HasPrefix(method, "agentbot.") {
-		return orca.AboutChats(ctx, method, raw, orcaBookPath, n.orcaBotHomes(), n.sessionFolder, dirs)
+		return orca.AboutChats(ctx, method, raw, orca.NewChats(orcaBookPath, n.codexInventory, codexSourceID), n.orcaBotHomes(), n.sessionFolder, dirs)
 	}
 	bots := new(orcahost.NodeBots)
 	if n.runtimeHost != nil {

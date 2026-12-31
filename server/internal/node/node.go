@@ -1242,7 +1242,7 @@ func (n *Node) handle(ctx context.Context, method string, params json.RawMessage
 		return n.handleSessionImage(ctx, params)
 	}
 	result, resultErr = n.handleMethod(ctx, method, params)
-	if result = orca.Told(result, orcaBookPath, n.claudeDirsOwner()); resultErr == nil {
+	if result = orca.Told(result, orca.NewChats(orcaBookPath, n.codexInventory, codexSourceID), n.claudeDirsOwner()); resultErr == nil {
 		n.markHubServing(method)
 	} else if method == "session.screen" || method == "session.screen.before" || method == "session.keys" {
 		// Classify at the RPC boundary so internal screen readers still see the original host error.
