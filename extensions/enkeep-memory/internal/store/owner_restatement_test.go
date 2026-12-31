@@ -14,7 +14,7 @@ func TestRestatementStableKeyWithoutEvidenceIDs(t *testing.T) {
 		t.Fatalf("key=%q want ledger ref", key)
 	}
 	e := &entry.Entry{ID: "i-new", Facet: entry.Interaction, Grain: entry.Action, LedgerRef: "lr-stable",
-		Evidence: []entry.Evidence{{Day: "2027-01-01", Ref: "chats/x", N: 1, Who: entry.WhoSelf, Role: "user", Quote: "later statement"}}}
+		Evidence: []entry.Evidence{{Day: "2027-01-01", Ref: "chats/x", N: 1, Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman, Quote: "later statement"}}}
 	d1 := CheckOwnerRestatement(&State{}, e, e.ID, []entry.LineageTombstone{ts}, time.UTC)
 	d2 := CheckOwnerRestatement(&State{}, e, e.ID, []entry.LineageTombstone{ts}, time.UTC)
 	if d1.Blocked || d1.NewID == "" || d1.NewID != d2.NewID {
