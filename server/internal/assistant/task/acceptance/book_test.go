@@ -601,10 +601,11 @@ func TestBlockedContinuationAndReplayGuard(t *testing.T) {
 	errStale := errors.New("stale")
 	errReleased := errors.New("released")
 
-	mkBlocked := func(probeMid, probeSid, linkSid string, probeLinkedAt, tempLinkedAt time.Time) Ask {
+	mkBlocked := func(probeMid, probeSid, linkSid string, probeLinkedAt, tempLinkedAt time.Time, prior ...assistantwire.SessionRef) Ask {
 		a := decision(asked)
 		a.MachineID, a.SessionID = probeMid, cmp.Or(linkSid, probeSid)
 		a.AcceptedAt = answered
+		a.PriorAgents = prior
 		a.Answer = &agentdelivery.DecisionAnswerReceipt{
 			Delivery:          "blocked",
 			Choice:            "A",
@@ -624,30 +625,39 @@ func TestBlockedContinuationAndReplayGuard(t *testing.T) {
 		name         string
 		ask          Ask
 		agents       []AgentLink
+		incomplete   bool
 		wantWaits    bool
 		wantReleased bool
 		wantErr      error
 	}{
-		{"active_target_retryable", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base}}, true, false, nil},
-		{"active_target_with_new_helper_still_waits", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, true, false, nil},
-		{"alias_target_recorded_link_active_with_helper_stays_open", mkBlocked("box", "current", "old", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "old", LinkedAt: base}, {MachineID: "box", SessionID: "helper", LinkedAt: contAt}}, true, false, nil},
-		{"alias_target_recorded_link_released_and_continuation_clears", mkBlocked("box", "current", "old", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "old", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, true, errStale},
-		{"alias_target_preupgrade_unique_alias_active_with_helper_stays_open", mkBlocked("box", "current", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "old", Aliases: []string{"current"}, LinkedAt: base}, {MachineID: "box", SessionID: "helper", LinkedAt: contAt}}, true, false, nil},
-		{"alias_target_ambiguous_aliases_do_not_relax_guard", mkBlocked("box", "current", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "old1", Aliases: []string{"current"}, LinkedAt: base}, {MachineID: "box", SessionID: "old2", Aliases: []string{"current"}, LinkedAt: base}}, true, true, errReleased},
-		{"released_after_answer_no_continuation", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}}, true, true, errReleased},
-		{"hard_unlinked_explicit_target_guards_resend", a, []AgentLink{{MachineID: "box", SessionID: "h1", LinkedAt: base}}, true, true, errReleased},
-		{"released_before_answer_no_continuation_resumable", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relBefore}}, true, false, nil},
-		{"released_and_continuation_clears", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, true, errStale},
-		{"released_before_answer_then_continuation_clears", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relBefore}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, false, errStale},
-		{"failed_start_continuation_does_not_clear", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt, StartError: "spawn failed"}}, true, true, errReleased},
-		{"rolled_back_continuation_does_not_clear", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt, ReleasedAt: &contAt}}, true, true, errReleased},
-		{"agy_same_pane_new_generation_clears", mkBlocked("box", "agy-w1-p1", "", base, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "agy-w1-p1", LinkedAt: contAt}}, false, true, errStale},
-		{"agy_temporary_relink_stays_active", mkBlocked("box", "agy-w1-p1", "", base, contAt), []AgentLink{{MachineID: "box", SessionID: "agy-w1-p1", LinkedAt: contAt}}, true, false, nil},
-		{"unrecorded_target_all_pre_answer_released_plus_continuation", mkBlocked("", "", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, true, errStale},
-		{"unrecorded_target_pre_answer_active_stays_open", mkBlocked("", "", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, true, false, nil},
+		{"active_target_retryable", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base}}, false, true, false, nil},
+		{"active_target_with_new_helper_still_waits", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, true, false, nil},
+		{"prior_helper_refreshed_does_not_clear", mkBlocked("box", "s1", "", time.Time{}, time.Time{}, assistantwire.SessionRef{MachineID: "box", SessionID: "s1"}, assistantwire.SessionRef{MachineID: "box", SessionID: "h1"}), []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "h1", LinkedAt: contAt}}, false, true, true, errReleased},
+		{"prior_agents_still_allows_new_continuation", mkBlocked("box", "s1", "", time.Time{}, time.Time{}, assistantwire.SessionRef{MachineID: "box", SessionID: "s1"}, assistantwire.SessionRef{MachineID: "box", SessionID: "h1"}), []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "h1", LinkedAt: contAt}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, false, true, errStale},
+		{"alias_target_recorded_link_active_with_helper_stays_open", mkBlocked("box", "current", "old", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "old", LinkedAt: base}, {MachineID: "box", SessionID: "helper", LinkedAt: contAt}}, false, true, false, nil},
+		{"alias_target_recorded_link_released_and_continuation_clears", mkBlocked("box", "current", "old", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "old", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, false, true, errStale},
+		{"alias_target_preupgrade_unique_alias_active_with_helper_stays_open", mkBlocked("box", "current", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "old", Aliases: []string{"current"}, LinkedAt: base}, {MachineID: "box", SessionID: "helper", LinkedAt: contAt}}, false, true, false, nil},
+		{"alias_target_preanswer_released_exact_does_not_shadow_active_alias", mkBlocked("box", "current", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "current", LinkedAt: base, ReleasedAt: &relBefore}, {MachineID: "box", SessionID: "old", Aliases: []string{"current"}, LinkedAt: base}, {MachineID: "box", SessionID: "helper", LinkedAt: contAt}}, false, true, false, nil},
+		{"alias_target_postanswer_released_exact_beats_alias", mkBlocked("box", "current", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "current", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "old", Aliases: []string{"current"}, LinkedAt: base}, {MachineID: "box", SessionID: "helper", LinkedAt: contAt}}, false, false, true, errStale},
+		{"alias_target_ambiguous_aliases_hold_card_and_block_resend", mkBlocked("box", "current", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "old1", Aliases: []string{"current"}, LinkedAt: base}, {MachineID: "box", SessionID: "old2", Aliases: []string{"current"}, LinkedAt: base}, {MachineID: "box", SessionID: "helper", LinkedAt: contAt}}, false, true, false, errReleased},
+		{"alias_target_incomplete_listing_holds_card_and_blocks_resend", mkBlocked("box", "current", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "current", LinkedAt: base, ReleasedAt: &relBefore}, {MachineID: "box", SessionID: "old", LinkedAt: base}, {MachineID: "box", SessionID: "helper", LinkedAt: contAt}}, true, true, false, errReleased},
+		{"released_after_answer_no_continuation", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}}, false, true, true, errReleased},
+		{"hard_unlinked_explicit_target_guards_resend", a, []AgentLink{{MachineID: "box", SessionID: "h1", LinkedAt: base}}, false, true, true, errReleased},
+		{"released_before_answer_no_continuation_resumable", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relBefore}}, false, true, false, nil},
+		{"released_and_continuation_clears", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, false, true, errStale},
+		{"released_before_answer_then_continuation_clears", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relBefore}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, false, false, errStale},
+		{"failed_start_continuation_does_not_clear", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt, StartError: "spawn failed"}}, false, true, true, errReleased},
+		{"rolled_back_continuation_does_not_clear", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt, ReleasedAt: &contAt}}, false, true, true, errReleased},
+		{"agy_same_pane_new_generation_clears_even_in_prior_agents", mkBlocked("box", "agy-w1-p1", "", base, time.Time{}, assistantwire.SessionRef{MachineID: "box", SessionID: "agy-w1-p1"}), []AgentLink{{MachineID: "box", SessionID: "agy-w1-p1", LinkedAt: contAt}}, false, false, true, errStale},
+		{"agy_temporary_relink_stays_active", mkBlocked("box", "agy-w1-p1", "", base, contAt), []AgentLink{{MachineID: "box", SessionID: "agy-w1-p1", LinkedAt: contAt}}, false, true, false, nil},
+		{"unrecorded_target_all_pre_answer_released_plus_continuation", mkBlocked("", "", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, false, true, errStale},
+		{"unrecorded_target_pre_answer_active_stays_open", mkBlocked("", "", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, true, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			task := NewTask(nil, nil, "").WithAgents(tc.agents)
+			if tc.incomplete {
+				task = task.WithSessionAliases("box", nil, false)
+			}
 			if got := tc.ask.BlockedWaits(task); got != tc.wantWaits {
 				t.Fatalf("BlockedWaits = %v, want %v", got, tc.wantWaits)
 			}
@@ -730,15 +740,27 @@ func TestRapidBlockedContinuationAndReplayGuard(t *testing.T) {
 
 		ask := decision(asked)
 		ask.MachineID, ask.SessionID, ask.AcceptedAt = targetMid, targetSid, answered
+		var prior []assistantwire.SessionRef
+		if rapid.Bool().Draw(rt, "withPriorAgents") {
+			prior = []assistantwire.SessionRef{{MachineID: "box", SessionID: "s1"}}
+			if rapid.Bool().Draw(rt, "priorHelperS2") {
+				prior = append(prior, assistantwire.SessionRef{MachineID: "box", SessionID: "s2"})
+			}
+		}
+		ask.PriorAgents = prior
 		ask.Answer = &agentdelivery.DecisionAnswerReceipt{
 			Delivery: "blocked", Choice: "A", Answer: "A", DecisionAskedAt: asked,
 			ProbeMachine: targetMid, ProbeSession: probeSid, ProbeLinkSession: linkSid,
 			ProbeLinkedAt: probeLinkedAt, TemporaryLinkedAt: tempLinkedAt,
 		}
 		task := NewTask(nil, nil, "").WithAgents(agents)
+		if rapid.Bool().Draw(rt, "incompleteAliasInventory") {
+			task = task.WithSessionAliases("box", nil, false)
+		}
 
 		waits := ask.BlockedWaits(task)
 		released := ask.BlockedTargetReleased(task)
+		uncertain := ask.blockedTargetUncertain(task)
 		replayErr := ask.BlockedReplayErr(task, true, errStale, errReleased)
 		guard := ask.BlockedGuard(task)
 
@@ -750,9 +772,12 @@ func TestRapidBlockedContinuationAndReplayGuard(t *testing.T) {
 		if !waits && replayErr != errStale {
 			rt.Fatalf("!BlockedWaits yielded replayErr=%v, want staleErr", replayErr)
 		}
-		// Invariant 3: Released target must never allow retry (replayErr != nil, guard == false).
-		if released && (replayErr == nil || guard) {
-			rt.Fatalf("released target allowed retry: replayErr=%v guard=%v", replayErr, guard)
+		// Invariant 3: Released or uncertain target must never allow retry; uncertain must hold card open.
+		if (released || uncertain) && (replayErr == nil || guard) {
+			rt.Fatalf("released/uncertain target allowed retry: released=%v uncertain=%v replayErr=%v guard=%v", released, uncertain, replayErr, guard)
+		}
+		if uncertain && (!waits || released || replayErr != errReleased) {
+			rt.Fatalf("uncertain target violated fail-safe: waits=%v released=%v replayErr=%v", waits, released, replayErr)
 		}
 		// Invariant 4: BlockedSubmitErr maps early-stop and completedErr to replayErr.
 		if got := ask.BlockedSubmitErr(task, true, nil, true, errCompleted, errStale, errReleased); got != replayErr {
@@ -763,7 +788,7 @@ func TestRapidBlockedContinuationAndReplayGuard(t *testing.T) {
 		}
 		// Invariant 5: Active matching target always keeps BlockedWaits=true and BlockedTargetReleased=false.
 		if explicitTarget {
-			if idx, ok := ask.blockedTargetLink(task, targetMid, cmp.Or(linkSid, probeSid)); ok {
+			if idx, state := ask.resolveBlockedTarget(task, targetMid, cmp.Or(linkSid, probeSid), answered); state == targetMatched {
 				ag := agents[idx]
 				if ag.ReleasedAt == nil && ag.DismissedAt == nil && ask.matchesTargetLink(ag.LinkedAt) && (!waits || released || replayErr != nil) {
 					rt.Fatalf("active matching target %+v blocked retry: waits=%v released=%v err=%v", ag, waits, released, replayErr)

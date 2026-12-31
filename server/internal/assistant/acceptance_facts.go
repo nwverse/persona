@@ -51,5 +51,5 @@ func taskFacts(t Todo) acceptance.Task {
 }
 
 func askTaskFacts(ctx context.Context, s *Service, t Todo, a *acceptance.Ask) acceptance.Task {
-	return acceptance.WithLiveAliases(taskFacts(t), a, func(m string) ([]proto.Session, error) { return s.sessions(ctx, m) })
+	return acceptance.WithLiveAliases(taskFacts(t), a, func(m string) ([]proto.Session, bool) { return completeDecisionSessions(ctx, s, m) })
 }

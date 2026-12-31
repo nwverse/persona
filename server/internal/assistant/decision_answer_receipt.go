@@ -130,16 +130,14 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 			return s.attestationForAnswer(ctx, cur, a, answer, rowID)
 		},
 		acceptance.ErrRoundOver, acceptance.ErrStore, errRecordedChoice, s.logf,
-		func(r db.TodoDecisionRow, rec *agentdelivery.DecisionAnswerReceipt) (db.TodoDecisionRow, bool, error) {
+		func(r db.TodoDecisionRow, rec *agentdelivery.DecisionAnswerReceipt) (_ db.TodoDecisionRow, first bool, err error) {
 			commitCtx, images, apart := s.tasks.replyImages.BindDecisionCommit(ctx, s.todoDB(), imagesKey)
-			var first bool
-			var err error
 			recorded, r, first, err = s.accept.RecordAnswer(commitCtx, s.todoDB(), a.AskedAt, r, rec, func() error {
 				if !apart {
 					return nil
 				}
 				return s.tasks.replyImages.Save(ctx, s.store(), id, imagesKey, images)
-			})
+			}, acceptance.PriorAgentsOf(taskFacts(cur))...)
 			return r, first, err
 		},
 		func(r db.TodoDecisionRow, first bool) error {
@@ -497,12 +495,16 @@ func (s *Service) decisionRecipient(ctx context.Context, id string, a *acceptanc
 	owned := !r.NeedsLinkCheck() || s.verifyDecisionEntityOwned(ctx, id, proto.Session{MachineID: r.ProbeMachine, SessionID: r.ProbeSession}, r.OriginalEntity(), r.ProbeLinkedAt, r.TemporaryLinkedAt)
 	return agentdelivery.ResolveDecisionRecipient(r, s.decisionRecipientSessions(ctx, r.ProbeMachine), ok && t.DoneAt == nil, owned, s.decisionWriter(ctx, id, a.AskedAt))
 }
-func (s *Service) decisionRecipientSessions(ctx context.Context, machine string) []proto.Session {
+func completeDecisionSessions(ctx context.Context, s *Service, machine string) ([]proto.Session, bool) {
 	agents, _, complete, err := s.sessionsMutedWithCompleteness(ctx, machine)
 	if err != nil || !complete || s.devs != nil && !s.machineFresh(machine) {
-		return nil
+		return nil, false
 	}
-	return s.deletionRows(ctx, machine, agents, false)
+	return s.deletionRows(ctx, machine, agents, false), true
+}
+func (s *Service) decisionRecipientSessions(ctx context.Context, machine string) []proto.Session {
+	list, _ := completeDecisionSessions(ctx, s, machine)
+	return list
 }
 func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptance.Ask, r agentdelivery.DecisionAnswerReceipt) (acceptResult, error) {
 	ctx = context.WithValue(ctx, successorRuntimeKey{}, r.SuccessorRuntime)

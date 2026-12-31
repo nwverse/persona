@@ -30,14 +30,15 @@ type AgentLink struct {
 
 // Task is what the rounds' rules read of a to-do, as the caller last read it. The zero Task is one that is not known.
 type Task struct {
-	known              bool
-	doneAt, reopenedAt *time.Time
-	doneBy, state      string
-	refusedAt          time.Time
-	ownerPark          bool
-	returned           bool
-	verifying          bool
-	agents             []AgentLink
+	known                    bool
+	doneAt, reopenedAt       *time.Time
+	doneBy, state            string
+	refusedAt                time.Time
+	ownerPark                bool
+	returned                 bool
+	verifying                bool
+	agents                   []AgentLink
+	aliasInventoryIncomplete bool
 }
 
 // NewTask is a known to-do, closed at doneAt by doneBy (nil: open) and last reopened at reopenedAt.
@@ -66,7 +67,13 @@ func WithAgentLinks[T any](t Task, agents []T, extract func(T) AgentLink) Task {
 
 // WithSessionAliases attaches unique machine-known session aliases to each matching AgentLink on machine
 // so pre-upgrade receipts recording an alias primary ID still resolve their exact bound member row.
-func (t Task) WithSessionAliases(machine string, sessions []proto.Session) Task {
+// When complete is false (listing failed or returned Incomplete=true), alias resolution stays uncertain
+// instead of falsely treating an unresolved target as released.
+func (t Task) WithSessionAliases(machine string, sessions []proto.Session, complete bool) Task {
+	if !complete {
+		t.aliasInventoryIncomplete = true
+		return t
+	}
 	if machine == "" || len(t.agents) == 0 || len(sessions) == 0 {
 		return t
 	}
@@ -112,6 +119,18 @@ func (t Task) WithSessionAliases(machine string, sessions []proto.Session) Task 
 	return t
 }
 
+// PriorAgentsOf snapshots active healthy Agent links on t when a decision answer is recorded,
+// so refreshing an existing pre-answer helper is not misread as a new continuation session (#51106).
+func PriorAgentsOf(t Task) []assistantwire.SessionRef {
+	var out []assistantwire.SessionRef
+	for _, ag := range t.agents {
+		if ag.ReleasedAt == nil && ag.DismissedAt == nil && ag.StartError == "" && ag.MachineID != "" && ag.SessionID != "" {
+			out = append(out, assistantwire.SessionRef{MachineID: ag.MachineID, SessionID: ag.SessionID})
+		}
+	}
+	return out
+}
+
 // Reviewed is t with what its supervision says: the review state; when its latest review did not accept the work (zero:
 // it did, or there is none); whether an old owner-priority park is still on top of its reviews; whether its decision is
 // back with its supervisor; and whether the owner is still to verify it, their recorded Pass included.
@@ -151,11 +170,10 @@ func (a *Ask) NeedsAliasLookup() (string, bool) {
 }
 
 // WithLiveAliases enriches t with unique machine-known session aliases only when a needs alias lookup.
-func WithLiveAliases(t Task, a *Ask, list func(string) ([]proto.Session, error)) Task {
+func WithLiveAliases(t Task, a *Ask, list func(string) ([]proto.Session, bool)) Task {
 	if mid, ok := a.NeedsAliasLookup(); ok {
-		if sessions, err := list(mid); err == nil {
-			return t.WithSessionAliases(mid, sessions)
-		}
+		sessions, complete := list(mid)
+		return t.WithSessionAliases(mid, sessions, complete)
 	}
 	return t
 }
@@ -194,38 +212,112 @@ func (a *Ask) matchesTargetLink(linkedAt time.Time) bool {
 	return a.Answer.MatchesLink(linkedAt)
 }
 
-func (a *Ask) blockedTargetLink(t Task, mid, sid string) (int, bool) {
-	exact := -1
+type targetResolution int
+
+const (
+	targetNotFound targetResolution = iota
+	targetMatched
+	targetUncertain
+)
+
+func (ag AgentLink) endedAt() time.Time {
+	switch {
+	case ag.ReleasedAt != nil && ag.DismissedAt != nil:
+		if ag.ReleasedAt.Before(*ag.DismissedAt) {
+			return *ag.ReleasedAt
+		}
+		return *ag.DismissedAt
+	case ag.ReleasedAt != nil:
+		return *ag.ReleasedAt
+	case ag.DismissedAt != nil:
+		return *ag.DismissedAt
+	default:
+		return time.Time{}
+	}
+}
+
+func (a *Ask) isPriorAgent(mid, sid string) bool {
+	if a == nil || len(a.PriorAgents) == 0 {
+		return false
+	}
+	for _, p := range a.PriorAgents {
+		if p.MachineID == mid && p.SessionID == sid {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Ask) resolveBlockedTarget(t Task, mid, sid string, answerAt time.Time) (int, targetResolution) {
+	postExact, preExact := -1, -1
+	hasActiveOnMachine := false
 	for i, ag := range t.agents {
+		if ag.MachineID == mid && ag.ReleasedAt == nil && ag.DismissedAt == nil {
+			hasActiveOnMachine = true
+		}
 		if ag.MachineID != mid || ag.SessionID != sid {
 			continue
 		}
 		if ag.ReleasedAt == nil && ag.DismissedAt == nil && a.matchesTargetLink(ag.LinkedAt) {
-			return i, true
+			return i, targetMatched
 		}
-		if exact < 0 {
-			exact = i
-		}
-	}
-	if exact >= 0 {
-		return exact, true
-	}
-	alias := -1
-	for i, ag := range t.agents {
-		if ag.MachineID == mid && slices.Contains(ag.Aliases, sid) {
-			if alias >= 0 {
-				return -1, false // ambiguous alias mapping never relaxes target matching
+		ended := ag.endedAt()
+		if ended.IsZero() || answerAt.IsZero() || ended.After(answerAt) {
+			if postExact < 0 {
+				postExact = i
 			}
-			alias = i
+		} else if preExact < 0 {
+			preExact = i
 		}
 	}
-	return alias, alias >= 0
+	if postExact >= 0 {
+		return postExact, targetMatched
+	}
+	_, allowAlias := a.NeedsAliasLookup()
+	if allowAlias {
+		activeAlias, activeCount := -1, 0
+		relAlias, relCount := -1, 0
+		for i, ag := range t.agents {
+			if ag.MachineID != mid || !slices.Contains(ag.Aliases, sid) {
+				continue
+			}
+			if ag.ReleasedAt == nil && ag.DismissedAt == nil {
+				activeAlias = i
+				activeCount++
+			} else {
+				relAlias = i
+				relCount++
+			}
+		}
+		if activeCount == 1 {
+			return activeAlias, targetMatched
+		}
+		if activeCount > 1 {
+			return -1, targetUncertain
+		}
+		if t.aliasInventoryIncomplete && hasActiveOnMachine {
+			return -1, targetUncertain
+		}
+		if preExact >= 0 {
+			return preExact, targetMatched
+		}
+		if relCount == 1 {
+			return relAlias, targetMatched
+		}
+		if relCount > 1 {
+			return -1, targetUncertain
+		}
+	}
+	if preExact >= 0 {
+		return preExact, targetMatched
+	}
+	return -1, targetNotFound
 }
 
 func (a *Ask) blockedTargetActive(t Task, mid, sid string, answerAt time.Time) bool {
 	if mid != "" && sid != "" {
-		idx, ok := a.blockedTargetLink(t, mid, sid)
-		return ok && t.agents[idx].ReleasedAt == nil && t.agents[idx].DismissedAt == nil && a.matchesTargetLink(t.agents[idx].LinkedAt)
+		idx, state := a.resolveBlockedTarget(t, mid, sid, answerAt)
+		return state == targetMatched && t.agents[idx].ReleasedAt == nil && t.agents[idx].DismissedAt == nil && a.matchesTargetLink(t.agents[idx].LinkedAt)
 	}
 	for _, ag := range t.agents {
 		if ag.ReleasedAt == nil && ag.DismissedAt == nil && !ag.LinkedAt.After(answerAt) {
@@ -236,8 +328,8 @@ func (a *Ask) blockedTargetActive(t Task, mid, sid string, answerAt time.Time) b
 }
 
 // BlockedSupersededByContinuation reports that a's blocked target session is no longer active on t
-// and a newer active continuation session (linked after the decision was answered, without a start error)
-// has taken over the task (#51106).
+// and a newer active continuation session (linked after the decision was answered, without a start error,
+// and not already active and healthy when the answer was recorded) has taken over the task (#51106).
 func (a *Ask) BlockedSupersededByContinuation(t Task) bool {
 	if !a.Blocked() || !t.known || len(t.agents) == 0 {
 		return false
@@ -247,18 +339,27 @@ func (a *Ask) BlockedSupersededByContinuation(t Task) bool {
 		return false
 	}
 	mid, sid := a.blockedTarget()
-	if a.blockedTargetActive(t, mid, sid, answerAt) {
-		return false
-	}
-	targetIdx, hasTarget := -1, false
+	targetIdx, state := -1, targetNotFound
 	if mid != "" && sid != "" {
-		targetIdx, hasTarget = a.blockedTargetLink(t, mid, sid)
+		targetIdx, state = a.resolveBlockedTarget(t, mid, sid, answerAt)
+		if state == targetUncertain {
+			return false
+		}
+		if state == targetMatched && t.agents[targetIdx].ReleasedAt == nil && t.agents[targetIdx].DismissedAt == nil && a.matchesTargetLink(t.agents[targetIdx].LinkedAt) {
+			return false
+		}
+	} else if a.blockedTargetActive(t, mid, sid, answerAt) {
+		return false
 	}
 	for i, ag := range t.agents {
 		if ag.ReleasedAt != nil || ag.DismissedAt != nil || ag.StartError != "" {
 			continue
 		}
-		if ag.LinkedAt.After(answerAt) && !(hasTarget && i == targetIdx && a.matchesTargetLink(ag.LinkedAt)) {
+		recycledTarget := state == targetMatched && i == targetIdx && !a.matchesTargetLink(ag.LinkedAt)
+		if a.isPriorAgent(ag.MachineID, ag.SessionID) && !recycledTarget {
+			continue
+		}
+		if ag.LinkedAt.After(answerAt) && !(state == targetMatched && i == targetIdx && a.matchesTargetLink(ag.LinkedAt)) {
 			return true
 		}
 	}
@@ -267,24 +368,32 @@ func (a *Ask) BlockedSupersededByContinuation(t Task) bool {
 
 // BlockedTargetReleased reports that a's blocked target session is no longer active on t and cannot safely be retried:
 // either it was dismissed or released at/after the answer, or an explicit target session is no longer present as a
-// pre-answer released link (#51106).
+// pre-answer released link (#51106). When alias inventory is incomplete or ambiguous, it returns false rather than
+// falsely claiming release; BlockedReplayErr still blocks blind Resend.
 func (a *Ask) BlockedTargetReleased(t Task) bool {
 	if !a.Blocked() || !t.known {
 		return false
 	}
 	answerAt := cmp.Or(a.AcceptedAt, a.AskedAt)
 	mid, sid := a.blockedTarget()
-	if a.blockedTargetActive(t, mid, sid, answerAt) {
-		return false
-	}
 	if mid != "" && sid != "" {
-		if idx, ok := a.blockedTargetLink(t, mid, sid); ok {
+		idx, state := a.resolveBlockedTarget(t, mid, sid, answerAt)
+		if state == targetUncertain {
+			return false
+		}
+		if state == targetMatched {
 			ag := t.agents[idx]
+			if ag.ReleasedAt == nil && ag.DismissedAt == nil && a.matchesTargetLink(ag.LinkedAt) {
+				return false
+			}
 			if ag.DismissedAt == nil && ag.ReleasedAt != nil && !answerAt.IsZero() && ag.ReleasedAt.Before(answerAt) {
 				return false
 			}
 		}
 		return true
+	}
+	if a.blockedTargetActive(t, mid, sid, answerAt) {
+		return false
 	}
 	for _, ag := range t.agents {
 		if ag.DismissedAt != nil || ag.ReleasedAt != nil && (answerAt.IsZero() || !ag.ReleasedAt.Before(answerAt)) {
@@ -294,13 +403,26 @@ func (a *Ask) BlockedTargetReleased(t Task) bool {
 	return false
 }
 
+func (a *Ask) blockedTargetUncertain(t Task) bool {
+	if !a.Blocked() || !t.known {
+		return false
+	}
+	mid, sid := a.blockedTarget()
+	if mid == "" || sid == "" {
+		return false
+	}
+	_, state := a.resolveBlockedTarget(t, mid, sid, cmp.Or(a.AcceptedAt, a.AskedAt))
+	return state == targetUncertain
+}
+
 // BlockedGuard reports whether an in-flight decision send may still proceed against t.
 func (a *Ask) BlockedGuard(t Task) bool {
-	return t.doneAt == nil && !a.Stale(t) && (!a.Blocked() || a.BlockedWaits(t) && !a.BlockedTargetReleased(t))
+	return t.doneAt == nil && !a.Stale(t) && (!a.Blocked() || a.BlockedWaits(t) && !a.BlockedTargetReleased(t) && !a.blockedTargetUncertain(t))
 }
 
 // BlockedReplayErr classifies a blocked decision round for replay/retry callers: staleErr once the round no
-// longer waits, releasedErr when its target session was released after the answer, or nil when retryable.
+// longer waits, releasedErr when its target session was released after the answer or cannot be resolved safely,
+// or nil when retryable.
 func (a *Ask) BlockedReplayErr(t Task, exists bool, staleErr, releasedErr error) error {
 	if !a.Blocked() {
 		return nil
@@ -308,7 +430,7 @@ func (a *Ask) BlockedReplayErr(t Task, exists bool, staleErr, releasedErr error)
 	if !exists || !a.BlockedWaits(t) {
 		return staleErr
 	}
-	if a.BlockedTargetReleased(t) {
+	if a.BlockedTargetReleased(t) || a.blockedTargetUncertain(t) {
 		return releasedErr
 	}
 	return nil

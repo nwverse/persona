@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -476,7 +477,7 @@ func (b *Book) ReplayDecisionAsk(id, asked, layout string, recordedErr func(*Ask
 // them: the round shows as answered once it has them. ErrRoundOver: another round waits, or this one is answered.
 func (b *Book) RecordAnswer(ctx context.Context, decisions interface {
 	InsertTodoDecision(context.Context, db.TodoDecisionRow) (bool, error)
-}, asked time.Time, row db.TodoDecisionRow, receipt *agentdelivery.DecisionAnswerReceipt, saveImages func() error) (_ Ask, _ db.TodoDecisionRow, first bool, _ error) {
+}, asked time.Time, row db.TodoDecisionRow, receipt *agentdelivery.DecisionAnswerReceipt, saveImages func() error, priorAgents ...assistantwire.SessionRef) (_ Ask, _ db.TodoDecisionRow, first bool, _ error) {
 	defer b.mu.Unlock()
 	if !b.lock(ctx) {
 		return Ask{}, row, false, ErrStore
@@ -488,7 +489,7 @@ func (b *Book) RecordAnswer(ctx context.Context, decisions interface {
 	}
 	next := *cur
 	next.AcceptedAt, next.Chosen, next.OptionTaken = row.CreatedAt, row.Choice, receipt.Answer != ""
-	next.Response, next.TextDelivery, next.Answer, next.prepared = "", "", new(*receipt), nil
+	next.Response, next.TextDelivery, next.Answer, next.PriorAgents, next.prepared = "", "", new(*receipt), slices.Clone(priorAgents), nil
 	next.Unsettled = b.replaced.Saving(task, asked, next.AcceptedAt, receipt)
 	stored, first, err := agentdelivery.CommitAnswer(ctx, decisions, row, &next, func() error {
 		b.asks[task] = &next

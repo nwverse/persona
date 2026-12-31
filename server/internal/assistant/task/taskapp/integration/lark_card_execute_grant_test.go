@@ -202,11 +202,7 @@ func (s *larkGrantStore) LinkTodoAgentWithSource(_ context.Context, todoID, mach
 	defer s.mu.Unlock()
 	for i := range s.agents {
 		if s.agents[i].TodoID == todoID && s.agents[i].MachineID == machineID && s.agents[i].SessionID == sessionID {
-			keepLinkedAt := s.agents[i].ReleasedAt == nil && s.agents[i].DismissedAt == nil &&
-				(s.agents[i].StartError == "" || startError != "")
-			if !keepLinkedAt {
-				s.agents[i].LinkedAt = linkedAt
-			}
+			s.agents[i].LinkedAt = linkedAt
 			s.agents[i].ReleasedAt, s.agents[i].DismissedAt = nil, nil
 			s.agents[i].Source, s.agents[i].Via, s.agents[i].StartError = source, via, startError
 			if title != "" {

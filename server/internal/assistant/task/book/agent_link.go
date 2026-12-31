@@ -18,14 +18,8 @@ func (t *Todo) RecordAgentLink(link TodoAgent) time.Time {
 		if current.Active() && t.DoneAt == nil {
 			prior = current.LinkedAt
 		}
-		keepLinkedAt := current.Active() && (current.StartError == "" || link.StartError != "")
 		current.ReleasedAt, current.DismissedAt = nil, nil
-		current.Source, current.Via = link.Source, link.Via
-		if !keepLinkedAt {
-			current.LinkedAt = link.LinkedAt
-		} else if link.LinkedAt.After(current.ResumeInvalidatedAt) {
-			current.ResumeInvalidatedAt = link.LinkedAt
-		}
+		current.Source, current.Via, current.LinkedAt = link.Source, link.Via, link.LinkedAt
 		current.Title = cmp.Or(link.Title, current.Title)
 		current.Cwd = cmp.Or(link.Cwd, current.Cwd)
 		current.Agent = cmp.Or(link.Agent, current.Agent)

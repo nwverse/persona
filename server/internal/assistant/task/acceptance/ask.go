@@ -129,6 +129,9 @@ type Ask struct {
 	// Answer is the durable delivery receipt for a round recorded after this change. Its presence makes retries of
 	// the same round idempotent; nil on older answered rounds.
 	Answer *decisionAnswerReceipt `json:"answer_receipt,omitempty"`
+	// PriorAgents snapshots active healthy task members when the answer was recorded so refreshing a pre-answer
+	// helper is not misread as a new continuation session (#51106).
+	PriorAgents []sessionRef `json:"prior_agents,omitempty"`
 	// Unsettled are the answers of the task's ended rounds that are still on their way, as saved (Book.replaced).
 	Unsettled []decisionAnswerReceipt `json:"unsettled_answers,omitempty"`
 	// Feedback is the owner feedback round currently being recovered for a user_check task. It carries the round key,
