@@ -683,17 +683,17 @@ func (c *codexRemote) refresh() error {
 	for i, raw := range reads {
 		t := known[raw]
 		r := results[i]
-		readEnded[raw], readCut[raw] = r.Asked && !r.Cut, r.Asked && r.Cut
-		if r.Cut || r.Err != nil {
+		readEnded[raw], readCut[raw] = r.Asked() && !r.Cut(), r.Asked() && r.Cut()
+		if r.Cut() || r.Err() != nil {
 			// Still loaded, just not read this time (a slow or failed call): keep the last copy and its asks.
-			if r.Cut {
+			if r.Cut() {
 				cut++
 			} else {
 				if failed == 0 {
-					firstErr = r.Err
+					firstErr = r.Err()
 				}
 				failed++
-				timedOut[raw] = errors.Is(r.Err, context.DeadlineExceeded)
+				timedOut[raw] = errors.Is(r.Err(), context.DeadlineExceeded)
 				settled[raw] = !timedOut[raw]
 			}
 			if t.id != "" {
@@ -702,7 +702,7 @@ func (c *codexRemote) refresh() error {
 			continue
 		}
 		settled[raw] = true
-		d := r.Data
+		d := r.Data()
 		// Ephemeral threads are Codex's own background jobs (a title, say): no rollout, never resumable, and they stay
 		// loaded as "active" after they finish. Not a conversation, so not a session; and since a thread is ephemeral
 		// or not from its creation, not read again while it stays loaded (codexSeen).
@@ -1565,7 +1565,22 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 	if !ready {
 		return
 	}
-	var ev codexdaemon.RemoteNotification
+	var ev struct {
+		ThreadID  string          `json:"threadId"`
+		TurnID    string          `json:"turnId"`
+		ItemID    string          `json:"itemId"`
+		Delta     string          `json:"delta"`
+		RequestID json.RawMessage `json:"requestId"`
+		Turn      struct {
+			ID     string          `json:"id"`
+			Status string          `json:"status"`
+			Error  json.RawMessage `json:"error"`
+		} `json:"turn"`
+		Item       codexdaemon.RemoteEventItem `json:"item"`
+		Settings   codex.SettingsEvent         `json:"threadSettings"`
+		Status     remoteThreadStatus          `json:"status"`
+		ThreadName *string                     `json:"threadName"`
+	}
 	if json.Unmarshal(m.Params, &ev) != nil {
 		return
 	}

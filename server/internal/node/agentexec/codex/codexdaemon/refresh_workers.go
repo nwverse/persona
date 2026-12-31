@@ -14,21 +14,40 @@ import (
 
 // TurnSummary is the minimal per-turn snapshot returned by thread/read or thread/resume.
 type TurnSummary struct {
-	ID     string `json:"id"`
-	Status string `json:"status"`
+	id     string
+	status string
 }
+
+// UnmarshalJSON decodes a turn summary from a Codex app-server response.
+func (s *TurnSummary) UnmarshalJSON(raw []byte) error {
+	var wire struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return err
+	}
+	s.id, s.status = wire.ID, wire.Status
+	return nil
+}
+
+// ID returns the turn identifier.
+func (s TurnSummary) ID() string { return s.id }
+
+// Status returns the turn status string.
+func (s TurnSummary) Status() string { return s.status }
 
 // ResolveTurns derives the active in-progress turn ID and interrupted flag from
 // a thread's turn list.
 func ResolveTurns(turns []TurnSummary, ended, statusType, curTurn string, onlyWhenEmpty, prevInterrupted bool) (turn string, interrupted bool) {
 	turn, interrupted = curTurn, prevInterrupted
 	for _, item := range turns {
-		if item.Status == "inProgress" && item.ID != ended && (!onlyWhenEmpty || turn == "") {
-			turn = item.ID
+		if item.status == "inProgress" && item.id != ended && (!onlyWhenEmpty || turn == "") {
+			turn = item.id
 		}
 	}
 	if len(turns) > 0 && turn == "" && statusType != "active" {
-		interrupted = turns[len(turns)-1].Status == "interrupted"
+		interrupted = turns[len(turns)-1].status == "interrupted"
 	}
 	return turn, interrupted
 }
@@ -115,11 +134,23 @@ func Handshake(
 
 // ReadBatchResult holds the outcome of one concurrent thread/read call.
 type ReadBatchResult[T any] struct {
-	Data  T
-	Err   error
-	Cut   bool
-	Asked bool
+	data  T
+	err   error
+	cut   bool
+	asked bool
 }
+
+// Data returns the decoded value returned by fn.
+func (r ReadBatchResult[T]) Data() T { return r.data }
+
+// Err returns the error returned by fn, if any.
+func (r ReadBatchResult[T]) Err() error { return r.err }
+
+// Cut reports whether the read was not completed before the parent context ended.
+func (r ReadBatchResult[T]) Cut() bool { return r.cut }
+
+// Asked reports whether fn was actually invoked for this item.
+func (r ReadBatchResult[T]) Asked() bool { return r.asked }
 
 // ReadBatchConcurrently runs fn across ids using up to workers goroutines,
 // applying perReadWait to each call while respecting the parent ctx budget.
@@ -132,7 +163,7 @@ func ReadBatchConcurrently[T any](
 ) []ReadBatchResult[T] {
 	results := make([]ReadBatchResult[T], len(ids))
 	for i := range results {
-		results[i].Cut = true
+		results[i].cut = true
 	}
 	if len(ids) == 0 {
 		return results
@@ -149,10 +180,10 @@ func ReadBatchConcurrently[T any](
 				data, err := fn(rctx, ids[i])
 				rcancel()
 				results[i] = ReadBatchResult[T]{
-					Data:  data,
-					Err:   err,
-					Cut:   err != nil && ctx.Err() != nil,
-					Asked: true,
+					data:  data,
+					err:   err,
+					cut:   err != nil && ctx.Err() != nil,
+					asked: true,
 				}
 			}
 		})

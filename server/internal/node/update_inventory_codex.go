@@ -44,7 +44,7 @@ func (c *codexRemote) observeUpdateThreads(ctx context.Context) (doctor.UpdateCo
 		}
 		turnStatuses := make([]string, len(d.Turns))
 		for j, turn := range d.Turns {
-			turnStatuses[j] = turn.Status
+			turnStatuses[j] = turn.Status()
 		}
 		status := doctor.ClassifyCodexThreadStatus(d.Status.Type, d.Status.ActiveFlags, turnStatuses)
 		// Keep activity and identity only. Conversation previews, prompts, titles

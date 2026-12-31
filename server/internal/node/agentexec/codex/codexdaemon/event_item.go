@@ -2,30 +2,7 @@ package codexdaemon
 
 import (
 	"encoding/json"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 )
-
-// RemoteNotification is the parsed JSON payload of a Codex app-server event.
-type RemoteNotification struct {
-	ThreadID  string          `json:"threadId"`
-	TurnID    string          `json:"turnId"`
-	ItemID    string          `json:"itemId"`
-	Delta     string          `json:"delta"`
-	RequestID json.RawMessage `json:"requestId"`
-	Turn      struct {
-		ID     string          `json:"id"`
-		Status string          `json:"status"`
-		Error  json.RawMessage `json:"error"`
-	} `json:"turn"`
-	Item     RemoteEventItem     `json:"item"`
-	Settings codex.SettingsEvent `json:"threadSettings"`
-	Status   struct {
-		Type        string   `json:"type"`
-		ActiveFlags []string `json:"activeFlags"`
-	} `json:"status"`
-	ThreadName *string `json:"threadName"`
-}
 
 // RemoteEventItem is the `item` object of a Codex app-server event. Some
 // servers nest it under `payload`; UnmarshalJSON accepts both shapes.

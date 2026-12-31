@@ -306,7 +306,7 @@ func (c *codexRemote) verifyPlan(ctx context.Context, t remoteThread, plan *remo
 	var latestID, latestStatus string
 	if len(d.Turns) != 0 {
 		latest := d.Turns[len(d.Turns)-1]
-		latestID, latestStatus = latest.ID, latest.Status
+		latestID, latestStatus = latest.ID(), latest.Status()
 	} else if d.HistoryMode == "paginated" {
 		if latestID, latestStatus, err = codex.LatestTurn(ctx, c.wire.Call, t.id); err != nil {
 			return remoteThreadData{}, err
