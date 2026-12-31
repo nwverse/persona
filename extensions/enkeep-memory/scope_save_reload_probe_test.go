@@ -25,6 +25,19 @@ func TestScopeSaveReloadProbe(t *testing.T) {
 	}
 }
 
+func TestR3NoopSave(t *testing.T) {
+	if os.Getenv("R3_NOOP") == "" {
+		t.Skip("diagnostic no-op save")
+	}
+	st, err := store.Open(os.Getenv("SCOPE_SNAPSHOT_DIR"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestScopeReadingProbe(t *testing.T) {
 	dir, id := os.Getenv("SCOPE_SNAPSHOT_DIR"), os.Getenv("SCOPE_ENTRY_ID")
 	if dir == "" || id == "" {
