@@ -2588,7 +2588,7 @@ The assistant's profile check (#4310) ran the launcher probe before every messag
 shell sourcing the user's startup files, and some resume paths ran it twice. On one install every message to a running
 conversation waited about a second per probe, and in three days none reached it within a second. A check on the send
 path reuses its probe the way `launcherProbeCached` and `modelProbeCache` do: kept for a bounded time, and taken again at
-once when the files it depends on change (`shellStamp` in `server/internal/node/assistant_profile_probe.go`). A change the
+once when the files it depends on change (`ShellStampWithDiscovery` in `server/internal/node/assistant/profile_probe.go`). A change the
 stamp cannot see waits out the bound. In a test, count the shells a send starts with a launcher that appends to a file
 each time it runs, not only the send's result.
 
@@ -3287,6 +3287,8 @@ message by what it says and when, not by its place or number, and let one in dou
 - `keep_sessions` exempts a session from the folder rules in every list that a computer makes, its history and its full-text search
   too. A new call that answers about several sessions has to go through the same rule on the manager.
 - An archive record is written anew from the row of now. What only the first record knew has to be carried over (`Record.Replaces`).
+  Records that lost it before cannot be mended from here, but look at what others still know by the same id. The computer answered
+  `unknown` for these chats, "Orca had it, I cannot say whose", and the server read it as no answer (#51904).
 - A sweep that finds nothing proves nothing about a source that the made-up data does not have. The stand-in agent wrote no
   transcript, and a sandbox below the system's temporary folder has no Codex home for the node. Check first that each sample is told
   while no rule is set.
@@ -3295,5 +3297,8 @@ message by what it says and when, not by its place or number, and let one in dou
   lost after the lift, and one searched for before the rule stayed found (#51852). Try both orders, and touch no file in between.
 - One Codex thread has another session id in each Codex home. Take every id from where the lists take it (`codexhome.SourceID`), and
   give the made-up computer more than one home.
+- A test that is skipped passes. The App chats' part of that search had a check that never ran, since it needs `sqlite3`, and that had
+  not even set the rule. Run new checks once with `-v`, look for `SKIP`, and see them fail without the fix (#51930). Where a tool may be
+  missing, test the decision by itself as well.
 - An archive record is looked up by a row's `aliases` too, and written back under the row's own key. Carry over what the found record
   knew, unless the row is another tool's: a fork, or a session that went on elsewhere, is no chat of the first owner's.

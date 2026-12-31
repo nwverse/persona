@@ -85,6 +85,7 @@ type pageService interface {
 
 // app holds the connector the hub started the program with and its page (which draws the card too).
 type app struct {
+	gh   *github.Connector
 	page pageService
 	// drain is the program's only package-replacement gate, shared with the connector namespace and the
 	// connector's background loops.
@@ -106,7 +107,28 @@ func program(a *app) ext.Program {
 		return contributes, nil
 	}
 	prog.UI = map[string]ext.Page{page.ID: {Render: a.render, Action: a.action}, page.CardID: {Render: a.renderCard}}
+	if prog.Namespaces == nil {
+		prog.Namespaces = map[string]ext.Handler{}
+	}
+	prog.Namespaces["people_lookup"] = ext.Methods{
+		"resolve": ext.Method(a.resolvePeople),
+		"card":    ext.Method(a.peopleCard),
+	}.For("github")
 	return prog
+}
+
+func (a *app) resolvePeople(ctx context.Context, params wire.PeopleLookupResolveParams) (wire.PeopleLookupResolveResult, error) {
+	if a.gh == nil {
+		return wire.PeopleLookupResolveResult{Matches: []wire.PeopleLookupMatch{}}, nil
+	}
+	return a.gh.ResolvePeople(ctx, params)
+}
+
+func (a *app) peopleCard(ctx context.Context, params wire.PeopleLookupCardParams) (wire.PeopleLookupCardResult, error) {
+	if a.gh == nil {
+		return wire.PeopleLookupCardResult{Found: false}, nil
+	}
+	return a.gh.PeopleCard(ctx, params)
 }
 
 func (a *app) render(ctx context.Context, r *ext.UIRequest) (*wire.View, error) {
@@ -155,6 +177,7 @@ func (a *app) build(init serve.Init, secrets connector.Secrets) (connector.Conne
 			return tok, hubError(err)
 		})
 	}
+	a.gh = c
 	a.page = page.New(c)
 	return c, nil
 }

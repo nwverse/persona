@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Map literal Gradle project includes to twenty-four balanced CI lanes with disjoint, exhaustive lint and unit tests."""
+"""Map literal Gradle project includes to twenty-five balanced CI lanes with disjoint, exhaustive lint and unit tests."""
 import argparse
 from pathlib import Path
 import re
 import sys
 
 # Each lane is one Gradle invocation, so the upstream tasks its parts share run once per lane. The parts are
-# balanced by measured task time across twenty-four lanes to keep the critical path <=3m30s even on
-# partial/cold PR cache misses: six disjoint Android lint lanes (splitting heavy `:feature:chat` and `:feature:settings`
-# into dedicated pods and staging `:app` lint lanes behind upstream lint cache warm-up), split APK assembly
-# (`build-apk`) and Python/build-logic guard checks (`build-guards`), twelve disjoint unit-test lanes splitting
-# `:feature:chat` into complementary Shots/Core shards (`testDebugUnitTestShots` / `testDebugUnitTestCore`), isolating
-# `:feature:assistant`, `:feature:agents`, `:feature:settings`, `:core:hub`, the remaining `:core:*` modules,
+# balanced by measured task time across twenty-five lanes to keep the critical path <=3m30s even on
+# partial/cold PR cache misses: seven disjoint Android lint lanes (splitting heavy `:feature:chat`, `:feature:settings`,
+# `:app`, and `:spacepro` into dedicated pods while `:platform:*` and fallback modules run in `lint-platform`), split
+# APK assembly (`build-apk`) and Python/build-logic guard checks (`build-guards`), twelve disjoint unit-test lanes
+# splitting `:feature:chat` into complementary Shots/Core shards (`testDebugUnitTestShots` / `testDebugUnitTestCore`),
+# isolating `:feature:assistant`, `:feature:agents`, `:feature:settings`, `:core:hub`, the remaining `:core:*` modules,
 # `:module:*`, and `:app` Debug/Release unit tests, split empty-module-list test and lint lanes, and two parallel
 # disposable real-hub client lanes (core-only and full).
 PARTS = {
@@ -20,7 +20,8 @@ PARTS = {
     "lint-feature-settings": ("lint-feature-settings",),
     "lint-feature-other": ("lint-feature-other",),
     "lint-app": ("lint-app",),
-    "lint-platform-spacepro": ("lint-platform-other",),
+    "lint-platform": ("lint-platform",),
+    "lint-spacepro": ("lint-spacepro",),
     "build-apk": ("build",),
     "build-guards": (),
     "test-feature-chat-shots": ("feature-chat-shots",),
@@ -185,11 +186,13 @@ def part_tasks(projects, part, *, lint_projects=None):
             ]
         if part == "lint-app":
             return [":app:lint"] if ":app" in targets else []
-        if part == "lint-platform-other":
+        if part == "lint-spacepro":
+            return [":spacepro:lint"] if ":spacepro" in targets else []
+        if part == "lint-platform":
             return [
                 project + ":lint"
                 for project in targets
-                if test_part(project) == "platform-app" and project != ":app"
+                if test_part(project) == "platform-app" and project not in {":app", ":spacepro"}
             ]
         bucket = part[len("lint-"):]
         return [project + ":lint" for project in targets if test_part(project) == bucket]

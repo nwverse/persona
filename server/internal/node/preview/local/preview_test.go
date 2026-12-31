@@ -603,6 +603,7 @@ func TestPreviewStillFrameAndAckAccounting(t *testing.T) {
 
 		// 2. While still frame seq=2 is unacked, screencast frame 2 (seq=3) fills window (inFlight=2 -> holds ack for session 2).
 		// Acking still frame seq=2 must drop inFlight to 1 and release held CDP ack for session 2.
+		advance(previewStillEchoWindow + time.Millisecond) // past the capture-echo window: the next frame is genuine
 		wire.Reset()
 		pushScreencast(2)
 		if strings.Contains(wire.String(), "Page.screencastFrameAck") {
@@ -618,8 +619,9 @@ func TestPreviewStillFrameAndAckAccounting(t *testing.T) {
 			t.Fatalf("inFlight not empty: %v", tab.inFlight)
 		}
 
-		// 3. Enable PNG feature, let still capture start, then arrive a newer screencast frame BEFORE capture returns:
-		// stale still capture must be dropped, and after another 150ms a fresh PNG still frame must be sent.
+		// 3. Enable PNG feature, let still capture start, then arrive newer screencast frames BEFORE capture returns:
+		// the first is the capture's echo and is suppressed; the next genuine frame makes the in-flight still
+		// capture stale (dropped), and after another 150ms a fresh PNG still frame must be sent.
 		tab.fromWeb(&previewIn{T: "features", PNG: true})
 		wire.Reset()
 		panel.Reset()
@@ -628,8 +630,9 @@ func TestPreviewStillFrameAndAckAccounting(t *testing.T) {
 			t.Fatalf("still capture with png feature = %s", wire.String())
 		}
 		staleCaptureID := cdp.next.Load()
-		// Newer screencast frame arrives while captureScreenshot is still in flight.
-		pushScreencast(3) // seq=4
+		// Capture echo, then a genuine newer screencast frame while captureScreenshot is still in flight.
+		pushScreencast(3) // echo of the still capture: suppressed
+		pushScreencast(4) // genuine newer frame: seq=4
 		tab.fromWeb(&previewIn{T: "ack", Seq: 4})
 		panel.Reset()
 		// Now the stale capture completes: must be dropped!

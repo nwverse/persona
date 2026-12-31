@@ -1,4 +1,4 @@
-//go:build !persona_core_only && persona_without_github && persona_without_mail
+//go:build !persona_core_only && persona_without_github
 
 package all
 

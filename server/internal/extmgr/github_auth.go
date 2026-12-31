@@ -351,7 +351,7 @@ func (h *Manager) migrateGitHubConfig(ctx context.Context) bool {
 		return false
 	}
 	p := h.githubInstallation()
-	if p == nil || !h.trustedGitHub(p.Record, p.Full) {
+	if p == nil || !h.trustedGitHub(p.Record, p.Full) || h.extensions.reg.BlocksLegacyConfigMigration(ctx, p.Record) {
 		return false
 	}
 	install := githubInstall(p)

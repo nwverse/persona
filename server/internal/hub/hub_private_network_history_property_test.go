@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/hub/setupservice"
 )
 
 func TestPrivateNetworkHistory(t *testing.T) {
@@ -32,7 +34,7 @@ func TestPrivateNetworkHistory(t *testing.T) {
 			}
 			cfg.PublicURL, cfg.Public.Advertise, cfg.Public.LinkAdvertise = fields[0].raw, []string{fields[1].raw}, []string{fields[2].raw}
 			err := cfg.checkPrivateNetworkOnly()
-			if want := fields[0].public || fields[1].public || fields[2].public; errors.Is(err, errPrivateNetworkConflicts) != want {
+			if want := fields[0].public || fields[1].public || fields[2].public; errors.Is(err, setupservice.ErrPrivateNetworkConflicts) != want {
 				t.Fatalf("fields %+v: %v", fields, err)
 			}
 			for _, f := range fields {

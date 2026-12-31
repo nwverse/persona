@@ -156,7 +156,7 @@ func (p briefTaskPort) Confirmations(ctx context.Context, now time.Time, loc *ti
 		}
 	}
 	lines := p.s.confirmationLines(l, c)
-	if extra := p.s.selfCheckBriefLines(ctx, l, now, loc); len(extra) > 0 {
+	if extra := p.s.selfCheck().BriefLines(ctx, l, now, loc); len(extra) > 0 {
 		lines = append(lines, extra...)
 	}
 	return modapi.BriefConfirmations{

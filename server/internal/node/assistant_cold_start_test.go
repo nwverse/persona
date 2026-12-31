@@ -376,7 +376,7 @@ func TestAssistantPreStartDeadlineRefusesWithoutStarting(t *testing.T) {
 // A settings request asked when the caller's deadline has already passed names its stage and wait like one whose
 // deadline passes while it waits, not a bare context error (#27938). A cancellation stays the context's error.
 func TestAssistantControlPastDeadlineKeepsStage(t *testing.T) {
-	p := testProc(agentexec.ProcessStart{Agent: "claude", Stdin: nopCloser{io.Discard}}, func(p *nodeassistant.Process) { p.WatchedOn(nil, nil, false) })
+	p := testProc(agentexec.ProcessStart{Agent: "claude", Stdin: coldStartNopCloser{io.Discard}}, func(p *nodeassistant.Process) { p.WatchedOn(nil, nil, false) })
 	past, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
 	_, err := p.ControlAnswer(past, map[string]any{"subtype": "set_permission_mode"})
@@ -450,3 +450,7 @@ func waitedLong(e *nodeassistant.ControlTimeoutError) time.Duration {
 	_, wait := e.Waited()
 	return wait
 }
+
+type coldStartNopCloser struct{ io.Writer }
+
+func (coldStartNopCloser) Close() error { return nil }

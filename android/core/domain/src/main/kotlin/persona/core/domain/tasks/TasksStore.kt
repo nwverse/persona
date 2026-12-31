@@ -211,6 +211,8 @@ class TasksStore(
     private val externalTodoSendSettlements: kotlinx.coroutines.flow.SharedFlow<TodoAnswerDeliveryRecord>? = null,
     /** Live session rows when available; used to observe conversation space reclassifications (e.g. into Health). */
     private val sessions: StateFlow<List<Session>>? = null,
+    /** Which sessions keep their cards out of the main chat, over a restart; null: only for as long as this store lives. */
+    askerCache: AskerCache? = null,
 ) : TodoDecisionsSource, TodoImagesSource, TodoRepositoriesSource, TodoSendReceiptSource {
     override val todoAnswerDeliveries: StateFlow<Map<String, TodoAnswerDeliveryRecord>> =
         answerDeliveryTracker.todoAnswerDeliveries
@@ -250,11 +252,16 @@ class TasksStore(
     private var reloadDirty = false
     private var reloadImmediate = false
     private var reloadSettleWake: CompletableDeferred<Unit>? = null
-    private val agentLookup = TaskAgentLookup(api, scope)
+    private val askerBook = AskerBook(askerCache, scope)
+    /** What is known of the sessions read here, by their hub's own ids ([passedUpFrom]); null until what was kept of it is read. */
+    val askers: StateFlow<Map<SessionKey, Asker>?> = askerBook.known
+    private val agentLookup = TaskAgentLookup(api, scope, askerBook)
     val agentSessions = agentLookup.sessions
     val agentLookupFailures = agentLookup.failures
-    /** The hub's session list changed, or the connection came back: what [follow] reads may have too. */
-    private val sessionHints = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    /** The bound agents that were put away for good; [agentsOf] calls no other one without a row ended. */
+    val archivedAgents = agentLookup.archived
+    /** The hub's session list changed, or (true) the connection came back: what [follow] reads may have too. */
+    private val sessionHints = MutableSharedFlow<Boolean>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     /**
      * Undo is offered for what this phone can take back: its own calendar events. A reminder is not one (Android has no
@@ -294,14 +301,15 @@ class TasksStore(
 
     /**
      * The complete rows of [keys], whether or not the Agents window holds them (a hidden one is only here), read
-     * again as [watchAgents]' are, for as long as they are collected. Nothing until the first read.
+     * again as [watchAgents]' are, for as long as they are collected. Nothing until the first read. Whose cards to show goes
+     * by [askers], which outlasts a read that gives no row.
      */
     fun follow(keys: Set<SessionKey>): Flow<Map<SessionKey, Session>> =
         if (keys.isEmpty()) flowOf(emptyMap()) else channelFlow {
-            val lookup = TaskAgentLookup(api, this)
+            val lookup = TaskAgentLookup(api, this, askerBook)
             // collected before anything is asked, so what is dropped is the empty start and never a quick first answer
             launch(start = CoroutineStart.UNDISPATCHED) { lookup.sessions.drop(1).collect(::send) }
-            launch(start = CoroutineStart.UNDISPATCHED) { sessionHints.collect { lookup.refresh() } }
+            launch(start = CoroutineStart.UNDISPATCHED) { sessionHints.collect { lookup.refresh(it) } }
             lookup.watch(keys)
         }
 
@@ -2175,13 +2183,19 @@ class TasksStore(
                 listed != null && exact != null -> if ((exact.rev ?: 0L) > (listed.rev ?: 0L)) exact else listed
                 listed != null -> listed
                 exact != null -> exact
-                else -> Session(
-                    machineId = a.machineId, sessionId = a.sessionId, title = a.title.orEmpty(), cwd = a.cwd.orEmpty(),
-                    agent = a.agent, state = "offline", status = "offline", startError = a.startError,
-                )
+                else -> (if (isUnconfirmed(a.key)) "unknown" else "offline").let { state ->
+                    Session(
+                        machineId = a.machineId, sessionId = a.sessionId, title = a.title.orEmpty(), cwd = a.cwd.orEmpty(),
+                        agent = a.agent, state = state, status = state, startError = a.startError,
+                    )
+                }
             }
         }
     }
+
+    /** Whether [key] is a bound agent the hub should have a row of, and none could be read: it may be at work or over. */
+    private fun isUnconfirmed(key: SessionKey): Boolean =
+        agentLookup.unconfirmed(key) && features?.value.let { it.isNullOrEmpty() || "sessions_lookup" in it }
 
     /** Resolves currently loaded [Session] snapshots keyed by [SessionKey] (merging [sessions] with [agentSessions]
      *  by higher rev, without synthesizing offline placeholders for unloaded sessions). */
@@ -2213,6 +2227,7 @@ class TasksStore(
             supervisorWork = signals.supervisorWork,
             nowMs = clock.millis(),
             sessions = agents,
+            unconfirmed = agents.any { it.agentState == AgentState.Unknown && isUnconfirmed(it.key) },
         )
     }
 
@@ -3370,15 +3385,19 @@ class TasksStore(
                             }
                         }
                     }
-                    is persona.core.contracts.SessionsEvent -> noteHealthSessions(e.sessions)
+                    is persona.core.contracts.SessionsEvent -> {
+                        noteHealthSessions(e.sessions)
+                        e.sessions.forEach { if (it.deleted) askerBook.forget(it.key) }
+                    }
                     is persona.core.contracts.SessionRowEvent -> {
+                        if (e.session.deleted) askerBook.forget(e.session.key)
                         if (e.session.isHealth && e.session.sessionId.isNotBlank()) {
                             synchronized(feedLock) { noteHealthConversation(e.session.sessionId) }
                         }
                     }
                     is persona.core.contracts.SessionsListEvent -> {
                         agentLookup.refresh()
-                        sessionHints.tryEmit(Unit)
+                        sessionHints.tryEmit(false)
                     }
                     is AssistantFeedEvent -> {
                         api.noteFeedOwner(e.item, e.manager)
@@ -3417,8 +3436,8 @@ class TasksStore(
                 online = it == ConnectionState.Online
                 if (online) {
                     reloadTodos()
-                    agentLookup.refresh()
-                    sessionHints.tryEmit(Unit)
+                    agentLookup.refresh(connected = true)
+                    sessionHints.tryEmit(true)
                     feedsToReadAgain().forEach(::load)
                     refreshPushIntercepts()
                 } else {

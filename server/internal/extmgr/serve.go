@@ -264,6 +264,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.notificationCategoryRoutes(api)
 	h.speechSetupRoutes(api)
 	h.textLookupRoutes(api)
+	h.peopleLookupRoutes(api)
 	h.messagingRoutes(api)
 	h.adminExtensionRoutes(api) // with the old /api/v1/admin/plugins paths
 	h.subscriptionRoutes(api)

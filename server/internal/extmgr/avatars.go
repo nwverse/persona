@@ -80,6 +80,11 @@ func (h *Manager) getAvatar(w http.ResponseWriter, r *http.Request) {
 		messaging, item = h.extensions.messagingOwner(source)
 	}
 	if (c == nil || fromMessaging) && messaging == nil {
+		if extwire.AvatarAddress(value) && h.extensions.hasPeopleLookupExtension(source) {
+			img, err := h.avatars.GetIn(r.Context(), caller, "_people-"+source, value, size)
+			h.answerAvatar(w, source, img, err)
+			return
+		}
 		writeErr(w, http.StatusNotFound, fmt.Errorf("no source %q", source))
 		return
 	}

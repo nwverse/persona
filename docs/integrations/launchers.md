@@ -436,6 +436,8 @@ Speed is start-only: it is not kept in the execution fingerprint or herdr's auto
   `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` by default (both in `personad launch` environment and the settings `env` above), regardless of its declared `models` list, so a refused reply stops on its refusal instead
   of silently replaying the declined prompt against another model. Direct official Anthropic API endpoints leave it unset by default. The provider's `env` wins either way:
   `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=` or `=0` opts back into fallback, `=1` turns it off (`docs/integrations/claude-integration.md`, "Refusal fallback behind a gateway").
+  The same providers also get `CLAUDE_CODE_DISABLE_REFUSAL_RETRY=1` (#51986) by default, so Claude Code does not retry a structured refusal once on the same model either; the provider's `env` wins the same way
+  (`CLAUDE_CODE_DISABLE_REFUSAL_RETRY=` or `=0` opts back into the retry).
 - **Tool search off behind a gateway** (#10365): a managed provider whose Base URL (its own `env`'s `ANTHROPIC_BASE_URL`, else the stored one) is not Anthropic's own API gets
   `ENABLE_TOOL_SEARCH=false` (both in `personad launch` environment, which then drops an inherited value, and the settings `env` above): every tool is loaded up front, and no request carries
   `defer_loading` tools, `tool_reference` blocks or the `ToolSearch` tool, which a gateway edge may refuse (`400 request is not representable on this edge: ToolSearch is not supported on this endpoint`).

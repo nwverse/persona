@@ -29,17 +29,21 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import persona.core.contracts.Delegate
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.Interaction
 import persona.core.contracts.ServerEvent
+import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.TasksApi
 import persona.core.designsystem.AppStyleStore
+import persona.core.domain.tasks.PassedUpFrom
 import persona.core.domain.tasks.TasksStore
+import persona.core.domain.tasks.trayRequests
 import persona.core.designsystem.LocalAppStyleStore
 import persona.core.designsystem.PersonaTheme
 
@@ -153,6 +157,38 @@ class NeedsYouAutoOpenTrayTest {
         rule.onNodeWithTag("assistant-entry-needs").performClick()
         rule.waitForIdle()
         assertNull(tray.expanded)
+    }
+
+    /** Alone on entering is a card of which nothing says yet whether it belongs here (#51926): that is awaited, not opened for. */
+    @Test fun optedInOpensForACardOnceItsAskerIsKnownToBelongHere() = enteredWithoutKnowingTheAsker(AssistantTray.NeedsYou) { it }
+    @Test fun optedInStaysClosedForACardWhoseAskerIsHidden() = enteredWithoutKnowingTheAsker(null) { it.copy(silenced = setOf("computer-1/garden")) }
+
+    private fun enteredWithoutKnowingTheAsker(expected: AssistantTray?, settled: (PassedUpFrom) -> PassedUpFrom) {
+        val store = AppStyleStore(rule.activity).apply { setNeedsYouAutoOpen(true) }
+        val card = pendingInteraction("garden").copy(delegate = Delegate(reason = "Only the owner knows."))
+        val known = PassedUpFrom(setOf("garden"))
+        val host = hostFor("main")
+        val tray = AssistantTrayState()
+        var from by mutableStateOf(known.copy(unsettled = setOf(card.sessionKey.path)))
+        var cards by mutableStateOf(listOf(card))
+        rule.setContent {
+            CompositionLocalProvider(LocalAppStyleStore provides store) {
+                PersonaTheme(reduceMotion = true) {
+                    AssistantTrays(
+                        host, tray, trayRequests(SessionKey("computer-1", "main"), cards, emptyList(), emptySet(), "assistant", "assistant", passedUpFrom = from),
+                        emptyList(), { 600.dp }, busy = false, enabled = true, onApprove = {}, onReview = {}, onSend = {}, passedUpFrom = from,
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+        assertNull(tray.expanded)
+        rule.runOnIdle { from = settled(known) }
+        rule.waitForIdle()
+        assertEquals(expected, tray.expanded)
+        rule.runOnIdle { tray.expanded = null; from = known; cards = listOf(card, card.copy(id = "later")) }
+        rule.waitForIdle()
+        assertNull("once per entry", tray.expanded)
     }
 
     @Test fun optedInDoesNotAutoOpenOnNonMainChatOrMidSessionArrival() {

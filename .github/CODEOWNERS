@@ -64,10 +64,8 @@
 /scripts/test/test_module_schema.py @chyroc @szupzj18
 /sdk/go/ @chyroc @szupzj18
 /server/ @chyroc @szupzj18
-/server/extensions/engines-extra/
 /server/extensions/imessage/
 /server/extensions/lark/
-/server/extensions/mail/
 /server/extensions/recording/
 /server/internal/lark/
 /server/internal/protectedapps/

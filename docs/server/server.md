@@ -163,7 +163,7 @@ is unclear, list the outbox again before trying an action. See [Messages to an A
 | `internal/bus` | Service-to-hub bus client: dialing, handshake, reconnect, keepalive; `docs/protocol/protocol.md`, “Bus” |
 | `internal/netaddr` | Local addresses, Linux netlink flags and address-change notifications; not proof of public reachability |
 | `internal/db` | Postgres connection pool, embedded SQL migrations in two sets (`migrations/hub/`, `migrations/manager/`; “Migrations” below), table access |
-| `extensions/mail/program` and `internal/extmgr/mailhost` | The standard Mail program owns IMAP, SMTP, HTTP handlers and tools. The host forwards authenticated requests and rewraps encrypted accounts (`docs/extensions/mail.md`) |
+| `extensions/mail/internal/program` and `internal/extmgr/mailhost` | The standard Mail program owns IMAP, SMTP, HTTP handlers and tools. The host forwards authenticated requests and rewraps encrypted accounts (`docs/extensions/mail.md`) |
 | `internal/mcpserver` | personad mcp: stdio MCP server for Claude |
 | `internal/nodecmd` | The device's command line (`personad` and `persona-node` both dispatch it) |
 | `internal/nodeclient` | The client side of `node.sock` for hook / mcp / ask / notify / tool |

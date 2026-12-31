@@ -126,11 +126,16 @@ var previewProfileDir = func() (string, error) {
 	return localpath.PrivateCacheDir("preview-browser")
 }
 
+// previewWindowSize is the headless window's initial logical size. Each tab then keeps its window in step with
+// its logical viewport through Browser.setWindowBounds (preview.go applyViewport).
+const previewWindowSize = "1280,800"
+
 // browserArgs are the switches the browser runs with: headless, CDP over the pipe, its own profile, nothing that
 // phones home or asks the keychain.
 func browserArgs(profile string) []string {
 	args := []string{
 		"--headless=new", "--remote-debugging-pipe", "--user-data-dir=" + profile,
+		"--window-size=" + previewWindowSize,
 		"--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-component-update",
 		"--disable-default-apps", "--disable-sync", "--disable-extensions", "--metrics-recording-only", "--mute-audio",
 		"--password-store=basic", "--use-mock-keychain", "--force-color-profile=srgb",

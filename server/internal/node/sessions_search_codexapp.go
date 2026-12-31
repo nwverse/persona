@@ -144,10 +144,10 @@ func (n *Node) codexAppSearchFile(ctx context.Context, id string) (path string, 
 	return path, false, true
 }
 
-// codexAppSearchCandidates lists every Codex App chat in home, eligible by codexAgentEligible, newest first by the
-// App's own updated_at_ms (never a file's mtime: the history file may not exist yet); one whose rollout is its
-// transcript is left to the codex pass by the scan (codexAppSearchFile). keep spares the sessions the hub keeps
-// from the Agent filter, as every other list and scan does.
+// codexAppSearchCandidates lists every Codex App chat in home, eligible by codexAgentEligible and in no blocked folder
+// (restBlocked), newest first by the App's own updated_at_ms (never a file's mtime: the history file may not exist
+// yet); one whose rollout is its transcript is left to the codex pass by the scan (codexAppSearchFile). keep spares the
+// sessions the hub keeps from the Agent filter and the folder rules, as every other list and scan does.
 func (n *Node) codexAppSearchCandidates(home string, keep map[string]bool) []codexAppSearchCandidate {
 	canonical, legacy := n.codexSearchHome(home)
 	if canonical == "" {
@@ -162,7 +162,7 @@ func (n *Node) codexAppSearchCandidates(home string, keep map[string]bool) []cod
 		seen[thread] = true
 		id := codexSourceID(canonical, thread, legacy)
 		path := n.codexAppHistoryFile(codexSource{home: canonical, thread: thread})
-		if !n.codexAgentEligible(id, path, t.Cwd, keep) {
+		if !n.codexAgentEligible(id, path, t.Cwd, keep) || n.restBlocked(id, t.Cwd, keep) {
 			return
 		}
 		out = append(out, codexAppSearchCandidate{id: id, cwd: t.Cwd, title: t.Title, updated: t.Updated(), path: path})
