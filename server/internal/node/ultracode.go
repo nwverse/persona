@@ -11,28 +11,15 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
-// Ultracode is independent of effort in Claude Code 2.1.284 and later. Only the
-// slash command changes it: neither launch flags nor settings carry a choice.
-// The record is an observation of one process, never a preference for a resume.
-// It is kept in the session's record only for a session Persona started; of the
-// user's own sessions it stays in memory, so they never read as Persona's (#5510).
-type ultracodeRecord struct {
-	Since  time.Time  `json:"since"`
-	Value  *bool      `json:"value,omitempty"`
-	At     time.Time  `json:"at,omitempty"`
-	LostAt *time.Time `json:"lost_at,omitempty"`
-	// LostDismissed also cancels a delayed history scan after dismissal or reopening.
-	LostDismissed bool `json:"lost_dismissed,omitempty"`
-}
-
 type ultracodeState struct {
 	persistMu sync.Mutex // serializes writes of this process observation
-	ultracodeRecord
+	recordwire.Ultracode
 	pending       *bool
 	note          string
 	rejectedModel string
@@ -186,42 +173,41 @@ func (n *Node) bgUltracode(path string) (*bool, time.Time) {
 // is loaded: read before, a session not loaded yet would have none, and an empty boundary would let an old process's
 // evidence count for good. Caller holds n.mu.
 func (n *Node) ultracodeLocked(id string) *ultracodeState {
-	if n.modes == nil {
-		n.modes = map[string]sessionModes{}
+	if n.ultracodes == nil {
+		n.ultracodes = map[string]*ultracodeState{}
 	}
-	m := n.modes[id]
-	if m.Ultracode == nil {
-		m.Ultracode = &ultracodeState{}
-		n.modes[id] = m
+	u := n.ultracodes[id]
+	if u == nil {
+		u = &ultracodeState{}
+		n.ultracodes[id] = u
 	}
-	u := m.Ultracode
-	if !u.hydrated && (n.state == nil || !n.state.isLoading()) {
+	if !u.hydrated && (n.state == nil || !n.state.IsLoading()) {
 		u.hydrated = true
-		var rec ultracodeRecord
+		var rec recordwire.Ultracode
 		stored := false
 		if n.state != nil {
-			rec, stored = n.state.ultracode(id)
+			rec, stored = n.state.Ultracode(id)
 		}
 		// What this node saw before the state loaded stands when it has a process boundary of its own (a start or a
 		// SessionStart since), and is written now; evidence without one gives way to the stored observation, which
 		// knows the process it belongs to.
 		if stored && (u.Since.IsZero() || rec.Since.After(u.Since)) {
-			u.ultracodeRecord = rec
-		} else if u.ultracodeRecord != (ultracodeRecord{}) {
+			u.Ultracode = rec
+		} else if u.Ultracode != (recordwire.Ultracode{}) {
 			u.dirty = true
 		}
 	}
 	return u
 }
 
-// ultracodeStateLoaded ends loading the session state (stateFile.loading): every session's stored observation is read
+// ultracodeStateLoaded ends loading the session state (record.Store.IsLoading): every session's stored observation is read
 // in, and what was seen meanwhile of Persona's own sessions is written.
 func (n *Node) ultracodeStateLoaded() {
-	n.state.endLoad()
+	n.state.EndLoad()
 	var dirty []string
 	n.mu.Lock()
-	for id, m := range n.modes {
-		if m.Ultracode != nil && n.ultracodeLocked(id).dirty {
+	for id := range n.ultracodes {
+		if n.ultracodeLocked(id).dirty {
 			dirty = append(dirty, id)
 		}
 	}
@@ -238,10 +224,8 @@ func (n *Node) ultracodeStateLoaded() {
 // LostAt and LostDismissed lost). What stands is written.
 func (n *Node) ultracodeStateReloaded() {
 	n.mu.Lock()
-	for _, m := range n.modes {
-		if m.Ultracode != nil {
-			m.Ultracode.hydrated = false
-		}
+	for _, u := range n.ultracodes {
+		u.hydrated = false
 	}
 	n.mu.Unlock()
 	n.ultracodeStateLoaded()
@@ -249,7 +233,7 @@ func (n *Node) ultracodeStateReloaded() {
 
 func (u *ultracodeState) observe(m quickMeta) {
 	if m.ultracode != nil && !m.ultracodeAt.Before(u.Since) && m.ultracodeAt.After(u.At) {
-		u.Value, u.At = m.ultracode, m.ultracodeAt
+		u.Value, u.At = (*recordwire.UltracodeSwitch)(m.ultracode), m.ultracodeAt
 		u.note, u.rejectedModel = "", ""
 		if *u.Value {
 			u.LostAt = nil
@@ -279,10 +263,10 @@ func (n *Node) persistUltracode(id string) {
 		n.mu.Unlock()
 		return
 	}
-	record := u.ultracodeRecord
+	record := u.Ultracode
 	u.dirty = false
 	n.mu.Unlock()
-	n.state.setUltracode(id, record)
+	n.state.SetUltracode(id, record)
 }
 
 // versionNote is the upgrade note for the version the transcript last recorded, if this process recorded it. A line
@@ -311,12 +295,11 @@ func (n *Node) beginUltracodeProcess(id string, resume, own bool, now time.Time)
 	lost := u.LostAt
 	previousSince, previousAt := u.Since, u.At
 	if u.Value != nil && *u.Value {
-		t := now.UTC()
-		lost = &t
+		lost = &recordwire.UltracodeLoss{Time: now.UTC()}
 	}
-	u.ultracodeRecord = ultracodeRecord{Since: now.UTC(), LostAt: lost}
+	u.Ultracode = recordwire.Ultracode{Since: now.UTC(), LostAt: lost}
 	if resume {
-		u.Value, u.At = ultraBool(false), now.UTC()
+		u.Value, u.At = new(recordwire.UltracodeSwitch(false)), now.UTC()
 	}
 	u.pending, u.note, u.rejectedModel = nil, "", ""
 	u.applying = false
@@ -353,14 +336,14 @@ func (n *Node) ultracodeRow(s *proto.Session, pass *listRound) {
 		// An offline row with no in-memory or stored ultracode state leaves all fields zero and triggers no work.
 		// Check this before isAssistantSessionIn so offline Claude sessions do not stat transcript paths every list pass.
 		n.mu.Lock()
-		u := n.modes[s.SessionID].Ultracode
-		hasMem := u != nil && (u.ultracodeRecord != (ultracodeRecord{}) || u.note != "" || u.pending != nil || u.dirty)
+		u := n.ultracodes[s.SessionID]
+		hasMem := u != nil && (u.Ultracode != (recordwire.Ultracode{}) || u.note != "" || u.pending != nil || u.dirty)
 		n.mu.Unlock()
 		if !hasMem {
-			if n.state == nil || n.state.isLoading() {
+			if n.state == nil || n.state.IsLoading() {
 				return
 			}
-			if _, stored := n.state.ultracode(s.SessionID); !stored {
+			if _, stored := n.state.Ultracode(s.SessionID); !stored {
 				return
 			}
 		}
@@ -382,12 +365,15 @@ func (n *Node) ultracodeRow(s *proto.Session, pass *listRound) {
 		n.mu.Unlock()
 		return
 	}
-	before := u.ultracodeRecord
+	before := u.Ultracode
 	if running {
 		u.observe(m)
 	}
-	changed := before != u.ultracodeRecord
-	s.Ultracode, s.UltracodeNote, s.UltracodePending, s.UltracodeLostAt = u.Value, u.note, u.pending != nil, u.LostAt
+	changed := before != u.Ultracode
+	s.Ultracode, s.UltracodeNote, s.UltracodePending, s.UltracodeLostAt = (*bool)(u.Value), u.note, u.pending != nil, nil
+	if u.LostAt != nil {
+		s.UltracodeLostAt = &u.LostAt.Time
+	}
 	if running {
 		if note := u.versionNote(m); note != "" {
 			s.UltracodeNote = note
@@ -497,7 +483,7 @@ func (n *Node) setUltracode(ctx context.Context, id string, on *bool, dismiss bo
 		n.mu.Unlock()
 		return fmt.Errorf("%s", note)
 	}
-	if u.pending != nil && *u.pending != *on && u.Value != nil && *u.Value == *on && !u.At.Before(u.Since) {
+	if u.pending != nil && *u.pending != *on && u.Value != nil && bool(*u.Value) == *on && !u.At.Before(u.Since) {
 		// Asked back to what this process already has while the other value still waits: the queued switch is
 		// taken back, nothing is typed.
 		u.pending, u.note = nil, ""
@@ -679,7 +665,7 @@ func (n *Node) applyUltracode(ctx context.Context, id, pane string) (typed bool,
 	u.pending, u.note = nil, note
 	u.failures, u.retryAt = 0, time.Time{}
 	if value != nil {
-		u.Value, u.At = value, started
+		u.Value, u.At = (*recordwire.UltracodeSwitch)(value), started
 		if *value {
 			u.LostDismissed = true
 			u.LostAt = nil

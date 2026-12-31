@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,8 +51,16 @@ func nextInputOrder(path, launch string, sent time.Time) time.Time {
 func latestInputOrder(path string) time.Time {
 	var last time.Time
 	consider := func(in tuiPendingInput) {
-		if at := in.orderTime(); (in.Status == "" || in.Status == tuiInputRead) && at.After(last) {
+		// A settled attempt can still set the read cutoff, even before a
+		// resend moves it into Earlier and without another cache miss.
+		if at := in.orderTime(); (in.Status == "" || in.Status == tuiInputRead || in.lateRead()) && at.After(last) {
 			last = at
+		}
+		// Even a settled row can acquire a late read of a prior attempt.
+		for _, prior := range in.Earlier {
+			if at := prior.orderTime(); at.After(last) {
+				last = at
+			}
 		}
 	}
 	inputs, _ := readTUIInputs(path)
@@ -126,10 +135,33 @@ func repairAccepted(path, id, tmp string) error {
 		return nil
 	}
 	name := acceptedFile(path, id)
-	if err := os.Rename(name, name+".damaged"); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := backupDamaged(name); err != nil {
+		// ReleaseOwner can remove the slot without this lock. A concurrent
+		// reaccept may already have filled it, so never overwrite it here.
+		if errors.Is(err, os.ErrNotExist) {
+			return os.Link(tmp, name)
+		}
 		return err
 	}
-	return os.Link(tmp, name)
+	return os.Rename(tmp, name)
+}
+
+// Called with the accepted directory locked. A backup may already exist
+// from an interrupted repair or from a different damaged attempt.
+func backupDamaged(name string) error {
+	backup := name + ".damaged"
+	for i := 1; ; i++ {
+		err := os.Link(name, backup)
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if a, err := os.Lstat(name); err == nil {
+			if b, err := os.Lstat(backup); err == nil && os.SameFile(a, b) {
+				return nil
+			}
+		}
+		backup = name + ".damaged." + strconv.Itoa(i)
+	}
 }
 
 // Start with acceptance order. Reorder only the slots with hub times so

@@ -695,6 +695,8 @@ export interface Session {
 
 export interface SessionBot {
   id: string;
+  /** Its owner keeps it to Orca (lib/bot-blocked.ts). Absent says nothing. */
+  blocked?: boolean;
   name?: string;
   home?: boolean;
   /** Nobody has named this chat (#50238): the title is only the word its app shows for one, "Home" or "Grok Chat". Never
@@ -1384,13 +1386,22 @@ export interface SenderOption {
 /** The outgoing message of one send/reply call, as the node's gate read it. Every field is optional. */
 export interface ApprovalMessagePreview {
   channel?: string;
+  operation?: string;
   target_name?: string;
   target_id?: string;
   target_kind?: "group" | "dm" | "topic" | "";
-  mentions?: string[];
   subject?: string;
+  reply_to?: string;
+  reply_preview?: string;
+  mentions?: string[];
   attachments?: string[];
+  sender_key?: string;
+  sender_label?: string;
+  sender_identity?: string;
+  body_format?: string;
   body?: string;
+  body_sha256?: string;
+  editable?: boolean;
   /** True only when `body` was cut at the transport cap. */
   truncated?: boolean;
   truncation_reason?: string;
@@ -1578,8 +1589,22 @@ export interface Delegate {
   deadline?: string;
 }
 
+/** Whose subscription quota a launcher's sessions draw on, resolved by the hub's manager as dispatch does. Empty: a paid
+ *  API, or a gateway no usage source reads. Absent: a manager that does not say. */
+export interface LauncherQuotaRoute {
+  /** The usage source of its gateway (`UsageAccount.seats[].source`). */
+  source?: string;
+  /** The provider whose accounts serve it; "auto": the launcher's own. */
+  provider?: string;
+  /** A model ID → the name its use is counted under: a window's `model`, or a provider. */
+  model_pools?: Record<string, string>;
+  /** The accounts the computer itself is signed in to. */
+  local?: boolean;
+}
+
 export interface Launcher {
   name: string;
+  quota_route?: LauncherQuotaRoute;
   /** A verified separate runtime channel, independent of ordinary Assistant support. */
   supervision_policy?: boolean;
   /** A verified built-in companion enforcing Persona's Inbox origin attestation and isolation policy. */
@@ -1885,11 +1910,11 @@ export interface AssistantInfo extends TodoReadMetadata {
   permission_tiers?: string[];
   verify_drawer?: UILabChoice;
   review_report?: UILabChoice;
-  health_main_chat?: UILabChoice;
   sidebar_keep_place?: UILabChoice;
   code_projects?: UILabChoice;
   kb_topic_tree?: UILabChoice;
   side_workspace?: UILabChoice;
+  extension_conversation?: UILabChoice;
   session_insights?: UILabChoice;
   selection_menu?: UILabChoice;
   /** Hide the pinned Focused/Full log switch bar in direction conversations (#33228); null until a choice is saved. */

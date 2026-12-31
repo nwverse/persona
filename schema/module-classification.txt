@@ -856,6 +856,7 @@ go server/internal/extmgr/autohandoff core
 go server/internal/extmgr/botguard core
 go server/internal/extmgr/botlink core
 go server/internal/extmgr/channelcall core
+go server/internal/extmgr/computerpersona core
 go server/internal/extmgr/eventbus core
 go server/internal/extmgr/guestdm core
 go server/internal/extmgr/healthclaim core
@@ -1089,6 +1090,7 @@ go server/internal/node/agentexec/termhost/orca core
 go server/internal/node/agentexec/termhost/orcahost core
 go server/internal/node/agentexec/termhost/orcahost/orcaisotest core
 go server/internal/node/agentexec/termhost/orcahost/orcawire core
+go server/internal/node/agentexec/termhost/xtermkeys core
 go server/internal/node/agentexec/terminaldetectors core
 go server/internal/node/agentexec/usageledger core
 go server/internal/node/agentexec/usagequota core
@@ -1159,6 +1161,7 @@ go server/internal/node/orcachattest core
 go server/internal/node/peerrelaytest core
 go server/internal/node/planstarttest core
 go server/internal/node/preview/local core
+go server/internal/node/preview/linkbrowser core
 go server/internal/node/resident core
 go server/internal/node/resident/listpush core
 go server/internal/node/resident/sessionlist core

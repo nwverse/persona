@@ -5,6 +5,7 @@ import { storedValue, storeValue } from "./compatibility";
 import { useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { api, credentialOwner, errorText, invalidateInFlightGets } from "./api";
+import { botNews } from "./bot-shut";
 import { afterFirstMessages, isFirstScreenGateOpen } from "./first-screen-gate";
 import { SessionList, compareListIds } from "./session-list";
 import { stateName } from "./state-labels";
@@ -77,6 +78,8 @@ export interface AgentBot {
   openItems?: number;
   /** The newest question that waits, one plain line. */
   ask?: string;
+  /** Its owner keeps it to Orca: nothing of it is read or sent here (lib/bot-blocked.ts). Absent says nothing. */
+  blocked?: boolean;
 }
 
 /** A source's account allowance as the hub passes it on (server/internal/agents/wire.go AgentQuota). */
@@ -276,6 +279,7 @@ type ListState = { sessions: AgentSession[]; loaded: boolean; error: string; sou
 let list: ListState = { sessions: [], loaded: false, error: "", sources: null };
 const listeners = new Set<() => void>();
 const emit = (p: Partial<ListState>) => {
+  if (p.sessions) botNews({ rows: p.sessions });
   list = { ...list, ...p };
   listeners.forEach((l) => l());
 };
@@ -294,7 +298,11 @@ let pageCounts = false;
 /** Set from hello: whether this hub reads a personal page's counts with it (`with_counts`, #6496), one request per
  *  refresh instead of two. A filtered personal list follows (PagedSessionList). */
 export function setPersonalPageCounts(on: boolean) { pageCounts = on; }
-export const personalSessions = new SessionList<AgentSession>("/agents/sessions", (s) => s.id, personalOrder, undefined, undefined, { pageCounts: () => pageCounts });
+export const personalSessions = new SessionList<AgentSession>("/agents/sessions", (s) => s.id, personalOrder, undefined, undefined, {
+  pageCounts: () => pageCounts,
+  // a changed row can be on no page that was loaded: a bot that is blocked says so there too (lib/bot-blocked.ts)
+  onDelta: (rows) => botNews({ rows, change: true }),
+});
 export function setAgentListMode(enabled: boolean) {
   bounded = enabled;
 }

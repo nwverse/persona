@@ -268,7 +268,7 @@ func TestGateProxyHealthAddressesStandForTheThreadOnceItStarts(t *testing.T) {
 	if code, _ := send(t, "POST", url, `{"text":"hi"}`); code != http.StatusForbidden {
 		t.Fatalf("a write before the thread exists: %d", code)
 	}
-	r.n.modes = map[string]sessionModes{}
+	resetSettingsBook(r.n)
 	r.n.transcriptMetaCache.ClearMetaAndScans()
 	p, c, f := newFakeCodexNaming(t, r.n, cwd, agentexec.CodexLink{}, name)
 	f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread, "path": ""}}
@@ -382,7 +382,7 @@ func TestGateProxyHealthNewCodexConversationGoesOnceAfterTheCard(t *testing.T) {
 			cwd := filepath.Join(r.state, identity.SpaceHealth)
 			r.skillIn(cwd)
 			r.n.mu.Lock()
-			r.n.modes = map[string]sessionModes{}
+			resetSettingsBook(r.n)
 			r.n.transcriptMetaCache.ClearMetaAndScans()
 			r.n.mu.Unlock()
 			p, err := r.n.spawnCodex(cwd, "codex", tc.spare, "")
@@ -394,7 +394,7 @@ func TestGateProxyHealthNewCodexConversationGoesOnceAfterTheCard(t *testing.T) {
 				r.n.mu.Lock()
 				r.n.processes.KeepSpare(p)
 				r.n.mu.Unlock()
-				if p = r.n.adoptSpare(cwd, "codex"); p == nil {
+				if p = r.n.adoptSpareFor(cwd, "codex", ""); p == nil {
 					t.Fatal("the spare was not handed out")
 				}
 			}

@@ -80,6 +80,16 @@ describe("startupMatcher", () => {
     expect(startupMatcher([])("common.ok")).toBe(false);
   });
 
+  it("keeps document labels in startup and loads editing text with early Markdown", () => {
+    const first = startupMatcher(startup);
+    const withMarkdown = startupMatcher(early);
+    expect(first("lib-links.doc")).toBe(true);
+    for (const key of ["lib-links.edit_plain", "lib-links.edit_with_ask", "lib-links.whole_document"]) {
+      expect(first(key), key).toBe(false);
+      expect(withMarkdown(key), key).toBe(true);
+    }
+  });
+
   it("keeps retry available at startup and loads deferred controls' words with their readers", () => {
     const configured = startupMatcher(startup);
     expect(configured("chat-chatview.retry")).toBe(true);
@@ -229,11 +239,15 @@ describe("startupMatcher", () => {
     for (const key of ["engine_switched", "engine_continued", "engine_resumed", "engine_handoff_view", "compact_handoff"]) expect(configured(`chat-lines.${key}`), key).toBe(false);
     // lib/loop-hint.ts
     for (const key of Object.keys(loopMessages)) expect(configured(`lib-loop-command.${key}`), key).toBe(false);
-    // lib/turn-error-help.ts; the notice about a chat's new Agent (views/assistant/MainChatAgentNotice.tsx) shares one
-    const shared = "turn_upstream_invalid_argument_switch";
+    // lib/turn-error-help.ts; it shares one with the notice about a direction chat's Agent, which is an early entry
+    // (views/assistant/MainChatAgentNotice.tsx), so that word comes with the early catalog (#50970)
+    const withEarly = startupMatcher(early), shared = "turn_upstream_invalid_argument_switch";
     const turn = Object.keys(readinessMessages).filter((key) => key.startsWith("turn_"));
     expect(turn).toContain(shared);
-    for (const key of turn) expect(configured(`lib-readiness.${key}`), key).toBe(key === shared);
+    for (const key of turn) {
+      expect(configured(`lib-readiness.${key}`), key).toBe(false);
+      expect(withEarly(`lib-readiness.${key}`), key).toBe(key === shared);
+    }
     // the setup card's buttons stay
     for (const key of Object.keys(readinessMessages).filter((k) => /^(action|send)_/.test(k))) expect(configured(`lib-readiness.${key}`), key).toBe(true);
   });

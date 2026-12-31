@@ -42,6 +42,22 @@ import { VoiceLintBanner } from "./VoiceLintBanner";
 
 const ApprovalQuestion = lazyPage(() => import("./ApprovalQuestion").then((m) => m.ApprovalQuestion));
 
+const OUTWARD_MESSAGE_CHANNELS = new Set([
+  "message_send", "larkx_send", "larkx_send_dm", "larkx_edit", "mail_send", "collab_send", "mcp_outward", "larkcli",
+]);
+
+/** Mirrors server proto.OutwardMessageChannel so edited cards bind the digest wherever the server requires it. */
+function outwardMessageChannel(channel?: string): boolean {
+  return channel !== undefined && OUTWARD_MESSAGE_CHANNELS.has(channel.trim().toLowerCase());
+}
+
+/** Mirrors server outboundvoice.outwardPreviewCard(ix). */
+function outwardPreviewCard(ix: Interaction): boolean {
+  if (outwardMessageChannel(ix.tool_name)) return true;
+  const preview = ix.message_preview;
+  return Boolean(preview && (preview.editable || outwardMessageChannel(preview.channel)));
+}
+
 /** A permission card: a command waiting for a line (#14527) has a card of its own, in this chunk so the chat's first
  *  screen carries none of it; any other is a tool approval. */
 export function PermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix: Interaction } & SourceLink) {
@@ -102,7 +118,9 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
       if (hasHardBlocks && ackHardBlocks) {
         payload.ack_hard_blocks = true;
       }
-      if (ix.draft_sha256 || ix.lint_report) {
+      const editedText = typeof payload.edited_text === "string" && payload.edited_text !== "";
+      const needsDigest = Boolean(ix.draft_sha256 || ix.lint_report) || (editedText && outwardPreviewCard(ix));
+      if (needsDigest) {
         const effective = typeof payload.edited_text === "string" ? payload.edited_text : (ix.editable_text ?? "");
         const sha = effective !== "" ? await draftSha256(effective) : ix.draft_sha256;
         if (sha) payload.approved_text_sha256 = sha;
@@ -571,6 +589,8 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
     ? editDiffs({ id: ix.id, seq: 0, role: "assistant", kind: "tool_use", tool_name: ix.tool_name, tool_input: input })
     : null;
   const reason = permissionReason(ix.agent, ix.reason);
+  // On a card of Antigravity Desktop the reason says that the last answer went wrong: that is said on the card itself.
+  const notice = ix.agent === "antigravity-desktop" ? reason : "";
   const summary = summaryForPermissionBody(ix);
   // Extensions can supply the recipient and message in the hub's summary, while their raw arguments carry IDs.
   const context = !gated && !command && !permissionDetail(ix.tool_name, input) ? summary : undefined;
@@ -581,6 +601,7 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
   const explanationLabel = explanation && t("approval-action.ai_label");
   return (
     <>
+      {notice && <p data-approval-notice="" className="text-meta leading-relaxed whitespace-pre-wrap text-ink-2">{notice}</p>}
       {/* the hub's sentence, a few lines of it: its whole text is in Details, with the rest */}
       {context && <CardText id={`${ix.id}:context`} title={title} text={context} look={look} outward={outward} details={false} data-approval-context="" />}
       {explanation && (
@@ -609,7 +630,7 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
           {/* the complete command, including any trailing line breaks in shell text */}
           {commandText !== undefined && <pre className={COMMAND_WELL} data-gated-command={gated ? "" : undefined} data-approval-command>{commandText}</pre>}
           {diffs && diffs.length > 0 && <div className="flex flex-col gap-2"><DiffBlocks diffs={diffs} wrap /></div>}
-          {reason && <p className="whitespace-pre-wrap text-label text-ink-2">{reason}</p>}
+          {reason && !notice && <p className="whitespace-pre-wrap text-label text-ink-2">{reason}</p>}
           {trusted && <p className="whitespace-pre-wrap text-label text-ink-2" data-gated-trusted-summary={gated ? "" : undefined}>{trusted}</p>}
           {Object.keys(parameters).length > 0 && (
             <div data-approval-parameters>

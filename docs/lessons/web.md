@@ -409,6 +409,10 @@ New files need the named text tokens, not hard-coded pixel sizes with a zero fon
 
 ## Narrow startup locale entries against the built cold chunks
 
+When the build asks for new startup keys, check which import brought in their reader first. In #51079 the chat
+shell needed the link picker's close handler. Publishing a copy of picker visibility into `link-more.ts` made the
+shell load document editing too. Moving three strings into startup still left the first screen over budget.
+
 A source import walk is not enough: Rollup can retain a different set of exports. Check the built cold application
 chunks (not the generated catalog chunks) with the same key-literal scan as `startupGaps`, and keep every dynamic prefix
 they name. Startup entries are prefixes, so `sidepanel.back` also keeps `background`; leaving out `lib-workflows.agent`
@@ -900,6 +904,11 @@ deadline: "Loading conversation" for ten seconds on every load, unless the user 
 tests load all catalogs and cannot see it, and the main thread is idle meanwhile. A production build against the mock
 hub shows it as a gap with no requests; wrapping `globalThis.__personaI18nRest` to log each caller's stack names the
 held import.
+
+The first cache read also waits for every import in `useTranscript.ts`'s `loadReconcile()`, including the helper that
+keeps a reader's place across history changes (#51004). Even a helper with no strings waits for a catalog in production.
+`main-i18n-order.test.ts` checks each import against the build's gate. Keep the browser check too, since it covers
+waits outside that loader.
 
 ## A dynamic import of a first-screen module keeps all of its exports there (#34631)
 
@@ -2853,6 +2862,12 @@ hub leaves the title out on purpose, and each stand-in put it back. Before you f
 it may have meant that, and give a surface one function for the name rather than `a || b || c` of its own: the sidebar,
 the system notification, Main chat's tray and the answered history each had one, and a fix of the chain alone would have
 missed them. Test it with a page that does know the name, and with the field going away while the card waits.
+
+## A rule the first screen must know can keep its answer there and its reasoning elsewhere (#51013)
+
+A blocked bot has to be known from the first frame, or its cached chat shows for a moment after a reload. The code that
+works it out cost 630 B of the first screen, most of the room left. Only the kept answer and a short queue stayed there
+(`lib/bot-shut.ts`, 260 B with the calls). The rest loads after the first render and reads what the queue held, in order.
 
 ## Ask the list a row is drawn from, and let the newest read win (#50839)
 
