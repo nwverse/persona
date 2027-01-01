@@ -346,6 +346,46 @@ func DirectionCap(cfg assistantwire.AdmissionSettings, direction, directionName,
 	return DefaultDirectionCap
 }
 
+// RewriteDirectionCapKeys turns the id-or-name keys of a direction cap map into stable direction ids. resolve maps an
+// id to its fixed key and leaves a name or other non-direction key unchanged (KeyOrRaw). A mapping error aborts the
+// save; two keys ending on one id are rejected as duplicate entries were.
+func RewriteDirectionCapKeys(m map[string]int, resolve func(string) (string, error)) (map[string]int, error) {
+	if len(m) == 0 {
+		return m, nil
+	}
+	out := make(map[string]int, len(m))
+	for key, cap := range m {
+		final, err := resolve(key)
+		if err != nil {
+			return nil, err
+		}
+		if final == "" {
+			final = key
+		}
+		if _, dup := out[final]; dup {
+			return nil, fmt.Errorf("direction_cap_by_direction entry %q duplicates another direction after identity mapping", final)
+		}
+		out[final] = cap
+	}
+	return out, nil
+}
+
+// DisplayDirectionCapKeys renders stored fixed ids as their current lead conversation; keys without a lead (names or
+// stale ids) are kept verbatim.
+func DisplayDirectionCapKeys(m map[string]int, lead func(string) (string, bool)) map[string]int {
+	if len(m) == 0 {
+		return m
+	}
+	out := make(map[string]int, len(m))
+	for key, cap := range m {
+		if conversation, ok := lead(key); ok && conversation != "" {
+			key = conversation
+		}
+		out[key] = cap
+	}
+	return out
+}
+
 // ValidateDynamic validates the dynamic-slot, spill and repository-path additions. Empty values
 // select the defaults; unknown mode spellings are rejected rather than silently changing
 // admission behavior.

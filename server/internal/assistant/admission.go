@@ -923,6 +923,7 @@ func (s *Service) getAdmission(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	v.DirectionCapByDirection = admissionline.DisplayDirectionCapKeys(maps.Clone(v.DirectionCapByDirection), func(k string) (string, bool) { return s.supervisors(ctx).DirectionLead(ctx, k) })
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return "", err
@@ -997,6 +998,11 @@ func (s *Service) compareAdmissionSetting(ctx context.Context, expected int64, i
 		return false, errors.New("the store cannot compare settings")
 	}
 	in.Revision = expected + 1
+	keys, err := admissionline.RewriteDirectionCapKeys(in.DirectionCapByDirection, func(k string) (string, error) { return s.supervisors(ctx).KeyOrRaw(ctx, k) })
+	if err != nil {
+		return false, err
+	}
+	in.DirectionCapByDirection = keys
 	saved, err := cas.CompareSetting(ctx, admissionSettingsKey, expected, in)
 	if err != nil {
 		return false, err
@@ -1053,9 +1059,11 @@ func (h admissionAPIHost) SaveAdmission(ctx context.Context, expected int64, raw
 // admissionView is GET's answer: the stored document with its revision, the built-in defaults and each computer's
 // effective lines at the scheduler's clock.
 func (s *Service) admissionView(ctx context.Context, cfg AdmissionSettings) assistantwire.AdmissionView {
+	shown := cfg
+	shown.DirectionCapByDirection = admissionline.DisplayDirectionCapKeys(maps.Clone(cfg.DirectionCapByDirection), func(k string) (string, bool) { return s.supervisors(ctx).DirectionLead(ctx, k) })
 	out := assistantwire.AdmissionView{
-		Revision: cfg.Revision,
-		Settings: cfg,
+		Revision: shown.Revision,
+		Settings: shown,
 		Defaults: admissionline.DefaultAdmissionDefaults(),
 		Machines: []assistantwire.AdmissionMachineView{},
 	}
