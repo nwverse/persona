@@ -57,14 +57,20 @@ func TestResidentNodeKeepsConversations(t *testing.T) {
 	a.seat().Connects(cx)
 	nodeassistant.NewCodexConn(cx, agentexec.CodexLink{Key: "codex-key"}, nil)
 	a.processes.Register("", "codex-key", cx)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	a.reapAssistants(ctx)
+	if a.processes.RecoveryClosed() || a.processes.Session(id) != p || a.processes.Session(codexID) != cx {
+		t.Fatal("the reaper transferred a resident conversation ahead of the Serve barrier")
+	}
 	time.AfterFunc(50*time.Millisecond, a.execution().Held().Take(id)) // a message held for a rewind is on its way
-	a.handOverAssistants()
+	a.seat().HandOverConnection(a.execution())
 	_, sent := a.execution().Held().TryTake(id)
 	w63Check(t, sent, "handover raced a held message")
 	w63Check(t, a.processes.Count() == 0, "ended connection retained conversations")
 	w63Check(t, cx.Alive() && p.Alive(), "handover stopped a conversation")
 	recordtest.Put(b.state, id, recordtest.Row{Launcher: "claude", Cwd: "/home/u/.persona/assistant"})
-	adopted := b.takeOverAssistants()
+	adopted := b.seat().TakeOver()
 	w63Check(t, len(adopted) == 2 && b.processes.Session(id) == p && b.processes.Session(codexID) == cx && p.Adopted(), "adoption or runner marker missing")
 	w63Check(t, b.processes.Provisional("codex-key") == cx && a.processes.Count() == 0 && ownerOf(cx, a) == b, "Codex identity did not move")
 	if _, err := nowOf(p).Stdin.Write([]byte(`{"type":"system","subtype":"background_tasks_changed","tasks":[{"description":"watch the deploy"}]}` + "\n")); err != nil {
@@ -84,7 +90,7 @@ func TestResidentNodeKeepsConversations(t *testing.T) {
 	b.dir = t.TempDir()
 	recordtest.Put(b.state, codexID, recordtest.Row{Launcher: "codex"})
 	cx.HoldTurn()
-	b.handOverAssistants()
+	b.seat().HandOverConnection(b.execution())
 	k.end() // the resident node itself ends
 	select {
 	case <-p.Exited():
@@ -173,7 +179,7 @@ func TestW63RestartDetachKeepsRecoveryChain(t *testing.T) {
 	w63Check(t, n.detachAssistantForRestart(p, nil, true), "restart detach refused the active process")
 	w63Check(t, n.processes.Recoveries().Of(id) == r && k.holder(id) != p, "detach lost the chain or kept the authority")
 	q := testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "claude"})
-	n.noteAssistantRecoveryProcess(withAssistantRecovery(context.Background(), r, true), q)
+	n.processes.FollowReplacement(nodeassistant.WithRecovery(context.Background(), r, true), q)
 	w63Check(t, n.processes.Recoveries().Switched(id, r) && followed(n, id, q), "rebind did not move the retained chain to the successor")
 	p2 := testProc(agentexec.ProcessStart{ID: "w63-stop", Agent: "claude"})
 	n.processes.Register(p2.ID(), "", p2)
@@ -188,8 +194,8 @@ func TestShutdownKeepsExplicitStops(t *testing.T) {
 	for _, cause := range []proto.StopCause{proto.StopUser, proto.StopExit, proto.StopIdle, proto.StopTaskCompleted} {
 		id := cause.String()
 		recordtest.Put(n.state, id, recordtest.Row{StopCause: cause})
-		n.publishSession(testProcAt(agentexec.ProcessStart{ID: agentexec.SessionID(id)}, agentexec.ProcessRun{Busy: true}, modelExecution{}))
-		n.stopAllAssistants()
+		n.seat().Publish(testProcAt(agentexec.ProcessStart{ID: agentexec.SessionID(id)}, agentexec.ProcessRun{Busy: true}, modelExecution{}))
+		n.seat().ReapConnection(n.execution(), restartRecords{}, keeperStopGrace, keeperKillWait)
 		w63Check(t, n.StopCause(id) == cause, "shutdown replaced "+id)
 	}
 }
@@ -206,39 +212,4 @@ func fakeAssistantProc(id string, pid int, start string, dead, reaped bool) *nod
 		p.WaitedFor()
 	}
 	return p
-}
-
-// A restart receipt is for the process that ran as it was written, whose start it keeps in microseconds. It marks that one
-// alone, again after a lost write, and leaves any other record as it is.
-func TestRestartReceiptAgainstCurrentRecord(t *testing.T) {
-	started := time.Now().Add(-time.Minute).Truncate(time.Microsecond).Add(789)
-	previous, at := int64(5), time.Now().UnixNano()
-	for _, tc := range []struct {
-		name     string
-		started  time.Time
-		cause    proto.StopCause
-		revision int64
-		applies  bool
-	}{
-		{"the same process, read back in microseconds", started.Truncate(time.Microsecond), proto.StopUnknown, previous, true},
-		{"stopped by the user", started, proto.StopUser, previous, false},
-		{"quit by the user", started, proto.StopExit, previous, false},
-		{"new input", started, proto.StopUnknown, previous + 1, false},
-		{"another process", started.Add(time.Microsecond), proto.StopUnknown, previous, false},
-		{"marked already", started, proto.StopRestart, at, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir, s := t.TempDir(), newRecords()
-			mustNoErr(t, nodeassistant.QueueRestart(dir, "session", started, previous, at))
-			for range 2 { // the second time the first write was lost
-				recordtest.Set(s, "session", recordtest.Row{Launcher: "codex", StartedAt: tc.started, StopCause: tc.cause, StopCauseAt: tc.revision})
-				nodeassistant.ReplayRestarts(dir, s.ReplayRestart, t.Errorf)
-				st, _ := recordtest.Get(s, "session")
-				if marked := st.StopCause == proto.StopRestart && st.StopCauseAt == at; tc.applies && !marked ||
-					!tc.applies && (st.StopCause != tc.cause || st.StopCauseAt != tc.revision) {
-					t.Fatalf("stopped by %q at %d", st.StopCause, st.StopCauseAt)
-				}
-			}
-		})
-	}
 }

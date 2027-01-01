@@ -51,8 +51,9 @@ func PrepareDir(cwd string) string {
 // Preparations publishes one complete directory snapshot at a time. Callers
 // never receive the connector slice or the command map stored under the lock.
 type Preparations struct {
-	mu   sync.RWMutex
-	dirs map[string]Preparation
+	mu       sync.RWMutex
+	skillsMu sync.Mutex
+	dirs     map[string]Preparation
 }
 
 func NewPreparation(skills assistantskills.Selection, clis map[string]string) Preparation {
@@ -147,17 +148,31 @@ func (n *Preparations) Selection(cwd string) assistantskills.Selection {
 }
 
 // SyncRuntime refreshes one runtime's native skills when an Assistant starts.
-func (n *Preparations) SyncRuntime(cwd, dir string, skillsMu *sync.Mutex, logger *log.Logger) {
-	skillsMu.Lock()
-	defer skillsMu.Unlock()
+func (n *Preparations) SyncRuntime(cwd, dir string, logger *log.Logger) {
+	n.skillsMu.Lock()
+	defer n.skillsMu.Unlock()
 	if err := assistantskills.Sync(dir, assistantskills.UserDir(), n.Selection(cwd), logger.Printf); err != nil {
 		logger.Printf("assistant: skills: %v", err)
 	}
 }
 
+// RestoreInstructions checks guide readiness and repairs the fallback while
+// other preparations and runtime refreshes cannot change the files.
+func (n *Preparations) RestoreInstructions(cwd string, logger *log.Logger) {
+	n.skillsMu.Lock()
+	defer n.skillsMu.Unlock()
+	nodeassistant.RestoreInstructionFallback(cwd, logger.Printf)
+}
+
 // Sync provisions native skills and connector commands during prepare. Both runtimes need the
 // always-available views guide before the node selects compact instructions; the optional work guide follows selection.
 func (n *Preparations) Sync(cwd, dir, home, bin string, logger *log.Logger) error {
+	n.skillsMu.Lock()
+	defer n.skillsMu.Unlock()
+	return n.syncLocked(cwd, dir, home, bin, logger)
+}
+
+func (n *Preparations) syncLocked(cwd, dir, home, bin string, logger *log.Logger) error {
 	selection := n.Selection(cwd)
 	dirs := []string{filepath.Join(cwd, ".claude", "skills"), filepath.Join(cwd, ".agents", "skills")}
 	var syncErr error

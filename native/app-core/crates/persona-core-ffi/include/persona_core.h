@@ -165,6 +165,14 @@ PersonaCoreBytes persona_core_project_graph_layout(const uint8_t *input, size_t 
 PersonaCoreBytes persona_core_project_minutes_wait(const uint8_t *input, size_t length);
 // {prompt_cache, now, price?} -> {expired, extra_usd}. Missing prices yield JSON null for the amount, not failure.
 PersonaCoreBytes persona_core_project_prompt_cache(const uint8_t *input, size_t length);
+// {operation, input}, at most 512 KiB. Invalid requests return empty bytes; free every result.
+// detail | errors | server: exact lookup decision, normalized row or hub reply.
+PersonaCoreBytes persona_core_project_session_info(const uint8_t *input, size_t length);
+// encode | links: compact payload and fragment or drafts and notes. May contain a pasted key; do not log.
+PersonaCoreBytes persona_core_project_provider_import_link(const uint8_t *input, size_t length);
+// presence | options: visibility by offered source or ordered, labelled options.
+PersonaCoreBytes persona_core_project_inbox_sources(const uint8_t *input, size_t length);
+// Off-thread host replays. The row and tray requests allow 512 KiB each; export allows 16 MiB.
 // {row, seen_at} -> {state, awaits_reply, unseen_result, asks, bot}. For undecorated node rows only.
 PersonaCoreBytes persona_core_project_bot_sessions(const uint8_t *input, size_t length);
 // {main, lead, manager, sessions, interactions, mutes?} -> {main, lead} in authoritative request order.

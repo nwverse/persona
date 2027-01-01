@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -103,11 +104,8 @@ func ownerPolicy(t *testing.T, s *Service, id string) string {
 	return policy
 }
 
-// hubSent is the hub's notice of how the owner's message to conversation id went (session.assistant_sent), naming no
-// message: one sent without a client_msg_id, or an older hub's notice.
-func hubSent(s *Service, id, outcome string) {
-	hubSentID(s, id, "", outcome)
-}
+// hubSent is the hub's notice of how the owner's message to conversation id went (session.assistant_sent).
+func hubSent(s *Service, id, outcome string) { hubSentID(s, id, "", outcome) }
 
 // hubSentID is the hub's notice of how the owner's message msg (its client_msg_id) to conversation id went.
 func hubSentID(s *Service, id, msg, outcome string) {
@@ -652,13 +650,13 @@ func sentTextsTo(f *fakeHub, sessionID string) []string {
 type ownerStyleMemLedgerStore struct {
 	*inboxMemStore
 	mu    sync.Mutex
-	rows  []db.SentAsUser
+	rows  []connectorwire.SentAsUser
 	fail  bool
 	delay time.Duration
 	reads atomic.Int32
 }
 
-func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, conn string, since, until time.Time) ([]db.SentAsUser, error) {
+func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, conn string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
 	st.reads.Add(1)
 	st.mu.Lock()
 	delay := st.delay
@@ -675,7 +673,7 @@ func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, c
 	if fail {
 		return nil, errors.New("sent_as_user ledger unavailable")
 	}
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, r := range rows {
 		if r.Connector == conn && !r.At.Before(since) && r.At.Before(until) {
 			out = append(out, r)
@@ -684,7 +682,7 @@ func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, c
 	return out, nil
 }
 
-func (st *ownerStyleMemLedgerStore) addSent(rows ...db.SentAsUser) {
+func (st *ownerStyleMemLedgerStore) addSent(rows ...connectorwire.SentAsUser) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.rows = append(st.rows, rows...)

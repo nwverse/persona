@@ -425,6 +425,23 @@ var movedClusters = []struct {
 		"LoadSpendCapWindow", "SpendCapWriter",
 		"UpsertSpendCapWindow", "UpsertSpendCapWindowAtEpoch", "UpsertSpendCapWindows",
 	}},
+	// Outbound target aliases and the sent-as-user ledger (#34788, #52939): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and db.FencedWriteTx, removing internal/connectorwire from internal/db.
+	{"db", "connector/sentstore", []string{"outbound_aliases", "sent_as_user"}, []string{
+		"ErrInvalidTargetAlias",
+		"SentAsUser", "SentAsUserDefault", "SentAsUserMost",
+		"OutboundTargetAliasEndpoint", "OutboundTargetAlias", "CanonicalizeOutboundTargetAlias",
+		"SendFactTargetFilter", "SendFactQuery", "MergeSentAsUserTargetAddOnly",
+		"UpsertOutboundTargetAlias", "ExpandOutboundTargetAliases",
+		"ExpandOutboundTargetAliasesForDefaultAccount", "ListOutboundTargetAliases",
+		"RecordSentAsUser", "RecordSentAsUserIntent",
+		"SetSentAsUserOutcome", "SetSentAsUserResult", "SetSentAsUserSettlement", "SetSentAsUserSettlementSeq",
+		"ReconcilePendingSentAsUser",
+		"SentAsUsers", "SentAsUsersForInteractions", "SentAsUsersForArchive",
+		"HasSentAsUserMessage", "PruneSentAsUser", "SentAsUserByID", "MarkSentAsUserRecalled",
+		"PendingSentAsUsers", "PendingSentAsUsersAfter", "CurrentSentAsUserSeq",
+		"QuerySendFacts", "SentAsUserWatermark",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

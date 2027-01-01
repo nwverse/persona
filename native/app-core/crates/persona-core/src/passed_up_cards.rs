@@ -195,6 +195,9 @@ impl Input {
 }
 
 pub fn project_json(json: &str) -> Result<String, &'static str> {
+    if json.len() > crate::REPLAY_LIMIT {
+        return Err(INVALID);
+    }
     let input: Record<Input> = serde_json::from_str(json).map_err(|_| INVALID)?;
     serde_json::to_string(&input.lists()?).map_err(|_| "passed_up_cards: invalid result")
 }

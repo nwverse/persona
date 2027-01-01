@@ -5,8 +5,11 @@ import (
 	"time"
 	"weak"
 
+	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -55,14 +58,27 @@ func (s Seat) Connects(p *Process) {
 	p.OnConnection(s.on, s.at.router)
 }
 
+// RestoreRunner makes the restored conversation discoverable before the
+// shutdown sweep may see its runner in the live process list.
+func (s Seat) RestoreRunner(p *Process) {
+	s.Publish(p)
+	p.Lives()
+}
+
 // Publish has p found as its conversation's process, here and by the connections after this one. It does not when p ended
-// meanwhile. On the connection first: an exit from then on looks for p here. The Node's mutex is held.
+// meanwhile. On the connection first: an exit from then on looks for p here.
 func (s Seat) Publish(p *Process) bool {
+	if s.at != nil {
+		s.at.mu.Lock()
+		defer s.at.mu.Unlock()
+	}
 	s.Connects(p)
 	if !s.owner.Install(p) {
 		return false
 	}
-	s.Keep(p)
+	if s.at != nil {
+		s.keepLocked(p.ID(), p)
+	}
 	return true
 }
 
@@ -74,6 +90,10 @@ func (s Seat) Keep(p *Process) {
 	id, _ := ExitSnapshot(p)
 	s.at.mu.Lock()
 	defer s.at.mu.Unlock()
+	s.keepLocked(id, p)
+}
+
+func (s Seat) keepLocked(id string, p *Process) {
 	if !p.Attributable() {
 		if s.at.kept.Has(id, p) {
 			s.at.leavesLocked(id, p, &s.at.launches)
@@ -106,7 +126,11 @@ func (s Seat) Forget(p *Process, replaced bool) {
 	id, _ := ExitSnapshot(p)
 	s.at.mu.Lock()
 	defer s.at.mu.Unlock()
-	if !s.at.kept.Has(id, p) {
+	s.forgetLocked(id, p, replaced)
+}
+
+func (s Seat) forgetLocked(id string, p *Process, replaced bool) {
+	if s.at == nil || !s.at.kept.Has(id, p) {
 		return
 	}
 	s.at.leavesLocked(id, p, &s.at.launches)
@@ -150,13 +174,16 @@ func (s Seat) Holder(id string) *Process {
 }
 
 // TakeStopped are the conversations a Stop ended before a connection had their records, each with the process it ended.
-// One that another process has by now is left out. The Node's mutex is held.
+// One that another process has by now is left out.
 func (s Seat) TakeStopped() map[string]*Process {
 	if s.at == nil {
 		return nil
 	}
 	s.at.mu.Lock()
 	defer s.at.mu.Unlock()
+	if s.owner.RecoveryClosed() {
+		return nil
+	}
 	stopped := s.at.stopped
 	s.at.stopped = nil
 	for id, p := range stopped {
@@ -169,7 +196,7 @@ func (s Seat) TakeStopped() map[string]*Process {
 
 // HandOver leaves this connection's conversations to the next one, and returns the processes that cannot go on for the
 // caller to stop. What the policy allowed ends with the connection; what it is, and what each process was started with,
-// goes on. The Node's mutex is held.
+// goes on.
 func (s Seat) HandOver() (stop []*Process) {
 	s.at.mu.Lock()
 	defer s.at.mu.Unlock()
@@ -187,10 +214,31 @@ func (s Seat) HandOver() (stop []*Process) {
 		stop = append(stop, p)
 	}
 	s.at.holds.Add(s.owner.LeaveHolds())
-	if last := s.owner.passLast(nil); last != nil { // a connection hands over twice, the second time with nothing left
+	// An already drained seat has no newer text generation to transfer.
+	if last := s.owner.passLast(nil); last != nil {
 		s.at.last = last
 	}
 	return stop
+}
+
+// HandOverConnection runs once, at the end of Serve. Reserve and the snapshot
+// serialize under the resident lock. A Stop may remove the chain after that
+// snapshot, but the handover must still queue behind it on the write lane.
+func (s Seat) HandOverConnection(execution *sessionexec.Directory) {
+	execution.Held().Wait()
+	s.at.mu.Lock()
+	recoveries := s.at.recoveries
+	standing := recoveries.closeAndSnapshot(s.owner)
+	s.at.mu.Unlock()
+	for id := range standing {
+		for done, _ := recoveries.Sending(id); done != nil; done, _ = recoveries.Sending(id) {
+			<-done
+		}
+		execution.Writes().Take(id)()
+	}
+	for _, p := range s.HandOver() {
+		p.Stop()
+	}
 }
 
 func (p *Process) outlivesConnection() bool {
@@ -224,9 +272,30 @@ func (c Carried) Resume() (p *Process, chain *Recovery, text string, kinds []str
 	return c.p, c.chain, text, kinds
 }
 
+// adoptionOutput is the downstream delivery of adopted turns. Recovery policy
+// and the ordering relative to loading records belong to the seat.
+type adoptionOutput interface {
+	Replay([]*Process)
+	Retry(*Process, *Recovery, string, []string) bool
+	Finish(*Process, *Recovery)
+}
+
+// ResumeAdopted runs once after the first load, even if the load failed. Do
+// not retry against empty records or consume a carried failure a second time.
+func (s Seat) ResumeAdopted(rows *record.Store, adopted []*Process, loaded bool, output adoptionOutput) {
+	s.PersistAdoptedTasks(rows, adopted)
+	output.Replay(adopted)
+	for _, c := range s.owner.TakeCarried() {
+		p, chain, text, kinds := c.Resume()
+		if !loaded || !output.Retry(p, chain, text, kinds) {
+			output.Finish(p, chain)
+		}
+	}
+}
+
 // TakeOver has this connection go on with every process that still runs. The one before has ended, or nobody was
-// connected. The Node's mutex is held, so whoever finds the first of them here finds them all. An exit meanwhile waits for
-// the lock, and looks for its process on this connection.
+// connected. The resident lock keeps an exit from detaching a process until
+// the whole set has been rebound to this connection.
 func (s Seat) TakeOver() (taken []*Process) {
 	r := s.at
 	r.mu.Lock()
@@ -262,15 +331,34 @@ func (s Seat) TakeOver() (taken []*Process) {
 }
 
 // Park keeps a failure of p that came after this connection handed its conversations over. here is false when the next
-// one has p by now: the failure is that one's to look at. The Node's mutex is held.
+// one has p by now: the failure is that one's to look at.
 func (s Seat) Park(p *Process, expected *Recovery, f Failure, recoveries *Recoveries) (parked, here bool) {
-	carried := false
 	if s.at != nil {
-		s.at.mu.Lock() // a take-over sees all of this or nothing
+		s.at.mu.Lock()
 		defer s.at.mu.Unlock()
-		id, _ := ExitSnapshot(p)
-		carried = s.at.kept.Has(id, p)
 	}
+	return s.parkLocked(p, expected, f, recoveries)
+}
+
+// Reserve chooses the only connection allowed to continue this failure.
+// A closed connection can only park it until the next connection takes over.
+// If the binding has changed the caller must submit it on that connection.
+func (s Seat) Reserve(p *Process, expected *Recovery, f Failure, v assistantrecovery.Verdict) (attempt *Attempt, held, here bool) {
+	if s.at != nil {
+		s.at.mu.Lock()
+		defer s.at.mu.Unlock()
+	}
+	recoveries := s.owner.Recoveries()
+	if s.owner.RecoveryClosed() {
+		held, here = s.parkLocked(p, expected, f, recoveries)
+		return nil, held, here
+	}
+	attempt, held = recoveries.Next(s.owner, p, expected, f, v)
+	return attempt, held, true
+}
+
+func (s Seat) parkLocked(p *Process, expected *Recovery, f Failure, recoveries *Recoveries) (parked, here bool) {
+	carried := s.at != nil && s.at.kept.Has(p.ID(), p)
 	if on := p.Connection(); on != nil && on != s.on {
 		return false, false
 	}
@@ -317,4 +405,181 @@ func (r *Resident) End(effects EndEffects, grace, killWait time.Duration) (left 
 	}
 	r.warm.Close()
 	return StopAndWait(procs, grace, killWait)
+}
+
+// DetachReaped forgets both names and the spare slot before process cleanup.
+// An exit that raced adoption must finish on the connection that took it.
+func (s Seat) DetachReaped(p *Process) (spare bool, chain *Recovery, here bool) {
+	id, _ := ExitSnapshot(p)
+	if s.at != nil {
+		s.at.mu.Lock()
+		defer s.at.mu.Unlock()
+		if on := p.Connection(); on != nil && on != s.on {
+			return false, nil, false
+		}
+		if s.at.kept.Has(id, p) {
+			s.at.leavesLocked(id, p, &s.at.launches)
+			s.at.recoveries.DropOf(id, p)
+		}
+	}
+	o := s.owner
+	rs := o.Recoveries()
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.spare == p {
+		o.spare = nil
+		spare = true
+	}
+	if o.leaveAllLocked(id, p) {
+		p.KeepLaunch(s.policy)
+		// A retry recycling a tripped cache proxy already owns this turn.
+		if !p.Stopped() || !p.CacheWarmTripped() {
+			chain = rs.byID[id]
+		}
+	}
+	return spare, chain, true
+}
+
+// A retry pins the observed process. An explicit close clears its tasks
+// instead of keeping the last inventory for a later connection.
+type retirement struct {
+	expected      *Process
+	unlessTurning bool
+	forClose      bool
+}
+
+// StopBound discards a failed send only if this connection still has the exact process.
+func (s Seat) StopBound(p *Process) {
+	if p == nil {
+		return
+	}
+	id, _ := ExitSnapshot(p)
+	if taken, _, _ := s.take(id, retirement{expected: p}); taken != nil {
+		taken.Stop()
+	}
+}
+
+// Take retires the current runner, including its provisional key and resident entry.
+func (s Seat) Take(id string) *Process {
+	p, _, _ := s.take(id, retirement{})
+	return p
+}
+
+// TakeUnlessTurning checks the optional prior observation and the turn under
+// the same locks as retirement. The retry may not take a replacement.
+func (s Seat) TakeUnlessTurning(id string, expected *Process) (*Process, bool) {
+	p, busy, _ := s.take(id, retirement{expected: expected, unlessTurning: true})
+	return p, busy
+}
+
+func (s Seat) take(id string, why retirement) (p *Process, busy, here bool) {
+	if s.at != nil {
+		s.at.mu.Lock()
+		defer s.at.mu.Unlock()
+	}
+	o := s.owner
+	o.mu.Lock()
+	p = o.bySession[id]
+	if p == nil && why.forClose && s.at != nil {
+		p, _ = s.at.kept.Get(id)
+	}
+	if p == nil || why.expected != nil && p != why.expected {
+		o.mu.Unlock()
+		return nil, false, true
+	}
+	if on := p.Connection(); on != nil && on != s.on {
+		o.mu.Unlock()
+		return nil, false, false
+	}
+	p.mu.Lock()
+	if why.unlessTurning && p.Alive() && p.busy {
+		p.mu.Unlock()
+		o.mu.Unlock()
+		return nil, true, true
+	}
+	s.retireLocked(p, why)
+	p.mu.Unlock()
+	o.mu.Unlock()
+	s.forgetLocked(id, p, false)
+	return p, false, true
+}
+
+// retireLocked preserves the launch policy before dropping either lookup key.
+// Hold the owner and process locks. Forget the resident entry after releasing both.
+func (s Seat) retireLocked(p *Process, why retirement) {
+	p.KeepLaunch(s.policy)
+	// Explicit close clears the inventory and advances its revision together.
+	// Disconnect invalidates pending replies but retains tasks for recovery.
+	if p.cx != nil && !why.forClose {
+		p.invalidateUpdateTasksLocked()
+	}
+	s.owner.takeLocked(p)
+}
+
+// CancelRecovery releases the busy flag of a pending automatic retry, including
+// between connections. A delivered turn retains its own busy flag.
+func (s Seat) CancelRecovery(id string) {
+	if id == "" {
+		return
+	}
+	if s.at != nil {
+		s.at.mu.Lock()
+		defer s.at.mu.Unlock()
+	}
+	p := s.owner.Session(id)
+	if p == nil && s.at != nil {
+		p, _ = s.at.kept.Get(id)
+	}
+	s.owner.Recoveries().Cancel(id, p)
+}
+
+// ReapConnection runs when the connection's reaper exits. A resident loses
+// only its spare here. Serve hands its conversations over after the rest of
+// the connection drains. Standalone shutdown also waits for retired runners.
+func (s Seat) ReapConnection(execution *sessionexec.Directory, records RestartRecord, grace, killWait time.Duration) int {
+	if s.at != nil {
+		if spare := s.owner.TakeSpare(); spare != nil {
+			spare.Stop()
+		}
+		return 0
+	}
+	s.owner.WarmPool().Close()
+	active := s.owner.Active()
+	spare := s.owner.TakeSpare()
+
+	seen := map[*Process]bool{}
+	var procs []*Process
+	add := func(p *Process) {
+		if p != nil && !seen[p] {
+			seen[p] = true
+			procs = append(procs, p)
+		}
+	}
+	for id := range active {
+		s.CancelRecovery(id)
+		if p := s.Take(id); p != nil {
+			p.StopForRestart(records)
+			add(p)
+		}
+	}
+	add(spare)
+	EachLive(func(p *Process) bool {
+		if p.Connection() == s.on {
+			add(p)
+		}
+		return true
+	})
+	left := StopAndWait(procs, grace, killWait)
+	execution.Held().Wait()
+	return left
+}
+
+// TakeForClose also handles a stop between connections. If here is false,
+// retry on the connection that took over. Otherwise the caller clears the
+// inventory of the returned process before stopping it.
+func (s Seat) TakeForClose(id string) (p *Process, here bool) {
+	p, _, here = s.take(id, retirement{forClose: true})
+	return p, here
 }

@@ -6,15 +6,16 @@ import (
 )
 
 // Level is how far a session may act without asking, from low to high: readonly (read, search, read the network and
-// report to its parent), workspace (that, and write and run commands in its working directory; anything past it asks
-// its parent) and full (asks nothing). It is comparable. The zero Level is no level; only its constructors and
-// ParseLevel make one, and every method raises a defect on it.
+// report to its parent), workspace (that, and edit files in its working directory; anything past it asks its parent,
+// also a command there that no read-only check found safe, because nothing confines what it does) and full (asks
+// nothing). It is comparable. The zero Level is no level; only its constructors and ParseLevel make one, and every
+// method raises a defect on it.
 type Level struct{ level uint8 }
 
 // LevelReadonly reads, searches, reads the network and reports to its parent, and writes nothing.
 func LevelReadonly() Level { return Level{level: 1} }
 
-// LevelWorkspace is readonly's, and writing and running commands in its working directory.
+// LevelWorkspace is readonly's, and editing files in its working directory.
 func LevelWorkspace() Level { return Level{level: 2} }
 
 // LevelFull asks nothing.

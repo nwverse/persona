@@ -839,6 +839,13 @@ fixture tolerance while still checking key sets, array order and types. Check ro
 `119.99999999999999` seconds can become `120` in a default JSON decoder. Parse the original number in the
 projection and feed the published JSON straight into the display reader to catch a one-minute jump.
 
+## Check the full offline reply and measure the actual bytes (#52938)
+
+`ResolveInfo` returns a sparse map on an archive overlay but serializes a `proto.Session` on RPC failure.
+Checking just the archive flag and IDs misses the required scalars and zero times in that snapshot. Compare
+both complete bodies against the Go reader. For a byte-limited binding, pad a valid multilingual request
+using its UTF-8 size, not the JVM string length; otherwise even the supposed at-limit control can be over budget.
+
 ## Stream a large projection batch into Node (#52648)
 
 A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous

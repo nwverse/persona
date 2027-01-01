@@ -485,7 +485,7 @@ done
 		f.n.processes.PutMark(f.n.recoveryRecords(), recoveryChoiceProvenanceID, recoveryChoiceRecord(f.n, false))
 		old := recoveryChoiceHeld(f.n, from, to)
 		recoveryChoiceHold(f.n, from, to, now)
-		id, err := f.n.admitAssistant(withAssistantRecovery(context.Background(), old, false), assistantMessage{id: recoveryChoiceProvenanceID, cwd: cwd, launcher: "claude", text: "older held fallback turn"}, to)
+		id, err := f.n.admitAssistant(nodeassistant.WithRecovery(context.Background(), old, false), assistantMessage{id: recoveryChoiceProvenanceID, cwd: cwd, launcher: "claude", text: "older held fallback turn"}, to)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -532,7 +532,7 @@ done
 			n.processes.Register(recoveryChoiceProvenanceID, "", p)
 			p.HoldTurn()
 			recoveryChoiceHold(n, from, to, now)
-			n.cancelAssistantRecovery(recoveryChoiceProvenanceID) // the ordinary newer send's takeover
+			n.seat().CancelRecovery(recoveryChoiceProvenanceID) // the ordinary newer send's takeover
 			newer := workerRecoveryChoiceExecution("primary-model", "low", "fp-newer")
 			newer = recoveryChoiceClassify(n, "claude", newer)
 			st, _ := recordtest.Get(n.state, recoveryChoiceProvenanceID)

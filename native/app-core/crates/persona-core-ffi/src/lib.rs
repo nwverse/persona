@@ -832,43 +832,73 @@ pub unsafe extern "C" fn persona_core_project_input_clip(input: *const u8, lengt
     unsafe { replay_json(input, length, persona_core_domain::input_clip::project_json) }
 }
 
-/// Project edit eligibility, a rewind point or a branch view without changing the conversation.
-///
-/// # Safety
-/// Non-null `input` must be readable and immutable for `length` bytes during the call.
-#[cfg(not(feature = "release-android"))]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn persona_core_project_rewind_edit(input: *const u8, length: usize) -> PersonaCoreBytes {
-    unsafe { replay_json(input, length, persona_core_domain::rewind_edit::project_json) }
-}
-
-// One boundary for host-only JSON replays. Only the safe projector varies.
-#[cfg(not(feature = "release-android"))]
+// Share the rewind replay's pointer and panic boundary; keep every export host/debug only.
 macro_rules! export_replay {
-    ($name:ident, $domain:ident) => {
-        #[doc = concat!("Replay `", stringify!($domain), "` off the UI thread.")]
-        ///
+    ($entry:ident, $domain:ident, $limit:expr) => {
         /// # Safety
         /// Non-null `input` must be readable and immutable for `length` bytes during the call.
+        #[cfg(not(feature = "release-android"))]
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name(input: *const u8, length: usize) -> PersonaCoreBytes {
+        pub unsafe extern "C" fn $entry(input: *const u8, length: usize) -> PersonaCoreBytes {
+            if input.is_null() || length > $limit {
+                return PersonaCoreBytes::empty();
+            }
             unsafe { replay_json(input, length, persona_core_domain::$domain::project_json) }
         }
     };
 }
 
 #[cfg(not(feature = "release-android"))]
-export_replay!(persona_core_project_graph_layout, graph_layout);
+use persona_core_domain::REPLAY_LIMIT;
+
+export_replay!(persona_core_project_rewind_edit, rewind_edit, isize::MAX as usize);
+export_replay!(persona_core_project_session_info, session_info, REPLAY_LIMIT);
+export_replay!(
+    persona_core_project_provider_import_link,
+    provider_import_link,
+    REPLAY_LIMIT
+);
+export_replay!(persona_core_project_inbox_sources, inbox_sources, REPLAY_LIMIT);
+#[cfg(feature = "chat-replay")]
+export_replay!(persona_core_project_bot_sessions, bot_sessions, REPLAY_LIMIT);
+#[cfg(feature = "chat-replay")]
+export_replay!(persona_core_project_passed_up_cards, passed_up_cards, REPLAY_LIMIT);
+#[cfg(feature = "chat-replay")]
+export_replay!(
+    persona_core_project_chat_export,
+    chat_export,
+    persona_core_domain::chat_export::MAX_BYTES
+);
+
+/// Compute slot geometry and reading order from a normalized graph.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
 #[cfg(not(feature = "release-android"))]
-export_replay!(persona_core_project_minutes_wait, minutes_wait);
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_graph_layout(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::graph_layout::project_json) }
+}
+
+/// Replay either the published progress or the wait line, without starting work.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
 #[cfg(not(feature = "release-android"))]
-export_replay!(persona_core_project_prompt_cache, prompt_cache);
-#[cfg(all(feature = "chat-replay", not(feature = "release-android")))]
-export_replay!(persona_core_project_bot_sessions, bot_sessions);
-#[cfg(all(feature = "chat-replay", not(feature = "release-android")))]
-export_replay!(persona_core_project_passed_up_cards, passed_up_cards);
-#[cfg(all(feature = "chat-replay", not(feature = "release-android")))]
-export_replay!(persona_core_project_chat_export, chat_export);
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_minutes_wait(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::minutes_wait::project_json) }
+}
+
+/// Estimate expiry and incremental cost using the caller's instant and prices.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_prompt_cache(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::prompt_cache::project_json) }
+}
 
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or
 /// an empty buffer when the operation is not allowed to produce one (invalid page, out-of-range option). Pure

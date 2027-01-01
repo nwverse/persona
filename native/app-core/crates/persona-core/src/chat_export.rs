@@ -18,7 +18,7 @@ use tools::{CallId, Tools};
 const INVALID: &str = "chat_export: invalid input";
 // A single off-thread host frame. A repeated label or tool output can make Markdown
 // much larger than a small request. Fail rather than silently drop part of the file.
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

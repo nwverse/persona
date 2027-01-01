@@ -272,11 +272,11 @@ func TestOfflineCodexAssistantNewAlternateHomeColdResume(t *testing.T) {
 	if !ok || source.Home() != home || source.Thread() != testThread || !fileExists(source.Path()) {
 		t.Fatalf("new source = %+v, present=%t", source, ok)
 	}
-	p := n.takeAssistant(wantID)
+	p := n.seat().Take(wantID)
 	if p == nil {
 		t.Fatal("the public ID did not own the new process")
 	}
-	stopAndWait([]*nodeassistant.Process{p})
+	nodeassistant.StopAndWait([]*nodeassistant.Process{p}, keeperStopGrace, keeperKillWait)
 	clearOfflineCodexSources(n)
 	codexapptest.ClearTrace(t, trace)
 	t.Setenv("CODEX_HOME", n.identityReader().LegacyHome())

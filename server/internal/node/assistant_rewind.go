@@ -138,9 +138,7 @@ func (n *Node) ResetRewindContext(id string, clearWarm bool) {
 	if clearWarm {
 		n.forgetCacheWarm(id)
 	}
-	n.mu.Lock()
-	delete(n.ctxSent, id)
-	n.mu.Unlock()
+	n.processes.ForgetTurnContext(id)
 }
 
 func (c claudeCLI) rewindAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {

@@ -309,7 +309,8 @@ func (d *DB) MarkTurnRunning(ctx context.Context, machine, session, input string
 }
 
 // MarkTurnCheckpoint saves the last verified complete transcript boundary and
-// moves a live turn to recoverable only when asked by the startup verifier.
+// moves a live turn to recoverable only when asked by the startup verifier. t is the row the
+// boundary was judged from: a row that moved on since, for example to a refused attempt, stays.
 func (d *DB) MarkTurnCheckpoint(ctx context.Context, t TurnExecution, seq int64, ref, state, reason string) (bool, error) {
 	if seq <= 0 || ref == "" {
 		return false, errors.New("invalid turn checkpoint")
@@ -321,9 +322,10 @@ func (d *DB) MarkTurnCheckpoint(ctx context.Context, t TurnExecution, seq int64,
 	     claim_expires_at=CASE WHEN $7='resuming' THEN claim_expires_at ELSE NULL END
 	 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3 AND epoch=$4
 	   AND segment_id=$9 AND owner_generation=$10 AND stop_generation=$11
-	   AND state IN ('pending','running','recoverable') AND checkpoint_seq <= $5`,
+	   AND state IN ('pending','running','recoverable') AND checkpoint_seq <= $5
+	   AND state=$12 AND reason=$13 AND attempt=$14`,
 		t.Machine, t.Session, t.ClientMsgID, t.Epoch, seq, ref, state, reason,
-		t.SegmentID, t.OwnerGeneration, t.StopGeneration)
+		t.SegmentID, t.OwnerGeneration, t.StopGeneration, t.State, t.Reason, t.Attempt)
 	if err != nil {
 		return false, err
 	}
@@ -366,12 +368,20 @@ func (d *DB) RecoverableTurns(ctx context.Context, machine, session string, limi
 	return out, rows.Err()
 }
 
-// InterruptedTurns returns one page of the unfinished turns recorded before started, oldest
-// update first, continuing after the row the previous page ended with (zero starts over).
+// InterruptedTurns returns one page of unfinished turns that periodic reconciliation must inspect:
+// turns recorded before started, current-process turns already marked recoverable (for example after
+// a refused continuation or deferred claim) or held with a reason (HoldTurn), and any claimed
+// resuming turn whose claim has expired.
 // Paging lets a scan pass rows it cannot settle yet instead of reading them every time.
 func (d *DB) InterruptedTurns(ctx context.Context, started time.Time, after TurnExecution, limit int) ([]TurnExecution, error) {
 	rows, err := d.pool.Query(ctx, `SELECT `+turnExecutionColumns+` FROM conversation_turn_executions
-	 WHERE state IN ('pending','running','recoverable','resuming') AND created_at < $1
+	 WHERE state IN ('pending','running','recoverable','resuming')
+	   AND (
+	     created_at < $1
+	     OR state = 'recoverable'
+	     OR (state IN ('pending','running') AND reason <> '')
+	     OR (state = 'resuming' AND claim_expires_at IS NOT NULL AND claim_expires_at <= clock_timestamp())
+	   )
 	   AND (updated_at,logical_machine,logical_session,client_msg_id) > ($2::timestamptz,$3::text,$4::text,$5::text)
 	 ORDER BY updated_at,logical_machine,logical_session,client_msg_id LIMIT $6`,
 		started, after.UpdatedAt, after.Machine, after.Session, after.ClientMsgID, limit)
@@ -403,14 +413,15 @@ func (d *DB) StartTurnHistoryWait(ctx context.Context, t TurnExecution) error {
 	return err
 }
 
-// HoldTurn records why an unfinished, unclaimed turn is left open. Its update time then says
-// since when, so recording the same reason again changes nothing.
+// HoldTurn records why an unfinished, unclaimed turn is left open, or with no reason that nothing
+// holds it. Its update time then says since when, so recording the same reason again changes
+// nothing. Nor does a caller whose t is older than the reason the row has now.
 func (d *DB) HoldTurn(ctx context.Context, t TurnExecution, reason string) (bool, error) {
 	tag, err := d.pool.Exec(ctx, `UPDATE conversation_turn_executions SET reason=$7,updated_at=now()
 	 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3 AND epoch=$4
-	   AND owner_generation=$5 AND stop_generation=$6 AND reason<>$7
+	   AND owner_generation=$5 AND stop_generation=$6 AND reason<>$7 AND reason=$8
 	   AND state IN ('pending','running','recoverable')`,
-		t.Machine, t.Session, t.ClientMsgID, t.Epoch, t.OwnerGeneration, t.StopGeneration, reason)
+		t.Machine, t.Session, t.ClientMsgID, t.Epoch, t.OwnerGeneration, t.StopGeneration, reason, t.Reason)
 	if err != nil {
 		return false, err
 	}

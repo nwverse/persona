@@ -27,10 +27,12 @@ func (h tuiRecoveryHost) RememberDeliveryUnknown(session, message string, p *nod
 	if lookupCurrent && p == nil {
 		p = h.n.localSessionProc(session)
 	}
-	h.n.rememberAssistantExitError(session, message, "delivery_unknown", p)
+	h.n.rememberAssistantExitError(session, message, "delivery_unknown", p, false)
 }
 
-func (h tuiRecoveryHost) WaitReady(ctx context.Context) error { return h.n.stopLoss.WaitReady(ctx) }
+func (h tuiRecoveryHost) WaitReady(ctx context.Context) error {
+	return h.n.processes.StopLoss().WaitReady(ctx)
+}
 
 // RestartForPendingInput runs the hub model decision, origin/category attestation, admission and local-process
 // lookup for a pending-input restart, preserving the order and gates of the former recoverTUIInputs.

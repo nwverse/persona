@@ -364,6 +364,36 @@ fn former_and_unknown_deliveries_cannot_resurface_and_sessionless_cards_need_an_
 }
 
 #[test]
+fn budgets_reject_padding_beyond_the_limit_not_a_valid_document_at_the_limit() {
+    let doc: Value = serde_json::from_str(EXPORT).unwrap();
+    for (reader, input, limit) in [
+        (
+            bot_sessions::project_json as Reader,
+            json!({"row":{"status":"idle"},"seen_at":""}),
+            persona_core::REPLAY_LIMIT,
+        ),
+        (
+            passed_up_cards::project_json,
+            json!({"main":"m","lead":"l","manager":"assistant","sessions":[],"interactions":[]}),
+            persona_core::REPLAY_LIMIT,
+        ),
+        (
+            chat_export::project_json,
+            export_input(&doc, &doc["cases"][0]),
+            chat_export::MAX_BYTES,
+        ),
+    ] {
+        let mut request = input.to_string();
+        let expected = reader(&request).unwrap();
+        request.extend(std::iter::repeat_n(' ', limit - request.len()));
+        assert_eq!(request.len(), limit);
+        assert_eq!(reader(&request).unwrap(), expected);
+        request.push(' ');
+        assert!(reader(&request).is_err());
+    }
+}
+
+#[test]
 fn reject_malformed_inputs_and_never_accept_an_answer_as_input() {
     for reader in [
         bot_sessions::project_json as Reader,

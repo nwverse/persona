@@ -143,7 +143,7 @@ func TestAssistantPrepareExtensionGuidesIndexedAndDigestStability(t *testing.T) 
 	}
 
 	// Ensure runtime skill sync leaves persona-ext-guides intact.
-	n.assistantRuntimeSkills(cwd)
+	nodeassistant.AssistantRuntimeSkills(runtimeSkillDeps{n}, cwd)
 	if _, err := os.Stat(filepath.Join(cwd, ".claude", "skills", nodeassistant.ExtGuidesSkillDir, nodeassistant.ExtGuidesRefSubdir, "ext-00.md")); err != nil {
 		t.Fatalf("assistantRuntimeSkills removed managed extension guide: %v", err)
 	}

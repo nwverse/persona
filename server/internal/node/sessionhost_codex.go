@@ -83,7 +83,7 @@ type codexHandover struct {
 	Version int    `json:"v"`
 	Agent   string `json:"agent"`
 	// Proc is the session's process state, as a headless Claude conversation carries it; Proc.Conv is its session id.
-	Proc runnerRecord `json:"proc"`
+	Proc nodeassistant.RunnerRecord `json:"proc"`
 	// Key is the process key: the runner's name and the session its persona MCP server reports until the thread exists.
 	Key          string `json:"key"`
 	VisitorID    string `json:"visitor_id,omitempty"`
@@ -246,15 +246,15 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 	runner.ContinueInputs(max(entry.InSeq, client.InSeq()))
 	var proc atomic.Pointer[nodeassistant.Process]
 	runner.OnRetire(codexRunnerRetire(n.dir, &proc))
-	runner.Reaches(rec.endpoints())
+	runner.Reaches(rec.Endpoints())
 	cmd := &exec.Cmd{Dir: rec.Cwd}
 	if meta.ChildPID > 1 && (meta.ChildStartTime != "" || procStartMark(os.Getpid()) == "") {
 		cmd.Process, _ = os.FindProcess(meta.ChildPID)
 	}
 	rec.Model.SupervisionRole = rec.SupervisionRole
-	run := rec.run()
+	run := rec.Run()
 	run.Interrupted = h.Interrupted
-	p := nodeassistant.NewProcess(rec.start(r.agent, rec.Visitor, cmd, runner, meta.ChildStartTime), run, rec.Model.Execution, nil)
+	p := nodeassistant.NewProcess(rec.Start(r.agent, rec.Visitor, cmd, runner, meta.ChildStartTime), run, rec.Model, nil)
 	p.WatchedOn(runner, nil, true)
 	proc.Store(p)
 	link := agentexec.CodexLink{Key: h.Key, VisitorID: agentexec.VisitorID(h.VisitorID), MemDir: h.MemDir, ResumeHome: h.ResumeHome, ResumeThread: h.ResumeThread, ResumePath: h.ResumePath,
@@ -271,9 +271,7 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 		n.localTranscripts.Paths().Set(id, h.ThreadPath, time.Now())
 		n.mu.Unlock()
 	}
-	// Prepare can stop an unregistered process as soon as it is visible.
-	n.publishSession(p)
-	p.Lives()
+	n.seat().RestoreRunner(p)
 	for _, a := range h.Asks { // before anything is read: the end of their turn must find them
 		if h.EndedTurnID == "" || codexask.AskTurn(json.RawMessage(a.Params)) != h.EndedTurnID {
 			c.AskAgain(a, func(ctx context.Context) { runner.AwaitApplied(ctx, client.OutSeq(), runnerHandoverWithin) }, n.codexDecider(c))
