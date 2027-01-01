@@ -172,8 +172,13 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 		Private:             d.Private() || meta.PrivacyReview || meta.ConfirmEach || inPrivacySpace,
 		MessagePreview:      meta.Preview,
 		OutboundReviewState: meta.OutboundReviewState,
+		Summary:             meta.CardSummary,
 	}
 	ix.NormalizeOutboundReviewState()
+	if ix.OutboundReviewState == "" {
+		ix.OutboundReviewState = proto.OutboundReviewStateUnknown
+	}
+	ix.EnforceMessagePreviewReviewFloor()
 	autonomousReplay := !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now())
 	if autonomousReplay && (meta.OwnerOnly || (h.connectors != nil && h.connectors.IsLedgerAction(d.ToolName())) || meta.PrivacyReview || meta.ConfirmEach || d.Private() || inPrivacySpace || !proto.AutonomousAllowed(ix, r, time.Now())) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)

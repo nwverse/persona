@@ -381,7 +381,7 @@ func MessagePreviewMentionsEveryone(p *ApprovalMessagePreview) bool {
 }
 
 // NormalizeOutboundReviewState resolves and validates the trusted outbound review state on ix in priority order:
-// a gated command, one of the eight outward message channels or a canonical message preview is always message; a
+// an outward gated command, one of the eight outward message channels or a canonical message preview is always message; a
 // declared external_operation_complete with a blank summary downgrades to external_operation_incomplete; any
 // unrecognized non-empty declaration becomes unknown. A card that declares no state keeps it empty so the baseline
 // message floor still applies. It never trusts tool-name heuristics for non-message cards.
@@ -389,7 +389,7 @@ func (ix *Interaction) NormalizeOutboundReviewState() {
 	if ix == nil {
 		return
 	}
-	if ix.GatedCommand != nil || OutwardMessageChannel(ix.ToolName) || ix.MessagePreview != nil {
+	if (ix.GatedCommand != nil && ix.OutwardWrite) || OutwardMessageChannel(ix.ToolName) || ix.MessagePreview != nil {
 		ix.OutboundReviewState = OutboundReviewStateMessage
 		return
 	}

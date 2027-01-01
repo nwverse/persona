@@ -103,7 +103,7 @@ func autonomousApprovalEligible(ix Interaction, allowUserSender bool) bool {
 	if ix.OutboundReviewState != "" && ix.OutboundReviewState != OutboundReviewStateMessage {
 		return false
 	}
-	if ix.IsOutwardCard() {
+	if ix.OutboundReviewState == OutboundReviewStateMessage || ix.IsOutwardCard() {
 		p := ix.MessagePreview
 		if p == nil || p.Truncated || strings.TrimSpace(p.Body) == "" || MessagePreviewMentionsEveryone(p) {
 			return false

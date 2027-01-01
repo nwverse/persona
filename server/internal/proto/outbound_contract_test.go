@@ -258,3 +258,78 @@ func TestAutonomousApprovalRejectsNonMessageReviewStates(t *testing.T) {
 		t.Fatal("plain permission card regressed")
 	}
 }
+
+// A safe local gated command is not an outward write: it keeps its empty review state and stays out of the
+// message-preview review floor, so quick allow and autonomous approval keep working.
+func TestAutonomousApprovalLocalNonOutwardGatedCommand(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	yes := true
+	res := Resolution{Allow: &yes, AnsweredBy: AnsweredByAssistant, Reason: "autonomous"}
+	for _, editable := range []string{"", "draft"} {
+		ix := Interaction{
+			Kind: IxPermission, ToolName: "lark-cli", OutwardWrite: false,
+			GatedCommand: &GatedCommandSummary{Risk: GatedCommandWrite, LocalFiles: true},
+			Summary:      "Download a Lark file", EditableText: editable,
+			ExpiresAt: now.Add(time.Minute),
+		}
+		ix.EnforceMessagePreviewReviewFloor()
+		if ix.OutboundReviewState != "" || ix.RequiresReview {
+			t.Fatalf("editable=%q: state=%q requires_review=%v, want empty/false", editable, ix.OutboundReviewState, ix.RequiresReview)
+		}
+		if !AutonomousApprovalEligible(ix) || !AutonomousAllowed(ix, res, now) {
+			t.Fatalf("editable=%q: local non-outward gated command lost autonomous approval", editable)
+		}
+	}
+}
+
+// An outward gated command stays a message card under review even with editable text or a non-message declaration.
+func TestAutonomousApprovalOutwardGatedCommandRequiresReview(t *testing.T) {
+	cases := []struct {
+		name string
+		ix   Interaction
+	}{
+		{"editable text", Interaction{
+			Kind: IxPermission, ToolName: "lark-cli", OutwardWrite: true,
+			GatedCommand: &GatedCommandSummary{}, Summary: "Send a message", EditableText: "draft",
+		}},
+		{"external declaration without preview", Interaction{
+			Kind: IxPermission, ToolName: "lark-cli", OutwardWrite: true,
+			GatedCommand: &GatedCommandSummary{}, Summary: "Send a message",
+			OutboundReviewState: OutboundReviewStateExternalOperationComplete, MessagePreview: nil,
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ix := tc.ix
+			ix.EnforceMessagePreviewReviewFloor()
+			if ix.OutboundReviewState != OutboundReviewStateMessage || !ix.RequiresReview {
+				t.Fatalf("state=%q requires_review=%v, want message/true", ix.OutboundReviewState, ix.RequiresReview)
+			}
+			if AutonomousApprovalEligible(ix) {
+				t.Fatal("outward gated command must not be autonomously eligible")
+			}
+		})
+	}
+}
+
+// A non-outward card that nonetheless declares the message review state must not receive autonomous approval
+// when its canonical preview is missing, blank or truncated.
+func TestAutonomousApprovalRejectsNonOutwardMessageWithoutUsablePreview(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	yes := true
+	res := Resolution{Allow: &yes, AnsweredBy: AnsweredByAssistant, Reason: "autonomous"}
+	for _, preview := range []*ApprovalMessagePreview{
+		nil,
+		{Channel: "larkcli", Operation: "send", Body: "   "},
+		{Channel: "larkcli", Operation: "send", Body: "cut", Truncated: true},
+	} {
+		ix := Interaction{
+			Kind: IxPermission, ToolName: "lark-cli", OutwardWrite: false,
+			OutboundReviewState: OutboundReviewStateMessage, MessagePreview: preview,
+			Summary: "Send a message", ExpiresAt: now.Add(time.Minute),
+		}
+		if AutonomousApprovalEligible(ix) || AutonomousAllowed(ix, res, now) {
+			t.Fatalf("preview=%+v: non-outward message declaration must not be autonomously eligible", preview)
+		}
+	}
+}
