@@ -36,6 +36,18 @@ const PROFILE_LABEL: Record<BrowserCookieProfile, string> = {
   remote_private_allowed: "profile_remote_private_allowed",
 };
 
+function initialProfileFor(remoteBrowserCookies: boolean, assistantAvailable: boolean, requested?: RemoteBrowserCookieProfile): BrowserCookieProfile {
+  if (!remoteBrowserCookies) return "";
+  if (isRemoteBrowserCookieProfile(requested)) return requested;
+  return assistantAvailable ? "" : "remote_strict";
+}
+
+function activeProfileFor(profile: BrowserCookieProfile, remoteBrowserCookies: boolean, assistantAvailable: boolean): BrowserCookieProfile {
+  if (!remoteBrowserCookies) return "";
+  if (isRemoteBrowserCookieProfile(profile)) return profile;
+  return assistantAvailable ? "" : "remote_strict";
+}
+
 function useSettled<T>(value: T, ms: number): T {
   const [settled, setSettled] = useState(value);
   useEffect(() => {
@@ -45,13 +57,14 @@ function useSettled<T>(value: T, ms: number): T {
   return settled;
 }
 
-export function BrowserLogins({ mid, online, remoteBrowserCookies = false, initialProfile }: {
+export function BrowserLogins({ mid, online, remoteBrowserCookies = false, assistantAvailable = true, initialProfile }: {
   mid: string;
   online: boolean;
   remoteBrowserCookies?: boolean;
+  assistantAvailable?: boolean;
   initialProfile?: RemoteBrowserCookieProfile;
 }) {
-  const initial = remoteBrowserCookies && isRemoteBrowserCookieProfile(initialProfile) ? initialProfile : "";
+  const initial = initialProfileFor(remoteBrowserCookies, assistantAvailable, initialProfile);
   const [profile, setProfile] = useState<BrowserCookieProfile>(initial);
   const [sites, setSites] = useState<CookieSiteNow[] | null>(null);
   const [error, setError] = useState("");
@@ -80,8 +93,9 @@ export function BrowserLogins({ mid, online, remoteBrowserCookies = false, initi
     rowMenu.close();
     orderMenu.close();
   };
-  const activeProfile: BrowserCookieProfile = remoteBrowserCookies && isRemoteBrowserCookieProfile(profile) ? profile : "";
+  const activeProfile = activeProfileFor(profile, remoteBrowserCookies, assistantAvailable);
   const path = browserCookiesPath(mid, activeProfile);
+  const profiles: readonly BrowserCookieProfile[] = remoteBrowserCookies && !assistantAvailable ? REMOTE_BROWSER_COOKIE_PROFILES : COOKIE_PROFILES;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -96,8 +110,8 @@ export function BrowserLogins({ mid, online, remoteBrowserCookies = false, initi
   }, []);
 
   useEffect(() => {
-    setProfile(remoteBrowserCookies && isRemoteBrowserCookieProfile(initialProfile) ? initialProfile : "");
-  }, [mid, remoteBrowserCookies, initialProfile]);
+    setProfile(initialProfileFor(remoteBrowserCookies, assistantAvailable, initialProfile));
+  }, [mid, remoteBrowserCookies, assistantAvailable, initialProfile]);
 
   useEffect(() => {
     scopeEpochRef.current += 1;
@@ -309,7 +323,7 @@ export function BrowserLogins({ mid, online, remoteBrowserCookies = false, initi
               onChange={(e) => setProfile(isRemoteBrowserCookieProfile(e.target.value) ? e.target.value : "")}
               className="h-8 min-w-0 flex-1 rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60"
             >
-              {COOKIE_PROFILES.map((p) => (
+              {profiles.map((p) => (
                 <option key={p || "assistant"} value={p}>{text(PROFILE_LABEL[p])}</option>
               ))}
             </select>

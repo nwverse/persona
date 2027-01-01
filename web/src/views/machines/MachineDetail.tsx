@@ -66,7 +66,7 @@ import { MetricChart, type ChartSeries } from "./MetricChart";
 import { HostedManagersList } from "./HostedManagersList";
 import { lazyOverlay } from "../LazyOverlay";
 import { homeUser, LinkSwitch } from "./LinkSwitch";
-import { BrowserSection } from "./BrowserSection";
+import { BrowserSection, REMOTE_ONLY_BROWSER } from "./BrowserSection";
 import { parseBrowserSigninsHash } from "../../lib/cookies";
 import { ComputerSection } from "./ComputerSection";
 import { DesktopSection } from "./DesktopSection";
@@ -174,7 +174,13 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   // of this computer's. A child session folds into its parent (#5120): never an agent of the computer of its own.
   const full = useFullAgentSessions(work);
   const sessions = useMemo(() => full.sessions.filter((s) => s.machine_id === mid), [full.sessions, mid]);
-  const m = machines.find((x) => x.id === mid);
+  const row = machines.find((x) => x.id === mid);
+  // Remote-only cookie profiles mount even when the assistant browser extra is absent. The sentinel keeps the
+  // existing BrowserSection mount condition intact while BrowserSection hides the assistant browser controls.
+  const m = useMemo(
+    () => (row && !row.browser && row.remote_browser_cookies === true ? { ...row, browser: REMOTE_ONLY_BROWSER } : row),
+    [row],
+  );
   const online = m?.online ?? false;
   const timedOut = m && connectionTimedOut(m);
   useEffect(() => void ensureCloud(), []); // read ahead, so that Reconnect knows at once whether it is rented

@@ -14,11 +14,33 @@ import { BrowserLogins } from "./BrowserLogins";
 import { useMachineExtensionControl } from "./useMachineExtensionControl";
 import { t } from "../../i18n";
 
+/**
+ * Placeholder passed by MachineDetail when a node advertises remote browser profiles but the hub omits the assistant
+ * browser object (the ego extension is off). BrowserSection renders only BrowserLogins for it and never reads or
+ * changes assistant browser settings.
+ */
+export const REMOTE_ONLY_BROWSER: MachineBrowser = { enabled: false };
+
 export function BrowserSection({ mid, browser, online, remoteBrowserCookies = false, initialCookieProfile }: {
   mid: string;
   browser: MachineBrowser;
   online: boolean;
   remoteBrowserCookies?: boolean;
+  initialCookieProfile?: RemoteBrowserCookieProfile;
+}) {
+  if (browser === REMOTE_ONLY_BROWSER) {
+    return remoteBrowserCookies
+      ? <BrowserLogins mid={mid} online={online} remoteBrowserCookies assistantAvailable={false} initialProfile={initialCookieProfile} />
+      : null;
+  }
+  return <AssistantBrowserSection mid={mid} browser={browser} online={online} remoteBrowserCookies={remoteBrowserCookies} initialCookieProfile={initialCookieProfile} />;
+}
+
+function AssistantBrowserSection({ mid, browser, online, remoteBrowserCookies, initialCookieProfile }: {
+  mid: string;
+  browser: MachineBrowser;
+  online: boolean;
+  remoteBrowserCookies: boolean;
   initialCookieProfile?: RemoteBrowserCookieProfile;
 }) {
   const { shown, enabled, saving, acting, checking, toggle, postAction, recheck } = useMachineExtensionControl({
@@ -114,7 +136,13 @@ export function BrowserSection({ mid, browser, online, remoteBrowserCookies = fa
         </div>
       </section>
       {(shown.set_up || remoteBrowserCookies) && (
-        <BrowserLogins mid={mid} online={online} remoteBrowserCookies={remoteBrowserCookies} initialProfile={initialCookieProfile} />
+        <BrowserLogins
+          mid={mid}
+          online={online}
+          remoteBrowserCookies={remoteBrowserCookies}
+          assistantAvailable={Boolean(shown.set_up)}
+          initialProfile={initialCookieProfile}
+        />
       )}
     </>
   );
