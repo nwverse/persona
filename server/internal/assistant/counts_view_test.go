@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/proto"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
@@ -505,5 +507,107 @@ func TestCountsViewRecountsOneReadAtATime(t *testing.T) {
 	told, raw := countsTold(t, ft)
 	if v := told[len(told)-1]; v.Counts.TodosNeedsYou == nil || v.Counts.TodosNeedsYou.N != 0 {
 		t.Fatalf("the last view %s; want the empty list's todos_needs_you 0", raw[len(raw)-1])
+	}
+}
+
+// countTodosLight only iterates resident b.todos (missing cold-evicted children of open parents).
+// Once a full-list snapshot exists for the current write revision, recount must neither alter v.listed
+// nor trigger Differ / push loops, keeping GET /api/v1/tasks on the early-304 path.
+func TestCountTodosLightDoesNotTriggerDifferOrPushLoopWithColdChild(t *testing.T) {
+	f := newFakeHub().withMachine()
+	d := newFleetDevs()
+	d.add("mac", "Mac")
+	s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), Devices: d}))
+	e := &todoEnv{t: t, s: s, f: f}
+	clock := todoViewClock(e)
+	s.fleet.live.counts.todos.after = clock.After
+
+	parent := e.create("Parent with evicted done child")
+	child := e.create("Old done child")
+	e.must("PATCH", "/api/v1/todos/"+child.ID, `{"part_of":"`+parent.ID+`"}`)
+	oldDone := clock.Now().Add(-72 * time.Hour).UTC()
+	s.todos.mu.Lock()
+	s.todos.todos[child.ID].DoneAt = &oldDone
+	s.todos.todos[child.ID].UpdatedAt = oldDone
+	s.todos.mu.Unlock()
+	clock.advance(time.Minute)
+
+	// Full GET /api/v1/tasks warms v.listed, v.told (including parent's completed child step count), and PageValidatorCache.
+	cold := e.must("GET", "/api/v1/tasks", "")
+	etag := cold.Header().Get("ETag")
+	rev := cold.Header().Get(assistantwire.TaskRevisionHeader)
+	if etag == "" || rev == "" {
+		t.Fatalf("cold list missing validators: etag=%q rev=%q", etag, rev)
+	}
+	genBefore := s.viewBook.Gen()
+	sentBefore := todosSent(e)
+
+	// Simulate cold eviction of the old done child from resident b.todos without bumping book writes.
+	s.todos.mu.Lock()
+	delete(s.todos.todos, child.ID)
+	s.todos.indexTodoLocked(&Todo{ID: child.ID, PartOf: parent.ID}, false)
+	s.todos.mu.Unlock()
+
+	for i := range 3 {
+		if err := s.countTodosLight(t.Context()); err != nil {
+			t.Fatalf("countTodosLight #%d: %v", i, err)
+		}
+		clock.advance(5 * time.Second)
+	}
+	if got := s.viewBook.Gen(); got != genBefore {
+		t.Fatalf("countTodosLight bumped viewBook.Gen from %d to %d (push loop)", genBefore, got)
+	}
+	if got := todosSent(e); got != sentBefore {
+		t.Fatalf("countTodosLight emitted %d todos pushes, want 0", got-sentBefore)
+	}
+	if got := e.must("GET", "/api/v1/tasks/revision", "").Header().Get("ETag"); got != rev {
+		t.Fatalf("task revision drifted after countTodosLight: got %q, want %q", got, rev)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/tasks", nil)
+	req.Header.Set("If-None-Match", etag)
+	res := httptest.NewRecorder()
+	s.ServeHTTP(res, req)
+	if res.Code != http.StatusNotModified || res.Header().Get("ETag") != etag {
+		t.Fatalf("conditional GET /api/v1/tasks after countTodosLight = %d etag=%q, want 304 %q", res.Code, res.Header().Get("ETag"), etag)
+	}
+}
+
+// On cold start with zero clients connected (no full list read yet), countTodosLight seeds startup
+// v.told and v.next without populating v.listed or triggering Differ, so time-based ViewWake still fires.
+func TestCountTodosLightColdStartSeedsStartupWake(t *testing.T) {
+	f := newFakeHub().withMachine()
+	d := newFleetDevs()
+	d.add("mac", "Mac")
+	s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), Devices: d}))
+	e := &todoEnv{t: t, s: s, f: f}
+	setTodosV2Enabled(t, s, false)
+	clock := todoViewClock(e)
+	s.fleet.live.counts.todos.after = clock.After
+
+	id := e.create("Order compost").ID
+	if closed, err := s.reviewDoneTodoWithSupervision(t.Context(), id, "Reviewed", true, nil, true); err != nil || !closed {
+		t.Fatalf("accept delivery: closed=%v err=%v", closed, err)
+	}
+	clock.advance(todosSettle) // flush only the write push; no client has called GET /api/v1/todos or /api/v1/tasks
+	if _, known := s.viewBook.Views(); known {
+		t.Fatal("precondition failed: v.listed must be nil before any full list read")
+	}
+	sentBefore := todosSent(e)
+
+	if err := s.countTodosLight(t.Context()); err != nil {
+		t.Fatalf("countTodosLight: %v", err)
+	}
+	if _, known := s.viewBook.Views(); known {
+		t.Fatal("countTodosLight populated v.listed on cold start; expected v.listed to remain nil")
+	}
+	// Advance a few seconds: no immediate Differ push should fire.
+	clock.advance(5 * time.Second)
+	if got := todosSent(e); got != sentBefore {
+		t.Fatalf("countTodosLight triggered %d immediate pushes, want 0", got-sentBefore)
+	}
+	// Advance past the 24h JustFinished boundary: ViewWake must fire and push once.
+	clock.advance(25 * time.Hour)
+	if got := todosSent(e); got != sentBefore+1 {
+		t.Fatalf("ViewWake after cold-start SeedStartupViews sent %d todos pushes, want 1", got-sentBefore)
 	}
 }

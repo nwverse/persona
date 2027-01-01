@@ -61,6 +61,8 @@ type View struct {
 	told   map[string]projection.Class // by to-do id, since the last of them
 	listed map[string]ListedClass      // the latest stable views, kept across pushes for revision reads
 	next   map[string]time.Time        // each to-do's next_change_at, as last worked out
+	// listedWrites records the book write revision of the latest whole-list commit into v.listed.
+	listedWrites uint64
 	// listedMoves records the moves count observed before the latest whole-list commit so a fresh full-list
 	// read during Settle can serve early 304s until another run change advances moves.
 	listedMoves              uint64
@@ -153,7 +155,7 @@ func (v *View) taskFingerprintsLocked(book *Book, moves uint64) (fingerprints []
 	writes = book.writes.Load()
 	currentMoves := v.moves.Load()
 	freshForMoves := v.listedHasMoves && v.listedMoves == currentMoves
-	stale = v.listed == nil || (len(v.machines) != 0 || v.rechecking) && moves != currentMoves && !freshForMoves
+	stale = v.listed == nil || v.listedWrites != writes || (len(v.machines) != 0 || v.rechecking) && moves != currentMoves && !freshForMoves
 	if !stale && !v.earliestTaskNextChangeAt.IsZero() && !v.clock().Before(v.earliestTaskNextChangeAt) {
 		stale = true
 	}
@@ -207,18 +209,63 @@ func (v *View) Pushed(h Host) {
 // the commit. The view lock is taken first and then the write publication lock, the fixed order.
 func (v *View) CommitSeen(h Host, book *Book, gen, writes uint64, listed map[string]ListedClass, next map[string]time.Time,
 	ids map[string]bool, failed, taskFailed, windowEnabled bool) bool {
-	return v.commitSeen(h, book, gen, writes, 0, false, listed, next, ids, failed, taskFailed, windowEnabled)
+	return v.commitSeen(h, book, gen, writes, 0, false, ids == nil, listed, next, ids, nil, failed, taskFailed, windowEnabled)
 }
 
 // CommitSeenAt is CommitSeen for a whole-list read that captured moves before reading live runs,
 // letting subsequent validator checks recognize that v.listed already reflects run changes up to moves.
 func (v *View) CommitSeenAt(h Host, book *Book, gen, writes, moves uint64, listed map[string]ListedClass, next map[string]time.Time,
 	ids map[string]bool, failed, taskFailed, windowEnabled bool) bool {
-	return v.commitSeen(h, book, gen, writes, moves, ids == nil, listed, next, ids, failed, taskFailed, windowEnabled)
+	return v.commitSeen(h, book, gen, writes, moves, ids == nil, ids == nil, listed, next, ids, nil, failed, taskFailed, windowEnabled)
 }
 
-func (v *View) commitSeen(h Host, book *Book, gen, writes, moves uint64, hasMoves bool, listed map[string]ListedClass, next map[string]time.Time,
-	ids map[string]bool, failed, taskFailed, windowEnabled bool) bool {
+// CommitPartial merges a partial view recheck (ViewRecheckBatch / ViewWake) into the view book. Historical rows
+// skipped by the partial classifier remain untouched in v.listed so cold rows are neither duplicated nor evicted,
+// and v.listed is updated only when a full-list snapshot already exists for writes. Tracking in v.told and v.next
+// still updates so active rows remain tracked before the next full-list read.
+func (v *View) CommitPartial(h Host, book *Book, gen, writes uint64, listed map[string]ListedClass, next map[string]time.Time,
+	ids, skippedHistorical map[string]bool, failed, taskFailed bool) bool {
+	return v.commitSeen(h, book, gen, writes, 0, false, false, listed, next, ids, skippedHistorical, failed, taskFailed, false)
+}
+
+// SeedStartupViews initializes v.told and v.next from a lightweight background recount when no full-list
+// snapshot exists yet for writes (cold start before the first list read, or after book.Changed() invalidated
+// v.listedWrites). It never modifies v.listed and never triggers Differ.
+func (v *View) SeedStartupViews(h Host, book *Book, gen, writes uint64, listed map[string]ListedClass, next map[string]time.Time,
+	failed, taskFailed bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	book.publish.Lock()
+	defer book.publish.Unlock()
+	if gen != v.gen || writes != book.writes.Load() || failed || taskFailed {
+		return
+	}
+	if v.listed != nil && v.listedWrites == writes {
+		return
+	}
+	if v.told == nil {
+		v.told = make(map[string]projection.Class, len(listed))
+		v.next = make(map[string]time.Time, len(next))
+		maps.Copy(v.next, next)
+	} else {
+		if v.next == nil && len(next) > 0 {
+			v.next = make(map[string]time.Time, len(next))
+		}
+		for id := range listed {
+			delete(v.next, id)
+		}
+		maps.Copy(v.next, next)
+	}
+	for id, row := range listed {
+		if _, ok := v.told[id]; !ok {
+			v.told[id] = row.view
+		}
+	}
+	v.armWakeLocked(h)
+}
+
+func (v *View) commitSeen(h Host, book *Book, gen, writes, moves uint64, hasMoves, whole bool, listed map[string]ListedClass, next map[string]time.Time,
+	ids, skippedHistorical map[string]bool, failed, taskFailed, windowEnabled bool) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	defer v.armWakeLocked(h)
@@ -227,8 +274,9 @@ func (v *View) commitSeen(h Host, book *Book, gen, writes, moves uint64, hasMove
 	if gen != v.gen || writes != book.writes.Load() || failed || taskFailed {
 		return false
 	}
-	// Never let a slower full-list build from an older moves snapshot overwrite a newer full-list commit.
-	if ids == nil && hasMoves && v.listed != nil && v.listedHasMoves && moves < v.listedMoves {
+	// Never let a slower full-list build from an older moves snapshot overwrite a newer full-list commit
+	// within the same write revision.
+	if whole && hasMoves && v.listed != nil && v.listedWrites == writes && v.listedHasMoves && moves < v.listedMoves {
 		return false
 	}
 
@@ -242,25 +290,39 @@ func (v *View) commitSeen(h Host, book *Book, gen, writes, moves uint64, hasMove
 		}
 		v.told[id] = row.view
 	}
-	if ids == nil || v.listed == nil {
-		if ids == nil && windowEnabled {
+	if whole {
+		if windowEnabled {
 			maps.DeleteFunc(v.told, func(id string, _ projection.Class) bool { _, ok := listed[id]; return !ok })
 		}
 		v.listed, v.next = listed, next
-		if ids == nil && hasMoves {
+		v.listedWrites = writes
+		if hasMoves {
 			v.listedMoves, v.listedHasMoves = moves, true
 		} else {
 			v.listedMoves, v.listedHasMoves = 0, false
 		}
-	} else {
+		v.rebuildTaskFingerprintCacheLocked()
+		return changed
+	}
+
+	if v.next == nil && len(next) > 0 {
+		v.next = make(map[string]time.Time, len(next))
+	}
+	for id := range ids {
+		delete(v.next, id)
+	}
+	maps.Copy(v.next, next)
+
+	if v.listed != nil && v.listedWrites == writes {
 		for id := range ids {
+			if skippedHistorical[id] {
+				continue
+			}
 			delete(v.listed, id)
-			delete(v.next, id)
 		}
 		maps.Copy(v.listed, listed)
-		maps.Copy(v.next, next)
+		v.rebuildTaskFingerprintCacheLocked()
 	}
-	v.rebuildTaskFingerprintCacheLocked()
 	return changed
 }
 

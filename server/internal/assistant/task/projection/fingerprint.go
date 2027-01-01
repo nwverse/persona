@@ -231,14 +231,25 @@ func HistoryFingerprint(views [][32]byte) [32]byte {
 
 // ClassifyViews keeps active clocks and push classifications by ID. Stable
 // history contributes one class and one task fingerprint to full snapshots.
+// When whole is false, historical rows are skipped and returned in
+// skippedHistorical so partial commits neither duplicate folded cold rows nor
+// evict rows that became historical between full reads.
 func ClassifyViews[T any](facts []todoview.Facts, views []assistantwire.TodoSummary, whole bool,
 	task func(int) (assistantwire.TaskSummary, bool, time.Time, *[32]byte), historical func(int) bool,
-	makeRow func(todoview.Class, [32]byte, time.Time) T) (map[string]T, map[string]time.Time) {
+	makeRow func(todoview.Class, [32]byte, time.Time) T) (map[string]T, map[string]time.Time, map[string]bool) {
 	listed := make(map[string]T)
 	next := map[string]time.Time{}
+	var skippedHistorical map[string]bool
 	var cold todoview.RevisionViews
 	var fingerprints [][32]byte
 	for i, f := range facts {
+		if !whole && historical(i) {
+			if skippedHistorical == nil {
+				skippedHistorical = map[string]bool{}
+			}
+			skippedHistorical[f.ID] = true
+			continue
+		}
 		summary, include, deadline, cache := task(i)
 		var fp [32]byte
 		if include {
@@ -267,7 +278,7 @@ func ClassifyViews[T any](facts []todoview.Facts, views []assistantwire.TodoSumm
 	if len(cold) > 0 {
 		listed[""] = makeRow(historyClass(cold), HistoryFingerprint(fingerprints), time.Time{})
 	}
-	return listed, next
+	return listed, next, skippedHistorical
 }
 
 func historyClass(views todoview.RevisionViews) todoview.Class {
