@@ -1209,7 +1209,10 @@ class TaskWorkspaceModel(
         val cleanKr = krId.trim()
         if (cleanKr.isEmpty() || _state.value.scopeKey != scopeId) return
         val current = _state.value.okr
-        if (current.directionId != cleanDir || cleanKr in current.loadingNotesKrIds) return
+        if (current.directionId != cleanDir ||
+            current.loading || current.refreshing ||
+            cleanKr in current.loadingNotesKrIds
+        ) return
         val cursor = current.nextNoteCursor(cleanKr) ?: return
         val snapshotGen = current.okrSnapshotGen
         val key = "notes:$cleanDir:$cleanKr"
@@ -1270,7 +1273,10 @@ class TaskWorkspaceModel(
         val cleanMetric = metricId.trim()
         if (cleanMetric.isEmpty() || _state.value.scopeKey != scopeId) return
         val current = _state.value.okr
-        if (current.directionId != cleanDir || cleanMetric in current.loadingPointsMetricIds) return
+        if (current.directionId != cleanDir ||
+            current.loading || current.refreshing ||
+            cleanMetric in current.loadingPointsMetricIds
+        ) return
         val cursor = current.nextPointCursor(cleanMetric) ?: return
         val snapshotGen = current.okrSnapshotGen
         val key = "points:$cleanDir:$cleanMetric"

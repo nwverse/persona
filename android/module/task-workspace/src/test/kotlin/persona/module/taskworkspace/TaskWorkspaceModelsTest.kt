@@ -612,6 +612,128 @@ class TaskWorkspaceModelsTest {
     }
 
     @Test
+    fun notesPageStartedDuringSnapshotRefreshIsBlockedUntilCommit() = runTest {
+        val refreshGate = CompletableDeferred<DirectionOkrSnapshotWire>()
+        var snapshotCalls = 0
+        val pageCursors = mutableListOf<String?>()
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ ->
+                snapshotCalls += 1
+                if (snapshotCalls == 1) {
+                    snapshotWire(dir)
+                } else {
+                    refreshGate.await()
+                }
+            },
+            notesPage = { _, _, cursor, _ ->
+                pageCursors += cursor
+                OkrNotePageWire(
+                    items = listOf(OkrProgressNoteWire(id = "late_old", krId = "kr_1", text = "old page")),
+                    nextCursor = "cursor_old_next",
+                )
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        val refreshJob = async { model.loadDirectionOkr("dir_1") }
+        testScheduler.runCurrent()
+        assertTrue(model.state.value.okr.refreshing)
+
+        // A tap during the in-flight refresh must not request the stale cursor or set loading.
+        model.loadMoreKrNotes("kr_1")
+        assertTrue(pageCursors.isEmpty())
+        assertFalse("kr_1" in model.state.value.okr.loadingNotesKrIds)
+
+        refreshGate.complete(
+            snapshotWire(
+                "dir_1",
+                notes = mapOf(
+                    "kr_1" to OkrNotePageWire(
+                        items = listOf(
+                            OkrProgressNoteWire(id = "n_new", krId = "kr_1", text = "new first page"),
+                        ),
+                        nextCursor = "cursor_new",
+                    ),
+                ),
+            ),
+        )
+        refreshJob.join()
+        assertFalse(model.state.value.okr.refreshing)
+
+        // Paging resumes against the replacement snapshot's cursor.
+        model.loadMoreKrNotes("kr_1")
+        assertEquals(listOf("cursor_new"), pageCursors)
+    }
+
+    @Test
+    fun pointsPageStartedDuringSnapshotRefreshIsBlockedUntilCommit() = runTest {
+        val refreshGate = CompletableDeferred<DirectionOkrSnapshotWire>()
+        var snapshotCalls = 0
+        val pageCursors = mutableListOf<String?>()
+        val metrics = DirectionMetricsWire(
+            directionId = "dir_1",
+            enabled = true,
+            metrics = listOf(OkrMetricWire(id = "m_1", title = "P95", unit = "ms")),
+        )
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ ->
+                snapshotCalls += 1
+                if (snapshotCalls == 1) {
+                    snapshotWire(
+                        dir,
+                        metricsEnabled = true,
+                        metrics = metrics,
+                        points = mapOf(
+                            "m_1" to OkrPointPageWire(
+                                items = listOf(OkrMetricPointWire(id = "p_1", metricId = "m_1", value = 10.0)),
+                                nextCursor = "cursor_points",
+                            ),
+                        ),
+                    )
+                } else {
+                    refreshGate.await()
+                }
+            },
+            pointsPage = { _, metric, cursor, _ ->
+                pageCursors += cursor
+                OkrPointPageWire(
+                    items = listOf(OkrMetricPointWire(id = "p_old", metricId = metric, value = 1.0)),
+                    nextCursor = null,
+                )
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        val refreshJob = async { model.loadDirectionOkr("dir_1") }
+        testScheduler.runCurrent()
+        assertTrue(model.state.value.okr.refreshing)
+
+        model.loadMoreMetricPoints("m_1")
+        assertTrue(pageCursors.isEmpty())
+        assertFalse("m_1" in model.state.value.okr.loadingPointsMetricIds)
+
+        refreshGate.complete(
+            snapshotWire(
+                "dir_1",
+                metricsEnabled = true,
+                metrics = metrics,
+                points = mapOf(
+                    "m_1" to OkrPointPageWire(
+                        items = listOf(OkrMetricPointWire(id = "p_new", metricId = "m_1", value = 11.0)),
+                        nextCursor = "cursor_points_new",
+                    ),
+                ),
+            ),
+        )
+        refreshJob.join()
+
+        model.loadMoreMetricPoints("m_1")
+        assertEquals(listOf("cursor_points_new"), pageCursors)
+    }
+
+    @Test
     fun metricsOnlyDirectionRendersObservationWithoutOkR() = runTest {
         val fake = FakeTaskWorkspaceApi(
             directionOkr = { dir, _ ->

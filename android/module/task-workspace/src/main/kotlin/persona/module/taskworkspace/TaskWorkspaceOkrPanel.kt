@@ -307,6 +307,7 @@ private fun OkrKeyResultSection(
                     notes = okr.notesFor(kr.id),
                     noteCursor = okr.nextNoteCursor(kr.id),
                     notesLoading = kr.id in okr.loadingNotesKrIds,
+                    pagingLocked = okr.refreshing,
                     resolveTask = resolveTask,
                     onOpenTask = onOpenTask,
                     onToggle = { onToggleKr(kr.id) },
@@ -332,6 +333,7 @@ private fun OkrKeyResultRow(
     onLoadMoreNotes: () -> Unit,
     onEnsureLinkedTasks: (List<String>) -> Unit,
     snapshotGeneration: Long = 0L,
+    pagingLocked: Boolean = false,
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
@@ -436,7 +438,7 @@ private fun OkrKeyResultRow(
                             onClick = onLoadMoreNotes,
                             kind = JButtonKind.Quiet,
                             size = JButtonSize.Small,
-                            enabled = !notesLoading,
+                            enabled = !notesLoading && !pagingLocked,
                             loading = notesLoading,
                             modifier = Modifier.testTag("task-workspace-okr-notes-load-more-${kr.id}"),
                         )
@@ -607,6 +609,7 @@ private fun OkrMetricsSection(
                 points = okr.pointsFor(metric.id),
                 nextCursor = okr.nextPointCursor(metric.id),
                 loading = metric.id in okr.loadingPointsMetricIds,
+                pagingLocked = okr.refreshing,
                 onLoadMore = { onLoadMorePoints(metric.id) },
             )
         }
@@ -623,6 +626,7 @@ private fun OkrMetricCard(
     points: List<OkrMetricPoint>,
     nextCursor: String?,
     loading: Boolean,
+    pagingLocked: Boolean = false,
     onLoadMore: () -> Unit,
 ) {
     val palette = PersonaTheme.palette
@@ -715,7 +719,7 @@ private fun OkrMetricCard(
                 onClick = onLoadMore,
                 kind = JButtonKind.Quiet,
                 size = JButtonSize.Small,
-                enabled = !loading,
+                enabled = !loading && !pagingLocked,
                 loading = loading,
                 modifier = Modifier.testTag("task-workspace-okr-points-load-more-${metric.id}"),
             )

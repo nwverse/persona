@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasSetTextAction
@@ -1232,6 +1233,27 @@ class TaskWorkspaceUiAndShotsTest {
         rule.onNodeWithText("Retry").performClick()
         rule.waitForIdle()
         assertEquals(1, retries)
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h1000dp-xhdpi")
+    @Test
+    fun notesLoadMoreDisabledWhileSnapshotRefreshing() {
+        val state = sampleOkrUiState(expanded = setOf("kr_startup")).copy(refreshing = true)
+        rule.setContent {
+            OkrShotHost(dark = false) {
+                DirectionOkrBoardCard(
+                    okr = state,
+                    resolveTask = { null },
+                    onOpenTask = {},
+                    onRefresh = {},
+                    onToggleKr = {},
+                    onLoadMoreNotes = {},
+                    onLoadMorePoints = {},
+                )
+            }
+        }
+
+        rule.onNodeWithTag("task-workspace-okr-notes-load-more-kr_startup").assertIsNotEnabled()
     }
 
     @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
