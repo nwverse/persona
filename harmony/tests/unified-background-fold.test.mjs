@@ -35,6 +35,10 @@ import {
   isAutomatedDeliveryClientId,
   isTerminalAssistantText,
   isRealUserBoundary,
+  isAutomatedBackgroundFeedItem,
+  eligibleAutomatedFeedTimelineClass,
+  coalesceInlineBackgroundLines,
+  summarizeUnifiedBackgroundWithFeed,
 } from '../entry/src/main/ets/core/UnifiedBackgroundFold.ts';
 import {
   nextAutoEarlierFill,
@@ -940,4 +944,130 @@ test('mergeContiguousTailWindow aligns #part boundaries, summarizeServerBackgrou
   const nonMonotonic = reduceBackgroundFoldPage(fold, [item(12, 'text', 'assistant')], true, cachedPage);
   assert.equal(nonMonotonic.more, false);
   assert.equal(nonMonotonic.nextFrom, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// Automated assistant routed feed coalescing & safety invariants (#52315)
+// ---------------------------------------------------------------------------
+
+test('isAutomatedBackgroundFeedItem enforces fail-visible safety guards for routed receipts', () => {
+  const autoRouted = (id, body = {}) => ({
+    id, kind: 'routed', ref: 'todo-1', at: at(10),
+    body: { from: 'assistant', text: 'PR event update', ...body },
+  });
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-ok')), true);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-fwd-ok', { todo_forward_status: 'forwarded', text: 'Inbox auto-forward (forwarded): ok' })), true);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-fwd-q', { todo_forward_status: 'queued', text: 'Inbox auto-forward (queued): ok' })), true);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-fwd-res', { todo_forward_status: 'resumed', text: 'Inbox auto-forward (resumed): ok' })), true);
+
+  // User-authored, answer relay, interrupted, still_running, new_agent, owner provenance, failed/fallback forwards, active task/plan cards never fold.
+  assert.equal(isAutomatedBackgroundFeedItem({ id: 'u1', kind: 'routed', body: { text: 'Owner typed this' } }), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-ans', { relay: 'answer' })), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-int', { interrupted: true })), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-run', { still_running: true })), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-new', { new_agent: 'agent-2' })), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-oq', { owner_quoted: true })), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-os', { owner_subscribed: true })), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-or', { owner_referenced: true })), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-oref', { owner_reference: { id: 'm1' } })), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-nested-oq', { source: { owner_quoted: true } })), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-empty', { text: '' })), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-whitespace', { text: '   \n\t  ' })), false);
+  assert.equal(isAutomatedBackgroundFeedItem({ id: 'r-no-text', kind: 'routed', body: { from: 'assistant' } }), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-fwd-fail', { todo_forward_status: 'failed', text: 'Inbox auto-forward (failed): err' })), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-fwd-fb', { todo_forward_status: 'fallback', text: 'Inbox auto-forward (fallback): err' })), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-fwd-unc', { todo_forward_status: 'uncertain', text: 'Inbox auto-forward (uncertain): err' })), false);
+  assert.equal(isAutomatedBackgroundFeedItem({ id: 't1', kind: 'task', body: { from: 'assistant', text: 'Task' } }), false);
+  assert.equal(isAutomatedBackgroundFeedItem({ id: 'p1', kind: 'plan', body: { from: 'assistant', text: 'Plan' } }), false);
+  assert.equal(
+    isAutomatedBackgroundFeedItem(autoRouted('r-active-ix', { interaction_id: 'ix-1' }), { activeInteractionIds: new Set(['ix-1']) }),
+    false,
+  );
+});
+
+test('coalesceInlineBackgroundLines merges supervision server folds + automated PR/rework routed receipts + patrol folds into one group', () => {
+  const fold1 = serverFold(10, { scope: 'background', rounds: 1, categories: [{ kind: 'supervision', count: 1 }] });
+  const prRouted = { id: 'f-pr', kind: 'routed', ref: 'todo-1', at: at(15), body: { from: 'assistant', text: 'PR #123 CI failed' } };
+  const reworkRouted = { id: 'f-rework', kind: 'routed', ref: 'todo-1', at: at(16), body: { from: 'assistant', text: 'Rework round 2' } };
+  const fold2 = serverFold(20, { scope: 'background', rounds: 2, categories: [{ kind: 'supervision', count: 2 }] });
+  const owner = { id: 'm-owner', role: 'user', text: 'Thanks' };
+
+  const inputs = [
+    { id: 'w-10', line: { id: 'w-10' }, serverFolds: [fold1] },
+    { id: 'feed:f-pr', line: { id: 'feed:f-pr' }, feedItem: prRouted },
+    { id: 'feed:f-rework', line: { id: 'feed:f-rework' }, feedItem: reworkRouted },
+    { id: 'w-20', line: { id: 'w-20' }, serverFolds: [fold2] },
+    { id: 'm-owner', line: owner },
+  ];
+
+  // 1. Legacy unadopted default coalesces the whole run into 1 group (3 supervision + 2 auto_routed = 5).
+  const legacy = coalesceInlineBackgroundLines(inputs, { enabled: true });
+  assert.equal(legacy.length, 2);
+  assert.equal(legacy[0].kind, 'group');
+  assert.equal(legacy[0].group.count, 5);
+  assert.deepEqual(legacy[0].group.categories.map(c => [c.kind, c.count]), [['supervision', 3], ['auto_routed', 2]]);
+  assert.deepEqual(legacy[0].members.map(m => m.id), ['w-10', 'feed:f-pr', 'feed:f-rework', 'w-20']);
+  assert.equal(legacy[1].kind, 'line');
+  assert.equal(legacy[1].line.id, 'm-owner');
+
+  // 2. Adopted timeline with server `supervision` verdicts coalesces under both `adjacent` and `same_class`.
+  const feedMeta = [
+    { id: 'feed:f-pr', class_id: 'supervision', eligibility: 'movable', anchor: { source_kind: 'feed', item_id: 'f-pr' } },
+    { id: 'feed:f-rework', class_id: 'supervision', eligibility: 'movable', anchor: { source_kind: 'feed', item_id: 'f-rework' } },
+  ];
+  for (const grouping of ['adjacent', 'same_class']) {
+    const policy = { valid: true, grouping, positions: new Map([['supervision', 'inside']]) };
+    const adopted = coalesceInlineBackgroundLines(inputs, { enabled: true, policy, feedTimelineEntries: feedMeta });
+    assert.equal(adopted.length, 2, `grouping=${grouping}`);
+    assert.equal(adopted[0].kind, 'group');
+    assert.equal(adopted[0].group.count, 5);
+  }
+
+  // 3. Adopted timeline fails closed when feed metadata is missing or locked_outside, keeping the card standalone.
+  const lockedMeta = [
+    { id: 'feed:f-pr', class_id: 'supervision', eligibility: 'locked_outside', lock_reason: 'failure_or_alert', anchor: { source_kind: 'feed', item_id: 'f-pr' } },
+    { id: 'feed:f-rework', class_id: 'supervision', eligibility: 'movable', anchor: { source_kind: 'feed', item_id: 'f-rework' } },
+  ];
+  const policy = { valid: true, grouping: 'adjacent', positions: new Map([['supervision', 'inside']]) };
+  const withLock = coalesceInlineBackgroundLines(inputs, { enabled: true, policy, feedTimelineEntries: lockedMeta });
+  // [w-10 (lone), feed:f-pr (locked standalone), group(feed:f-rework + w-20), m-owner]
+  assert.equal(withLock.length, 4);
+  assert.equal(withLock[0].kind, 'line');
+  assert.equal(withLock[1].kind, 'line');
+  assert.equal(withLock[1].line.id, 'feed:f-pr');
+  assert.equal(withLock[2].kind, 'group');
+  assert.equal(withLock[2].group.count, 3);
+
+  const missingMeta = coalesceInlineBackgroundLines(inputs, { enabled: true, policy, feedTimelineEntries: [] });
+  assert.equal(missingMeta.filter(x => x.kind === 'group').length, 0);
+  assert.equal(eligibleAutomatedFeedTimelineClass(prRouted, policy, []), undefined);
+
+  // 4. A lone automated routed receipt stays standalone without wrapping into a 1-item group.
+  const lone = coalesceInlineBackgroundLines([{ id: 'feed:f-pr', line: { id: 'feed:f-pr' }, feedItem: prRouted }], { enabled: true });
+  assert.equal(lone.length, 1);
+  assert.equal(lone[0].kind, 'line');
+
+  // 5. revealId targeting a member opens the coalesced group automatically.
+  const revealed = coalesceInlineBackgroundLines(inputs, { enabled: true, revealId: 'f-pr' });
+  assert.equal(revealed[0].kind, 'group');
+  assert.equal(revealed[0].group.open, true);
+});
+
+test('summarizeUnifiedBackgroundWithFeed counts eligible automated routed/auto-forward receipts and excludes unsafe cards', () => {
+  const groups = projectUnifiedBackgroundGroups([
+    serverFold(10, { scope: 'background', rounds: 2, categories: [{ kind: 'supervision', count: 2 }] }),
+  ]);
+  const summary = summarizeUnifiedBackgroundWithFeed(groups, [
+    { id: 'r1', kind: 'routed', body: { from: 'assistant', text: 'PR update' } },
+    { id: 'r2', kind: 'routed', body: { from: 'assistant', todo_forward_status: 'forwarded', text: 'Inbox auto-forward (forwarded): hi' } },
+    { id: 'r3', kind: 'routed', body: { text: 'Owner message' } },
+    { id: 'r4', kind: 'routed', body: { from: 'assistant', interrupted: true, text: 'Interrupted' } },
+    { id: 'r5', kind: 'routed', body: { from: 'assistant', todo_forward_status: 'failed', text: 'Inbox auto-forward (failed): err' } },
+  ]);
+  assert.equal(summary.total, 4);
+  assert.deepEqual(summary.categories.map(c => [c.kind, c.count]), [
+    ['supervision', 2],
+    ['auto_forward', 1],
+    ['auto_routed', 1],
+  ]);
 });

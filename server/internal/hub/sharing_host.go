@@ -194,8 +194,8 @@ func (a sharingHost) IsAssistantSession(machine, session string) bool {
 	return false
 }
 
-func (a sharingHost) MachineUntrusted(id string) bool { return a.h.machineUntrusted(id) }
-func (a sharingHost) IsMachineRevoked(id string) bool { return a.h.isRevokedID(id) }
+func (a sharingHost) MachineUntrusted(id string) bool { return a.h.trust.Untrusted(id) }
+func (a sharingHost) IsMachineRevoked(id string) bool { return a.h.machineAccess().RevokedID(id) }
 
 func (a sharingHost) ShareDelegation() publicshare.ShareDelegationStore {
 	s, _ := a.h.store.(publicshare.ShareDelegationStore)

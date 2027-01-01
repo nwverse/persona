@@ -107,8 +107,28 @@ function ensureProjectionTargetsAttached(): void {
   });
 }
 
+// Probe each optional export separately. An older module can throw on lookup as well as on call.
+function displayReplay(available: () => boolean, project: (input: string) => string): ((input: string) => string) | undefined {
+  try {
+    if (!available()) return undefined;
+  } catch (_) {
+    return undefined;
+  }
+  return (input: string): string => {
+    try {
+      return project(input);
+    } catch (_) {
+      return '';
+    }
+  };
+}
+
 function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
+  hooks.coreProjectModelNames = displayReplay(() => typeof native.coreProjectModelNames === 'function',
+    (input: string): string => native.coreProjectModelNames(input));
+  hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
+    (input: string): string => native.coreProjectFileKinds(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -214,12 +234,47 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         }
       };
     }
+    if (typeof native.coreProjectCardActions === 'function') {
+      hooks.coreProjectCardActions = (input: string): string => {
+        try {
+          return native.coreProjectCardActions(input);
+        } catch (_) {
+          // Do not turn a failed replay into a successful result with no card.
+          return '';
+        }
+      };
+    }
     if (typeof native.coreProjectDeepLinks === 'function') {
       hooks.coreProjectDeepLinks = (input: string): string => {
         try {
           return native.coreProjectDeepLinks(input);
         } catch (_) {
           // Unavailable is distinct from a JSON refusal. This replay never navigates.
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectSideFold === 'function') {
+      hooks.coreProjectSideFold = (input: string): string => {
+        try {
+          return native.coreProjectSideFold(input);
+        } catch (_) {
+          // Signal the pure-TS fallback. A successful empty inventory is still JSON.
+          return '';
+        }
+      };
+    }
+  } catch (_) {
+    return hooks;
+  }
+  // Probe independently: an older native module may throw on access to an absent symbol.
+  try {
+    if (typeof native.coreProjectBackgroundFold === 'function') {
+      hooks.coreProjectBackgroundFold = (input: string): string => {
+        try {
+          return native.coreProjectBackgroundFold(input);
+        } catch (_) {
+          // No verdict: leave folding to the pure-TS reader, never hide a round on error.
           return '';
         }
       };
@@ -266,10 +321,15 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectSidebarChats) names.push('coreProjectSidebarChats');
   if (hooks.coreProjectFoldChanges) names.push('coreProjectFoldChanges');
   if (hooks.coreProjectFoldSources) names.push('coreProjectFoldSources');
+  if (hooks.coreProjectBackgroundFold) names.push('coreProjectBackgroundFold');
   if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
   if (hooks.coreProjectChatSearch) names.push('coreProjectChatSearch');
   if (hooks.coreProjectInbox) names.push('coreProjectInbox');
   if (hooks.coreProjectDeepLinks) names.push('coreProjectDeepLinks');
+  if (hooks.coreProjectSideFold) names.push('coreProjectSideFold');
+  if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
+  if (hooks.coreProjectModelNames) names.push('coreProjectModelNames');
+  if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

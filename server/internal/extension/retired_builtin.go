@@ -58,13 +58,18 @@ const (
 	RetiredEvidenceConnectorSecret = "connector_secret"
 	// RetiredEvidenceAccountTable proves use through non-empty account rows.
 	RetiredEvidenceAccountTable = "account_table"
+	// RetiredEvidenceModuleEnabled proves an opt-in built-in ran through the
+	// modules setting's enabled list. The composition root names the module
+	// id; Core knows only the proof kind, not the module.
+	RetiredEvidenceModuleEnabled = "module_enabled"
 )
 
 // RetiredEvidence is one proof. Ref is the composition-root reference the
 // store validates against its own fixed allowlist: a setting key for
 // RetiredEvidenceSettingKey, a connector id for
-// RetiredEvidenceConnectorSecret, or a table name for
-// RetiredEvidenceAccountTable. Neither boolean marker needs a reference.
+// RetiredEvidenceConnectorSecret, a table name for
+// RetiredEvidenceAccountTable, or a module id for
+// RetiredEvidenceModuleEnabled. Neither boolean marker needs a reference.
 type RetiredEvidence struct {
 	kind string
 	ref  string
@@ -79,7 +84,9 @@ func NewRetiredEvidence(kind, ref string) RetiredEvidence {
 // Kind reports the proof kind.
 func (e RetiredEvidence) Kind() string { return e.kind }
 
-// Ref reports the setting key, connector id or table name.
+// Ref reports the setting key, connector id, table name or module id. The
+// store validates the reference according to Kind; table names pass a fixed
+// allowlist and the module id is compared with the saved enabled list.
 func (e RetiredEvidence) Ref() string { return e.ref }
 
 // RetiredBuiltin pairs the frozen manifest with either backfill evidence

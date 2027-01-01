@@ -43,6 +43,11 @@ func TestRoleSupervisorHandoffGoldens(t *testing.T) {
 				Head: "0123456789abcdef0123456789abcdef01234567",
 			})
 			checkDirectGolden(t, "role_supervisor_handoff."+locale.name, got)
+			checkDirectGolden(t, "role_supervisor_handoff_withheld."+locale.name, RenderRoleSupervisorHandoff(RoleSupervisorHandoffPrompt{
+				Language: locale.lang, TaskID: "todo-1", Title: "Fix the retry", Index: 2, Number: 3, Total: 3, StageID: "stage-3-review", Role: "@review",
+				Round: 1, Verdict: true, Commit: true, Head: "0123456789abcdef0123456789abcdef01234567",
+				Withheld: "@review: tracked files were changed during the review (.M retry.go). Its opinion: read it all",
+			}))
 			checkDirectGolden(t, "role_supervisor_handoff_not_started."+locale.name, RenderRoleSupervisorHandoff(RoleSupervisorHandoffPrompt{
 				Language: locale.lang, TaskID: "task_booking", Title: "Check the itinerary", Index: 1, Number: 2, Total: 3,
 				StageID: "check_dates", Role: "@review", Round: 1, Verdict: true, Commit: true, NotStarted: true, Why: "No Agent on this computer can be held to read-only work.",

@@ -8,12 +8,12 @@ package node
 // (force): uncommitted changes, or a branch with commits the main checkout's branch lacks, are refusals first.
 
 import (
-	"cmp"
 	"context"
 	"path/filepath"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -55,7 +55,7 @@ func (n *Node) worktreeStatus(ctx context.Context, kind, cwd string) (proto.Work
 
 // worktreeStatusOn is worktreeStatus where rt makes kind's worktrees (runtime: an engine runtime, nil when it cannot;
 // not runtime: a terminal host, whose worktrees the node makes itself).
-func (n *Node) worktreeStatusOn(ctx context.Context, kind, cwd string, rt *runtimeConn, runtime bool) (proto.WorktreeStatus, error) {
+func (n *Node) worktreeStatusOn(ctx context.Context, kind, cwd string, rt *runtimeowner.Conn, runtime bool) (proto.WorktreeStatus, error) {
 	var place localws.CheckoutPlace
 	if runtime {
 		place = runtimeCheckoutPlace{n: n, rt: rt}
@@ -87,7 +87,7 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 	}
 	if runtime { // the checks and the runtime's archive, inside the hub's 150 s
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, cmp.Or(n.runtimes.removeWait, runtimeRemoveDeadline))
+		ctx, cancel = context.WithTimeout(ctx, n.runtimes.RemovePatience())
 		defer cancel()
 	}
 	st, err := n.worktreeStatusOn(ctx, kind, p, rt, runtime)
@@ -160,7 +160,7 @@ func (n *Node) workspaceAgent(dir string) (string, string, string) {
 
 type runtimeCheckoutPlace struct {
 	n  *Node
-	rt *runtimeConn
+	rt *runtimeowner.Conn
 }
 
 func (p runtimeCheckoutPlace) Checkouts(ctx context.Context, repo localws.Repo) string {
@@ -171,7 +171,7 @@ func (p runtimeCheckoutPlace) Checkouts(ctx context.Context, repo localws.Repo) 
 // the runtime made, which worktree.remove then has the runtime archive (runtimeAgentWorktreeRemove); removing only
 // the checkout would leave the runtime a workspace in a folder that is gone.
 func (p runtimeCheckoutPlace) Made(_ context.Context, st proto.WorktreeStatus) bool {
-	_, ok := p.rt.ownedWorktreeAt(st.Path)
+	_, ok := p.rt.OwnedWorktreeAt(st.Path)
 	return ok
 }
 

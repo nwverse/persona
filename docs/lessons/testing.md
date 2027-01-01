@@ -810,6 +810,11 @@ Run `scripts/ci/wire_types_ratchet.py` alongside the generator and fixture check
 The model reset fixture passed with `true`, `false` and `null` while the merge gate rejected the generated `*bool`.
 Reference a named `x-tristate` boolean from the nullable field to keep the closed Go type and the same JSON values.
 
+## Check the JSON shape of a Rust enum, not just its vocabulary (#52322)
+
+Serde can decode `{"question":null}` as a unit variant even when the contract requires the string `"question"`.
+Decode the string before matching the enum and test both forms. Otherwise a malformed interaction can gain actions.
+
 ## Compare page identity separately from a Desktop route (#52246)
 
 A missing `route` in the deep-link fixture makes no assertion about Desktop. For example, a Live Activity row
@@ -1576,6 +1581,14 @@ To check that a failure is this, move `dev.json` aside in the app's data contain
 - Presence tests wait for the existing state notification or report-request counter before checking the result (#2820). A negative observation keeps its entire window and fails immediately on an early result; it does not prove an unobservable internal wait has started. A wall-clock-seeded connection number needs a bounded check of that actual clock boundary, not a fixed startup delay.
 
 - A hosted test can install its app and establish the test-manager session yet never receive a PID from the app-launch request (#2671). Keep that distinct from a test assertion or a later shutdown error. Compare launch options with a passing run before changing them: `wait_for_debugger=1` also occurs in successful XCTest launches. Capture only the owned synthetic app and simulator's launch metadata within the original readiness window, with bounded time and output. An empty or unavailable diagnostic does not establish a cause, and adding diagnostics does not prove the launch fault is repaired.
+
+## Measuring a storage backlog on a worker thread (#52280)
+
+- A thread-local allocator on the dispatching thread misses the worker's allocations. Queue a fixed burst first and
+  run the real worker on the metered thread. Separately race live producers against a disk reader. Count actual
+  replacements and syncs, not requests: consecutive saves can replace a pending value even without group commit.
+  Check that competing writers really completed syncs. To reproduce slow storage, delay the real sync calls rather
+  than replacing them, and keep the original queue timeout.
 
 ## Warm allocation measurements need one processor (2026-11-10, #3390)
 

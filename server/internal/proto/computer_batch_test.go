@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -165,5 +166,83 @@ func TestControlBatchCandidateGovernance(t *testing.T) {
 	approvedProtected.TargetApp = "com.apple.systempreferences"
 	if err := approvedProtected.ValidateForPromotion(isProtected); err == nil {
 		t.Fatal("approved protected candidate passed")
+	}
+}
+
+func TestControlBatchFillModesValidate(t *testing.T) {
+	base := validBatch()
+	for _, mode := range []ControlFillMode{"", ControlFillModeTypeText, ControlFillModeSetValue, ControlFillModeSecret} {
+		b := base
+		b.Steps[1].Action = &PersonaControlAction{Op: "fill", Ref: "e:1", FillMode: mode}
+		if err := b.Validate(); err != nil {
+			t.Fatalf("fill_mode %q rejected: %v", mode, err)
+		}
+	}
+	bad := base
+	bad.Steps[1].Action = &PersonaControlAction{Op: "fill", Ref: "e:1", FillMode: "replace"}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "unsupported fill_mode") {
+		t.Fatalf("unknown fill_mode = %v", err)
+	}
+	secretText := base
+	secretText.Steps[1].Action = &PersonaControlAction{Op: "fill", Ref: "e:1", FillMode: ControlFillModeSecret, Text: "raw"}
+	if err := secretText.Validate(); err == nil || !strings.Contains(err.Error(), "raw text") {
+		t.Fatalf("secret fill with text = %v", err)
+	}
+}
+
+func TestControlBatchWirePreservesExplicitZeroCoordinates(t *testing.T) {
+	raw := `{"approval_revision":1,"lease_epoch":1,"tree_revision":1,"total_timeout_ms":1000,"steps":[` +
+		`{"kind":"act","action":{"op":"click","x":0,"y":0}},` +
+		`{"kind":"act","action":{"op":"click","x":0,"y":40}},` +
+		`{"kind":"act","action":{"op":"focus","x":30,"y":0}}]}`
+	var batch ControlBatch
+	if err := json.Unmarshal([]byte(raw), &batch); err != nil {
+		t.Fatalf("unmarshal explicit zero coordinates: %v", err)
+	}
+	if err := batch.Validate(); err != nil {
+		t.Fatalf("explicit zero coordinates rejected: %v", err)
+	}
+	for i, step := range batch.Steps {
+		if step.Action == nil || !step.Action.HasCoordinates() {
+			t.Fatalf("step %d lost explicit coordinates: %+v", i, step.Action)
+		}
+	}
+	encoded, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatalf("marshal explicit zero coordinates: %v", err)
+	}
+	for _, want := range []string{`"x":0,"y":0`, `"x":0,"y":40`, `"x":30,"y":0`} {
+		if !strings.Contains(string(encoded), want) {
+			t.Fatalf("encoded batch %s does not contain %s", encoded, want)
+		}
+	}
+	var decoded ControlBatch
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatalf("roundtrip unmarshal: %v", err)
+	}
+	if err := decoded.Validate(); err != nil {
+		t.Fatalf("roundtrip batch rejected: %v", err)
+	}
+	if decoded.Steps[0].Action == nil || decoded.Steps[0].Action.X != 0 || decoded.Steps[0].Action.Y != 0 ||
+		decoded.Steps[1].Action == nil || decoded.Steps[1].Action.X != 0 || decoded.Steps[1].Action.Y != 40 ||
+		decoded.Steps[2].Action == nil || decoded.Steps[2].Action.X != 30 || decoded.Steps[2].Action.Y != 0 {
+		t.Fatalf("roundtrip coordinates = %+v", decoded.Steps)
+	}
+
+	// A partial coordinate pair stays invalid on the wire, and actions without coordinates emit neither key.
+	var partial ControlBatch
+	if err := json.Unmarshal([]byte(`{"approval_revision":1,"lease_epoch":1,"tree_revision":1,"total_timeout_ms":1000,"steps":[`+
+		`{"kind":"act","action":{"op":"click","x":0}}]}`), &partial); err != nil {
+		t.Fatalf("unmarshal partial coordinates: %v", err)
+	}
+	if err := partial.Validate(); err == nil || !strings.Contains(err.Error(), "requires ref or x and y") {
+		t.Fatalf("partial zero coordinate pair accepted: %v", err)
+	}
+	plain, err := json.Marshal(validBatch())
+	if err != nil {
+		t.Fatalf("marshal batch without coordinates: %v", err)
+	}
+	if strings.Contains(string(plain), `"x":`) || strings.Contains(string(plain), `"y":`) {
+		t.Fatalf("batch without coordinates serialized coordinate keys: %s", plain)
 	}
 }

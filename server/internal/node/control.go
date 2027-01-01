@@ -247,7 +247,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			}
 			// Only a runtime still connected owns it: one that listed it and left (its omp exited) does not keep the
 			// session from its file.
-			if h, _, _ := n.runtimes.belongs(resume); h != nil {
+			if h, _, _ := n.runtimes.Belongs(resume); h != nil {
 				return nil, sessionexec.Refusal("runtime_session", i18n.T(i18n.From(ctx), "rpc-errors.runtime_session"), nil)
 			}
 			if n.StartKind(ctx) == proto.EngineOrca {
@@ -335,7 +335,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		if r := n.OpenElsewhereRefusal(resume); r != nil { // open in Claude's desktop app or a terminal (openelsewhere.go)
 			return nil, r
 		}
-		if _, _, known := n.runtimes.belongs(resume); known { // an Orca native chat and the like: its runtime's, not a terminal's
+		if _, _, known := n.runtimes.Belongs(resume); known { // an Orca native chat and the like: its runtime's, not a terminal's
 			return nil, sessionexec.Refusal("runtime_session", i18n.T(i18n.From(ctx), "rpc-errors.runtime_session"), nil)
 		}
 		// An id this computer has no transcript, record or start of is not one to resume, as `claude --resume` would

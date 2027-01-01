@@ -224,12 +224,19 @@ rule below. Native clients keep their existing two-entry presentation until they
   (#25810; see [the web tray](../web/web.md#assistant-task-rows-2878)). The web capsule draws the turning Working mark only while at least one row in the tray is actively running, starting, waiting on an Agent round, or running background work; when only idle/finished open rows remain, it keeps its count and opens normally with a static dot instead of spinning (#40744). The To-dos header counts individual open tasks. Live
   questions, owner decisions and active work outrank both types of wait. The supervisor's review keeps its
   own entry. Existing acceptance/deployed precedence, delivered-awaiting-review behavior and PR freshness stay unchanged.
-- Finished tasks (done, cancelled, accepted) are in neither. The ones the conversation handed out that finished in the
-  last 24 hours are under **Finished** (next bullet); the board (**All**) has every finished task. An answered card moves its task
+- Finished tasks (done, cancelled, accepted) are in neither. **Finished** shows recent results or the conversation's
+  history on iPhone. The board (**All**) has every finished task. An answered card moves its task
   back to In progress. An entry with nothing counted (no number on it), Needs you or In progress, is grey and still opens:
   to the rows it lists uncounted, or to its line ("All caught up", "Nothing in progress"); the web drew such an In
   progress in its working blue and ink until 2026-11-14.
-- **Finished** (#10922, every client; zh-Hans 已完成, ja 完了): the tasks the conversation handed out (in the main
+- **Finished on iPhone** stays above the composer when the conversation has finished tasks, even after the last
+  task ends or all results have been read. Its number covers the whole list. **All Tasks** and **Finished**
+  use the selected assistant's conversation, including links through a parent task. This also applies in the main chat.
+  The 24-hour window applies only to the new marker. Tap **All Tasks** in the header to see every state.
+  Opening the chat requests pages with `related_conversation_id` on the supported tasks or legacy todos route.
+  Without a supported filter the phone uses cached relationships by origin, current supervisor or direction.
+  The conversation read leaves the app's separate hub-wide sync and counts alone.
+- **Recent finishes** (#10922, shared default, zh-Hans 已完成, ja 完了) are the tasks the conversation handed out (in the main
   conversation every handed-out task, as for the other entries) that finished in the last 24 hours, seen or not, newest
   finished first and the same moment by id. Finished means the To-dos page's Just finished or Done section (closed,
   cancelled, accepted, deployed; never a failed start, and since #19378 never a finished turn the owner has seen on a

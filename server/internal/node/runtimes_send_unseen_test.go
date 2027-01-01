@@ -12,6 +12,7 @@ import (
 	"time"
 
 	hostpkg "github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
@@ -22,7 +23,7 @@ import (
 type runtimeUnseenFixture struct {
 	n      *Node
 	rt     *fakeRuntime
-	h      *runtimeConn
+	h      *runtimeowner.Conn
 	id     string
 	path   string
 	params json.RawMessage
@@ -40,7 +41,7 @@ func newRuntimeUnseenFixture(t *testing.T) *runtimeUnseenFixture {
 	n, _ := runtimeNode(t)
 	path := sdkTranscript(t, n, sdkSession, "ready")
 	rt := dialRuntime(t, n, dshHello())
-	ready := n.runtimes.ready()
+	ready := n.runtimes.Ready()
 	if len(ready) != 1 {
 		t.Fatalf("runtime connections = %d, want 1", len(ready))
 	}
@@ -58,8 +59,14 @@ func (f *runtimeUnseenFixture) call(method string) runtimeUnseenAnswer {
 
 func (f *runtimeUnseenFixture) mutateEcho(t *testing.T, change func(*transcriptindex.EchoRecord)) {
 	t.Helper()
-	f.n.echoes.MutateRecordForTest(f.id, "m1", change)
-	t.Fatal("no echo record for m1")
+	found := false
+	f.n.echoes.MutateRecordForTest(f.id, "m1", func(r *transcriptindex.EchoRecord) {
+		found = true
+		change(r)
+	})
+	if !found {
+		t.Fatal("no echo record for m1")
+	}
 }
 
 // ambiguous makes one ordinary runtime send fail in doubt, then gives its echo record transcript evidence that the

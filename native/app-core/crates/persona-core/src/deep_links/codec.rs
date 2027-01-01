@@ -94,6 +94,12 @@ pub(super) struct Path<'a> {
 }
 
 impl<'a> Path<'a> {
+    /// A Settings subroute can contain empty components. Its inner source codec also
+    /// needs the original escapes. Only use this on slices of the already checked path.
+    pub(super) fn component(raw: &str) -> Option<String> {
+        unescape(raw, false, true)
+    }
+
     /// Inspect the raw path **before** any URL normalization can erase dot segments.
     /// Decode once for identity. Additional bounded passes only reject dangerous paths or
     /// withhold text; they must never split an escaped slash into a new route segment.

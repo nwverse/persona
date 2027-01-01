@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -43,11 +44,11 @@ func (n *Node) assistantExecution(ctx context.Context, id string) proto.Assistan
 		out.State = proto.ExecutionStarting
 		return out
 	}
-	if row, h, ok := n.runtimes.rowOf(id); ok && n.isAssistantSession(id) {
+	if row, h, ok := n.runtimes.RowOf(id); ok && n.isAssistantSession(id) {
 		return runtimeAssistantExecution(ctx, id, row, h)
 	}
 	if n.isAssistantSession(id) {
-		if h, _, known := n.runtimes.belongs(id); known || runtimeSessionID(id) {
+		if h, _, known := n.runtimes.Belongs(id); known || runtimeowner.SessionID(id) {
 			out.Source = "runtime"
 			if h == nil {
 				out.State = proto.ExecutionOffline
@@ -62,7 +63,7 @@ func (n *Node) assistantExecution(ctx context.Context, id string) proto.Assistan
 	return out
 }
 
-func runtimeAssistantExecution(ctx context.Context, id string, row proto.Session, h *runtimeConn) proto.AssistantExecution {
+func runtimeAssistantExecution(ctx context.Context, id string, row proto.Session, h *runtimeowner.Conn) proto.AssistantExecution {
 	out := proto.AssistantExecution{
 		State: proto.ExecutionStateForSessionStatus(row.Status), Source: "runtime", RuntimeConnected: true,
 		Harness: row.Agent, HarnessLabel: row.AgentLabel,
@@ -70,9 +71,7 @@ func runtimeAssistantExecution(ctx context.Context, id string, row proto.Session
 	if row.Starting {
 		out.State = proto.ExecutionStarting
 	}
-	h.mu.Lock()
-	capable, peer := h.hello.Caps.Execution, h.peer
-	h.mu.Unlock()
+	capable, peer := h.Facts().Hello().Caps.Execution, h.Peer()
 	if !capable || peer == nil {
 		return out
 	}
@@ -146,9 +145,9 @@ func (d assistantRuntimeDriver) Interrupt(ctx context.Context, b agentexec.Bindi
 func (d assistantRuntimeDriver) Close(ctx context.Context, b agentexec.Binding, _ agentexec.CloseRequest) (agentexec.CloseAnswer, error) {
 	id := string(b.SessionID)
 	n := d.n
-	n.runtimes.revokeOriginStartsForSession(nil, id)
-	n.runtimes.revokeGuestStartsForSession(nil, id)
-	if h, _, _ := n.runtimes.belongs(id); h != nil && h.id() == cursor.ECursorACPRuntimeID {
+	n.runtimes.RevokeOriginStartsForSession(nil, id)
+	n.runtimes.RevokeGuestStartsForSession(nil, id)
+	if h, _, _ := n.runtimes.Belongs(id); h != nil && h.ID() == cursor.ECursorACPRuntimeID {
 		return agentexec.CloseAnswer{}, n.closeCursorACPAssistantSession(ctx, h, id)
 	}
 	if n.isCursorACPSession(id) {
@@ -156,7 +155,7 @@ func (d assistantRuntimeDriver) Close(ctx context.Context, b agentexec.Binding, 
 			return agentexec.CloseAnswer{}, n.closeCursorACPAssistantSession(ctx, ch, id)
 		}
 	}
-	if s, _, listed := n.runtimes.rowOf(id); listed && s.Status == proto.StatusWorking {
+	if s, _, listed := n.runtimes.RowOf(id); listed && s.Status == proto.StatusWorking {
 		if err := n.assistantInterruptRuntime(ctx, id, "session_close", "assistant_session_close"); err != nil && runtimeextras.RPCCode(err) != proto.CodeTurnOverBackground {
 			return agentexec.CloseAnswer{}, err
 		}

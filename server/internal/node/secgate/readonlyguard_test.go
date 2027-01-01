@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -350,5 +351,30 @@ func TestEvaluateReadonlyDispatchScratchWorkspace(t *testing.T) {
 	rawEcho, _ := json.Marshal(map[string]string{"command": "echo ok"})
 	if v := Evaluate("Bash", rawEcho, filepath.Join(state, "scratch"), nil, state); v.Allowed || v.Code != "deny_protected_path" {
 		t.Fatalf("Evaluate(Bash, echo ok) in scratch parent = %+v, want deny_protected_path", v)
+	}
+}
+
+func TestDispatchReadonlyGitInCheckout(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Fixture", "-c", "user.email=me@example.com", "-c", "commit.gpgSign=false", "-c", "core.hooksPath=" + os.DevNull}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %s (%v)", args[0], out, err)
+		}
+	}
+	run("init", "-q")
+	run("commit", "--allow-empty", "-qm", "fixture")
+	for _, command := range []string{"status", "log", "show", "diff", "add .", "commit -m changed", "fetch", "pull", "push", "checkout main", "switch other", "worktree add ../other"} {
+		raw, _ := json.Marshal(map[string]string{"command": "git " + command})
+		verdict, enforced := EvaluateDispatchReadonly("PreToolUse", "worker", "Bash", "", raw, dir, false, false, func() (string, bool, bool) { return dir, true, true }, nil, nil)
+		query := command == "status" || command == "log" || command == "show" || command == "diff"
+		if !enforced || verdict.Allowed != query {
+			t.Errorf("PreToolUse git %s in authorized checkout, plan/readonly: enforced=%t decision=%+v", command, enforced, verdict)
+		}
+		if query && verdict.Allowed {
+			run(command)
+		}
 	}
 }

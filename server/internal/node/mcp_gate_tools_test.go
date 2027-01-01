@@ -271,7 +271,7 @@ func TestMCPGateToolsOnTheHookSocketForARuntimesAssistant(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := len(pids)
-		waitFor(t, "the worker report", func() bool { return len(n.runtimes.assistantWorkers()) == want })
+		waitFor(t, "the worker report", func() bool { return len(n.runtimes.AssistantWorkers()) == want })
 	}
 	reportWorker(map[string]int{sid: worker.Process.Pid})
 	before = hubCalls()

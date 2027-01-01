@@ -421,6 +421,16 @@ The export path streams one JSON record per line (`application/x-ndjson`) and se
 same query and permissions; to resume an interrupted export, request `after` with the last record's `seq`. A complete
 response ends after the last NDJSON record; a stream that stops early can be resumed from the last decoded record.
 
+The manager sends a sample export or a sample page to the hub in one message. The 64 MiB budget reserves 64 KiB for headers
+and framing. Base64 leaves 50,282,496 bytes for the file after optional gzip compression. If the file exceeds
+that budget, `samples/export` returns HTTP 413 with code `health_samples_export_too_large` and no partial download.
+Use `GET /api/v1/assistant/health/history/samples` with the original `after` and `types`, then pass each page's
+`next` as `after` until `has_more` is false. Each page is a separate read. A row count alone cannot bound the bytes
+in `metadata` and `extra`. If a page exceeds the same budget, `samples` returns HTTP 413 with code
+`health_samples_page_too_large` and no rows or new cursor. Reduce `limit` and retry with the same `after` and `types`.
+Advance only after a successful page. If a single row still exceeds the budget at `limit=1`, stop and retain the cursor.
+Reducing `limit` on the export itself only changes how many records the manager reads at a time.
+
 Intake and strength accept only a full device credential. Their route patterns are deliberately separate from the
 sample patterns: `health.archive.read` opens only raw sample history and never intake or strength. Answer-only,
 read-only and ordinary extension credentials are refused. A manager with no database store answers 503; an empty

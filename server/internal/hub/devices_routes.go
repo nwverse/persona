@@ -150,7 +150,7 @@ func (h *Hub) deviceRoutesRelayed(api *http.ServeMux) {
 			continue
 		}
 		api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasSuffix(pattern, "/agy-profiles") && !mayTrust(principalOf(r.Context())) {
+			if strings.HasSuffix(pattern, "/agy-profiles") && !principalOf(r.Context()).machineCaller().Allowed {
 				writeErrCode(w, http.StatusForbidden, "forbidden", i18n.Err("hub-link_switch.forbidden"))
 				return
 			}
@@ -162,7 +162,7 @@ func (h *Hub) deviceRoutesRelayed(api *http.ServeMux) {
 				writeErrCode(w, http.StatusForbidden, proto.CodeReadOnly, i18n.Err("devices-held-starts.read_only"))
 				return
 			}
-			if fullOnly && !mayTrust(principalOf(r.Context())) {
+			if fullOnly && !principalOf(r.Context()).machineCaller().Allowed {
 				writeErrCode(w, http.StatusForbidden, "forbidden", i18n.Err("hub-link_switch.forbidden"))
 				return
 			}

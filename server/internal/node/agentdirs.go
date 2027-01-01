@@ -47,7 +47,7 @@ func (n *Node) restBlocked(id, cwd string, keep map[string]bool) bool {
 // runtimeSessionBlocked is Blocked for a session a runtime package runs: cwd as the runtime gave it, else its row's.
 func (n *Node) runtimeSessionBlocked(sid, cwd string) bool {
 	if cwd == "" && n.runtimes != nil {
-		if row, _, ok := n.runtimes.rowOf(sid); ok {
+		if row, _, ok := n.runtimes.RowOf(sid); ok {
 			cwd = row.Cwd
 		}
 	}
@@ -64,7 +64,7 @@ func (n *Node) sessionCwd(sid string) string {
 		return a.Cwd
 	}
 	if n.runtimes != nil {
-		if row, _, ok := n.runtimes.rowOf(sid); ok && row.Cwd != "" {
+		if row, _, ok := n.runtimes.RowOf(sid); ok && row.Cwd != "" {
 			return row.Cwd
 		}
 	}

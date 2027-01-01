@@ -39,6 +39,7 @@ func PreservePersonalStart(ctx context.Context, h personalStageReader) (bool, er
 type PersonalHost interface {
 	Connector
 	personalStageReader
+	checkoutReader
 	Save(ctx context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error)
 	Title() string
 	Message(ctx context.Context, p *assistantwire.RolePipeline) string
@@ -344,6 +345,8 @@ func FinishTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeli
 			}
 		}
 		return h.Save(ctx, p, expected, now)
+	}, func(p *assistantwire.RolePipeline) *assistantwire.RolePipelineCheckout {
+		return readCheckout(ctx, h, p, time.Now())
 	}, in, p.Revision, time.Now())
 	if err != nil {
 		if errors.Is(err, ErrInvalid) && in.Kind == assistantwire.RoleReceiptDone {

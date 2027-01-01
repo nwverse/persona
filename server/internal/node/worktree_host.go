@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -23,7 +24,7 @@ func (n *Node) repoOfWorkspace(ctx context.Context, kind, workspace, cwd string)
 	if kind = spaceHostKind(kind); kind == "" {
 		kind = n.defaultKind()
 	}
-	if _, runtime := engineRuntimes[kind]; runtime && n.hosts.Get(kind) == nil {
+	if runtime := runtimeowner.IsEngine(kind); runtime && n.hosts.Get(kind) == nil {
 		return nil, "", repo, localws.WorktreeUnsupported(kind) // Paseo, Cindy: a runtime, not a terminal host with workspaces
 	}
 	h, err := n.hostOfKind(kind)

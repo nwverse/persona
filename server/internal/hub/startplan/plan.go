@@ -82,8 +82,7 @@ func allowedPermission(in assistantwire.AgentStartIntent, plan assistantwire.Age
 	}
 	switch strings.ToLower(strings.TrimSpace(in.Capability)) {
 	case "readonly":
-		// The resolver defaults to plan but preserves an explicit bypass. The hook enforces readonly in either mode.
-		return plan.EnforceReadonly && (mode == "" || mode == proto.ModePlan || in.PermissionMode == proto.ModeBypass) && workspaceMode(plan.PlanThen)
+		return (mode == "" || mode == proto.ModePlan || mode == proto.ModeDefault || in.PermissionMode == proto.ModeBypass) && workspaceMode(plan.PlanThen)
 	case "plan":
 		return mode == proto.ModePlan && workspaceMode(plan.PlanThen)
 	case "workspace", "default", "acceptedits", "auto":
@@ -91,7 +90,7 @@ func allowedPermission(in assistantwire.AgentStartIntent, plan assistantwire.Age
 	case "full", "bypasspermissions", "dontask":
 		return true
 	case "":
-		return in.PermissionMode != proto.ModePlan || in.ResumeSessionID != "" || plan.EnforceReadonly
+		return true
 	}
 	return false
 }

@@ -770,6 +770,9 @@ func (s *Service) climbTaskAsks(ctx context.Context, todo, self string, ids []st
 
 // reportHasSupervisor says whether the to-do of the agent that raised ix has a supervisor its report reaches.
 func (s *Service) reportHasSupervisor(ctx context.Context, ix proto.Interaction) bool {
+	if _, ok := s.manualReviewer(ctx, ix.MachineID, ix.SessionID); ok {
+		return true
+	}
 	todo, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID)
 	return ok && todo.Supervision != nil && todo.Supervision.Supervisor != ""
 }

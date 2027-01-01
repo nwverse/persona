@@ -453,19 +453,28 @@ func ScheduledAgent(t Todo) TodoAgent {
 // LastAgent is the primary agent that worked on t last, falling back to the last spawned binding only when no primary
 // agent is attached (none: zero).
 func LastAgent(t Todo) TodoAgent {
-	if len(t.Agents) == 0 {
-		return TodoAgent{}
-	}
+	var fallback, spawned TodoAgent
+	var primaryFound, spawnedFound bool
 	for i := len(t.Agents) - 1; i >= 0; i-- {
 		a := t.Agents[i]
-		if a.Source != sourceSpawned && a.ReleasedAt == nil && a.DismissedAt == nil {
+		if a.Source == SourceReview {
+			continue
+		}
+		if a.Source == sourceSpawned {
+			if !spawnedFound {
+				spawned, spawnedFound = a, true
+			}
+			continue
+		}
+		if a.ReleasedAt == nil && a.DismissedAt == nil {
 			return a
 		}
-	}
-	for i := len(t.Agents) - 1; i >= 0; i-- {
-		if t.Agents[i].Source != sourceSpawned {
-			return t.Agents[i]
+		if !primaryFound {
+			fallback, primaryFound = a, true
 		}
 	}
-	return t.Agents[len(t.Agents)-1]
+	if primaryFound {
+		return fallback
+	}
+	return spawned
 }

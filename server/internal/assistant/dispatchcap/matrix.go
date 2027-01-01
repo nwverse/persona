@@ -1,7 +1,6 @@
 package dispatchcap
 
 import (
-	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -162,15 +161,44 @@ func PermissionModeSupportedForPurpose(purpose, agent string, listed proto.Permi
 	return PermissionModeSupported(agent, listed, mode)
 }
 
-// SpawnMode preserves a more restrictive launch preference within the verified
-// ceiling. A missing preference cannot establish write authority.
-func SpawnMode(ceiling, sessionMode, assignedMode string) string {
-	mode := cmp.Or(sessionMode, assignedMode)
-	if _, known := PermissionModeRank(mode); !known || !Covers(ceiling, "workspace") {
-		return proto.ModePlan
+// SpawnMode applies an explicit narrowing to the caller's verified current mode.
+// The initial plan phase and the authority after approval are independent.
+func SpawnMode(ceiling, current, capability, requested string) (level, mode string, err error) {
+	maxRank, known := PermissionModeRank(current)
+	if !known || CeilingRank(ceiling) < 0 {
+		return "", "", fmt.Errorf("cannot verify the caller's current permission mode")
 	}
-	if !Covers(ceiling, ModeRequiredCeiling(mode)) {
-		return proto.ModeDefault
+	level, mode = strings.ToLower(strings.TrimSpace(capability)), strings.TrimSpace(requested)
+	if level == PlanCapability {
+		if mode != "" && mode != proto.ModePlan {
+			return "", "", fmt.Errorf("capability plan requires the initial plan phase")
+		}
+		level, mode = "workspace", proto.ModePlan
 	}
-	return mode
+	if level == "" {
+		switch mode {
+		case "":
+			level = ceiling
+		case proto.ModePlan:
+			level = "readonly"
+		default:
+			level = ModeRequiredCeiling(mode)
+		}
+	}
+	if !Covers(ceiling, level) {
+		return "", "", fmt.Errorf("requested capability %q exceeds caller ceiling %q", level, ceiling)
+	}
+	if mode == "" {
+		mode = current
+		if level == "readonly" {
+			mode = proto.ModePlan
+		} else if level == "workspace" && current == proto.ModeBypass {
+			mode = "acceptEdits"
+		}
+	}
+	rank, ok := PermissionModeRank(mode)
+	if !ok || rank > maxRank || mode != proto.ModePlan && !Covers(level, ModeRequiredCeiling(mode)) {
+		return "", "", fmt.Errorf("permission_mode %q exceeds the verified %s/%s limit", mode, level, current)
+	}
+	return level, mode, nil
 }

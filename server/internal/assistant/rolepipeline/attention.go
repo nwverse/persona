@@ -2,6 +2,7 @@ package rolepipeline
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -92,14 +93,15 @@ func attentionOf(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 // retried handoff (including after a restart) addresses the same supervision signal.
 func SupervisorHandoffSignal(todoID, key, note string, p *assistantwire.RolePipeline, title, lang string) (string, string) {
 	stage := p.Stages[p.Current]
-	why, notStarted := "", handedOverByManager(p)
+	why, withheld := "", withheldWhy(p)
+	notStarted := handedOverByManager(p) && withheld == ""
 	if notStarted {
 		why = notStartedWhy(p)
 	}
 	detail := prompts.RenderRoleSupervisorHandoff(prompts.RoleSupervisorHandoffPrompt{
 		Language: answerlang.Of(lang), TaskID: todoID, Title: cmpOr(prompts.CleanPromptTitle(title), prompts.CleanPromptTitle(p.Title)),
 		Index: p.Current, Number: p.Current + 1, Total: len(p.Stages), StageID: string(stage.ID), Role: string(stage.Role), Note: note,
-		Round: p.ReworkRounds + 1, NotStarted: notStarted, Why: why, Verdict: stage.Contract.Verdict, Commit: stage.Contract.Commit, Artifact: stage.Contract.Artifact, Head: reviewHead(p, stage),
+		Round: p.ReworkRounds + 1, NotStarted: notStarted, Why: why, Withheld: withheld, Verdict: stage.Contract.Verdict, Commit: stage.Contract.Commit, Artifact: stage.Contract.Artifact, Head: reviewHead(p, stage),
 	})
 	return fmt.Sprintf("%s%s:%s", supervisorHandoffPrefix, todoID, key), detail
 }
@@ -251,6 +253,9 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 			return i18n.T(lang, "assistant-role_pipeline.reason_receipt_missing_escalated", a)
 		}
 	}
+	if passWithheld(p) && (effective == assistantwire.RolePipelineEffectiveStateBlocked || effective == assistantwire.RolePipelineEffectiveStateNeedsUser) {
+		return i18n.T(lang, "assistant-role_pipeline.reason_pass_withheld", args())
+	}
 	switch effective {
 	case assistantwire.RolePipelineEffectiveStateReady:
 		return i18n.T(lang, "assistant-role_pipeline.reason_ready")
@@ -260,6 +265,9 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 		}
 		if ss, ok := StageSessionFor(p, p.Current); ok && ss.InsteadOf != "" {
 			return i18n.T(lang, "assistant-role_pipeline.reason_running_instead", args("instead_of", ss.InsteadOf, "used", ss.Used))
+		}
+		if runsOnInstructions(p) {
+			return i18n.T(lang, "assistant-role_pipeline.reason_running_instructions", args())
 		}
 		return i18n.T(lang, "assistant-role_pipeline.reason_running", args())
 	case assistantwire.RolePipelineEffectiveStateRework:
@@ -293,6 +301,18 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 	default:
 		return i18n.T(lang, "assistant-role_pipeline.reason_ready")
 	}
+}
+
+// runsOnInstructions reports a review at work that nothing but its instructions keeps from writing.
+func runsOnInstructions(p *assistantwire.RolePipeline) bool {
+	if p.Current < 0 || p.Current >= len(p.Stages) {
+		return false
+	}
+	ss, ok := StageSessionFor(p, p.Current)
+	return ok && ss.ReadonlyMode == assistantwire.ReadonlyModeInstructions ||
+		slices.ContainsFunc(p.Stages[p.Current].VerifySeats, func(seat assistantwire.RolePipelineVerifySeat) bool {
+			return seat.ReadonlyMode == assistantwire.ReadonlyModeInstructions
+		})
 }
 
 func technicalDetail(p *assistantwire.RolePipeline, effective assistantwire.RolePipelineEffectiveState, facts TaskFacts) string {
@@ -330,6 +350,8 @@ func technicalDetail(p *assistantwire.RolePipeline, effective assistantwire.Role
 			if detail != "" {
 				parts = append(parts, "last_receipt="+string(last.Kind)+": "+textfmt.ClipRunes(textfmt.OneLine(detail), 400))
 			}
+		} else if last.CheckoutNote != "" {
+			parts = append(parts, "checkout="+textfmt.ClipRunes(textfmt.OneLine(last.CheckoutNote), 400))
 		}
 	}
 	if detail := strings.TrimSpace(facts.TechnicalDetail); detail != "" {

@@ -591,7 +591,9 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 
 func (s *Service) reactionGate() toolscope.ReactionEligibility {
 	return toolscope.ReactionEligibility{
-		Visitor: s.visitor, Aside: s.asideAuthority, InboxModel: s.isInboxModelCall,
+		Visitor: s.visitor, Aside: s.asideAuthority, InboxModel: func(ctx context.Context, machine, session, originHint string) bool {
+			return s.inboxAccess().IsModelCall(ctx, machine, session, originHint)
+		},
 		Guest: s.guestOf, IsRoom: s.isRoom, Session: s.session, MeetingRoomCwd: sessionauth.IsMeetingRoomCwd,
 		VisibilityRole: s.toolVisibilityRole, FoldingScene: s.toolFoldingScene,
 	}

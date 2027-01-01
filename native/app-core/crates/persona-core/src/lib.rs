@@ -16,13 +16,18 @@ mod todo;
 #[rustfmt::skip]
 pub mod agent_view_wire;
 pub mod answer;
+pub mod background_fold;
 pub mod cache_format;
 pub mod cache_window;
+pub mod card_actions;
+#[rustfmt::skip]
+pub mod card_actions_wire;
 #[cfg(feature = "chat-search")]
 pub mod chat_search;
 pub mod continuity;
 pub mod deep_links;
 pub mod entries;
+pub mod file_kinds;
 pub mod fold_changes;
 pub mod fold_sources;
 #[rustfmt::skip]
@@ -31,10 +36,12 @@ pub mod inbox;
 pub mod item;
 #[cfg(feature = "markdown")]
 pub mod markdown;
+pub mod model_names;
 pub mod needs_you;
 pub mod recents;
 #[cfg(feature = "session-search")]
 pub mod session_search;
+pub mod side_fold;
 pub mod sidebar_chats;
 pub mod sort;
 pub mod state;

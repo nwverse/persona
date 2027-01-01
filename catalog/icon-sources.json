@@ -272,6 +272,14 @@
       "license_url": "https://raw.githubusercontent.com/cv-cat/catbus/bb994501c4945376bbcc78cd860e4a24cfcc09e9/LICENSE",
       "license_file": "assets/LICENSE",
       "attribution": "catbus project (cv-cat). Official mascot icon asset, with the upstream MIT license notice preserved in the package."
+    },
+    "demo-recorder-original": {
+      "repository": "https://github.com/nwverse/persona",
+      "revision": "main",
+      "license": "MIT",
+      "license_url": "https://raw.githubusercontent.com/nwverse/persona/main/LICENSE",
+      "license_file": "assets/LICENSE",
+      "attribution": "Original browser window, play button and caption bar for Demo Recorder."
     }
   },
   "icons": {
@@ -350,6 +358,18 @@
       "source_path": "assets/icon-source.svg",
       "source_sha256": "9346036d4cae654e064cc5ed832ffdb08cb1da887181d8df3593e452f407302f",
       "transformation": "The static SVG literal was extracted without executing the official TypeScript source. The missing standalone xlink namespace declaration was added. Google Chrome 145.0.7632.75 rasterized the original white symbol proportionally, centered on a 512x512 dark (#202020) canvas for contrast; no logo paths or colors were changed."
+    },
+    "artifacts": {
+      "path": "assets/icon.png",
+      "source_id": "persona",
+      "source_url": "https://raw.githubusercontent.com/nwverse/persona/ba975136899181a7f79b771cfe0d508f088dbaf9/apple/Persona/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
+      "sha256": "ae002d2adb586ff009da326d41e57a3aac8f93e4d596f676f0761a5e0c702efb",
+      "format": "png",
+      "width": 256,
+      "height": 256,
+      "trademark_owner": "Persona / nwverse",
+      "usage": "Official Persona app branding for this Persona-native tool or pack, not the logo of an external data provider.",
+      "transformation": "Downscaled from 1024x1024 to 256x256 and optimized as a 128-color indexed PNG without altering the artwork."
     },
     "arxiv": {
       "path": "assets/icon.png",
@@ -2107,6 +2127,17 @@
       "source_path": "assets/icon-source.png",
       "source_sha256": "df3db6a7bf1493f7f859969d4c697a156ddc04141a9fc87f31a62be14c1035a4",
       "transformation": "Original 316x480 PNG centered on a 512x512 transparent canvas with Pillow, preserving its artwork and aspect ratio. Optimized as a 256-color indexed 512x512 PNG without altering the artwork."
+    },
+    "demo-recorder": {
+      "path": "assets/icon.svg",
+      "source_id": "demo-recorder-original",
+      "source_url": "https://github.com/nwverse/persona/blob/main/extensions/demo-recorder/assets/icon.svg",
+      "sha256": "06529e3b375e82dab0f2555090beefcf7bd52d56879c1d1b824e27264e547cf9",
+      "format": "svg",
+      "width": 256,
+      "height": 256,
+      "trademark_owner": "None",
+      "usage": "Original browser window symbol for the Demo Recorder extension."
     }
   }
 }

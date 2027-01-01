@@ -157411,6 +157411,29 @@
       },
       "extractionState": "manual"
     },
+    "No finished tasks yet": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No finished tasks yet"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完了したタスクはまだありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无已完成的任务"
+          }
+        }
+      }
+    },
     "No finished terminals to close": {
       "extractionState": "manual",
       "localizations": {

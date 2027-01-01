@@ -23,6 +23,7 @@ import (
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -188,7 +189,7 @@ func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok b
 			return n.launcherConfig().LauncherCommandQ(spec.Launcher, q) + " --resume " + q(file)
 		})
 	}
-	if !validID(id) && !runtimeIDRe.MatchString(id) {
+	if !validID(id) && !runtimeowner.ValidID(id) {
 		return nil, false
 	}
 	return n.resumeArgv("", func(q func(string) string) string {

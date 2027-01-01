@@ -36,7 +36,7 @@ func (n *Node) assistantSessionsHistory(ctx context.Context, q historywire.Query
 	if n.runtimes != nil {
 		ctx, cancel := context.WithTimeout(ctx, assistantRuntimesTimeout)
 		defer cancel()
-		read, states := n.runtimesHistory(ctx, n.runtimes.ready(), q, exclude, n.assistantHistoryRuntimeKeep)
+		read, states := n.runtimesHistory(ctx, n.runtimes.Ready(), q, exclude, n.assistantHistoryRuntimeKeep)
 		parts, sources = append(parts, read...), append(sources, states...)
 	}
 	return sessionexec.FinalizeAssistantHistoryAnswer(historyread.Answer(parts, sources, q.Limit)), nil

@@ -202,7 +202,7 @@ func (s *Service) inboxTodoRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		inboxcontext.ServeBulk(inboxVisGate(s), w, r, false, in.Items,
+		inboxcontext.ServeBulk(s.inboxAccess().Gate(), w, r, false, in.Items,
 			func(t inboxTodoTarget) string { return t.ID },
 			func(ctx context.Context, kept []inboxTodoTarget) (inboxTodoReply, error) {
 				return s.addInboxTodos(ctx, kept, plan, fields, time.Now())
@@ -230,7 +230,7 @@ func (s *Service) inboxTodoRoutes() {
 			apierr.Write(w, http.StatusRequestEntityTooLarge, errBulkTooMany)
 			return
 		}
-		inboxcontext.ServeBulk(inboxVisGate(s), w, r, false, in.Items,
+		inboxcontext.ServeBulk(s.inboxAccess().Gate(), w, r, false, in.Items,
 			func(t inboxTodoUndoItem) string { return t.ID },
 			func(ctx context.Context, kept []inboxTodoUndoItem) (inboxBulkResult, error) {
 				return s.undoInboxTodos(ctx, kept, time.Now()), nil

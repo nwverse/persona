@@ -2,6 +2,7 @@ package rolepipeline
 
 import (
 	"cmp"
+	"context"
 	"errors"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
@@ -10,9 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// WorkerParams are the start parameters every stage Agent and review seat shares. A read-only stage on instructions
-// alone names its mode. An enforced one names none, so the resolved launch supplies the legacy plan value beside
-// enforce_readonly.
+// WorkerParams are the start parameters every stage Agent and review seat shares.
+// Read-only stages rely on prompt instructions and run with the launcher's normal permission mode.
 func WorkerParams(resolved assistantwire.ResolvedLaunchWire, readonlyRole bool, fit func() dispatchcap.TaskLauncher, key proto.StartIdempotencyKey) map[string]any {
 	params := map[string]any{"cwd": resolved.Workdir}
 	if key != "" {
@@ -20,9 +20,11 @@ func WorkerParams(resolved assistantwire.ResolvedLaunchWire, readonlyRole bool, 
 	}
 	if resolved.Capability == "readonly" {
 		params["readonly"] = true
-	}
-	if resolved.PromptOnlyReadonly() {
-		params["permission_mode"] = dispatchcap.PromptOnlyReadonlyMode(fit(), readonlyRole)
+		if resolved.ReadonlyMode == assistantwire.ReadonlyModeInstructions {
+			params["permission_mode"] = dispatchcap.ReviewMode(fit(), resolved.ReviewModeLimit)
+		} else {
+			params["permission_mode"] = dispatchcap.PromptOnlyReadonlyMode(fit(), readonlyRole)
+		}
 	}
 	return params
 }
@@ -80,7 +82,8 @@ func RunOnStarted(sid string, err error, enabled bool, fn func()) {
 }
 
 // WorkerPrompt assembles a newly started role worker's initial prompt in canonical order:
-// role instruction, optional non-review task context, and owner working rules (<persona-agent-notes>).
+// role instruction, optional non-review task context, read-only prompt constraint (when applicable),
+// and owner working rules (<persona-agent-notes>).
 func WorkerPrompt(prompt string, stage assistantwire.RolePipelineStage, resolved assistantwire.ResolvedLaunchWire, readonlyRole bool,
 	withRole func(agent, prompt string) string,
 	background func(prompt string) string,
@@ -101,8 +104,34 @@ func WorkerPrompt(prompt string, stage assistantwire.RolePipelineStage, resolved
 	return prompt
 }
 
-// losesReadonlyGuard reports whether prior runs on instructions alone while next must be enforced: the owner turned
-// the protection back on between two read-only stages, and a running Agent cannot gain the guard.
-func losesReadonlyGuard(prior, next assistantwire.ResolvedLaunchWire) bool {
-	return prior.PromptOnlyReadonly() && next.EnforcesReadonly()
+// losesReadonlyGuard is always false now that hard read-only dispatch enforcement is retired.
+func losesReadonlyGuard(_, _ assistantwire.ResolvedLaunchWire) bool {
+	return false
+}
+
+// limitReview keeps a review on instructions within the mode of the work it reviews, when that is on record.
+func limitReview(h ManagerHost, p *assistantwire.RolePipeline, resolved assistantwire.ResolvedLaunchWire) assistantwire.ResolvedLaunchWire {
+	if !resolved.PipelineReview {
+		return resolved
+	}
+	if writer, ok := latestWriter(p); ok {
+		if launch, ok := h.ResolvedLaunchFor(string(writer.MachineID), string(writer.SessionID)); ok {
+			resolved.ReviewModeLimit = cmpOr(WriterMode(launch), resolved.ReviewModeLimit)
+		}
+	}
+	return resolved
+}
+
+// startWorker starts a stage's Agent and says how it was started. A computer that finds only now that it cannot hold a
+// review's Agent refuses before anything starts, so the same Agent is started once more under the same key, on its
+// instructions. Any other answer, one that may have started it above all, stands.
+func startWorker(ctx context.Context, h ManagerHost, todoID string, stage assistantwire.RolePipelineStage, resolved assistantwire.ResolvedLaunchWire, pick, worker any,
+	prompt, title string, key proto.StartIdempotencyKey) (proto.Session, assistantwire.ResolvedLaunchWire, error) {
+	c, err := h.StartWorker(ctx, todoID, stage, resolved, pick, worker, prompt, title, key)
+	if next, again := relyOnInstructions(resolved, err); again && c.SessionID == "" {
+		h.Logf("task %s: %s cannot be held to read-only on %s: its review runs on instructions", todoID, resolved.Runtime, resolved.Machine)
+		resolved = next
+		c, err = h.StartWorker(ctx, todoID, stage, resolved, pick, worker, prompt, title, key)
+	}
+	return c, resolved, err
 }

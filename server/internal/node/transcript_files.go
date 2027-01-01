@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -60,14 +60,14 @@ func (n *Node) readReason(id, missing string) string {
 		id = parent
 	}
 	session, _, _ := strings.Cut(id, subagentSep)
-	_, _, runtimeOwned := n.runtimes.belongs(session)
+	_, _, runtimeOwned := n.runtimes.Belongs(session)
 	if id != missing || runtimeOwned || n.runtimeAssistant(session) || n.runtimes.TranscriptOf(id) != "" {
 		return ""
 	}
 	if n.knownSession(id) || n.StartingSession(id) {
 		return proto.NotFoundNoTranscript
 	}
-	if runtimeSessionID(session) || !n.recordsLoaded() {
+	if runtimeowner.SessionID(session) || !n.recordsLoaded() {
 		return ""
 	}
 	return proto.NotFoundUnknownSession
@@ -84,11 +84,8 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 	if !n.execution().ObserveIdle(ctx, id, func(ctx context.Context) bool {
 		st, saved := n.state.Get(id)
 		path := n.TranscriptPath(id)
-		src, registered := n.codexPool.Source(id)
-		if !registered {
-			src = codexdaemon.NewSource(n.legacyCodexHome(), id, "")
-		}
-		if !rolloutUUID(src.Thread()) || src.Home() == "" || !n.codexPool.MatchesSourceID(id, src) {
+		src, registered, opaqueUnregistered, ok := n.codexPool.ResolveStopSource(id, path)
+		if !ok {
 			return false
 		}
 		missing = !saved && !registered && path == ""
@@ -100,15 +97,14 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 			return false
 		}
 		archived := path != "" && codexPathArchived(src.Home(), path, nil)
-		if !n.stopInventoryClear(ctx, id, archived) {
-			return false
-		}
-		if n.RefreshHostInventory(ctx, true) != nil || !n.codexThreadUnheld(ctx, id, src) {
+		if !n.stopInventoryClear(ctx, id, archived) || n.RefreshHostInventory(ctx, true) != nil || !n.codexStopUnheld(ctx, id, src, opaqueUnregistered) {
 			return false
 		}
 		history = nodekit.StoppedHistory(id, path, st.StopCause(), st.IsSubagent())
 		now, ok := n.state.Get(id)
-		return saved == ok && now.StartedAt().Equal(st.StartedAt()) && now.StopCauseAt() == st.StopCauseAt() && n.stopInventoryClear(ctx, id, archived)
+		_, nowRegistered := n.codexPool.Source(id)
+		return saved == ok && now.StartedAt().Equal(st.StartedAt()) && now.StopCauseAt() == st.StopCauseAt() &&
+			n.stopInventoryClear(ctx, id, archived) && (!opaqueUnregistered || !nowRegistered)
 	}) {
 		return out, nil
 	}
@@ -125,10 +121,10 @@ func (n *Node) stopBaseClear(ctx context.Context, id string, allowStartWindow bo
 		n.switching().UnderWay(id) || n.uncertainResumes.Settling(id, time.Now()) || n.startingSessionHoldAfter(id, 0) ||
 		n.codexLoaded(id) || !allowStartWindow && n.withinStartWindowAfter(id, 0) ||
 		n.freshFork(id) || n.resolveAlias(id) != id || n.codexBlocked(id) ||
-		n.runtimes.TranscriptOf(id) != "" || n.runtimes.unlistedTranscripts()[id] || n.resumePending(id) {
+		n.runtimes.TranscriptOf(id) != "" || n.runtimes.UnlistedTranscripts()[id] || n.resumePending(id) {
 		return false
 	}
-	_, _, known := n.runtimes.belongs(id)
+	_, _, known := n.runtimes.Belongs(id)
 	return !known && ctx.Err() == nil
 }
 
@@ -136,7 +132,7 @@ func (n *Node) stopBaseClear(ctx context.Context, id string, allowStartWindow bo
 func (n *Node) stopInventoryClear(ctx context.Context, id string, archived bool) bool {
 	incomplete := n.sessionListIncomplete(nil, false)
 	if !n.stopBaseClear(ctx, id, false) || !n.canPublishSessionList() || n.sessionScope != nil ||
-		incomplete && !archived || n.runtimes.hasPreHelloConn() || n.paneFromMetadata(id) != "" {
+		incomplete && !archived || n.runtimes.HasPreHelloConn() || n.paneFromMetadata(id) != "" {
 		return false
 	}
 	// Check freshness and positive evidence from the same publication.

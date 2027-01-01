@@ -165,7 +165,7 @@ func TestRuntimeAssistantEnvironmentWithholdsProxyCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "runtime session listed", func() bool {
-		_, _, ok := n.runtimes.rowOf("session-a1")
+		_, _, ok := n.runtimes.RowOf("session-a1")
 		return ok
 	})
 
@@ -487,7 +487,7 @@ func TestRuntimeAssistantEnvironmentSessionAndCommandIsolationAndCleanup(t *test
 
 	// An explicit runtime-forwarded session.close that retires the worker revokes only s1's leases; s2 and the fork stay live.
 	rawClose, _ := json.Marshal(map[string]any{"session_id": s1})
-	if _, err, handled := n.runtimeHandle(context.Background(), n.runtimes.byRuntime("dsh"), "session.close", rawClose); err != nil || !handled {
+	if _, err, handled := n.runtimeHandle(context.Background(), n.runtimes.Runtime("dsh"), "session.close", rawClose); err != nil || !handled {
 		t.Fatalf("explicit runtime session.close: handled=%v err=%v", handled, err)
 	}
 	for _, closedBase := range []string{b1ex, b1ex2} {
@@ -517,9 +517,7 @@ func TestRuntimeAssistantEnvironmentSessionAndCommandIsolationAndCleanup(t *test
 		t.Fatal(err)
 	}
 	waitFor(t, "superseded connection removed", func() bool {
-		n.runtimes.mu.Lock()
-		defer n.runtimes.mu.Unlock()
-		return len(n.runtimes.conns) == 1
+		return n.runtimes.ConnCount() == 1
 	})
 	if code, _ := send(t, "GET", b2ex+"/api/v1/me", ""); code != http.StatusOK {
 		t.Fatalf("s2 lease broken after same-instance reconnect: %d", code)
@@ -671,7 +669,7 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 		t.Fatal(err)
 	}
 	waitFor(t, "session idle after turn 1", func() bool {
-		row, _, ok := n.runtimes.rowOf(sid)
+		row, _, ok := n.runtimes.RowOf(sid)
 		return ok && row.Status == proto.StatusIdle
 	})
 
@@ -698,7 +696,7 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 		t.Fatal(err)
 	}
 	waitFor(t, "session working", func() bool {
-		row, _, ok := n.runtimes.rowOf(sid)
+		row, _, ok := n.runtimes.RowOf(sid)
 		return ok && row.Status == proto.StatusWorking
 	})
 	if _, err := nodeCall(t, n, "session.close", map[string]any{"session_id": sid}); err != nil {
@@ -713,7 +711,7 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 		t.Fatal(err)
 	}
 	waitFor(t, "session idle after interrupt", func() bool {
-		row, _, ok := n.runtimes.rowOf(sid)
+		row, _, ok := n.runtimes.RowOf(sid)
 		return ok && row.Status == proto.StatusIdle
 	})
 	assertWorkerLive("after working session.close interrupt")
@@ -731,9 +729,7 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 	// 3. Non-overlapping transient disconnect followed by same-instance reconnect preserves the surviving worker's URLs.
 	_ = host1.conn.Close()
 	waitFor(t, "host1 disconnected", func() bool {
-		n.runtimes.mu.Lock()
-		defer n.runtimes.mu.Unlock()
-		return len(n.runtimes.conns) == 0
+		return n.runtimes.ConnCount() == 0
 	})
 	assertWorkerLive("during transient disconnect grace")
 	host2 := dialRuntime(t, n, hello1)
@@ -744,7 +740,7 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 		t.Fatal(err)
 	}
 	waitFor(t, "host2 owns session", func() bool {
-		_, _, ok := n.runtimes.rowOf(sid)
+		_, _, ok := n.runtimes.RowOf(sid)
 		return ok
 	})
 	// Confirm the deferred release entry was cleared on same-instance reconnect and stays live past 2x grace.
@@ -767,9 +763,7 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 	// 4. Restart with a different instance immediately revokes old URLs and issues fresh URLs to the new worker.
 	_ = host2.conn.Close()
 	waitFor(t, "host2 disconnected", func() bool {
-		n.runtimes.mu.Lock()
-		defer n.runtimes.mu.Unlock()
-		return len(n.runtimes.conns) == 0
+		return n.runtimes.ConnCount() == 0
 	})
 	workerMu.Lock()
 	workerEnv = nil // new companion process starts with no live ACP workers
@@ -814,9 +808,7 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 	host4 := dialRuntime(t, n, hello3)
 	bindWorker(host4)
 	waitFor(t, "preempted built-in connection removed", func() bool {
-		n.runtimes.mu.Lock()
-		defer n.runtimes.mu.Unlock()
-		return len(n.runtimes.conns) == 1
+		return n.runtimes.ConnCount() == 1
 	})
 	if code, _ := send(t, "GET", newBase+"/api/v1/me", ""); code != http.StatusNotFound {
 		t.Fatalf("preempted built-in EXAMPLE_BASE returned %d, want 404", code)
@@ -1083,7 +1075,7 @@ func TestRuntimeAssistantEnvironmentHonorsPerSessionCategories(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "runtime session listed", func() bool {
-		_, _, ok := n.runtimes.rowOf(id)
+		_, _, ok := n.runtimes.RowOf(id)
 		return ok
 	})
 

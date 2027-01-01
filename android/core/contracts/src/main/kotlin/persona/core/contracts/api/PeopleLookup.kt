@@ -1,5 +1,6 @@
 package persona.core.contracts.api
 
+import java.util.Locale
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
@@ -35,6 +36,32 @@ value class PeopleLookupUserID(val raw: String) {
 @JvmInline
 value class MessagingSourceID(val raw: String) {
     override fun toString(): String = raw
+}
+
+/**
+ * Validated, lowercase `people_lookup` source prefix (`^[a-z0-9][a-z0-9_-]{0,31}$`, matching
+ * `schema/extension/manifest.schema.json` `contributes.people_lookup[].prefixes`).
+ * Single canonical Core type shared across contracts, data, domain, and UI boundaries.
+ */
+@Serializable
+@JvmInline
+value class PeopleLookupPrefix private constructor(val raw: String) {
+    override fun toString(): String = raw
+
+    companion object {
+        private val VALID_RE = Regex("^[a-z0-9][a-z0-9_-]{0,31}$")
+
+        /** Parses and canonicalizes [raw] into a [PeopleLookupPrefix], or returns null if invalid. */
+        fun parseOrNull(raw: String): PeopleLookupPrefix? {
+            val normalized = raw.trim().lowercase(Locale.ROOT)
+            if (normalized.isEmpty() || !VALID_RE.matches(normalized)) return null
+            return PeopleLookupPrefix(normalized)
+        }
+
+        /** Parses and canonicalizes [raw], throwing [IllegalArgumentException] when invalid. */
+        fun parse(raw: String): PeopleLookupPrefix =
+            requireNotNull(parseOrNull(raw)) { "Invalid people_lookup prefix: '$raw'" }
+    }
 }
 
 /**
@@ -87,8 +114,21 @@ data class PeopleLookupProviderState(
 @Serializable
 data class PeopleLookupState(
     val available: Boolean = false,
+    @SerialName("supports_sourceless_uri") val supportsSourcelessUri: Boolean = false,
     val providers: List<PeopleLookupProviderState> = emptyList(),
-)
+) {
+    /** Canonical set of valid provider-declared shorthand prefixes when lookup is available. */
+    fun declaredPrefixes(): Set<PeopleLookupPrefix> {
+        if (!available || providers.isEmpty()) return emptySet()
+        val out = LinkedHashSet<PeopleLookupPrefix>()
+        for (provider in providers) {
+            for (raw in provider.prefixes) {
+                PeopleLookupPrefix.parseOrNull(raw)?.let(out::add)
+            }
+        }
+        return out
+    }
+}
 
 @Serializable
 data class PeopleLookupField(
@@ -175,8 +215,14 @@ interface PeopleLookupStore {
     /** Scope key for image caching (distinct across pairings/hubs). */
     val scopeKey: String
 
-    /** Monotonic revision incremented whenever cached resolution entries change or are invalidated. */
+    /** Monotonic revision incremented whenever cached resolution entries or provider prefixes change. */
     val revision: StateFlow<Long>
+
+    /** Canonical provider-declared shorthand prefixes currently known from `/api/v1/people-lookup/state`. */
+    fun prefixes(): Set<PeopleLookupPrefix> = emptySet()
+
+    /** Triggers an on-demand `/api/v1/people-lookup/state` probe when the hub advertises `people_lookup`. */
+    fun prefetchState() = Unit
 
     /** Enqueues [queries] for debounced batch resolution when the hub advertises `people_lookup`. */
     fun ask(queries: Collection<String>)

@@ -1,8 +1,8 @@
 // Settings v2 polished Permissions page (#23508):
-// Organizes default permissions & per-purpose overrides (SafetyApprovalsSettings), read-only protection
-// & approval routing, device-local outward action confirmations (LocalApprovalSettings), exact approval
-// replies, outbound message policy (lazy OutboundMessages), and standing authorizations (lazy
-// StandingAuthorizations) — preserving every safety confirmation, warning, and lazy chunk boundary.
+// Organizes default permissions & per-purpose overrides (SafetyApprovalsSettings), approval routing,
+// device-local outward action confirmations (LocalApprovalSettings), exact approval replies, outbound message
+// policy (lazy OutboundMessages), and standing authorizations (lazy StandingAuthorizations) — preserving
+// every safety confirmation, warning, and lazy chunk boundary.
 import { Suspense, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
 import { api, credentialOwner, isAbort, subscribeCredentialOwner } from "../../lib/api";
@@ -33,7 +33,6 @@ const StandingAuthorizations = lazyPage(() => import("../settings/StandingAuthor
 
 interface PermissionsProfile extends AgentRoutingProfile {
   manager?: string;
-  readonly_mode?: "sandbox" | "prompt";
   approval_mirror_main?: boolean;
   approval_inline_preview?: boolean;
   approval_inline_preview_max_chars?: number;
@@ -66,7 +65,6 @@ function PermissionsPageInner({ manager, owner }: { manager: string; owner: stri
   const [reload, setReload] = useState(0);
   const mountedRef = useRef(true);
   const ownerApprovalGroupRef = useRef<HTMLSpanElement>(null);
-  const readonlyBusyRef = useRef(false);
   const mirrorBusyRef = useRef(false);
   const inlinePreviewBusyRef = useRef(false);
   const ruleSuggestionsBusyRef = useRef(false);
@@ -77,7 +75,6 @@ function PermissionsPageInner({ manager, owner }: { manager: string; owner: stri
   const bumpProfileMutation = useCallback(() => {
     profileMutationSeqRef.current += 1;
   }, []);
-  const [readonlyBusy, setReadonlyBusy] = useState(false);
   const [mirrorBusy, setMirrorBusy] = useState(false);
   const [inlinePreviewBusy, setInlinePreviewBusy] = useState(false);
   const [ruleSuggestionsBusy, setRuleSuggestionsBusy] = useState(false);
@@ -85,7 +82,6 @@ function PermissionsPageInner({ manager, owner }: { manager: string; owner: stri
   const [inlinePreviewMaxCharsError, setInlinePreviewMaxCharsError] = useState("");
   const [ownerApprovalBusy, setOwnerApprovalBusy] = useState(false);
   const [outboundRevision, setOutboundRevision] = useState(0);
-  const readonlyHintId = useId();
   const changed = useCallback(() => setOutboundRevision((n) => n + 1), []);
 
   const isCurrent = useCallback(() => mountedRef.current && credentialOwner() === owner, [owner]);
@@ -100,7 +96,6 @@ function PermissionsPageInner({ manager, owner }: { manager: string; owner: stri
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      readonlyBusyRef.current = false;
       mirrorBusyRef.current = false;
       inlinePreviewBusyRef.current = false;
       ruleSuggestionsBusyRef.current = false;
@@ -149,28 +144,6 @@ function PermissionsPageInner({ manager, owner }: { manager: string; owner: stri
       setInlinePreviewMaxCharsError("");
     }
   }, [info?.approval_inline_preview_max_chars]);
-
-  const setReadonlyMode = async (mode: "sandbox" | "prompt") => {
-    if (readonlyBusyRef.current || !isCurrent()) return;
-    readonlyBusyRef.current = true;
-    setReadonlyBusy(true);
-    bumpProfileMutation();
-    try {
-      const r = await scopedApi<PermissionsProfile>("/assistant", { method: "PUT", json: { readonly_mode: mode } });
-      if (!isCurrent()) return;
-      if (r.manager !== manager || r.readonly_mode !== mode) {
-        throw new Error(t("settings-assistantsettings.readonly_mode_unconfirmed"));
-      }
-      setInfo((cur) => (cur ? { ...cur, readonly_mode: r.readonly_mode } : cur));
-    } catch (e) {
-      if (!isCurrent()) return;
-      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
-    } finally {
-      readonlyBusyRef.current = false;
-      bumpProfileMutation();
-      if (isCurrent()) setReadonlyBusy(false);
-    }
-  };
 
   const setApprovalMirror = async (on: boolean) => {
     if (mirrorBusyRef.current || !isCurrent()) return;
@@ -368,26 +341,6 @@ function PermissionsPageInner({ manager, owner }: { manager: string; owner: stri
           </div>
         ) : info && (
           <>
-            <Row
-              anchor="readonly-mode"
-              label={t("settings-assistantsettings.readonly_mode")}
-              hint={t("settings-assistantsettings.readonly_mode_hint")}
-              hintId={readonlyHintId}
-              wrapHint
-              stackOnNarrow
-            >
-              <select
-                aria-label={t("settings-assistantsettings.readonly_mode")}
-                aria-describedby={readonlyHintId}
-                value={info.readonly_mode ?? "sandbox"}
-                disabled={readOnly || readonlyBusy}
-                className={settingsFieldClass}
-                onChange={(e) => void setReadonlyMode(e.target.value as "sandbox" | "prompt")}
-              >
-                <option value="sandbox">{t("settings-assistantsettings.readonly_mode_sandbox")}</option>
-                <option value="prompt">{t("settings-assistantsettings.readonly_mode_prompt")}</option>
-              </select>
-            </Row>
             {typeof info.approval_mirror_main === "boolean" && (
               <Row
                 anchor="approval-mirror-main"
