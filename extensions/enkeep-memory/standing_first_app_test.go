@@ -129,26 +129,51 @@ func TestMemoryEntriesStandingFirstReadiness(t *testing.T) {
 	}
 
 	// 7. Missing overview blocks standing_first when overview can stand, but not under overview_standing=single.
-	a.DrainPublish()
-	a.ov = nil
-	a.c.Publish()
-	outNoOv, err := a.memory(t.Context(), "entries", raw(map[string]any{"contribution": "memory", "limit": 200}))
-	if err != nil {
-		t.Fatalf("without overview: %v", err)
-	}
-	if resNoOv, _ := outNoOv.(memsrc.Result); resNoOv.StandingFirst {
-		t.Fatal("without overview (default mode): StandingFirst = true, want false")
-	}
+	// Use isolated apps so background recall index workers never race on mutated app fields.
+	t.Run("missing overview blocks default mode", func(t *testing.T) {
+		a2, st2 := toolApp(t)
+		a2.c.Live = &curate.Live{}
+		a2.c.OnPublish = a2.onPublish
+		a2.openPortrait(st2.Dir)
+		st2.S.Entries = map[string]*entry.Entry{
+			"i-ready": {
+				ID: "i-ready", Facet: entry.Interaction, Grain: entry.Class,
+				Text: "Always rinse garden tools before storing them.", Status: entry.Stable,
+				Count: 3, Origin: entry.Behavior,
+				Leverage: &entry.Leverage{Reach: entry.ReachCrossProject, Horizon: entry.HorizonLasting},
+			},
+		}
+		a2.c.Publish()
+		outNoOv, err := a2.memory(t.Context(), "entries", raw(map[string]any{"contribution": "memory", "limit": 200}))
+		if err != nil {
+			t.Fatalf("without overview: %v", err)
+		}
+		if resNoOv, _ := outNoOv.(memsrc.Result); resNoOv.StandingFirst {
+			t.Fatal("without overview (default mode): StandingFirst = true, want false")
+		}
+	})
 
-	a.DrainPublish()
-	a.c.Cfg.OverviewStanding = curate.OverviewStandingSingle
-	a.c.Publish()
-	outSingle, err := a.memory(t.Context(), "entries", raw(map[string]any{"contribution": "memory", "limit": 200}))
-	if err != nil {
-		t.Fatalf("overview_standing=single: %v", err)
-	}
-	if resSingle, _ := outSingle.(memsrc.Result); !resSingle.StandingFirst {
-		t.Fatal("overview_standing=single without overview: StandingFirst = false, want true")
-	}
-	a.DrainPublish()
+	t.Run("overview_standing=single does not require overview", func(t *testing.T) {
+		a3, st3 := toolApp(t)
+		a3.c.Live = &curate.Live{}
+		a3.c.OnPublish = a3.onPublish
+		a3.c.Cfg.OverviewStanding = curate.OverviewStandingSingle
+		a3.openPortrait(st3.Dir)
+		st3.S.Entries = map[string]*entry.Entry{
+			"i-ready": {
+				ID: "i-ready", Facet: entry.Interaction, Grain: entry.Class,
+				Text: "Always rinse garden tools before storing them.", Status: entry.Stable,
+				Count: 3, Origin: entry.Behavior,
+				Leverage: &entry.Leverage{Reach: entry.ReachCrossProject, Horizon: entry.HorizonLasting},
+			},
+		}
+		a3.c.Publish()
+		outSingle, err := a3.memory(t.Context(), "entries", raw(map[string]any{"contribution": "memory", "limit": 200}))
+		if err != nil {
+			t.Fatalf("overview_standing=single: %v", err)
+		}
+		if resSingle, _ := outSingle.(memsrc.Result); !resSingle.StandingFirst {
+			t.Fatal("overview_standing=single without overview: StandingFirst = false, want true")
+		}
+	})
 }
