@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -66,7 +67,7 @@ const maxRuntimeKeepSessions = 512
 func (n *Node) setKept(ids []string) bool {
 	m := map[string]bool{}
 	for _, id := range ids {
-		if validID(id) || runtimeSessionID(id) {
+		if validID(id) || runtimeowner.SessionID(id) {
 			m[id] = true
 		}
 	}
@@ -146,7 +147,7 @@ func (n *Node) scanOffline() []proto.Session {
 	n.mu.Lock()
 	forked := maps.Clone(n.forked) // "Branch to New Chat"'s copies (fork.go)
 	n.mu.Unlock()
-	unlisted := n.runtimes.unlistedTranscripts() // sessions of a runtime's own that it no longer lists (runtimeunlisted.go)
+	unlisted := n.runtimes.UnlistedTranscripts() // sessions of a runtime's own that it no longer lists (runtimeunlisted.go)
 	// The desktop app's sessions as its sidebar lists them (claudedesktop.go).
 	desktop := claudedesktop.ReadIndex(n.home)
 	desktopProjects := map[string]string{}

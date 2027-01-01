@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -494,10 +495,9 @@ func TestFolderSpacesLeaveTheHomeSpaceOut(t *testing.T) {
 	n, f, home := herdrNode(t)
 	realHome, _ := filepath.EvalSymlinks(home)
 	conversation := "agy-" + agyOtherTestID
-	n.runtimes = newRuntimeRegistry()
-	rt := n.runtimes.add(nil)
-	readyAs(rt, agyAgent, "")
-	n.runtimes.setSessions(rt, normalizeRuntimeSessions(rt, []proto.Session{
+	n.runtimes = newRuntimeDir()
+	rt := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(rt, normalizeRuntimeSessions(rt, []proto.Session{
 		{SessionID: conversation, Agent: agyAgent, Cwd: realHome, Status: proto.StatusIdle, Title: "on the runtime",
 			SpaceID: realHome, SpaceName: filepath.Base(realHome)},
 	}))

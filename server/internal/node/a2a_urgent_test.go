@@ -67,7 +67,7 @@ func TestNodeA2AUrgentInterruptReusesNativeAgyInterject(t *testing.T) {
 	const sid = "agy-a2a-urgent-1"
 	cwd := identity.AssistantDir(n.home)
 	recordtest.Put(n.state, sid, recordtest.Row{Cwd: cwd, Launcher: agyAgent, RuntimeAssistant: true, OriginKnown: true, AppMode: proto.ModeDefault})
-	n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusWorking}})
+	n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusWorking}})
 	host.mu.Lock()
 	host.answer = func(method string, _ json.RawMessage) (any, error) {
 		return map[string]bool{"ok": true}, nil

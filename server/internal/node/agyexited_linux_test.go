@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -65,9 +66,8 @@ func TestAgyExitedConversationsListOffline(t *testing.T) {
 		}
 		rows = append(rows, row+"}")
 	}
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, "")
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
 	(&RuntimeHost{reg: n.runtimes}).event(h, "runtime.sessions", json.RawMessage(`{"sessions":[`+strings.Join(rows, ",")+`]}`))
 
 	listed := listed(t, n)
@@ -109,9 +109,8 @@ func TestAgyExternalBackgroundAfterCLIExit(t *testing.T) {
 		t.Fatalf("expected completed turn with one unfinished task, got %+v", meta)
 	}
 
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, "")
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
 	background, err := json.Marshal(meta.background.Running())
 	if err != nil {
 		t.Fatal(err)

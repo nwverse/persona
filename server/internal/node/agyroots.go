@@ -2,8 +2,6 @@ package node
 
 import (
 	"context"
-	"maps"
-	"slices"
 	"sync"
 	"time"
 
@@ -11,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agyswarm"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 )
 
 // Antigravity data directories besides the default (#17097).
@@ -48,11 +47,11 @@ func (n *Node) agyRootFor(conversation string) string {
 	)
 }
 
-func (n *Node) agyRootForRuntime(h *runtimeConn, conversation string) string {
+func (n *Node) agyRootForRuntime(h *runtimeowner.Conn, conversation string) string {
 	if !validID(conversation) {
 		return n.agyDataRoot()
 	}
-	if dir := h.agyDataDir(); dir != "" && agy.HasConversation(dir, conversation) {
+	if dir := h.AgyDataDir(); dir != "" && agy.HasConversation(dir, conversation) {
 		n.rememberAgyRoot(dir)
 		return dir
 	}
@@ -63,18 +62,15 @@ func (n *Node) rememberAgyRoot(dir string) {
 	agy.RememberRoot(&n.agyRoots.mu, &n.agyRoots.extra, n.agyDataRoot(), dir)
 }
 
-func (n *Node) localAgyRuntimes() []*runtimeConn {
+func (n *Node) localAgyRuntimes() []*runtimeowner.Conn {
 	if n.runtimes == nil {
 		return nil
 	}
-	n.runtimes.mu.Lock()
-	conns := slices.Collect(maps.Values(n.runtimes.conns))
-	n.runtimes.mu.Unlock()
-	var out []*runtimeConn
-	for _, h := range conns {
-		h.mu.Lock()
-		ok := h.ready && agy.IsLocalCompactionRuntime(h.hello.Agent, h.hello.Runtime, h.daemon, h.hello.Caps.RemoteAgent)
-		h.mu.Unlock()
+	var out []*runtimeowner.Conn
+	for _, h := range n.runtimes.Ready() {
+		at := h.Facts()
+		hello := at.Hello()
+		ok := at.Ready() && agy.IsLocalCompactionRuntime(hello.Agent, hello.Runtime, at.Daemon(), hello.Caps.RemoteAgent)
 		if ok {
 			out = append(out, h)
 		}
@@ -85,7 +81,7 @@ func (n *Node) localAgyRuntimes() []*runtimeConn {
 func (n *Node) agyCandidateDataRoots() []string {
 	var raw []string
 	for _, h := range n.localAgyRuntimes() {
-		raw = append(raw, h.agyDataDir())
+		raw = append(raw, h.AgyDataDir())
 	}
 	for _, env := range mprobe.DefaultDiscovery.AgyEnvs() {
 		raw = append(raw, agyswarm.DataDirFromEnvMap(env))
@@ -103,14 +99,8 @@ func (n *Node) agyCandidateDataRoots() []string {
 
 func (n *Node) agyPrefixForRoot(rootDir string) string {
 	return agyswarm.PrefixForRoot(n.agyDataRoot(), rootDir, agyRuntimeID, func(yield func(string, string, string) bool) {
-		for _, h := range n.localAgyRuntimes() {
-			h.mu.Lock()
-			rtID, dir, firstSID := h.hello.Runtime, h.hello.DataDir, ""
-			if len(h.sessions) > 0 {
-				firstSID = h.sessions[0].SessionID
-			}
-			h.mu.Unlock()
-			if !yield(rtID, dir, firstSID) {
+		for _, info := range n.runtimes.LocalAgyPrefixes() {
+			if !yield(info.Runtime(), info.DataDir(), info.FirstSessionID()) {
 				return
 			}
 		}
@@ -120,9 +110,8 @@ func (n *Node) agyPrefixForRoot(rootDir string) string {
 func (n *Node) agyScanRuntimeRoots() {
 	def := n.agyDataRoot()
 	for _, h := range n.localAgyRuntimes() {
-		h.mu.Lock()
-		ok, pid := h.sameUser && h.pid > 0 && h.hello.DataDir == "", h.pid
-		h.mu.Unlock()
+		at := h.Facts()
+		ok, pid := at.SameUser() && at.PID() > 0 && at.Hello().DataDir == "", at.PID()
 		if ok {
 			n.agyRoots.scan.ScanPID(&n.agyRoots.mu, &n.agyRoots.extra, def, pid, time.Now, agyRootsRescan, readAgyRootOfPID)
 		}

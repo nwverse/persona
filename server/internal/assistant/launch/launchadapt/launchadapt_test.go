@@ -99,7 +99,8 @@ func TestDraftTranslatorsAndWireResolvedRoundTrip(t *testing.T) {
 	}{
 		{"agent_start", launchadapt.DraftFromAgentStart, assistantwire.LaunchDraftInput{Machine: "alpha", Preset: "core"}, "workspace"},
 		{"task_plan", launchadapt.DraftFromTaskPlan, assistantwire.LaunchDraftInput{Pool: "research", Runtime: "claude", Channel: "gw-alpha"}, "workspace"},
-		{"a2a_send", launchadapt.DraftFromA2ASend, assistantwire.LaunchDraftInput{Machine: "alpha", Model: "gemini-4-neon"}, "readonly"},
+		{"a2a_send", launchadapt.DraftFromA2ASend, assistantwire.LaunchDraftInput{Machine: "alpha", Model: "gemini-4-neon"}, "workspace"},
+		{"a2a_readonly", launchadapt.DraftFromA2ASend, assistantwire.LaunchDraftInput{Machine: "alpha", Model: "gemini-4-neon", Capability: "readonly"}, "readonly"},
 		{"dispatch_start", launchadapt.DraftFromDispatchStart, assistantwire.LaunchDraftInput{Machine: "alpha", Runtime: "codex", Channel: "gw-alpha", Speed: "ultrafast"}, "workspace"},
 		{"task_spawn", launchadapt.DraftFromTaskSpawn, assistantwire.LaunchDraftInput{Machine: "alpha", Runtime: "claude", Channel: "gw-alpha"}, "workspace"},
 		{"http_sessions", launchadapt.DraftFromHTTPSession, assistantwire.LaunchDraftInput{Machine: "alpha", Preset: "core"}, "workspace"},
@@ -127,7 +128,7 @@ func TestDraftTranslatorsAndWireResolvedRoundTrip(t *testing.T) {
 			if !wire.SameExplicitChoices(wire) {
 				t.Fatalf("SameExplicitChoices(self) = false")
 			}
-			if tc.name == "a2a_send" || tc.name == "session_review" || tc.name == "auto_review" {
+			if tc.name == "a2a_readonly" || tc.name == "session_review" || tc.name == "auto_review" {
 				if wire.Runtime != "claude" || wire.Channel != "gw-alpha" || wire.Model != "gemini-4-neon" {
 					t.Fatalf("readonly reroute got %+v", wire)
 				}

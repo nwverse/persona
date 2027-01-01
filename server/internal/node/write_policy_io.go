@@ -1,14 +1,13 @@
 package node
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"time"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -44,8 +43,8 @@ func (n *Node) writeBoundaryConfinementKey(ctx context.Context, session, convCwd
 	if p != nil {
 		return n.writes().ProcessKey(p, convCwd)
 	}
-	if h := n.runtimes.ownerOf(session); h != nil {
-		return h.writes.Key(session)
+	if h := n.runtimes.OwnerOf(session); h != nil {
+		return h.Confinement(session)
 	}
 	return ""
 }
@@ -75,66 +74,31 @@ func (n *Node) resolveWriteBoundary(ctx context.Context, ix proto.Interaction, d
 	return nodeassistant.ResolveWrite(ctx, ix, d, mode, n.ask)
 }
 
-func (h *runtimeConn) writeSupport() nodeassistant.WriteSupport {
-	if h == nil {
-		return nodeassistant.WriteSupport{}
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	c := h.hello.Caps
-	return nodeassistant.ObserveWrites(cmp.Or(h.hello.Agent, h.hello.Runtime), h.daemon, c.RemoteAgent, c.Assistant && c.AssistantEnvironment, c.AssistantWriteBoundary, c.AssistantWriteProfiles, h.ready)
-}
-
-func (n *Node) applyRuntimeWriteProfile(ctx context.Context, h *runtimeConn, id, cwd string, st record.View, params map[string]any) error {
-	p, err := n.writes().Runtime(ctx, h.writeSupport(), n.runtimeAssistantCwd(id, cwd, st), true, n.knownAgyDirs)
+func (n *Node) applyRuntimeWriteProfile(ctx context.Context, h *runtimeowner.Conn, id, cwd string, st record.View, params map[string]any) error {
+	p, err := n.writes().Runtime(ctx, h.WriteSupport(), n.runtimeAssistantCwd(id, cwd, st), true, n.knownAgyDirs)
 	if err != nil {
 		return err
 	}
-	h.writes.Apply(params, id, p, h.writeSupport())
+	h.ApplyWriteProfile(params, id, p)
 	return nil
 }
 
-func (n *Node) syncRuntimeWriteSandboxed(h *runtimeConn, pids map[string]int, reported map[string]bool, profiles map[string]string) {
-	if h == nil {
-		return
-	}
-	var snapshot execpolicy.Snapshot
-	if n != nil {
-		snapshot = n.policy.Snapshot()
-	}
-	h.writes.Sync(h.writeSupport(), snapshot, pids, reported, profiles, runtimeSessionID)
-}
-
-func (n *Node) runtimeWriteProfilesConnected() bool {
-	if n.runtimes == nil {
-		return false
-	}
-	n.runtimes.mu.Lock()
-	defer n.runtimes.mu.Unlock()
-	for _, h := range n.runtimes.conns {
-		if h.writeSupport().CanRefresh() {
-			return true
-		}
-	}
-	return false
-}
-
 func (n *Node) refreshRuntimeWriteProfiles(cfg proto.AssistantWriteBoundary, generation int64) {
-	if n.state == nil || !n.runtimeWriteProfilesConnected() {
+	if n.state == nil || !n.runtimes.WriteProfilesConnected() {
 		return
 	}
 	for id, stored := range n.state.MainRuntimeCwds() {
-		h := n.runtimes.ownerOf(id)
-		if !h.writeSupport().CanRefresh() {
+		h := n.runtimes.OwnerOf(id)
+		if !h.WriteSupport().CanRefresh() {
 			continue
 		}
 		cwd := n.runtimeAssistantCwd(id, stored, record.View{})
-		params, sandboxErr := n.writes().Refresh(&h.writes, h.writeSupport(), cfg, generation, id, cwd, n.knownAgyDirs)
+		params, sandboxErr := h.RefreshWriteProfile(n.writes(), cfg, generation, id, cwd, n.knownAgyDirs)
 		if sandboxErr != nil {
 			n.logf("main conversation %s: could not refresh Antigravity write sandbox: %v", short(id), sandboxErr)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if err := h.peer.Call(ctx, "session.modes", params, nil); err != nil {
+		if err := h.Peer().Call(ctx, "session.modes", params, nil); err != nil {
 			n.logf("main conversation %s: Antigravity write policy refresh: %v", short(id), err)
 		}
 		cancel()

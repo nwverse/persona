@@ -613,10 +613,7 @@ func nativeComputerMac(t *testing.T, h *Manager, id, failCode string, screens ..
 				if len(screens) > 0 && screens[0] != nil {
 					return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool, Screen: screens[0]}), nil
 				}
-				return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool, Screen: &proto.PersonaControlScreen{
-					Apps:    []proto.PersonaControlScreenApp{{Name: "Example App", Bundle: "com.example.app", PID: 42, Running: true, Active: true}},
-					Windows: []proto.PersonaControlScreenWindow{},
-				}}), nil
+				return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool, Screen: &proto.PersonaControlScreen{Apps: []proto.PersonaControlScreenApp{{Name: "Example App", Bundle: "com.example.app", PID: 42, Running: true, Active: true}}, Windows: []proto.PersonaControlScreenWindow{}}}), nil
 			case "open_lease":
 				return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool, LeaseEpoch: 5, ApprovalRevision: 1}), nil
 			case "tree":
@@ -676,9 +673,7 @@ func TestComputerRunPersonaNativeStepsTranslateToBatch(t *testing.T) {
 		t.Fatalf("batch call args = %+v", batchCall)
 	}
 	batch, _ := json.Marshal(batchCall.Args["batch"])
-	if !strings.Contains(string(batch), `"approval_revision":1`) || !strings.Contains(string(batch), `"lease_epoch":5`) ||
-		!strings.Contains(string(batch), `"tree_revision":9`) || !strings.Contains(string(batch), `"ref":"$s1_find"`) ||
-		!strings.Contains(string(batch), `"fill_mode":"type_text"`) {
+	if !strings.Contains(string(batch), `"approval_revision":1`) || !strings.Contains(string(batch), `"lease_epoch":5`) || !strings.Contains(string(batch), `"tree_revision":9`) || !strings.Contains(string(batch), `"ref":"$s1_find"`) || !strings.Contains(string(batch), `"fill_mode":"type_text"`) {
 		t.Fatalf("bound batch = %s", batch)
 	}
 }
@@ -711,27 +706,32 @@ func TestComputerRunPersonaNativeRefusesUnsafePaths(t *testing.T) {
 	refuse("capability missing", `{"machine":"mac","app":"Notes","steps":[{"click":{"ref":"e:1"}}]}`, "persona_native")
 }
 
+func TestComputerRunNativeRefusesObserveDiffBeforeNodeCall(t *testing.T) {
+	for _, backend := range []string{nodeproto.PersonaControlBackend, "auto"} {
+		h, _, seen := nativeTestManager(t, backend, "")
+		res := h.callComputerTool(context.Background(), "conv-native-observe-diff", "computer_run", json.RawMessage(`{"machine":"mac","app":"Example App","observe":{},"observe_diff":true,"steps":[{"click":{"ref":"e:1"}}]}`))
+		if !res.IsError || !strings.Contains(res.Content[0].Text, "observe_diff is Cua Driver only") || len(seen()) != 0 {
+			t.Fatalf("%s: observe_diff refusal = %+v calls=%+v", backend, res, seen())
+		}
+	}
+}
+
 func TestComputerRunNativeRefusalPreservesStableCode(t *testing.T) {
 	for _, code := range []string{"human_preempted", "protected_app", "ambiguous_target"} {
-		t.Run(code, func(t *testing.T) {
-			h, _, seen := nativeTestManager(t, "persona_native", code)
-			res := h.callComputerTool(context.Background(), "conv-native-code", "computer_run", json.RawMessage(`{"machine":"mac","app":"Example App","steps":[{"click":{"ref":"e:1"}}]}`))
-			if !res.IsError || !strings.Contains(res.Content[0].Text, code) {
-				t.Fatalf("stable code %s not preserved: %+v", code, res)
-			}
-			calls := seen()
-			if len(calls) == 0 || calls[len(calls)-1].Tool != "release" {
-				t.Fatalf("lease not released after %s: %+v", code, calls)
-			}
-		})
+		h, _, seen := nativeTestManager(t, "persona_native", code)
+		res := h.callComputerTool(context.Background(), "conv-native-code", "computer_run", json.RawMessage(`{"machine":"mac","app":"Example App","steps":[{"click":{"ref":"e:1"}}]}`))
+		if !res.IsError || !strings.Contains(res.Content[0].Text, code) {
+			t.Fatalf("stable code %s not preserved: %+v", code, res)
+		}
+		calls := seen()
+		if len(calls) == 0 || calls[len(calls)-1].Tool != "release" {
+			t.Fatalf("lease not released after %s: %+v", code, calls)
+		}
 	}
 }
 
 func TestComputerRunNativeFrontmostProtectedScreenBlocks(t *testing.T) {
-	screen := &proto.PersonaControlScreen{
-		Apps:    []proto.PersonaControlScreenApp{{Name: "System Settings", Bundle: "com.apple.systempreferences", PID: 1, Running: true, Active: true}},
-		Windows: []proto.PersonaControlScreenWindow{},
-	}
+	screen := &proto.PersonaControlScreen{Apps: []proto.PersonaControlScreenApp{{Name: "System Settings", Bundle: "com.apple.systempreferences", PID: 1, Running: true, Active: true}}, Windows: []proto.PersonaControlScreenWindow{}}
 	h, _, seen := nativeTestManager(t, "persona_native", "", screen)
 	res := h.callComputerTool(context.Background(), "conv-native-protected", "computer_run", json.RawMessage(`{"machine":"mac","app":"Example App","steps":[{"click":{"ref":"e:1"}}]}`))
 	if !res.IsError || !strings.Contains(res.Content[0].Text, "System Settings") {

@@ -77,7 +77,7 @@ func TestSessionStartSpeedRefusesExternalAndPaseoRuntimes(t *testing.T) {
 			}
 			return map[string]any{"ok": true}, nil
 		}
-		name := n.runtimes.launchers()[0].Name
+		name := n.runtimes.Launchers()[0].Name
 		_, err := request(t, n, "session.start", map[string]any{
 			"cwd": t.TempDir(), "launcher": name, "prompt": "hello", "speed": "fast",
 		})

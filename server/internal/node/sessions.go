@@ -21,6 +21,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -78,12 +80,12 @@ func (n *Node) sessionListIncomplete(pass *listRound, recordLog bool) bool {
 
 func (n *Node) sessionListIncompleteWithWriters(pass *listRound, recordLog, writersIncomplete bool) bool {
 	unavailableHomes := 0
-	var snap runtimeListSnapshot
+	var snap runtimeowner.ListSnapshot
 	if pass != nil {
 		unavailableHomes = pass.codex.missingHomes()
 		snap = pass.runtimeSnap
 	}
-	unlistedName, unlistedRuntime := n.runtimes.incompleteSince(snap)
+	unlistedName, unlistedRuntime := n.runtimes.IncompleteSince(snap)
 	if unlistedRuntime && unlistedName == "" {
 		unlistedName = "unknown"
 	}
@@ -167,18 +169,18 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	// Runtimes (runtimes.go): listed as they say, appended straight into the list and dropped there when already seen.
 	from := len(out)
 	if pass != nil {
-		out, pass.runtimeSnap = n.runtimes.appendSessionsWithState(out)
+		out, pass.runtimeSnap = n.runtimes.AppendSessionsWithState(out)
 	} else {
-		out = n.runtimes.appendSessions(out)
+		out = n.runtimes.AppendSessions(out)
 	}
 	out = out[:from+len(n.boundQuietAgyAssistantsIn(out[from:], now, pass))] // filtered in place (agy_desktop_pids.go)
 	if pass != nil {
-		pass.runtimes = n.runtimes.codexThreads() // conversations that are Codex threads here: listed once (runtimecodex.go)
+		pass.runtimes = n.runtimes.CodexThreads() // conversations that are Codex threads here: listed once (runtimecodex.go)
 	}
-	agyClaims := n.runtimes.agyConversations() // conversations that are Antigravity CLI runs here: listed once (runtimeagy.go)
-	var agyCompanion map[string]agyCompanionRow
+	agyClaims := n.runtimes.AgyConversations() // conversations that are Antigravity CLI runs here: listed once (runtimeagy.go)
+	var agyCompanion map[string]runtimewire.AgyCompanionRow
 	if len(agyClaims) > 0 {
-		agyCompanion = n.runtimes.agyCompanionRows()
+		agyCompanion = n.runtimes.AgyCompanionRows()
 	}
 	peak := len(out)
 	j := from
@@ -222,7 +224,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 						rowIDs[out[k].SessionID] = true
 					}
 				}
-				aliases := n.aliasesOf(s.SessionID, t, n.runtimes.earlierOf(s.SessionID), func(id string) bool { return rowIDs[id] })
+				aliases := n.aliasesOf(s.SessionID, t, n.runtimes.EarlierOf(s.SessionID), func(id string) bool { return rowIDs[id] })
 				for _, a := range aliases {
 					seen[a] = true
 				}
@@ -393,7 +395,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	}
 	for i := range out {
 		s := &out[i]
-		if s.Capabilities != nil && s.Capabilities.IdleCompactIfFull && !n.eligibleAgyCompact(n.runtimes.ownerOf(s.SessionID), *s) {
+		if s.Capabilities != nil && s.Capabilities.IdleCompactIfFull && !n.eligibleAgyCompact(n.runtimes.OwnerOf(s.SessionID), *s) {
 			caps := *s.Capabilities // runtime rows share immutable capabilities
 			caps.IdleCompactIfFull = false
 			s.Capabilities = &caps
@@ -967,15 +969,13 @@ func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 }
 
 func (n *Node) agyRuntimeSubagentStopped(s *proto.Session, conversation string) bool {
-	h := n.runtimes.ownerOf(s.SessionID)
+	h := n.runtimes.OwnerOf(s.SessionID)
 	localAgy := localAgyCompactionRuntime(h)
 	var active, known, lockFreeOrMissing bool
 	if localAgy && !agyStopped(s.Status) && !s.Starting && !isAgyDesktopRow(*s) {
-		h.mu.Lock()
-		active, known = h.agyACPActive[s.SessionID]
-		h.mu.Unlock()
+		active, known = h.ACPActive(s.SessionID)
 		if known && !active {
-			root := h.agyDataDir()
+			root := h.AgyDataDir()
 			if !agyHasConversation(root, conversation) {
 				root = n.agyRootKnownFor(conversation)
 			}

@@ -31,7 +31,7 @@
 #
 # What stays in the root, and why: savedplaces_wire.go; the root's tests that run the tools through the whole Service
 # and hold its book to each use (places_test.go); the routes' rows in assistantwire's Routes literal; the tools' rows in
-# tools.go's toolNames and dispatch, and list_places in inbox_policy.go's read-only tools. The debt: the forwarders,
+# tools.go's toolNames and dispatch, and list_places in inbox/assist/access/policy.go's read-only tools. The debt: the forwarders,
 # until service.go and tools.go call s.savedPlaces() themselves, the comment on service.go's placeBook field that still
 # names places.go (open PRs add a field on the line below it), and scripts/mock/mock_hub.py's save_place docstring
 # (left so that a server PR does not take in the desktop lane).

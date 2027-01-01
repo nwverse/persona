@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/machineops"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
@@ -151,7 +152,7 @@ func (n *Node) liveSessionInWorkspace(cwd string) (proto.Session, bool) {
 	}
 	key := realPath(filepath.Clean(cwd))
 	if n.runtimes != nil {
-		for _, row := range n.runtimes.appendSessions(nil) {
+		for _, row := range n.runtimes.AppendSessions(nil) {
 			if row.Assistant || row.Archived || row.StartError != "" ||
 				row.Status == proto.StatusOffline || row.Status == proto.StatusInterrupted ||
 				row.ReadOnlyReason == stoppedReason || strings.TrimSpace(row.Cwd) == "" {
@@ -365,7 +366,7 @@ func (n *Node) settleSessionStart(ctx context.Context, method string, p *session
 // Antigravity session whose owner is away or unclear, and for a Cursor conversation read from disk; runtimeForGen and
 // cursorStored let session.start through.
 func (n *Node) startOwnerRefusal(ctx context.Context, method, id string, route proto.SessionRouteRef, hasRoute bool) error {
-	var h *runtimeConn
+	var h *runtimeowner.Conn
 	var gen, memRev uint64
 	if hasRoute {
 		if route.Kind != proto.SessionRouteRuntime {
@@ -398,11 +399,11 @@ func (n *Node) startOwnerRefusal(ctx context.Context, method, id string, route p
 			return err
 		}
 	}
-	desktop, dctx := isAgyDesktopSessionID(id), runtimeextras.WithRuntimeDispatchCtx(ctx, gen, hasRoute)
+	desktop, dctx := runtimeowner.IsAgyDesktopSessionID(id), runtimeextras.WithRuntimeDispatchCtx(ctx, gen, hasRoute)
 	if desktop {
 		dctx = runtimeextras.WithRuntimeDesktopDispatchCtx(ctx, gen, hasRoute, memRev)
 	}
-	_, err := n.runtimes.checkDispatchCtx(h, id, desktop, runtimeextras.RuntimeDispatchFrom(dctx))
+	_, err := n.runtimes.CheckDispatchCtx(h, id, desktop, runtimeextras.RuntimeDispatchFrom(dctx))
 	return err
 }
 
@@ -499,7 +500,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 	}
 	subagentStart := p.IsSubagent || p.ParentSessionID != "" || p.ParentMachineID != "" || p.SubagentOrigin != ""
 	if len(p.ModelAliases) != 0 {
-		_, onRuntime := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]
+		onRuntime := runtimeowner.IsEngine(cmp.Or(p.Host, n.defaultKind()))
 		runtime, _ := n.startRuntimeIn(withStartHost(ctx, p.Host), p.Launcher)
 		if p.ResumeSessionID != "" || onRuntime || runtime != nil || isDesktopLauncher(p.Launcher) ||
 			isCodexAppLauncher(p.Launcher) || !n.claudeOwner(n.startAgentType(p.Launcher, p.AgentType)).modelAliases() {
@@ -606,7 +607,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		(p.ResumeSessionID == "" || p.AgentType != ompAgent && launcherAgentType(p.Launcher) != ompAgent) {
 		startCtx := withStartHost(ctx, p.Host)
 		runtime, _ := n.startRuntimeIn(startCtx, p.Launcher)
-		if (p.ResumeSessionID == "" && runtime != nil && (runtime.id() == agyAgent || runtime.id() == agyDesktopRuntimeID) && !n.usesAgyPane(startCtx, p.Launcher, p.AgentType)) ||
+		if (p.ResumeSessionID == "" && runtime != nil && (runtime.ID() == agyAgent || runtime.ID() == agyDesktopRuntimeID) && !n.usesAgyPane(startCtx, p.Launcher, p.AgentType)) ||
 			n.willRouteCursorACPStart(ctx, p.Host, p.InPane, p.ResumeSessionID, p.Launcher, p.AgentType) {
 			runtimeImages = p.Images
 		} else {
@@ -716,7 +717,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		if kind == ompAgent {
 			return nil, ompOptionsRefusal(ctx)
 		}
-		if _, runtime := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]; runtime { // the start's host is a runtime (Paseo)
+		if runtime := runtimeowner.IsEngine(cmp.Or(p.Host, n.defaultKind())); runtime { // the start's host is a runtime (Paseo)
 			kind = "runtime"
 		}
 		if h, _ := n.startRuntimeIn(withStartHost(ctx, p.Host), p.Launcher); h != nil { // what runtimeStart below would start it in
@@ -734,7 +735,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		if kind == "" {
 			kind = launcherAgentType(p.Launcher)
 		}
-		if _, runtime := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]; runtime {
+		if runtime := runtimeowner.IsEngine(cmp.Or(p.Host, n.defaultKind())); runtime {
 			kind = "runtime"
 		}
 		if h, _ := n.startRuntime(p.Launcher); h != nil {
@@ -758,12 +759,12 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 			rp.Prompt, echoPrompt = "", ""
 		}
 	}
-	if p.ResumeSessionID == "" && runtimeIDRe.MatchString(p.SessionID) {
+	if p.ResumeSessionID == "" && runtimeowner.ValidID(p.SessionID) {
 		// Preserve the hub ID for recovery after a lost start response.
 		rp.SessionID = p.SessionID
 	}
 	if p.SecretTicket != "" { // only a new Claude Code start in a terminal takes one (secrets.Stage.Reserve)
-		_, onRuntime := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]
+		onRuntime := runtimeowner.IsEngine(cmp.Or(p.Host, n.defaultKind()))
 		if h, _ := n.startRuntimeIn(withStartHost(ctx, p.Host), p.Launcher); h != nil || onRuntime || p.ResumeSessionID != "" || isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher) {
 			return nil, secrets.RefuseStart()
 		}
@@ -806,7 +807,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 	}
 	if work.runtime != nil {
 		rp.Model = work.runtimeModel
-		if !p.Orchestrator.Empty() && !runtimeextras.WorkAgentFamily(work.runtime.agent()).Orchestrator {
+		if !p.Orchestrator.Empty() && !runtimeextras.WorkAgentFamily(work.runtime.Agent()).Orchestrator {
 			return nil, sessionexec.Refusal("orchestrator_unsupported", "Orchestrator settings require an Antigravity launcher", nil)
 		}
 		s, instead, err := n.runtimeStartOn(ctx, work.runtime, rp)
@@ -858,7 +859,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		}
 	}
 	ctx = withStartHost(ctx, p.Host)
-	if _, ok := engineRuntimes[n.StartKind(ctx)]; ok { // the start's host is a runtime (Paseo): it is its (runtimecontrol.go)
+	if ok := runtimeowner.IsEngine(n.StartKind(ctx)); ok { // the start's host is a runtime (Paseo): it is its (runtimecontrol.go)
 		s, instead, err := n.startOnEngineRuntime(ctx, rp)
 		res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 		return withInstead(res, err, instead)

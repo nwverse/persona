@@ -13,7 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,11 +36,9 @@ func TestMarkAgyExitedOnlyTheCompanionsRows(t *testing.T) {
 		return proto.Session{SessionID: id, Agent: agyAgent, Status: proto.StatusDone, Cwd: home}
 	}
 	agy := newAgyCompanion(n)
-	daemon := n.runtimes.add(nil)
-	daemon.daemon = "remote"
-	readyAs(daemon, agyRuntimeID, "")
-	n.runtimes.setSessionList(agy, []proto.Session{done(companion)}, agyRowExtras{}, nil)
-	n.runtimes.setSessionList(daemon, []proto.Session{done(other)}, agyRowExtras{native: map[string]bool{other: true}}, nil)
+	daemon := linkDaemon(t, n.runtimes, nil, "remote", runtimewire.Hello{Runtime: "remote", Agent: agyAgent})
+	n.runtimes.SetSessionList(agy, []proto.Session{done(companion)}, runtimewire.AgyRowExtras{}, nil)
+	n.runtimes.SetSessionList(daemon, []proto.Session{done(other)}, runtimewire.AgyRowExtras{Native: map[string]bool{other: true}}, nil)
 
 	list := []proto.Session{done(companion), done(other), {SessionID: agyTestRow, Agent: agyAgent, Status: proto.StatusDone, PaneID: agyTestPane}}
 	n.markAgyExitedIn(list, nil)
@@ -53,7 +52,7 @@ func TestMarkAgyExitedOnlyTheCompanionsRows(t *testing.T) {
 	}
 
 	// The companion marks its row now: that one goes offline, and only its lock is asked about.
-	n.runtimes.setSessionList(agy, []proto.Session{done(companion)}, agyRowExtras{native: map[string]bool{companion: true}}, nil)
+	n.runtimes.SetSessionList(agy, []proto.Session{done(companion)}, runtimewire.AgyRowExtras{Native: map[string]bool{companion: true}}, nil)
 	n.markAgyExitedIn(list, nil)
 	if list[0].Status != proto.StatusOffline || list[1].Status != proto.StatusDone || list[2].Status != proto.StatusDone || probed != 2 {
 		t.Fatalf("after the companion marked its row: %s %s %s, %d probed", list[0].Status, list[1].Status, list[2].Status, probed)
@@ -68,13 +67,13 @@ func TestAgyRowExtrasFrom(t *testing.T) {
 		{"session_id":"agy-` + agyOtherTestID + `","agy_native":false,"agy_pane_background":[{"id":"t1","kind":"monitor"}]},
 		{"session_id":"not an id","agy_native":true},
 		{"session_id":"agy-33333333-4444-4555-8666-777777777777"}]}`))
-	if len(x.native) != 1 || !x.native["agy-"+agyTestID] {
-		t.Fatalf("native: %v", x.native)
+	if len(x.Native) != 1 || !x.Native["agy-"+agyTestID] {
+		t.Fatalf("native: %v", x.Native)
 	}
-	if len(x.background) != 1 || len(x.background["agy-"+agyOtherTestID]) != 1 {
-		t.Fatalf("background: %v", x.background)
+	if len(x.Background) != 1 || len(x.Background["agy-"+agyOtherTestID]) != 1 {
+		t.Fatalf("background: %v", x.Background)
 	}
-	if x := agyRowExtrasFrom([]byte(`{"sessions":[{"session_id":"agy-` + agyTestID + `"}]}`)); x.native != nil || x.background != nil {
+	if x := agyRowExtrasFrom([]byte(`{"sessions":[{"session_id":"agy-` + agyTestID + `"}]}`)); x.Native != nil || x.Background != nil {
 		t.Fatalf("a push that says neither: %+v", x)
 	}
 }
@@ -89,11 +88,9 @@ func TestMarkAgyExitedHeldButReachable(t *testing.T) {
 		return proto.Session{SessionID: "agy-" + conversation, Agent: agyAgent, Status: proto.StatusIdle, Cwd: home}
 	}
 	h := newAgyCompanion(n)
-	n.runtimes.setSessionList(h, []proto.Session{row(agyTestID), row(agyOtherTestID)}, agyRowExtras{}, nil)
+	n.runtimes.SetSessionList(h, []proto.Session{row(agyTestID), row(agyOtherTestID)}, runtimewire.AgyRowExtras{}, nil)
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, agyTestID)) // the first is open in a pane
-	n.runtimes.mu.Lock()
-	n.runtimes.agyWork = map[string]*agy.WorkTurn{agyOtherTestID: {InFlight: 1}} // the companion runs the second
-	n.runtimes.mu.Unlock()
+	finish := n.runtimes.AgyWorkBegin(h, "session.send", "agy-"+agyOtherTestID)
 
 	list := []proto.Session{row(agyTestID), row(agyOtherTestID)}
 	n.markAgyExitedIn(list, nil)
@@ -102,9 +99,7 @@ func TestMarkAgyExitedHeldButReachable(t *testing.T) {
 			t.Fatalf("%s listed view only: %q %+v", s.SessionID, s.ReadOnlyReason, s.Capabilities)
 		}
 	}
-	n.runtimes.mu.Lock()
-	delete(n.runtimes.agyWork, agyOtherTestID)
-	n.runtimes.mu.Unlock()
+	finish(errors.New("done"), false)
 	n.markAgyExitedIn(list, nil)
 	if list[1].ReadOnlyReason != proto.ReadOnlyAgyTerminal || list[0].ReadOnlyReason != "" {
 		t.Fatalf("after the companion's turn: %q, %q", list[0].ReadOnlyReason, list[1].ReadOnlyReason)
@@ -116,10 +111,11 @@ const agyExitTestTranscript = `{"step_index":0,"type":"USER_INPUT","source":"USE
 {"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"The monitor is running."}
 `
 
-func newAgyCompanion(n *Node) *runtimeConn {
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, "")
+func newAgyCompanion(n *Node) *runtimeowner.Conn {
+	n.runtimes = newRuntimeDir()
+	h := n.runtimes.Open(runtimeowner.OpenConn{})
+	hello := runtimewire.Hello{Runtime: agyRuntimeID}
+	_, _, _ = n.runtimes.RegisterHello(h, hello, nil, nil)
 	return h
 }
 
@@ -222,7 +218,7 @@ func TestAgyExitedBackgroundLiveness(t *testing.T) {
 			}
 			(&RuntimeHost{reg: n.runtimes}).event(h, "runtime.sessions", push)
 			if c.inFlight {
-				finish := n.runtimes.agyWorkBegin(h, "session.send", sid)
+				finish := n.runtimes.AgyWorkBegin(h, "session.send", sid)
 				defer finish(nil, false)
 			}
 			wantStatus, wantCount, wantEnded := status, 1, map[bool]int{true: 1}[c.withEnded]
@@ -237,7 +233,7 @@ func TestAgyExitedBackgroundLiveness(t *testing.T) {
 				t.Fatalf("background OutputFile=%q readOnly=%q, want %q view-only", got.Background[0].OutputFile, got.ReadOnlyReason, logPath)
 			}
 			if c.checkRead {
-				if rawRow, _, ok := n.runtimes.rowOf(sid); !ok {
+				if rawRow, _, ok := n.runtimes.RowOf(sid); !ok {
 					t.Fatalf("missing runtime row %s", sid)
 				} else if readRow := n.agyRuntimeReadRow(h, rawRow); len(readRow.Background) != 1 || readRow.Background[0].OutputFile != logPath {
 					t.Fatalf("agyRuntimeReadRow background=%+v, want log %s", readRow.Background, logPath)

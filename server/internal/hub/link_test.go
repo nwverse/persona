@@ -531,7 +531,7 @@ func TestLinkTellsWhatTheHubIsCalled(t *testing.T) {
 // "Waiting for you to confirm on your phone" until then. A confirmed one is never told it is pending, and the others' links are not.
 func TestLinkTellsItIsPending(t *testing.T) {
 	h, _, srv := newLinkHub(t)
-	h.setPendingLocal("laptop", time.Now(), true) // as markMachinePending does, without the database
+	pendingFixture(h, "laptop") // as markMachinePending does, without the database
 	eventually(t, 5*time.Second, "the manager has the pending computer", func() bool {
 
 		return strings.Contains(string(h.reg().SentBytes(devicesOwner)), `"pending":["laptop"]`)
@@ -540,13 +540,13 @@ func TestLinkTellsItIsPending(t *testing.T) {
 	statuses, _, _ := runLink(t, linkConfig(h, srv, token), fakeResidentNode(t))
 	waitStatus(t, statuses, "pending", func(s link.Status) bool { return s.State == "connected" && s.Pending })
 
-	h.setPendingLocal("laptop", time.Time{}, false) // confirmed
+	pendingFixture(h) // confirmed
 	st := waitStatus(t, statuses, "confirmed", func(s link.Status) bool { return s.State == "connected" && !s.Pending })
 	if b, _ := json.Marshal(st); strings.Contains(string(b), "pending") {
 		t.Fatalf("a confirmed computer's status still says pending: %s", b)
 	}
 	// Another computer pending: this link is not told it is.
-	h.setPendingLocal("elsewhere", time.Now(), true)
+	pendingFixture(h, "elsewhere")
 	eventually(t, 5*time.Second, "the manager has the other pending computer", func() bool {
 
 		return strings.Contains(string(h.reg().SentBytes(devicesOwner)), `"pending":["elsewhere"]`)

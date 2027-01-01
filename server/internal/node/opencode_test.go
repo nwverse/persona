@@ -32,7 +32,7 @@ func ocExtension(t *testing.T, rh *RuntimeHost, runtime string, rows ...map[stri
 	_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": rows})
 	waitFor(t, "the plugin's list", func() bool {
 		for _, r := range rows {
-			if rh.reg.ownerOf(r["session_id"].(string)) == nil {
+			if rh.reg.OwnerOf(r["session_id"].(string)) == nil {
 				return false
 			}
 		}
@@ -269,7 +269,7 @@ func TestOpencodeLauncherStartModelsAndHerdrMerge(t *testing.T) {
 	_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{
 		"session_id": ocSID, "status": "idle", "title": "Herdr TUI session", "cwd": "/w", "model": "openai/gpt-5", "rev": 3,
 	}}})
-	waitFor(t, "opencode listed", func() bool { return rh.reg.ownerOf(ocSID) != nil })
+	waitFor(t, "opencode listed", func() bool { return rh.reg.OwnerOf(ocSID) != nil })
 	seedAgents(t, n, f, ocPaneAgent("w1:p3", "/w", ocSID, proto.StatusIdle))
 
 	// launchers.list exposes opencode with assistant: true and its models.
@@ -438,7 +438,7 @@ func TestOpencodePluginModesAndMergeParity(t *testing.T) {
 		},
 	}})
 	waitFor(t, "plugin rows listed", func() bool {
-		return rh.reg.ownerOf("ses_oc_standalone_1") != nil && rh.reg.ownerOf(ocSID) != nil
+		return rh.reg.OwnerOf("ses_oc_standalone_1") != nil && rh.reg.OwnerOf(ocSID) != nil
 	})
 	seedAgents(t, n, f, ocPaneAgent("w1:p9", "/w", ocSID, proto.StatusDone))
 
@@ -473,7 +473,7 @@ func TestOpencodePluginModesAndMergeParity(t *testing.T) {
 		"background_ended": []map[string]any{{"id": "sh_1", "kind": "shell", "status": "failed", "started_at": started, "ended_at": endedAt}},
 	}}})
 	waitFor(t, "runtime background cleared", func() bool {
-		r, _, ok := rh.reg.rowOf(ocSID)
+		r, _, ok := rh.reg.RowOf(ocSID)
 		return ok && len(r.Background) == 0 && len(r.BackgroundEnded()) == 1 && r.BackgroundEnded()[0].ID == "sh_1"
 	})
 	if settled := onlyRow(t, listSessions(t, n), ocSID); len(settled.Background) != 0 || settled.BackgroundWaiting || len(settled.BackgroundEnded()) != 1 || settled.BackgroundEnded()[0].Status != proto.BackgroundTaskStatusFailed {

@@ -359,6 +359,9 @@ go server/internal/assistant/launcherlist core
 go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
 go server/internal/assistant/freshness core
+go server/internal/assistant/inbox/assist/access core
+go server/internal/assistant/inbox/assist/post core
+go server/internal/assistant/inbox/assist/senders core
 go server/internal/assistant/inbox/assist core
 go server/internal/assistant/inbox/source core
 go server/internal/assistant/inboxautoagent core
@@ -919,6 +922,7 @@ go server/internal/hub/machinecards/assignment core
 go server/internal/hub/machinecards/codexinventory core
 go server/internal/hub/machinecards/keptentry core
 go server/internal/hub/machinecards/registry core
+go server/internal/hub/machinecards/trust core
 go server/internal/hub/machineremove core
 go server/internal/hub/peercount core
 go server/internal/hub/personas core
@@ -1172,6 +1176,8 @@ go server/internal/node/preview/previewhost core
 go server/internal/node/resident core
 go server/internal/node/resident/listpush core
 go server/internal/node/resident/ownerlines core
+go server/internal/node/resident/runtimeowner core
+go server/internal/node/resident/runtimewire core
 go server/internal/node/resident/sessionlist core
 go server/internal/node/resident/update core
 go server/internal/node/resumesignintest core

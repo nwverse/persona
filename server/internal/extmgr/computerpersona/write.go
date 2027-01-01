@@ -825,7 +825,7 @@ func cloneBatch(in proto.ControlBatch) proto.ControlBatch {
 }
 
 func actionHasCoordinates(a *proto.PersonaControlAction) bool {
-	if a == nil || (a.X == 0 && a.Y == 0) {
+	if a == nil || !a.HasAnyCoordinate() {
 		return false
 	}
 	switch a.Op {
@@ -882,6 +882,9 @@ func bindBatch(in proto.ControlBatch, tree *proto.PersonaControlTree) (proto.Con
 		}
 		act.X = int(math.Round(w.X + x/w.Scale))
 		act.Y = int(math.Round(w.Y + y/w.Scale))
+		// A negative display origin can put a valid positive window-local coordinate exactly on global zero; record
+		// the resolved axes so validation and JSON encoding preserve the explicit zero.
+		act.PreserveCoordinates()
 	}
 	return batch, nil
 }
@@ -971,13 +974,20 @@ func RunWriteWithContext(ctx context.Context, call func(ctx context.Context, too
 	if tree.Tree == nil || tree.Tree.Revision <= 0 {
 		return nil, errors.New("persona_native tree read returned no semantic tree revision")
 	}
-	batch, refusal := bindBatch(plan.batch, tree.Tree)
+	// Validate the window-local input batch before rebinding. Translation can place a valid positive local
+	// coordinate exactly on global zero, so the bound batch gets its own validation after PreserveCoordinates marks
+	// the resolved axes.
+	bound := plan.batch
+	bound.ApprovalRevision = approval
+	bound.LeaseEpoch = lease.LeaseEpoch
+	bound.TreeRevision = tree.Tree.Revision
+	if err := bound.Validate(); err != nil {
+		return nil, fmt.Errorf("persona_native batch is invalid: %w", err)
+	}
+	batch, refusal := bindBatch(bound, tree.Tree)
 	if refusal != nil {
 		return refusalResult("batch", refusal.Code, refusal.Reason), nil
 	}
-	batch.ApprovalRevision = approval
-	batch.LeaseEpoch = lease.LeaseEpoch
-	batch.TreeRevision = tree.Tree.Revision
 	if err := batch.Validate(); err != nil {
 		return nil, fmt.Errorf("persona_native batch is invalid: %w", err)
 	}

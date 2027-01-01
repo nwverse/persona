@@ -1317,7 +1317,7 @@ func (s *Service) eligibleInternalCaller(ctx context.Context, machine, session s
 	return cardpolicy.FleetCallerEligible(cardpolicy.NewFleetCallerInput(
 		true, machine, session,
 		s.machineTrust(ctx, machine), s.schedule().IsUnattended(ctx, machine, session),
-		s.isGuest(ctx, machine, session), s.isInboxAgent(session) || s.isInboxModelCall(ctx, machine, session, ""),
+		s.isGuest(ctx, machine, session), s.isInboxAgent(session) || s.inboxAccess().IsModelCall(ctx, machine, session, ""),
 		s.isAsideModelCall(ctx, machine, session, ""), s.meetingHooks().TurnNow(machine, session), space,
 	))
 }

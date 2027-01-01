@@ -27,7 +27,7 @@ func TestAgyObservationAfterATakeoverIsDropped(t *testing.T) {
 	pushAgyRow(t, n, host1, row)
 	row.Rev = 3 // answered only after the list before it was observed
 	pushAgyRow(t, n, host1, row)
-	h1 := n.runtimes.ownerOf(id)
+	h1 := n.runtimes.OwnerOf(id)
 	hello := assistantRuntimeHello()
 	hello["runtime"], hello["name"], hello["launcher"], hello["agent"] = "agy-alt", "Antigravity Alt", "agy-alt", agyAgent
 	other := proto.Session{SessionID: "agy-22222222-aaaa-bbbb-cccc-222222222222", Cwd: cwd, Status: proto.StatusDone, Rev: 1}
@@ -35,7 +35,7 @@ func TestAgyObservationAfterATakeoverIsDropped(t *testing.T) {
 	pushAgyRow(t, n, host2, other)
 	other.Rev = 2 // as above
 	pushAgyRow(t, n, host2, other)
-	h2 := n.runtimes.ownerOf(other.SessionID)
+	h2 := n.runtimes.OwnerOf(other.SessionID)
 
 	// The thresholds are read again from a file that answers when the test says so.
 	policy := filepath.Join(n.dir, "agy-idle-compaction.json")
@@ -60,10 +60,10 @@ func TestAgyObservationAfterATakeoverIsDropped(t *testing.T) {
 	}
 	defer answer.Close()
 
-	n.runtimes.setSessions(h1, nil)
+	n.runtimes.SetSessions(h1, nil)
 	row.Rev = 4
-	n.runtimes.setSessions(h2, []proto.Session{row})
-	if owner := n.runtimes.ownerOf(id); owner != h2 {
+	n.runtimes.SetSessions(h2, []proto.Session{row})
+	if owner := n.runtimes.OwnerOf(id); owner != h2 {
 		t.Fatal("the new connection does not own the session")
 	}
 	attempt := n.agyIdle.Begin(h2, id, agy.IdleMatch{}, false, now)

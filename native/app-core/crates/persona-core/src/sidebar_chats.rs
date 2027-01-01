@@ -33,6 +33,9 @@ struct Snapshot {
     running: BTreeSet<SessionID>,
     #[serde(default, deserialize_with = "nullable")]
     needs_you: BTreeSet<SessionID>,
+    // Resolved legacy task membership, after excluding chats continued by a task.
+    #[serde(default, deserialize_with = "nullable")]
+    task_chats: Vec<SessionID>,
     #[serde(default, deserialize_with = "nullable")]
     filed: BTreeMap<SessionID, Vec<SessionID>>,
     recent_limit: Option<usize>,
@@ -202,7 +205,8 @@ impl Chat {
 
         // With no view, explicit state wins over old status and card inference. A stale
         // awaits_reply flag on a working, stopped-on-error or still-carded turn is not an ask.
-        let state = AgentState::from_client(self.state.as_deref(), self.status.as_deref());
+        let explicit = self.state.as_deref().filter(|s| !s.trim().is_empty());
+        let state = AgentState::from_client(explicit, self.status.as_deref());
         let cards = self.pending_interactions.unwrap_or_default() > 0;
         let turn_error = self.turn_error.as_deref().is_some_and(|s| !s.is_empty())
             && self.turn_error_kind.as_deref() != Some("stopped");
@@ -213,13 +217,13 @@ impl Chat {
             && matches!(state, AgentState::Idle | AgentState::Unread)
             && !cards
             && !failed;
-        if state == AgentState::NeedsYou || (self.state.is_none() && cards) || asks {
+        if state == AgentState::NeedsYou || (explicit.is_none() && cards) || asks {
             return Ok(Attention::Waiting);
         }
         if running || state == AgentState::Working {
             return Ok(Attention::RunningOrUnread);
         }
-        if state != AgentState::Unread || (self.state.is_none() && failed) {
+        if state != AgentState::Unread || (explicit.is_none() && failed) {
             return Ok(Attention::Ordinary);
         }
         if turn_error && self.turn_error_kind.as_deref() == Some("usage_limit") {
@@ -246,6 +250,7 @@ impl Snapshot {
             .chain(a.pinned_conversations.iter().map(|pin| &pin.conversation_id))
             .chain(&self.running)
             .chain(&self.needs_you)
+            .chain(&self.task_chats)
             .chain(self.filed.keys())
             .chain(self.filed.values().flatten());
         if a.machine_id.as_str().trim().is_empty() || references.any(|id| id.as_str().trim().is_empty()) {
@@ -309,13 +314,22 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     for (i, id) in a.conversation_order.iter().enumerate() {
         rank.entry(id.as_str().trim()).or_insert(i);
     }
+    let tasks: BTreeSet<_> = snapshot.task_chats.iter().map(|id| id.as_str().trim()).collect();
     let mut rows = Vec::with_capacity(open.len());
     rows.extend(
         open.into_values()
             .filter(|row| {
-                a.recent_task_chats
-                    || (Some(&row.session_id) != a.background_supervisor.as_ref()
-                        && row.origin.as_deref().map(str::trim) != Some("task"))
+                if a.recent_task_chats {
+                    return true;
+                }
+                if Some(&row.session_id) == a.background_supervisor.as_ref() {
+                    return false;
+                }
+                match row.origin.as_deref().unwrap_or_default().trim() {
+                    "task" => false,
+                    "" => !tasks.contains(row.session_id.as_str().trim()),
+                    _ => true,
+                }
             })
             .map(|row| {
                 let position = rank.get(row.session_id.as_str()).copied().unwrap_or(usize::MAX);

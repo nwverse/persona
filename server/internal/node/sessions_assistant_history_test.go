@@ -125,7 +125,7 @@ func TestAssistantHistoryFiltersRuntimeRowsToAssistants(t *testing.T) {
 		}
 		host.mu.Unlock()
 	}
-	waitFor(t, "runtimes ready", func() bool { return len(n.runtimes.ready()) == 3 })
+	waitFor(t, "runtimes ready", func() bool { return len(n.runtimes.Ready()) == 3 })
 
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(t.Context(), budget)

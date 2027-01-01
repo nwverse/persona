@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -310,7 +311,7 @@ func TestAgyShellLauncherUsesDefaultHostAndRefusesCompanion(t *testing.T) {
 	if _, err := n.launchers(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if !shellLauncherNames()["agy-wrapper"] {
+	if !runtimeowner.ShellLauncherNames()["agy-wrapper"] {
 		t.Fatal("the wrapper was not discovered as a shell launcher")
 	}
 	n.logger = log.New(io.Discard, "", 0)
@@ -810,9 +811,11 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 	companion := n.assistantRuntime("agy-acct-a")
 	// When the local agy companion advertises supervision_policy, eligible discovered wrappers inherit it
 	// (matching assistant.segment.check) without taking BuiltinCompanion, while ineligible wrappers stay closed.
-	companion.mu.Lock()
-	companion.hello.Caps.SupervisionPolicy = true
-	companion.mu.Unlock()
+	supHello := companion.Facts().Hello()
+	supHello.Caps.SupervisionPolicy = true
+	if _, _, err := n.runtimes.RegisterHello(companion, supHello, nil, nil); err != nil {
+		t.Fatal(err)
+	}
 	raw, err = nodeCall(t, n, "launchers.list", map[string]any{})
 	if err != nil {
 		t.Fatal(err)
@@ -936,9 +939,11 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 		t.Fatal("resume must send the original session to account B without starting another session")
 	}
 
-	companion.mu.Lock()
-	companion.hello.Caps.Models = false
-	companion.mu.Unlock()
+	noModelsHello := companion.Facts().Hello()
+	noModelsHello.Caps.Models = false
+	if _, _, err := n.runtimes.RegisterHello(companion, noModelsHello, nil, nil); err != nil {
+		t.Fatal(err)
+	}
 	raw, err = nodeCall(t, n, "launchers.models", map[string]any{"name": "agy-acct-a", "purpose": "assistant"})
 	var static proto.LauncherModels
 	if err != nil || json.Unmarshal(raw, &static) != nil || static.Agent != agyAgent || len(static.Models) != 0 {

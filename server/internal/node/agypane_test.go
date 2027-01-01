@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -253,10 +254,9 @@ func TestAgyPaneSessionList(t *testing.T) {
 		secondRow  = "agy-w1-p2"
 		model      = "gemini-test"
 	)
-	n.runtimes = newRuntimeRegistry()
-	runtime := n.runtimes.add(nil)
-	readyAs(runtime, agyAgent, "")
-	n.runtimes.setSessions(runtime, []proto.Session{
+	n.runtimes = newRuntimeDir()
+	runtime := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(runtime, []proto.Session{
 		{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle, Title: "ACP conversation", Model: model},
 		{SessionID: otherRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle, Model: "other-model"},
 		{SessionID: desktopRow, Agent: agyAgent, Cwd: home, Status: proto.StatusOffline},

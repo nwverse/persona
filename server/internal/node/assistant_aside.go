@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -169,19 +170,19 @@ func (c agyCLI) sideMode(id string) string { return c.n.assistantModeOf(id) }
 // A runtime's listed row may not name its launcher; the manager needs it to start the side on the same engine.
 func (c agyCLI) sideLauncher(s proto.Session) string {
 	if h := c.n.agyAsideRuntime(s); h != nil {
-		return firstNonEmpty(h.helloLauncher(), agyAgent)
+		return firstNonEmpty(h.HelloLauncher(), agyAgent)
 	}
 	return ""
 }
 
 // agyAsideRuntime is the assistant-capable Antigravity runtime behind conversation s, when it can run a side chat's
 // new conversation; nil for another engine, or an Antigravity runtime without caps.assistant.
-func (n *Node) agyAsideRuntime(s proto.Session) *runtimeConn {
-	h, _, _ := n.runtimes.belongs(s.SessionID)
+func (n *Node) agyAsideRuntime(s proto.Session) *runtimeowner.Conn {
+	h, _, _ := n.runtimes.Belongs(s.SessionID)
 	if h == nil && s.Launcher != "" {
 		h = n.assistantRuntime(s.Launcher)
 	}
-	if h == nil || !h.assistant() || h.agent() != agyAgent {
+	if h == nil || !h.Assistant() || h.Agent() != agyAgent {
 		return nil
 	}
 	return h

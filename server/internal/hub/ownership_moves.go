@@ -135,5 +135,3 @@ func (h *Hub) RemoveFromKeeper(ctx context.Context, from, mid string) {
 		h.logf("managers: [%s] moved away from %s, which could not take it out of its own list: %v", mid, from, err)
 	}
 }
-
-func (h *Hub) MachineIDTaken(id string) bool { return h.machineIDTaken(id) }

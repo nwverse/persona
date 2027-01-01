@@ -765,7 +765,7 @@ func (s *Service) chatWriterOpen(ctx context.Context, machine, id string, list [
 		return false
 	}
 	c := &list[i]
-	return c.Assistant && !c.Archived && !c.IsDeleted() && !s.archive().Has(id) && !s.isInboxModelCall(ctx, machine, id, "") &&
+	return c.Assistant && !c.Archived && !c.IsDeleted() && !s.archive().Has(id) && !s.inboxAccess().IsModelCall(ctx, machine, id, "") &&
 		!s.isBackground(ctx, id)
 }
 
