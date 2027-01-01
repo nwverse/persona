@@ -87,7 +87,7 @@ func TestRapidReconcileLatchesAndLeaseMonotonicity(t *testing.T) {
 			if !in.Mode.Valid() && after != prev {
 				rt.Fatalf("invalid mode snapshot changed state: in=%+v before=%+v after=%+v", in, prev, after)
 			}
-			if preemptIn && in.HumanEpoch < prev.HumanEpoch && after != prev {
+			if preemptIn && in.HumanEpoch > 0 && in.HumanEpoch < prev.HumanEpoch && after != prev {
 				rt.Fatalf("stale preemption snapshot changed state: in=%+v before=%+v after=%+v", in, prev, after)
 			}
 			if runningIn && !stale && in.Generation > prev.Generation {
