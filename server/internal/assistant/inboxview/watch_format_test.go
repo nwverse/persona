@@ -33,13 +33,23 @@ func TestWatchWakeMessage(t *testing.T) {
 	if msg.Source == "" {
 		t.Fatal("expected non-empty source label")
 	}
-	if src == nil || src.Kind != proto.SourceFollowup || src.Title != "Release watch" {
+	if src == nil || src.Kind != proto.SourceFollowup || src.Title != "Release watch" || !src.OwnerSubscribed {
 		t.Fatalf("msgSource = %+v", src)
 	}
 	watch.Title = ""
 	_, srcFallback := inboxview.WatchWakeMessage(i18n.Lang("en"), "en", watch, work)
-	if srcFallback.Title != "v1.0" {
-		t.Fatalf("fallback msgSource title = %q, want v1.0", srcFallback.Title)
+	if srcFallback.Title != "v1.0" || !srcFallback.OwnerSubscribed {
+		t.Fatalf("fallback msgSource = %+v, want title v1.0 and OwnerSubscribed=true", srcFallback)
+	}
+	visitorWatch := watch
+	visitorWatch.CreatorVisitor = true
+	if _, srcVisitor := inboxview.WatchWakeMessage(i18n.Lang("en"), "en", visitorWatch, work); srcVisitor.OwnerSubscribed {
+		t.Fatalf("visitor watch OwnerSubscribed = true, want false: %+v", srcVisitor)
+	}
+	dmVisitorWatch := watch
+	dmVisitorWatch.CreatorDMVisitor = "visitor-1"
+	if _, srcDMVisitor := inboxview.WatchWakeMessage(i18n.Lang("en"), "en", dmVisitorWatch, work); srcDMVisitor.OwnerSubscribed {
+		t.Fatalf("dm-visitor watch OwnerSubscribed = true, want false: %+v", srcDMVisitor)
 	}
 }
 

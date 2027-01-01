@@ -563,9 +563,13 @@ func foldMayHideFinishTool(f *proto.Fold) bool {
 // completedFoldedBackgroundRound reports whether round is a background round that FoldBackground's own provenance and
 // hard-boundary rules already safely fold into "Background activity" without needing user attention. It additionally
 // enforces strict fail-open unread rules: any owner alert attempt, supervision promotion, unrecovered tool error,
-// invalid/refused finish receipt, or non-background task_review receipt keeps the round visible/unread.
+// invalid/refused finish receipt, non-background task_review receipt, or historical external-watch wake without
+// persisted owner_subscribed provenance keeps the round visible/unread.
 func completedFoldedBackgroundRound(round []proto.Item) bool {
 	if len(round) == 0 {
+		return false
+	}
+	if opening := backgroundOpeningInput(round); opening != nil && externalWatchWakeOpening(opening) {
 		return false
 	}
 	kind, foldable := classifyBackgroundRound(round)
@@ -609,6 +613,17 @@ func completedFoldedBackgroundRound(round []proto.Item) bool {
 		}
 	}
 	return true
+}
+
+// externalWatchWakeOpening reports a followup round carrying an external watch wake (<persona_inbox_event>).
+// Historical watch wakes predate OwnerSubscribed on WatchWakeMessage's MessageSource; failing open on them preserves
+// unread attention for owner-created external watches even across rolling upgrades or older transcripts.
+func externalWatchWakeOpening(opening *proto.Item) bool {
+	src := prompts.ItemSource(*opening)
+	if src == nil || src.Kind != proto.SourceFollowup {
+		return false
+	}
+	return strings.Contains(opening.Text, "<persona_inbox_event>")
 }
 
 // interactionAnswerRequestsSilentFinish reports whether an interaction_answer call requested an atomic silent finish,
