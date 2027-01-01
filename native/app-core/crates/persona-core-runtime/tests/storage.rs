@@ -831,6 +831,164 @@ fn concurrent_producers_and_a_disk_reader_never_observe_torn_bytes() {
     assert!(restore(&rt, "").unwrap().sessions_json.contains("-7"));
 }
 
+/// Establish a real backlog before the worker can see the first request. No timing assumptions
+/// about the relative speeds of dispatch, the filesystem or the scheduler.
+fn backlogged(dir: &Sandbox, enqueue: impl FnOnce(&Runtime)) -> (Runtime, Arc<Recorder>) {
+    let recorder = Arc::new(Recorder::default());
+    let rt = gated(dir, recorder.clone(), enqueue);
+    (rt, recorder)
+}
+
+fn gated(dir: &Sandbox, host: Arc<dyn Host>, enqueue: impl FnOnce(&Runtime)) -> Runtime {
+    use std::sync::mpsc::sync_channel;
+    let (ready, waiting) = sync_channel(1);
+    let (release, resume) = sync_channel(1);
+    struct Gate {
+        ready: std::sync::mpsc::SyncSender<()>,
+        resume: Mutex<std::sync::mpsc::Receiver<()>>,
+        recorder: Arc<dyn Host>,
+    }
+    impl Host for Gate {
+        fn changed(&self, version: u64) {
+            if version == 1 {
+                self.ready.send(()).unwrap();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            } else {
+                self.recorder.changed(version);
+            }
+        }
+        fn run(&self, bytes: &[u8]) {
+            self.recorder.run(bytes);
+        }
+    }
+    let rt = Runtime::new(Arc::new(Gate {
+        ready,
+        resume: Mutex::new(resume),
+        recorder: host,
+    }));
+    add(&rt, "", &dir.0);
+    send(&rt, Action::OpenChatStored { chat: CHAT.into() });
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    enqueue(&rt);
+    assert!(!rt.flush(Duration::ZERO));
+    release.send(()).unwrap();
+    rt
+}
+
+#[test]
+fn rejection_panic_does_not_consume_later_flushes() {
+    struct Recover(PathBuf, AtomicUsize);
+    impl Host for Recover {
+        fn run(&self, _: &[u8]) {
+            if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
+                fs::remove_dir(&self.0).unwrap();
+                panic!("one failed callback");
+            }
+        }
+    }
+    let dir = Sandbox::new();
+    let host = Arc::new(Recover(dir.path("snapshot.bin.tmp"), AtomicUsize::new(0)));
+    let rt = gated(&dir, host.clone(), |rt| {
+        fs::create_dir(&host.0).unwrap();
+        for value in ["one", "two", "end"] {
+            save(rt, "", value);
+            send(rt, Action::FlushStorage);
+        }
+    });
+    settle(&rt);
+    assert_eq!(host.1.load(Ordering::SeqCst), 2);
+    assert_eq!(restore(&rt, ""), Some(launch("end")));
+}
+
+#[test]
+fn launch_bursts_stop_at_restores_and_ticks_and_never_force_a_trailing_save() {
+    let dir = Sandbox::new();
+    let (rt, recorder) = backlogged(&dir, |rt| {
+        send(rt, Action::Tick { now_unix: 200 });
+        for i in 0..100 {
+            save(rt, "", &format!("row-{i:03}"));
+            send(rt, Action::FlushStorage);
+        }
+        send(rt, Action::RestoreLaunch { scope: String::new() });
+        save(rt, "", "row-100");
+        send(rt, Action::FlushStorage);
+        send(rt, Action::Tick { now_unix: 201 });
+        save(rt, "", "row-101");
+        send(rt, Action::FlushStorage);
+        save(rt, "", "row-102");
+    });
+    settle(&rt);
+    assert_eq!(*recorder.events.lock().unwrap(), [Ok(2)]);
+    let patch = wire::decode::<LaunchPatch>(&rt.drain_launch("")).unwrap();
+    let at = |text, time| {
+        Some(LaunchSnapshot {
+            saved_at_unix: time,
+            ..launch(text)
+        })
+    };
+    assert_eq!(patch.snapshot, at("row-099", 200));
+    assert_eq!(restore(&rt, ""), at("row-101", 201));
+    tick(&rt, 260);
+    assert_eq!(restore(&rt, ""), at("row-101", 201));
+    tick(&rt, 261);
+    assert_eq!(restore(&rt, ""), at("row-102", 261));
+}
+
+#[test]
+fn failed_burst_rejects_each_flush_and_retries_the_latest_pending_value() {
+    let dir = Sandbox::new();
+    let (rt, recorder) = backlogged(&dir, |rt| {
+        fs::create_dir(dir.path("snapshot.bin.tmp")).unwrap();
+        for i in 0..8 {
+            save(rt, "", &i.to_string());
+            send(rt, Action::FlushStorage);
+        }
+        assert!(rt.dispatch(&[255]));
+        send(rt, Action::FlushStorage);
+    });
+    settle(&rt);
+    let events = recorder.events.lock().unwrap();
+    assert_eq!(events.len(), 10);
+    for (i, event) in events.iter().enumerate() {
+        let Err(Effect::Rejected { reason }) = event else {
+            panic!("missing rejection")
+        };
+        if i == 8 {
+            assert!(reason.starts_with("undecodable action:"));
+        } else {
+            assert_eq!(reason, "storage flush failed");
+        }
+    }
+    drop(events);
+    assert!(!dir.path(LAUNCH).exists());
+    fs::remove_dir(dir.path("snapshot.bin.tmp")).unwrap();
+    flush(&rt);
+    assert_eq!(restore(&rt, ""), Some(launch("7")));
+}
+
+#[test]
+fn queued_removal_and_shutdown_preserve_the_last_explicitly_flushed_generation() {
+    let dir = Sandbox::new();
+    let (rt, _) = backlogged(&dir, |rt| {
+        for text in ["one", "two"] {
+            save(rt, "", text);
+            send(rt, Action::FlushStorage);
+        }
+        save(rt, "", "old");
+        send(rt, Action::RemoveScope { id: String::new() });
+        save(rt, "", "bad");
+        send(rt, Action::FlushStorage);
+    });
+    rt.shutdown();
+    assert!(rt.flush(Duration::ZERO));
+    let fresh = dir.runtime();
+    assert_eq!(restore(&fresh, ""), Some(launch("two")));
+}
+
 #[test]
 fn last_verified_state_survives_a_gap_in_the_same_worker_batch() {
     use std::sync::mpsc::{SyncSender, sync_channel};

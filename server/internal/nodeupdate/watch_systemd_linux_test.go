@@ -9,13 +9,13 @@ import (
 	"testing"
 )
 
-// fakeSystemdRun writes its first argument and stderr, then exits 1 like a systemd-run that cannot reach a bus.
+// installFailingSystemdRun writes all arguments and stderr, then exits 1 like a systemd-run that cannot reach a bus.
 func installFailingSystemdRun(t *testing.T, stderrText string) string {
 	t.Helper()
 	bin := t.TempDir()
 	log := filepath.Join(t.TempDir(), "systemd-args")
 	script := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$1\" >\"" + log + "\"\n" +
+		"printf '%s\\n' \"$@\" >\"" + log + "\"\n" +
 		"printf '%s' '" + stderrText + "' >&2\n" +
 		"exit 1\n"
 	if err := os.WriteFile(filepath.Join(bin, "systemd-run"), []byte(script), 0o700); err != nil {
@@ -48,12 +48,16 @@ func TestSystemdWatchdogFailureIncludesStderrAndScope(t *testing.T) {
 					t.Fatalf("error %q does not contain %q", msg, want)
 				}
 			}
-			args, err := os.ReadFile(log)
+			rawArgs, err := os.ReadFile(log)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.TrimSpace(string(args)) != tc.wantFlag {
-				t.Fatalf("systemd-run first arg = %q, want %q", strings.TrimSpace(string(args)), tc.wantFlag)
+			lines := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+			if len(lines) == 0 || lines[0] != tc.wantFlag {
+				t.Fatalf("systemd-run first arg = %q, want %q", lines, tc.wantFlag)
+			}
+			if !strings.Contains(string(rawArgs), "--property=UnsetEnvironment=GODEBUG\n") {
+				t.Fatalf("systemd-run args missing --property=UnsetEnvironment=GODEBUG:\n%s", rawArgs)
 			}
 		})
 	}

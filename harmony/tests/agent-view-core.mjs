@@ -49,6 +49,10 @@ export function hostDeepLinks(input) {
   return project(12, 'deep_links', input);
 }
 
+export function hostSideFold(input) {
+  return project(12, 'side_fold', input);
+}
+
 export function hostCardActions(input) {
   return project(12, 'card_actions', input);
 }
