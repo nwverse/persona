@@ -252,27 +252,54 @@ nonisolated extension Interaction {
         return Self.nonMessageOutwardTools.contains(tool)
     }
 
+    /// Blocked body review for a card with no reviewable message body or with a fail-closed outbound review state.
+    private static func blockedOutboundMessageReview() -> OutboundMessageReview {
+        OutboundMessageReview(
+            body: nil, subject: nil, attachments: [], truncated: false,
+            truncationReason: nil, originalRunes: nil,
+            hasEditableDraft: false, textless: false,
+            blockReason: String(localized: "No message body was received, so this can't be allowed.")
+        )
+    }
+
     /// The single body-completeness rule for the complete approval card. `nil` means this card is not governed as an
-    /// outward message card and keeps its own existing rules.
+    /// outward message card and keeps its own existing rules. Mirrors server `proto.NormalizeOutboundReviewState` and
+    /// `proto.EnforceMessagePreviewReviewFloor` together with the trusted `outbound_review_state` enum.
     var outboundMessageReview: OutboundMessageReview? {
         let preview = messagePreview
         let editable = editableText?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasEditable = (editable?.isEmpty == false)
+        // Rule 1: message indicators always win over the declared review state. A gated outward command, one of the
+        // eight outward message channels, a canonical preview or any outbound message metadata reviews as a message
+        // card, so `external_operation_complete` can never exempt it.
+        let hasMessageIndicator = (gatedCommand != nil && outwardWrite == true)
+            || Self.isOutwardMessageChannel(toolName)
+            || preview != nil
+            || hasOutboundMessageMetadata
+        if let state = outboundReviewState {
+            // Rule 2: a declared state outside the message-indicator path is consumed strictly. Only a complete
+            // external operation whose summary is non-blank may approve without a message body; every other state
+            // (message without a body, incomplete, opaque proxy, unknown) fails closed and is never exempted by
+            // `isNonMessageOutwardWrite` or `isExactOwnerProposal`.
+            if !hasMessageIndicator {
+                if state == .externalOperationComplete {
+                    let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !summary.isEmpty { return nil }
+                }
+                return Self.blockedOutboundMessageReview()
+            }
+        }
         guard preview != nil || hasEditable else {
             // Default fail-closed: every outward card without a canonical preview or non-blank editable draft blocks
-            // Allow. Only a non-outward card (existing behavior), an exact owner proposal (its full arguments are shown
-            // unclipped), and an un-gated built-in non-message outward write (full command/operation shown) return nil.
-            // `requires_review` is only a quick-entry floor and never substitutes for the canonical message body, and
-            // non-message connector writes stay blocked until the server contract classifies them.
-            guard !isOutwardCard
-                || isExactOwnerProposal
-                || isNonMessageOutwardWrite else {
-                return OutboundMessageReview(
-                    body: nil, subject: nil, attachments: [], truncated: false,
-                    truncationReason: nil, originalRunes: nil,
-                    hasEditableDraft: false, textless: false,
-                    blockReason: String(localized: "No message body was received, so this can't be allowed.")
-                )
+            // Allow. When the hub declares any outbound review state, the message-card rules apply with no non-message
+            // or owner-proposal exemption. Otherwise (legacy hub, Rule 3) only a non-outward card (existing behavior),
+            // an exact owner proposal (its full arguments are shown unclipped), and an un-gated built-in non-message
+            // outward write (full command/operation shown) return nil. `requires_review` is only a quick-entry floor
+            // and never substitutes for the canonical message body, and non-message connector writes stay blocked
+            // until the server contract classifies them.
+            guard outboundReviewState == nil,
+                  (!isOutwardCard || isExactOwnerProposal || isNonMessageOutwardWrite) else {
+                return Self.blockedOutboundMessageReview()
             }
             return nil
         }

@@ -159,6 +159,18 @@ nonisolated enum AnswerApp: Hashable, Sendable {
     }
 }
 
+/// Closed set of trusted hub outbound review states (server `proto.OutboundReviewState`). Missing, empty and
+/// unrecognized values are resolved at decode time: absent or `""` keeps `nil` for the legacy hub fallback, an
+/// explicit null or any unrecognized non-string/non-empty string becomes `.unknown` and fails closed, and only
+/// the five exact wire values decode to their cases (no trimming or case folding).
+nonisolated enum OutboundReviewState: String, Codable, Hashable, Sendable {
+    case message = "message"
+    case externalOperationComplete = "external_operation_complete"
+    case externalOperationIncomplete = "external_operation_incomplete"
+    case opaqueAgentProxy = "opaque_agent_proxy"
+    case unknown = "unknown"
+}
+
 /// The additive `message_preview` of a single outward send/reply (server `proto.ApprovalMessagePreview`). Only the
 /// fields the approval card reads are decoded; the rest of the wire object is ignored.
 nonisolated struct ApprovalMessagePreview: Codable, Hashable, Sendable {
@@ -318,6 +330,10 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// Canonical preview of a single outward message (body, attachments and truncation). Server-owned; nil on older
     /// hubs and on calls the gate cannot parse unambiguously. The card's `summary` never substitutes for this body.
     var messagePreview: ApprovalMessagePreview? = nil
+    /// Trusted hub outbound review state (`outbound_review_state`, server `proto.OutboundReviewState`).
+    /// Absent or `""` stays nil for the legacy hub fallback; explicit null, non-strings and unrecognized
+    /// non-empty strings decode to `.unknown` without dropping the card.
+    var outboundReviewState: OutboundReviewState? = nil
     /// Trusted server flag for an outward write; runtimes and nodes cannot declare it. Absent on older hubs.
     var outwardWrite: Bool? = nil
     /// Trusted node command-gate summary (`gated_command`). A present non-null value marks a gated command, which can
@@ -387,7 +403,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// cards marked `requires_review`, and every outward message card (quick surfaces do not show the message body).
     var requiresInput: Bool {
         requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval
-            || requiresFullCardReview || isOutwardCard || outboundMessageReview?.isBlocked == true
+            || requiresFullCardReview || isOutwardCard || outboundReviewState != nil
+            || outboundMessageReview?.isBlocked == true
     }
     /// Whether a faceless or compact surface (notification, Siri, watch, Live Activity, urgent call, list preview
     /// card) may one-tap allow this card. Outward cards always open the complete card instead.
@@ -575,6 +592,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
              noHandBack = "no_hand_back", requiresReview = "requires_review", senderOptions = "sender_options", defaultSender = "default_sender",
              editableText = "editable_text", lintReport = "lint_report", draftSHA256 = "draft_sha256",
              messagePreview = "message_preview", outwardWrite = "outward_write",
+             outboundReviewState = "outbound_review_state",
              gatedCommand = "gated_command",
              card, contextView = "context_view",
              reviewReport = "review_report", reviewCount = "review_count", reviewBlockingCount = "blocking_count",
@@ -669,6 +687,25 @@ nonisolated extension Interaction {
         draftSHA256 = c.decodeLossyIfPresent(String.self, forKey: .draftSHA256)
         messagePreview = c.decodeLossyIfPresent(ApprovalMessagePreview.self, forKey: .messagePreview)
         outwardWrite = c.decodeLossyIfPresent(Bool.self, forKey: .outwardWrite)
+        // Fail-closed closed-set decode that never drops the card: an absent key keeps nil (legacy hub
+        // fallback), `""` also maps to nil (absent declaration), an explicit null or a non-string value maps to
+        // `.unknown`, and only an exact raw-value match among the five wire strings maps to its case. No trimming
+        // or case folding is applied.
+        if !c.contains(.outboundReviewState) {
+            outboundReviewState = nil
+        } else if (try? c.decodeNil(forKey: .outboundReviewState)) == true {
+            outboundReviewState = .unknown
+        } else if let raw = try? c.decode(String.self, forKey: .outboundReviewState) {
+            if raw.isEmpty {
+                outboundReviewState = nil
+            } else if let known = OutboundReviewState(rawValue: raw) {
+                outboundReviewState = known
+            } else {
+                outboundReviewState = .unknown
+            }
+        } else {
+            outboundReviewState = .unknown
+        }
         // A present, non-null gated_command must stay non-nil even when its shape is malformed: dropping the gate would
         // reopen the full-card Allow path for a degraded gated send. Absent or explicit null stays nil.
         if c.contains(.gatedCommand), (try? c.decodeNil(forKey: .gatedCommand)) != true {
@@ -766,6 +803,7 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(draftSHA256, forKey: .draftSHA256)
         try c.encodeIfPresent(messagePreview, forKey: .messagePreview)
         try c.encodeIfPresent(outwardWrite, forKey: .outwardWrite)
+        try c.encodeIfPresent(outboundReviewState, forKey: .outboundReviewState)
         try c.encodeIfPresent(gatedCommand, forKey: .gatedCommand)
         try c.encodeIfPresent(card, forKey: .card)
         try c.encodeIfPresent(reviewReport, forKey: .reviewReport)
