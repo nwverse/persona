@@ -183,11 +183,13 @@ func TestConversationDeadline(t *testing.T) {
 	seedReadDocs(t, f, e, []seedReadDoc{{source: "project:atlas", text: "standing"}})
 	p := entriesV2Params("", []string{"atlas"}, "question")
 	p.Scope, p.Visibility, p.Project, p.CallerScene = "owner", "private", "atlas", "owner_leader"
+	release := make(chan struct{})
+	defer close(release)
 	started := make(chan struct{})
-	e.cfg.conversations = &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(ctx context.Context, _ conversationInput) ([]labeledEntry, error) {
+	e.cfg.conversations = &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(context.Context, conversationInput) ([]labeledEntry, error) {
 		close(started)
-		<-ctx.Done()
-		return nil, ctx.Err()
+		<-release
+		return nil, nil
 	}}
 	raw, err := json.Marshal(p)
 	if err != nil {
@@ -195,7 +197,13 @@ func TestConversationDeadline(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := e.handleMemory(t.Context(), "entries", raw)
+		result, err := e.handleMemory(t.Context(), "entries", raw)
+		if err == nil {
+			page := result.(entriesAnswer)
+			if len(page.Entries) != 1 || page.Entries[0].Text != "standing" {
+				err = errors.New("blocked conversation lookup lost the legacy result")
+			}
+		}
 		done <- err
 	}()
 	select {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -211,9 +212,7 @@ func (s bankState) observationFilter(a access, tags []string) any {
 	return map[string]any{"or": choices}
 }
 
-func recallQuery(q string) string {
-	return strings.ToValidUTF8(q[max(0, len(q)-8192):], "")
-}
+func recallQuery(q string) string { return strings.ToValidUTF8(q[max(0, len(q)-8192):], "") }
 
 func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, error) {
 	result := recallResult{Candidates: []candidate{}}
@@ -462,14 +461,11 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	if len(a.Scopes) == 0 {
 		return out, nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	timeout := entriesInteractiveTimeout
 	if p.AllSharedProjects {
 		timeout = sharedProjectsTimeout
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(cmp.Or(ctx, context.Background()), timeout)
 	defer cancel()
 	var extra <-chan []labeledEntry
 	var revocation uint64
@@ -494,7 +490,13 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	entries := []wire.MemoryEntry{}
 	var labels []entryLabels
 	if extra != nil {
-		res.response.extra = <-extra
+		select {
+		case res.response.extra = <-extra:
+		case <-extraCtx.Done():
+			if len(extra) > 0 { // Only this reader can drain a buffered result.
+				res.response.extra = <-extra
+			}
+		}
 	}
 	for _, row := range res.response.extra {
 		entries = append(entries, row.MemoryEntry)
