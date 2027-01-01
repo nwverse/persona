@@ -257,10 +257,7 @@ func TestForgetClearsRejectionsAndReports(t *testing.T) {
 	if !wechatWrongDropKept {
 		t.Fatal("wrong-lineage drop from another source was removed")
 	}
-	rejDisk, err := os.ReadFile(filepath.Join(c.St.Dir, "ledger", "rejections.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	rejDisk := rejectionDiskBytes(t, c.St.Dir)
 	if strings.Contains(string(rejDisk), "wd-lark") || !strings.Contains(string(rejDisk), "wd-wechat") {
 		t.Fatalf("rejection disk retention mismatch: %s", rejDisk)
 	}

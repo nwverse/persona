@@ -1,6 +1,8 @@
 package curate
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +11,18 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
+
+func rejectionDiskBytes(t *testing.T, dir string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, "ledger", "rejections.jsonl"))
+	if os.IsNotExist(err) {
+		b, err = os.ReadFile(filepath.Join(dir, "state.json"))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
 
 func wrongDropFixture(t *testing.T) (*Curator, *entry.Entry, entry.Evidence, entry.Evidence) {
 	t.Helper()
@@ -167,7 +181,7 @@ func TestColdWrongLineageTargetRecordsIncomingEvidence(t *testing.T) {
 	old := &entry.Entry{
 		ID: id, Facet: entry.World, Grain: entry.Action, Text: text, Status: entry.Dormant,
 		Origin: entry.Behavior, First: "2026-09-01", Last: "2026-09-01", Count: 1,
-		Updated: "2026-09-01T00:00:00Z", LedgerRef: "lr-cold-only", Evidence: []entry.Evidence{owner},
+		Updated: "2026-09-01T00:00:00Z", Members: []string{"member-cold-block"}, Evidence: []entry.Evidence{owner},
 	}
 	st.Lock()
 	st.S.Entries[id] = old
@@ -186,7 +200,7 @@ func TestColdWrongLineageTargetRecordsIncomingEvidence(t *testing.T) {
 	c := &Curator{St: reopened, Cfg: Defaults(), Loc: time.UTC, Now: func() time.Time {
 		return time.Date(2027, 1, 3, 4, 0, 0, 0, time.UTC)
 	}}
-	c.St.S.WrongLineages = []entry.LineageTombstone{{LedgerRef: "lr-cold-only", MarkedAt: "2027-01-02"}}
+	c.St.S.WrongLineages = []entry.LineageTombstone{{EvidenceIDs: []string{"member-cold-block"}, MarkedAt: "2027-01-02"}}
 	incoming := &entry.Entry{Facet: entry.World, Grain: entry.Action, Text: text, Evidence: []entry.Evidence{owner}}
 	c.St.Lock()
 	got := c.Observe(incoming, "cold-test")
@@ -199,6 +213,7 @@ func TestColdWrongLineageTargetRecordsIncomingEvidence(t *testing.T) {
 func TestNearWrongLineageDropRecordsAtEntryGate(t *testing.T) {
 	c, e, _, _ := wrongDropFixture(t)
 	e.Text = "archive potting soil receipts in the garden binder carefully"
+	e.Scopes = []entry.Scope{{Kind: entry.ScopeProject, Name: "synthetic-project"}}
 	ts := entry.LineageTombstone{
 		TextFingerprint: "archive potting soil receipts in the garden binder careful",
 		NearScope:       store.EntryObjectScope(e), MarkedAt: "2027-01-02",
