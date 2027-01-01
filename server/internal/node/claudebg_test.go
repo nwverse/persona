@@ -15,7 +15,6 @@ import (
 )
 
 func TestClaudeBgPluginInputWithoutPeerInbox(t *testing.T) {
-	shortPluginWaits(t)
 	for _, tc := range []struct{ entrypoint, status, mode string }{
 		{"cli", "idle", "submit"},
 		{"claude-desktop-3p", "idle", "submit"},
@@ -23,6 +22,7 @@ func TestClaudeBgPluginInputWithoutPeerInbox(t *testing.T) {
 	} {
 		t.Run(tc.entrypoint+"/"+tc.status, func(t *testing.T) {
 			n, f, home := herdrNode(t)
+			shortPluginWaits(n)
 			noPaneEnv(t)
 			p := bgTranscript(t, home, home, sidA, "plan")
 			writeOutsideClaude(t, home, sidA, tc.entrypoint, tc.status, nil, nil)

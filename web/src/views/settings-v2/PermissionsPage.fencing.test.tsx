@@ -58,7 +58,6 @@ vi.mock("../../lib/api", async (orig) => {
       if (path === "/assistant" && method === "GET") {
         return Promise.resolve(mocks.profiles[manager] ?? {
           manager,
-          readonly_mode: "sandbox",
           approval_mirror_main: false,
           approval_inline_preview: true,
           approval_inline_preview_max_chars: 1200,

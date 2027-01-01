@@ -4,10 +4,11 @@ import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetConversationLookupCache, setLinkPrefetcher } from "../lib/link-more";
 import { LinkManager } from "../lib/manager-choice";
 import { closePanel, getPanel } from "../lib/panel";
+import { resetPathPresence } from "../lib/path-presence";
 import { applyCompleteSessions, getState, rememberSessionRow, rowHints, updateTodoCache } from "../lib/store";
 import type { Todo } from "../lib/todos";
 import type { Session } from "../lib/types";
@@ -53,6 +54,7 @@ describe("inline Markdown links", () => {
   beforeEach(() => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     api.mockClear();
+    resetPathPresence();
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -63,6 +65,7 @@ describe("inline Markdown links", () => {
     host.remove();
     closePanel();
     setLinkPrefetcher(() => {});
+    resetPathPresence();
     Object.assign(getState(), { assistant: null, sessions: {}, sessionSummaries: [], machines: [] });
     updateTodoCache(() => ({ todos: [] }));
     vi.unstubAllGlobals();
@@ -438,6 +441,11 @@ describe("inline Markdown links", () => {
   });
 
   describe("conversation:// and persona://conversation/ Markdown links", () => {
+    beforeAll(async () => {
+      // Preload the lazy exact-lookup chunk outside individual tests so cold parallel transforms
+      // do not outlast vi.waitFor's timeout during focus prefetch.
+      await import("../lib/conversation-lookup");
+    }, 60_000);
     afterEach(() => {
       history.replaceState(null, "", "/");
       closePanel();
@@ -561,14 +569,17 @@ describe("inline Markdown links", () => {
 
         await act(async () => {
           fromLookup.focus();
-          await Promise.resolve();
+          await vi.dynamicImportSettled();
         });
-        await vi.waitFor(() => {
+        await vi.waitFor(async () => {
+          await act(async () => {
+            await Promise.resolve();
+          });
           expect(fromLookup.getAttribute("href")).toBe(`/s/computer/${pagedSid}`);
           expect(fromLookup.getAttribute("role")).toBeNull();
           expect(fromLookup.getAttribute("tabindex")).toBeNull();
           expect(fromLookup.textContent).toBe("Paged Worker");
-        });
+        }, { timeout: 4000 });
 
         let opened = true;
         act(() => {
@@ -591,7 +602,7 @@ describe("inline Markdown links", () => {
         getState().conn = prevConn;
         getState().features = prevFeatures;
         getState().agentSummaries = prevAgentSummaries;
-        resetConversationLookupCache();
+        act(() => resetConversationLookupCache());
       }
     });
   });

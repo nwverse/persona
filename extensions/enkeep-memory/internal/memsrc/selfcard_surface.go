@@ -462,7 +462,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 	}
 	limit := min(max(p.Limit, 1), MaxLimit)
 	effectiveUnified := p.UnifiedLine || NormalizeStandingProfile(p.StandingProfile) == StandingProfileApplicability
-	res := Result{Entries: make([]Entry, 0, min(limit, 64)), Tagged: true, StandingBytes: Core15TotalBudgetBytes}
+	res := Result{Entries: make([]Entry, 0, min(limit, 64)), Tagged: true, StandingBytes: Core15TotalBudgetBytes, StandingFirst: p.StandingReady && !p.HasSceneParams()}
 
 	selfCardItems := make([]item, 0, len(selfCardSurface.Entries))
 	selfCardIDs := make(map[string]bool, len(selfCardSurface.Entries))
@@ -477,7 +477,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 	}
 	sort.Slice(selfCardItems, func(i, j int) bool { return before(selfCardItems[i].key(), selfCardItems[j].key()) })
 
-	size := 64
+	size := resultEnvelopeBytes(res)
 	emittedKeys := make([]key, 0, min(limit, 64))
 	emit := func(x Entry, k key) bool {
 		if hub {

@@ -1,5 +1,12 @@
 # Lessons: Android
 
+## Compare the local snapshot, not the manager overlay (#52366)
+
+`Session` can fill an absent state from `status`. After decoding, an idle row with pending interactions
+cannot tell a triage replay whether the hub supplied that state. Likewise `Supervision` does not retain
+`parked` hold details. A shadow must report unsupported inputs separately from native failures and matches.
+Observe local entries before applying the manager tray. Test both the real Kotlin readers and the JNI bridge.
+
 ## An open chat can be folded under another one (#50240)
 
 A bot's old main chat and its closed chats become side sessions of the new main chat. `rememberChildSessionHome` reads the

@@ -280,9 +280,9 @@ var nodeIDMints = map[string]string{
 	"Node.openAssistantCodex": "an assistant conversation's Codex thread: assistant.send of a new conversation (KeepStart), a segment's (Starting)",
 	"Node.spawnAssistantWith": "an assistant conversation's process when none is given: assistant.send (KeepStart), a warm spare (assistant.warm), listed only once an assistant.send takes it, which answers under its id (KeepStart)",
 	// Another id, no session's.
-	"Node.ccPluginInterrupt":                     "a message to Claude Code's channel plugin",
-	"Node.ccPluginSend":                          "a message to Claude Code's channel plugin",
-	"Node.ccPluginSetSettings":                   "a message to Claude Code's channel plugin",
+	"ccplugin.Delivery.Interrupt":                "a message to Claude Code's channel plugin",
+	"ccplugin.Delivery.Send":                     "a message to Claude Code's channel plugin",
+	"ccplugin.Delivery.Settings":                 "a message to Claude Code's channel plugin",
 	"Node.prepareClaudeTakeover":                 "a takeover's token (the takeover resumes the session's own id)",
 	"Node.prepareCodexTakeover":                  "a takeover's token (the takeover resumes the session's own id)",
 	"Node.runtimeAsk":                            "a runtime's question's key",
@@ -297,7 +297,10 @@ var nodeIDMints = map[string]string{
 	"codexdesktop.Driver.SendOrHoldCodexDesktop": "a held desktop message's client id",
 	"codexdesktop.Driver.StartCodexDesktopTurn":  "a desktop turn message's client id",
 	"codexdesktop.codexDesktop.request":          "a Codex desktop bus RPC request id",
-	"scriptInteractionID":                        "an interaction's id",
+	"hooks.InteractionID":                        "a hook interaction",
+	"hooks.Observer.Notify":                      "a spooled notification",
+	"hooks.Spool.keepHookEvent":                  "a deferred hook event",
+	"hooks.ScriptInteractionID":                  "an interaction's id",
 	"standby.keep":                               "a spooled hook entry's id",
 	"var processIdentity":                        "this node process's instance",
 }
@@ -306,6 +309,8 @@ var nodeIDMints = map[string]string{
 // subpackage entries in nodeIDMints.
 var nodeIDMintDirs = []struct{ dir, prefix string }{
 	{filepath.Join("..", "node"), ""},
+	{filepath.Join("..", "node", "agentexec", "claude", "ccplugin"), "ccplugin."},
+	{filepath.Join("..", "node", "hooks"), "hooks."},
 	{filepath.Join("..", "node", "agentexec", "codex", "codexdaemon"), "codexdaemon."},
 	{filepath.Join("..", "node", "agentexec", "codex", "codexdesktop"), "codexdesktop."},
 }
@@ -335,7 +340,7 @@ func TestEveryIDTheNodeMakesIsListed(t *testing.T) {
 }
 
 // nodeIDMakers are the functions (a method as Type.name; a package-level variable as var name) of the package in dir that
-// call newUUID or name "thread/start".
+// call newUUID or uuid.NewString, or name "thread/start".
 func nodeIDMakers(t *testing.T, dir string) []string {
 	t.Helper()
 	var out []string
@@ -345,6 +350,10 @@ func nodeIDMakers(t *testing.T, dir string) []string {
 			case *ast.CallExpr:
 				id, ok := c.Fun.(*ast.Ident)
 				found = found || ok && id.Name == "newUUID"
+				if fn, ok := c.Fun.(*ast.SelectorExpr); ok && fn.Sel.Name == "NewString" {
+					pkg, ok := fn.X.(*ast.Ident)
+					found = found || ok && pkg.Name == "uuid"
+				}
 			case *ast.BasicLit:
 				s, _ := strconv.Unquote(c.Value)
 				found = found || s == "thread/start"

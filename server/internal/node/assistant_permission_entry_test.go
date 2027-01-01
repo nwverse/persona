@@ -63,7 +63,7 @@ func TestAssistantLarkAlwaysRechecksHub(t *testing.T) {
 	n.processes.Register(session, "", testProc(agentexec.ProcessStart{ID: session}))
 	n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 	// A grant cached before the upgrade must not bypass the hub either.
-	n.gateAlways.Remember(session, "POST /conversations/*/messages")
+	n.commands.Routes().Remember(session, "POST /conversations/*/messages")
 	allow := true
 	fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &allow, Always: true} }
 	ix := proto.Interaction{SessionID: session, ExpiresAt: time.Now().Add(time.Minute)}
@@ -71,7 +71,7 @@ func TestAssistantLarkAlwaysRechecksHub(t *testing.T) {
 		fh.mu.Lock()
 		allow = i == 0
 		fh.mu.Unlock()
-		d, _, err := n.larkCheck(context.Background(), session, t.TempDir(), `ex POST /conversations/7123/messages '{"text":"hello"}'`, ix)
+		d, _, err := n.commandGate().Check(context.Background(), session, t.TempDir(), `ex POST /conversations/7123/messages '{"text":"hello"}'`, ix)
 		if err != nil || d != want || len(fh.interactions()) != i+1 {
 			t.Fatalf("call %d: decision %q, err %v, cards %d", i, d, err, len(fh.interactions()))
 		}

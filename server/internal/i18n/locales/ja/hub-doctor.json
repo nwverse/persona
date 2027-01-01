@@ -70,6 +70,8 @@
   "proxy_protocol_idle": "TLS ポートにのみ適用されますが、public.tls_listen が無効なため、現在は効果がありません",
   "proxy_protocol_invalid": "設定に誤りがあり、Persona サーバーを起動できません：{error}",
   "proxy_protocol_ok": "{sources} からの PROXY ヘッダーを読み取ります。正しく設定されると、Persona サーバーのログでインターネットからの接続元がループバックと表示されなくなります",
+  "trusted_proxy_invalid": "設定に誤りがあり、Persona サーバーを起動できません：{error}",
+  "trusted_proxy_ok": "{sources} からの {header} Ed25519 JWS アサーションを受け付けます（検証鍵 {keys} 件）",
   "public_plaintext_off": "無効",
   "public_plaintext_on": "インターネットからの平文接続が有効です。false にしてPersona サーバーを再起動し、インターネットからは HTTPS で接続してください",
   "push_bad_one": "{way}。{count} 台のデバイスがプッシュ通知を受け取れないか、直近の通知を送信できませんでした（下記参照）",

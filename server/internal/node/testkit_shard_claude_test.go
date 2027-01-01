@@ -4,12 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/acceptloop"
-	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 	"io"
 	"net"
 	"net/http"
@@ -24,7 +18,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/acceptloop"
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 // Universal claude helpers for every node compile shard. Mechanically split from the former
@@ -73,10 +74,8 @@ func claudeRoot(t *testing.T, dir string) string {
 	return dir
 }
 
-func shortPluginWaits(t *testing.T) {
-	oldPick, oldSubmit, oldConfirm := ccPluginPickupWait, ccPluginSubmitWait, ccPluginConfirmWait
-	ccPluginPickupWait, ccPluginSubmitWait, ccPluginConfirmWait = 500*time.Millisecond, 300*time.Millisecond, 600*time.Millisecond
-	t.Cleanup(func() { ccPluginPickupWait, ccPluginSubmitWait, ccPluginConfirmWait = oldPick, oldSubmit, oldConfirm })
+func shortPluginWaits(n *Node) {
+	n.pluginDelivery = ccplugin.NewDelivery(500*time.Millisecond, 300*time.Millisecond, 600*time.Millisecond, 0)
 }
 
 // pluginPost is one request of the plugin's: the status and the JSON answer.
@@ -504,7 +503,7 @@ func fakeClaudeHomeFiles(t *testing.T, script string) {
 	if runtime.GOOS == "windows" {
 		path = bin // PowerShell starts claude.exe from here; Windows has no /usr/bin
 	}
-	t.Setenv("PATH", path)
+	installTestToolPath(t, path)
 	// Clear shell-inherited gateway/model vars so assertions measure only the launcher's declaration (#10365).
 	for _, k := range append([]string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "ENABLE_TOOL_SEARCH", "ANTHROPIC_BASE_URL"}, nodeassistant.ClaudeModelVars()...) {
 		t.Setenv(k, "")

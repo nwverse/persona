@@ -292,6 +292,10 @@ func (s *cursorACPSession) updateContextUsageLocked(lookup func(model string, re
 		s.contextTokens = 0
 		if s.recordedWindow > 0 {
 			s.contextWindow = s.recordedWindow
+		} else if w := parseCursorContextOption(s.acpContext); w > 0 {
+			s.contextWindow = w
+		} else if strings.HasSuffix(strings.ToLower(strings.TrimSpace(s.model)), proto.OneMillionSuffix) {
+			s.contextWindow = 1_000_000
 		}
 		return 0, s.contextWindow
 	}

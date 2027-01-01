@@ -17,6 +17,7 @@ import json
 import os
 import posixpath
 from pathlib import Path, PurePosixPath
+import queue
 import re
 import ntpath
 import shutil
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from typing import NamedTuple, Optional
 import zlib
@@ -71,6 +73,17 @@ PROTOCOL_CONST_LINE = re.compile(
 BUILD_PATHS = ("web", "browser-extension", "server", "sdk/go", "integrations", "scripts",
                "schema/extension", "schema/configuration", "spec/fixtures")
 PROGRESS_INTERVAL = 0.75
+# Web development builds overlap at most two Go targets. The Node heap cap keeps
+# the two independent web processes from exhausting a workstation that also runs agents.
+BUILD_TARGET_WORKERS = 2
+NODE_HEAP_LIMIT_MB = 6144
+# The TypeScript and Vite steps each peak around 4-5 GiB RSS, so low-memory hosts serialize them and
+# defer Go targets until the Web build finishes. Unknown memory uses the conservative policy.
+WEB_OVERLAP_MIN_MEMORY_GB = 24
+# internal/hub embeds the generated web dist, while internal/runtimepkg embeds generated runtime
+# packages. persona-node and persona-manager never import internal/hub, so they can start as soon as
+# runtime generation finishes, overlapping the web build. personad and persona-hub wait for web assets.
+WEB_EMBEDDED_PROGRAMS = frozenset({"personad", "persona-hub"})
 
 
 class RuntimePathSpec(NamedTuple):
@@ -381,18 +394,24 @@ def interrupt(*_):
     raise Cancelled()
 
 
-def run(argv, cwd=None, env=None, output=False, timeout=1800, on_tick=None):
+def run(argv, cwd=None, env=None, output=False, timeout=1800, on_tick=None, processes=None):
     # Do not echo argv: Git credentials, database URLs and hooks can be private.
     process = None
+    # signal.signal is only available in the main thread. Parallel build workers are managed by
+    # ProcessRegistry, which terminates their process groups on failure or cancellation.
+    main_thread = threading.current_thread() is threading.main_thread()
+    cancellation = defer_cancellation() if main_thread else contextlib.nullcontext(None)
     with contextlib.ExitStack() as stack:
         try:
             # A cancellation during Popen must reach the cleanup below once the
             # child group exists and its leader is available to signal and reap.
-            with defer_cancellation() as pending:
+            with cancellation as pending:
                 try:
                     process = stack.enter_context(subprocess.Popen(
                         argv, cwd=cwd, env=env, start_new_session=True,
                         stdout=subprocess.PIPE if output else None, text=output))
+                    if processes is not None:
+                        processes.add(process)
                 except FileNotFoundError as exc:
                     if cwd is not None and not Path(cwd).is_dir():
                         raise
@@ -412,7 +431,12 @@ def run(argv, cwd=None, env=None, output=False, timeout=1800, on_tick=None):
         except BaseException:
             if process is None:
                 raise
-            with defer_cancellation():
+            cleanup_cancellation = (
+                defer_cancellation()
+                if threading.current_thread() is threading.main_thread()
+                else contextlib.nullcontext(None)
+            )
+            with cleanup_cancellation:
                 # Signal the whole child group, first allowing hook cleanup.
                 # Timeout and cancellation share the same bounded escalation.
                 for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
@@ -434,10 +458,355 @@ def run(argv, cwd=None, env=None, output=False, timeout=1800, on_tick=None):
                     except ProcessLookupError:
                         break
                     time.sleep(max(0, deadline - time.monotonic()))
+            if processes is not None:
+                processes.discard(process)
             raise
         if process.returncode:
+            if processes is not None:
+                processes.discard(process)
             raise subprocess.CalledProcessError(process.returncode, argv)
+        if processes is not None:
+            processes.discard(process)
         return stdout
+
+
+class ProcessRegistry:
+    """Track process groups started by parallel build workers for bounded cancellation."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._processes = set()
+
+    def add(self, process):
+        with self._lock:
+            self._processes.add(process)
+
+    def discard(self, process):
+        with self._lock:
+            self._processes.discard(process)
+
+    def terminate(self):
+        with self._lock:
+            processes = list(self._processes)
+        for process in processes:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            if all(process.poll() is not None for process in processes):
+                break
+            time.sleep(0.05)
+        for process in processes:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        for process in processes:
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+timing_lock = threading.Lock()
+
+
+def log_timing(label, seconds, status="completed"):
+    with timing_lock:
+        print(f"development build timing: {label} {seconds:.3f}s {status}", flush=True)
+
+
+def run_timed(label, argv, **kwargs):
+    started = time.monotonic()
+    try:
+        result = run(argv, **kwargs)
+    except BaseException:
+        log_timing(label, time.monotonic() - started, "failed")
+        raise
+    log_timing(label, time.monotonic() - started)
+    return result
+
+
+@contextlib.contextmanager
+def timed(label):
+    started = time.monotonic()
+    try:
+        yield
+    except BaseException:
+        log_timing(label, time.monotonic() - started, "failed")
+        raise
+    log_timing(label, time.monotonic() - started)
+
+
+def node_build_environment(env):
+    # heap.mjs preserves an existing cap, so normalize it to the development-build limit.
+    options = re.sub(r"(?:^|\s)--max-old-space-size(?:=|\s+)\d+", "", env.get("NODE_OPTIONS", ""))
+    options = (options + f" --max-old-space-size={NODE_HEAP_LIMIT_MB}").strip()
+    return dict(env, NODE_OPTIONS=options)
+
+
+def web_build_environment(env, web):
+    # npm scripts add node_modules/.bin to PATH; invoking their individual steps directly must do the same.
+    web_env = node_build_environment(env)
+    bin_dir = str(Path(web) / "node_modules" / ".bin")
+    web_env["PATH"] = bin_dir + os.pathsep + web_env.get("PATH", "")
+    return web_env
+
+
+def physical_memory_bytes():
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        try:
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+        except OSError:
+            pass
+    return None
+
+
+def web_build_overlaps():
+    memory = physical_memory_bytes()
+    return memory is not None and memory >= WEB_OVERLAP_MIN_MEMORY_GB * (1024 ** 3)
+
+
+def target_worker_count():
+    # Two target workers is the intended ceiling; small CPUs or memory leave headroom for the hub and agents.
+    cores = os.cpu_count() or 1
+    workers = max(1, min(BUILD_TARGET_WORKERS, cores // 4))
+    memory = physical_memory_bytes()
+    if memory is not None:
+        memory_workers = max(1, min(BUILD_TARGET_WORKERS, int((memory / (1024 ** 3) - 12) // 8)))
+        workers = min(workers, memory_workers)
+    return workers
+
+
+def go_package_jobs(workers):
+    cores = os.cpu_count() or 1
+    return max(1, min(4, cores // max(1, workers)))
+
+
+class TargetBuildPool:
+    def __init__(self, targets, server, env, tags, ldflags, request, root, artifacts,
+                 progress, workers, package_jobs, processes, overlap_web_go=True):
+        self.targets = targets
+        self.server = server
+        self.env = env
+        self.tags = tags
+        self.ldflags = ldflags
+        self.request = request
+        self.root = root
+        self.artifacts = artifacts
+        self.progress = progress
+        self.workers = workers
+        self.package_jobs = package_jobs
+        self.processes = processes
+        self.overlap_web_go = overlap_web_go
+        self.runtime_ready = threading.Event()
+        self.web_ready = threading.Event()
+        self.failed = threading.Event()
+        self.error = None
+        self.results = {}
+        self.skipped = []
+        self.completed = 0
+        self.active = set()
+        self._state_lock = threading.Lock()
+        self._progress_started = False
+        self._threads = []
+        self._early = queue.Queue()
+        self._late = queue.Queue()
+        for target in targets:
+            if target[0] in WEB_EMBEDDED_PROGRAMS:
+                self._late.put(target)
+            else:
+                self._early.put(target)
+
+    def start(self):
+        for _ in range(max(1, self.workers)):
+            thread = threading.Thread(target=self._worker, daemon=True)
+            thread.start()
+            self._threads.append(thread)
+
+    def fail(self, error):
+        with self._state_lock:
+            if self.error is None:
+                self.error = error
+        self.failed.set()
+        self.processes.terminate()
+
+    def mark_go_step_started(self):
+        with self._state_lock:
+            self._progress_started = True
+            self._emit_locked()
+
+    def _emit_locked(self):
+        label = ""
+        if self.active:
+            program, platform = sorted(self.active)[0]
+            if GO_TARGET.fullmatch(platform):
+                label = f"{program} ({platform})"
+        self.progress.update(force=True, item_done=self.completed,
+                             item_total=len(self.targets), item_label=label)
+
+    def tick(self):
+        with self._state_lock:
+            if self._progress_started:
+                self.progress.emit()
+
+    def _worker(self):
+        try:
+            if not self.overlap_web_go:
+                while not self.web_ready.wait(0.1):
+                    if self.failed.is_set():
+                        return
+            self._drain(self._early, wait_runtime=True)
+            while not self.web_ready.wait(0.1):
+                if self.failed.is_set():
+                    return
+            self._drain(self._late, wait_runtime=False)
+        except BaseException as exc:
+            self.fail(exc)
+
+    def _drain(self, jobs, *, wait_runtime):
+        if wait_runtime:
+            while not self.runtime_ready.wait(0.1):
+                if self.failed.is_set():
+                    return
+        while not self.failed.is_set():
+            try:
+                target = jobs.get_nowait()
+            except queue.Empty:
+                return
+            self.build_target(target)
+
+    def build_target(self, target):
+        program, platform, goos, arch = target
+        key = (program, platform)
+        binary = self.root / binary_name(program, platform)
+        archive = self.artifacts / (binary.name + ".gz")
+        build_env = dict(self.env, GOOS=goos, GOARCH=arch)
+        argv = ["go", "build", "-tags", self.tags, "-trimpath", "-p", str(self.package_jobs),
+                "-ldflags", self.ldflags, "-o", str(binary), "./cmd/" + program]
+        started = time.monotonic()
+        with self._state_lock:
+            self.active.add(key)
+            if self._progress_started:
+                self._emit_locked()
+        try:
+            run_timed(f"go_build:{binary.name}", argv, cwd=self.server, env=build_env,
+                      on_tick=self.tick, processes=self.processes)
+        except subprocess.CalledProcessError as exc:
+            if self.failed.is_set():
+                raise
+            if platform in PLATFORMS:
+                self.fail(exc)
+                raise
+            print(f"development build: {program} unavailable for {platform}", flush=True)
+            log_timing(f"target:{binary.name}", time.monotonic() - started, "skipped")
+            with self._state_lock:
+                self.skipped.append(key)
+                self.active.discard(key)
+                self.completed += 1
+                if self._progress_started:
+                    self._emit_locked()
+            return
+        except BaseException as exc:
+            self.fail(exc)
+            raise
+
+        try:
+            if sys.platform == "darwin" and goos == "darwin":
+                runtime = Path(self.request["runtime"])
+                hub = Path(self.request["installed_hub_binary"])
+                installed = hub if program == "personad" else hub.parent / program
+                if not installed.is_file():
+                    packaged = hub.parent / "nodes" / binary.name
+                    if packaged.is_file():
+                        installed = packaged
+                run_timed(f"macsign:{binary.name}",
+                          [sys.executable, str(self.root / "macsign.py"), "binary", str(binary), str(installed),
+                           str(runtime), program, "--fallback", str(hub)],
+                          processes=self.processes)
+
+            compress_started = time.monotonic()
+            with binary.open("rb") as source:
+                native = compress_program(source, archive)
+            log_timing(f"compress:{archive.name}", time.monotonic() - compress_started)
+            digest_started = time.monotonic()
+            archive_sha = digest(archive)
+            log_timing(f"digest:{archive.name}", time.monotonic() - digest_started)
+            entry = {"name": archive.name, "size": archive.stat().st_size,
+                     "sha256": archive_sha, "binary_sha256": native}
+        except BaseException as exc:
+            self.fail(exc)
+            raise
+
+        with self._state_lock:
+            self.results[key] = entry
+            self.active.discard(key)
+            self.completed += 1
+            if self._progress_started:
+                self._emit_locked()
+        log_timing(f"target:{binary.name}", time.monotonic() - started)
+
+    def join(self):
+        for thread in self._threads:
+            thread.join()
+        if self.error is not None:
+            raise self.error
+
+    def close(self):
+        self.failed.set()
+        self.processes.terminate()
+        for thread in self._threads:
+            thread.join(timeout=30)
+
+
+def run_web_build(web, web_env, processes, pool, *, parallel):
+    errors = []
+
+    def run_step(label, argv):
+        try:
+            run_timed(label, argv, cwd=web, env=web_env, processes=processes)
+        except BaseException as exc:
+            errors.append(exc)
+            pool.fail(exc)
+
+    def raise_if_failed():
+        if pool.error is not None:
+            raise pool.error
+        if errors:
+            raise errors[0]
+
+    def run_pake_and_vite():
+        run_step("web_pake", ["npm", "run", "pake:build"])
+        raise_if_failed()
+        run_step("web_vite", ["node", "scripts/heap.mjs", "vite", "build",
+                              "--mode", "development-update"])
+
+    if parallel:
+        typecheck = threading.Thread(target=lambda: run_step(
+            "web_typecheck", ["node", "scripts/typecheck.mjs", "--src-only"]), daemon=True)
+        main_build = threading.Thread(target=run_pake_and_vite, daemon=True)
+        typecheck.start()
+        main_build.start()
+        typecheck.join()
+        main_build.join()
+        raise_if_failed()
+    else:
+        run_step("web_pake", ["npm", "run", "pake:build"])
+        raise_if_failed()
+        run_step("web_typecheck", ["node", "scripts/typecheck.mjs", "--src-only"])
+        raise_if_failed()
+        run_step("web_vite", ["node", "scripts/heap.mjs", "vite", "build",
+                              "--mode", "development-update"])
+        raise_if_failed()
+    run_step("web_subapps", ["node", "scripts/build-subapps.mjs"])
+    raise_if_failed()
 
 
 def digest(path, on_read=None):
@@ -660,10 +1029,14 @@ def build(request, progress=None):
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("development build requires a full commit")
     root = Path(request["work"])
+    build_started = time.monotonic()
     with (root.parent / "repo-cache.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        fetch_started = time.monotonic()
         ancestors = prepare_source(root, commit)
+        log_timing("fetch", time.monotonic() - fetch_started)
         artifacts = build_artifacts(request, progress)
+    log_timing("build_total", time.monotonic() - build_started)
     return {"ancestors": ancestors, "artifacts": str(artifacts)}
 
 
@@ -673,31 +1046,13 @@ def build_artifacts(request, progress):
     artifacts.mkdir()
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", CGO_ENABLED="0")
     privacy_env = dict(env, GIT_INDEX_FILE=str(root / "build-inputs.index"))
-    run(["git", "add", "--force", "."], source, privacy_env)
+    run_timed("git_add", ["git", "add", "--force", "."], cwd=source, env=privacy_env)
     web, server = source / "web", source / "server"
-    progress.step("npm_install")
-    run(["npm", "ci", "--no-audit", "--no-fund"], web, env)
-    progress.step("web_build")
-    run(["npm", "run", "build:development"], web, privacy_env)
-    shutil.copytree(web / "dist", server / "internal/hub/webdist", dirs_exist_ok=True)
-    progress.step("runtime_packages")
-    run(["go", "run", "./internal/webasset/precompress", "internal/hub/webdist"], server, env)
-    # Runtime assets are build inputs, not a test or release pipeline.
-    run(["go", "generate", "./internal/runtimepkg"], server, env)
-    flags = (f'-s -w -X main.version={request["version"]} -X main.channel=release '
-             f'-X main.build={request["build"]} -X main.commit={selected["commit"]}')
-    if selected.get("updated_at"):
-        flags += " -X " + shlex.quote("main.commitTime=" + selected["updated_at"])
-    if request.get("release_url"):
-        flags += " -X " + shlex.quote("main.updateURL=" + request["release_url"])
-    tags = (server / "build-tags.txt").read_text().strip()
-    manifest = {"commit": selected["commit"], "version": request["version"], "build": request["build"],
-                "files": {}, "programs": {}, "nodes": {"persona-node": {}}}
-    progress.step("go_build")
-    # Only targets from the Go toolchain may become paths, env values or labels.
     if request["platform"] not in PLATFORMS:
         raise ValueError("unsupported Hub platform")
-    dist = run(["go", "tool", "dist", "list"], server, env, output=True)
+    tags = (server / "build-tags.txt").read_text().strip()
+    # Only targets from the Go toolchain may become paths, env values or labels.
+    dist = run_timed("go_tool_dist_list", ["go", "tool", "dist", "list"], cwd=server, env=env, output=True)
     available = {p.replace("/", "-") for p in dist.splitlines() if re.fullmatch(r"[a-z0-9]+/[a-z0-9]+", p)}
     managers = set(request.get("manager_platforms", ())) | {request["platform"]}
     targets = []
@@ -707,53 +1062,96 @@ def build_artifacts(request, progress):
             programs.append("persona-manager")
         if platform == request["platform"]:
             programs.append("persona-hub")
-        targets.extend((program, platform) for program in programs)
-    for i, (program, platform) in enumerate(targets):
         goos, arch = platform.split("-")
-        label = f"{program} ({platform})" if GO_TARGET.fullmatch(platform) else ""
-        progress.update(force=i == 0, item_done=i, item_total=len(targets), item_label=label)
-        binary = root / binary_name(program, platform)
+        targets.extend((program, platform, goos, arch) for program in programs)
+
+    flags = (f'-s -w -X main.version={request["version"]} -X main.channel=release '
+             f'-X main.build={request["build"]} -X main.commit={selected["commit"]}')
+    if selected.get("updated_at"):
+        flags += " -X " + shlex.quote("main.commitTime=" + selected["updated_at"])
+    if request.get("release_url"):
+        flags += " -X " + shlex.quote("main.updateURL=" + request["release_url"])
+    manifest = {"commit": selected["commit"], "version": request["version"], "build": request["build"],
+                "files": {}, "programs": {}, "nodes": {"persona-node": {}}}
+
+    processes = ProcessRegistry()
+    web_overlap = web_build_overlaps()
+    workers = target_worker_count()
+    package_jobs = go_package_jobs(workers)
+    pool = TargetBuildPool(targets, server, env, tags, flags, request, root, artifacts,
+                           progress, workers, package_jobs, processes, web_overlap)
+    pool.start()
+
+    runtime_error = []
+
+    def generate_runtime_packages():
         try:
-            run(["go", "build", "-tags", tags, "-trimpath", "-ldflags", flags,
-                 "-o", str(binary), "./cmd/" + program], server, dict(env, GOOS=goos, GOARCH=arch),
-                on_tick=progress.emit if progress.send is not None else None)
-        except subprocess.CalledProcessError:
-            if platform in PLATFORMS:
-                raise
-            # Some third-party dependencies support fewer ports than Go. An
-            # unbuilt optional program stays absent from the published manifest.
-            print(f"development build: {program} unavailable for {platform}", flush=True)
-            continue
-        if sys.platform == "darwin" and goos == "darwin":
-            runtime = Path(request["runtime"])
-            hub = Path(request["installed_hub_binary"])
-            installed = hub if program == "personad" else hub.parent / program
-            if not installed.is_file():
-                packaged = hub.parent / "nodes" / binary.name
-                if packaged.is_file():
-                    installed = packaged
-            run([sys.executable, str(root / "macsign.py"), "binary", str(binary), str(installed),
-                 str(runtime), program, "--fallback", str(hub)])
-        archive = artifacts / (binary.name + ".gz")
-        with binary.open("rb") as src:
-            native = compress_program(src, archive)
-        entry = {"name": archive.name, "size": archive.stat().st_size,
-                 "sha256": digest(archive), "binary_sha256": native}
-        if program == "personad":
-            manifest["files"][platform] = entry
-        elif program == "persona-node":
-            manifest["nodes"][program][platform] = entry
-        else:
-            manifest["programs"].setdefault(program, {})[platform] = entry
-    if targets:
-        progress.update(force=True, item_done=len(targets), item_label="")
-    progress.step("manifest")
-    candidate = root / binary_name("personad", request["platform"])
-    declaration = json.loads(run([str(candidate), "hub", "preflight", "--export"], root, {}, output=True, timeout=10))
-    for field in ("protocol", "min_client_protocol", "min_app_build", "hub_preflight"):
-        manifest[field] = declaration[field]
-    write_json(artifacts / "manifest.json", manifest)
-    return artifacts
+            run_timed("runtimepkg_generate", ["go", "generate", "./internal/runtimepkg"],
+                      cwd=server, env=env, processes=processes)
+            pool.runtime_ready.set()
+        except BaseException as exc:
+            runtime_error.append(exc)
+            pool.fail(exc)
+
+    runtime_thread = threading.Thread(target=generate_runtime_packages, daemon=True)
+    runtime_thread.start()
+
+    try:
+        npm_env = node_build_environment(env)
+        progress.step("npm_install")
+        run_timed("npm_install", ["npm", "ci", "--no-audit", "--no-fund"],
+                  cwd=web, env=npm_env, processes=processes)
+
+        web_env = web_build_environment(privacy_env, web)
+        progress.step("web_build")
+        with timed("web_build"):
+            run_web_build(web, web_env, processes, pool, parallel=web_overlap)
+
+        with timed("runtime_packages"):
+            progress.step("runtime_packages")
+            runtime_thread.join()
+            if runtime_error:
+                raise runtime_error[0]
+            pool.runtime_ready.set()
+            with timed("web_copy"):
+                shutil.copytree(web / "dist", server / "internal/hub/webdist", dirs_exist_ok=True)
+            run_timed("web_precompress",
+                      ["go", "run", "./internal/webasset/precompress", "internal/hub/webdist"],
+                      cwd=server, env=env, processes=processes)
+        # Every web-embedding program waits for this event; node and manager builds can already have finished.
+        pool.web_ready.set()
+
+        progress.step("go_build")
+        pool.mark_go_step_started()
+        pool.join()
+        if targets:
+            progress.update(force=True, item_done=len(targets), item_label="")
+
+        for program, platform, _, _ in targets:
+            entry = pool.results.get((program, platform))
+            if entry is None:
+                continue
+            if program == "personad":
+                manifest["files"][platform] = entry
+            elif program == "persona-node":
+                manifest["nodes"][program][platform] = entry
+            else:
+                manifest["programs"].setdefault(program, {})[platform] = entry
+
+        progress.step("manifest")
+        candidate = root / binary_name("personad", request["platform"])
+        declaration = json.loads(run_timed(
+            "manifest_preflight", [str(candidate), "hub", "preflight", "--export"],
+            cwd=root, env={}, output=True, timeout=10, processes=processes))
+        for field in ("protocol", "min_client_protocol", "min_app_build", "hub_preflight"):
+            manifest[field] = declaration[field]
+        write_json(artifacts / "manifest.json", manifest)
+        return artifacts
+    except BaseException:
+        pool.fail(sys.exc_info()[1])
+        pool.close()
+        runtime_thread.join(timeout=30)
+        raise
 
 
 def native_digest(path):

@@ -668,4 +668,88 @@ describe("sidebar conversation subtask status indicators", () => {
     expect(statusMark("idle-dir").getAttribute("data-state")).toBe("idle");
     expect(subtaskBadge("idle-dir")).toBeNull();
   });
+
+  it("includes queued/prerequisite-waiting subtasks in the sidebar badge count and tooltip breakdown (#52400)", async () => {
+    todos = [
+      { id: "t-run-1", title: "修复登录问题", origin: "ux-dir", created_at: AT, updated_at: AT, agents: [{ machine_id: "mac", session_id: "s-run-1", linked_at: AT }] },
+      { id: "t-run-2", title: "修复同步问题", origin: "ux-dir", created_at: AT, updated_at: AT, agents: [{ machine_id: "mac", session_id: "s-run-2", linked_at: AT }] },
+      {
+        id: "t-wait-3",
+        title: "等前序修复完成后回归验证",
+        origin: "ux-dir",
+        after: ["t-run-2"],
+        prerequisite_blockers: ["t-run-2"],
+        wait: { kind: "todo_handoff", handoff_todo_id: "t-run-2" as never, waiting_on: "修复同步问题" },
+        view: { phase: "waiting", section: "waiting", reason: "parked", rank: 0 },
+        created_at: AT,
+        updated_at: AT,
+      },
+      {
+        id: "t-only-q",
+        title: "等待槽位释放",
+        origin: "iter-dir",
+        view: { phase: "todo", section: "todo", reason: "queued", rank: 0 },
+        created_at: AT,
+        updated_at: AT,
+      },
+    ];
+    agentSessions = [
+      { machine_id: "mac", session_id: "s-run-1", title: "Worker 1", cwd: "/work", status: "working", state: "working" },
+      { machine_id: "mac", session_id: "s-run-2", title: "Worker 2", cwd: "/work", status: "working", state: "working" },
+    ];
+    tree.directions[1] = {
+      id: "ux-dir",
+      name: "Persona 体验优化方向",
+      counts: { working: 2, needs_you: 0, stuck: 0, review: 0, waiting: 1 },
+      running: true,
+      tasks: [
+        { id: "t-run-1", title: "修复登录问题", state: "working", agents: [{ machine_id: "mac", session_id: "s-run-1", title: "Worker 1", state: "working" }] },
+        { id: "t-run-2", title: "修复同步问题", state: "working", agents: [{ machine_id: "mac", session_id: "s-run-2", title: "Worker 2", state: "working" }] },
+        { id: "t-wait-3", title: "等前序修复完成后回归验证", state: "waiting", wait_kind: "todo_handoff", agents: [] },
+      ],
+    };
+    tree.directions[2] = {
+      id: "iter-dir",
+      name: "Persona 迭代",
+      counts: { working: 0, needs_you: 0, stuck: 0, review: 0, planned: 1 },
+      running: false,
+      tasks: [{ id: "t-only-q", title: "等待槽位释放", state: "queued", agents: [] }],
+    };
+
+    const { takeRunningTrayRequest } = await import("../lib/direct-waiting");
+    await renderSidebar("ux-dir");
+
+    // Mixed: 2 running + 1 prerequisite-waiting => badge shows 3 ("running"), tooltip lists running 2 · queued 1.
+    const mixedBadge = rowLink("ux-dir").querySelector<HTMLElement>('[data-subtask-badge="running"]')!;
+    expect(mixedBadge).not.toBeNull();
+    expect(mixedBadge.textContent).toBe("3");
+
+    act(() => mixedBadge.focus());
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const mixedTip = document.querySelector<HTMLElement>('[data-subtask-tooltip="running"]')!;
+    expect(mixedTip).not.toBeNull();
+    expect(mixedTip.textContent).toContain(t("sidebar.subtask_tip_total", { count: 3 }));
+    expect(mixedTip.textContent).toContain(`${t("sidebar.subtask_tip_running")} 2`);
+    expect(mixedTip.textContent).toContain(`${t("lib-state-labels.queued")} 1`);
+    expect(mixedTip.textContent).toContain("等前序修复完成后回归验证");
+    expect(mixedTip.querySelectorAll("[data-tooltip-row]")).toHaveLength(3);
+    expect(mixedTip.querySelector('[data-shape="wait"][data-state="queued"]')).not.toBeNull();
+
+    // Queued-only conversation: 0 running + 1 queued => badge shows 1 ("queued") and clicking opens Progress tray.
+    const queuedBadge = rowLink("iter-dir").querySelector<HTMLElement>('[data-subtask-badge="queued"]')!;
+    expect(queuedBadge).not.toBeNull();
+    expect(queuedBadge.textContent).toBe("1");
+    expect(statusMark("iter-dir").getAttribute("data-shape")).toBe("dot");
+    expect(statusMark("iter-dir").getAttribute("data-state")).toBe("idle");
+
+    act(() => queuedBadge.focus());
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const queuedTip = document.querySelector<HTMLElement>('[data-subtask-tooltip="running"]')!;
+    expect(queuedTip).not.toBeNull();
+    expect(queuedTip.textContent).toContain(t("lib-state-labels.queued"));
+    expect(queuedTip.textContent).toContain("等待槽位释放");
+
+    act(() => queuedBadge.click());
+    expect(takeRunningTrayRequest("iter-dir")).toBe(true);
+  });
 });

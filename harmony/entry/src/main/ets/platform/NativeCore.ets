@@ -34,6 +34,8 @@ import { AgentViewCore } from '../models/AgentViews';
 import { bindAgentNeedsYouCore } from '../models/AgentAttention';
 import { bindSessionSearchCore, clearSessionSearchCore } from '../core/AssistantSearch';
 import { bindInboxCore, clearInboxCore } from '../core/InboxSectionProjection';
+import { bindSidebarChatsCore, clearSidebarChatsCore } from '../core/SidebarChatProjection';
+import { bindFoldChangesCore, clearFoldChangesCore } from '../core/FoldChangesProjection';
 import type { ProjectionWorker } from '../core/BackgroundProjection';
 
 // Keep the registered functions themselves transferable. Never send the registry, model or a closure to another isolate.
@@ -50,6 +52,24 @@ function projectSessionSearch(input: string): string {
 function projectInbox(input: string): string {
   try {
     return native.coreProjectInbox(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectSidebarChats(input: string): string {
+  try {
+    return native.coreProjectSidebarChats(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectFoldChanges(input: string): string {
+  try {
+    return native.coreProjectFoldChanges(input);
   } catch (_) {
     return '';
   }
@@ -96,6 +116,8 @@ function ensureProjectionTargetsAttached(): void {
     bindAgentNeedsYouCore(hooks.coreProjectNeedsYou);
     bindSessionSearchCore(projectionWorker(hooks.coreProjectSessionSearch));
     bindInboxCore(projectionWorker(hooks.coreProjectInbox));
+    bindSidebarChatsCore(projectionWorker(hooks.coreProjectSidebarChats));
+    bindFoldChangesCore(projectionWorker(hooks.coreProjectFoldChanges));
     if (hooks.coreProjectAgentViews) {
       AgentViewCore.fallback = hooks.coreProjectAgentViews;
     }
@@ -104,11 +126,33 @@ function ensureProjectionTargetsAttached(): void {
     clearInteractionDecisionCaches();
     clearSessionSearchCore();
     clearInboxCore();
+    clearSidebarChatsCore();
+    clearFoldChangesCore();
   });
+}
+
+// Probe each optional export separately. An older module can throw on lookup as well as on call.
+function displayReplay(available: () => boolean, project: (input: string) => string): ((input: string) => string) | undefined {
+  try {
+    if (!available()) return undefined;
+  } catch (_) {
+    return undefined;
+  }
+  return (input: string): string => {
+    try {
+      return project(input);
+    } catch (_) {
+      return '';
+    }
+  };
 }
 
 function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
+  hooks.coreProjectModelNames = displayReplay(() => typeof native.coreProjectModelNames === 'function',
+    (input: string): string => native.coreProjectModelNames(input));
+  hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
+    (input: string): string => native.coreProjectFileKinds(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -170,14 +214,7 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
       };
     }
     if (typeof native.coreProjectSidebarChats === 'function') {
-      hooks.coreProjectSidebarChats = (input: string): string => {
-        try {
-          return native.coreProjectSidebarChats(input);
-        } catch (_) {
-          // A rejected snapshot must not look like five empty sections.
-          return '';
-        }
-      };
+      hooks.coreProjectSidebarChats = projectSidebarChats;
     }
     if (typeof native.coreProjectSessionSearch === 'function') {
       hooks.coreProjectSessionSearch = projectSessionSearch;
@@ -195,16 +232,10 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     if (typeof native.coreProjectInbox === 'function') {
       hooks.coreProjectInbox = projectInbox;
     }
-    // Replay only. Keep optional probes after the hooks used on production paths.
     if (typeof native.coreProjectFoldChanges === 'function') {
-      hooks.coreProjectFoldChanges = (input: string): string => {
-        try {
-          return native.coreProjectFoldChanges(input);
-        } catch (_) {
-          return '';
-        }
-      };
+      hooks.coreProjectFoldChanges = projectFoldChanges;
     }
+    // Replay only. Keep optional probes after the hooks used on production paths.
     if (typeof native.coreProjectFoldSources === 'function') {
       hooks.coreProjectFoldSources = (input: string): string => {
         try {
@@ -308,6 +339,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectDeepLinks) names.push('coreProjectDeepLinks');
   if (hooks.coreProjectSideFold) names.push('coreProjectSideFold');
   if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
+  if (hooks.coreProjectModelNames) names.push('coreProjectModelNames');
+  if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

@@ -201,14 +201,31 @@ class DevelopmentFixtures(unittest.TestCase):
         self.trace = self.root / "compile.jsonl"
         os.environ["FIXTURE_TRACE"] = str(self.trace)
         self.addCleanup(os.environ.pop, "FIXTURE_TRACE", None)
-        fixture = '''import json, os, pathlib, subprocess, sys
+        fixture = '''import json, os, pathlib, subprocess, sys, time
 args = sys.argv[1:]
 with open(os.environ['FIXTURE_TRACE'], 'a') as log: log.write(json.dumps([pathlib.Path(sys.argv[0]).name, args])+'\\n')
-if pathlib.Path(sys.argv[0]).name == 'npm' and args == ['run', 'build:development'] and pathlib.Path.cwd().name == 'web':
+program = pathlib.Path(sys.argv[0]).name
+if program == 'npm' and args == ['run', 'build:development'] and pathlib.Path.cwd().name == 'web':
     subprocess.check_call([sys.executable, '../scripts/privacy_check.py'])
     pathlib.Path('dist').mkdir(); pathlib.Path('dist/index.html').write_text('fixture web')
-if pathlib.Path(sys.argv[0]).name == 'go' and args[0] == 'build':
+if program == 'node':
+    if any(arg.endswith('typecheck.mjs') for arg in args):
+        subprocess.check_call([sys.executable, '../scripts/privacy_check.py'])
+        if os.environ.get('FIXTURE_TYPECHECK_SLEEP'):
+            time.sleep(float(os.environ['FIXTURE_TYPECHECK_SLEEP']))
+    if any(arg.endswith('heap.mjs') for arg in args) and 'vite' in args:
+        pathlib.Path('dist').mkdir(exist_ok=True)
+        pathlib.Path('dist/index.html').write_text('fixture web')
+        if os.environ.get('FIXTURE_VITE_SLEEP'):
+            time.sleep(float(os.environ['FIXTURE_VITE_SLEEP']))
+    if os.environ.get('FIXTURE_NODE_SLEEP'):
+        time.sleep(float(os.environ['FIXTURE_NODE_SLEEP']))
+if program == 'go' and args[0] == 'build':
     output = pathlib.Path(args[args.index('-o')+1])
+    if os.environ.get('FIXTURE_FAIL_OUTPUT') and output.name == os.environ['FIXTURE_FAIL_OUTPUT']:
+        sys.exit(3)
+    if os.environ.get('FIXTURE_GO_SLEEP'):
+        time.sleep(float(os.environ['FIXTURE_GO_SLEEP']))
     if output.name == 'personad-linux-amd64':
         declaration = {"protocol": 3, "min_client_protocol": 2, "min_app_build": 9,
                        "hub_preflight": {"format": 1, "client": {"min_client_protocol": 2, "min_app_build": 9}}}
@@ -221,6 +238,7 @@ if args == ['tool', 'dist', 'list']:
 '''
         self.tool("go", fixture)
         self.tool("npm", fixture)
+        self.tool("node", fixture)
 
     def assert_fast_gzip(self, path, expected_hash):
         data = path.read_bytes()
@@ -248,9 +266,16 @@ if args == ['tool', 'dist', 'list']:
                                  webdev.Progress("building", events.append))
         self.assertEqual(list(dict.fromkeys(event["step"] for event in events)),
                          ["fetch", "npm_install", "web_build", "runtime_packages", "go_build", "manifest"])
-        targets = [event for event in events if event.get("item_label")]
-        self.assertEqual(targets[0]["item_label"], "personad (darwin-arm64)")
-        self.assertEqual((targets[0]["item_done"], targets[0]["item_total"]), (0, 11))
+        go_events = [event for event in events if event["step"] == "go_build" and "item_total" in event]
+        self.assertTrue(go_events)
+        for event in go_events:
+            self.assertEqual(event["item_total"], 11)
+            self.assertGreaterEqual(event["item_done"], 0)
+            if event.get("item_label"):
+                self.assertRegex(event["item_label"],
+                                 r"^(personad|persona-node|persona-manager|persona-hub) \([a-z0-9]+-[a-z0-9]+\)$")
+        self.assertEqual(go_events[-1]["item_done"], 11)
+        self.assertEqual(go_events[-1].get("item_label", ""), "")
         self.assertNotIn(str(self.root), json.dumps(events))
         self.assertEqual(built["ancestors"], [selected["commit"]])
         self.assertEqual(subprocess.check_output(["git", "-C", str(work/"source"), "rev-list", "--count", "HEAD"], text=True).strip(), "1")
@@ -285,6 +310,15 @@ if args == ['tool', 'dist', 'list']:
         for args in go_builds:
             flags = args[args.index("-ldflags") + 1]
             self.assertIn(f"-X main.commitTime={selected['updated_at']}", flags)
+        npm_commands = [args for program, args in commands if program == "npm"]
+        node_commands = [args for program, args in commands if program == "node"]
+        self.assertIn(["run", "pake:build"], npm_commands)
+        self.assertTrue(any(args[:2] == ["scripts/typecheck.mjs", "--src-only"] for args in node_commands))
+        self.assertTrue(any(any("heap.mjs" in arg for arg in args) and "vite" in args
+                            for args in node_commands))
+        self.assertTrue(any(any("build-subapps.mjs" in arg for arg in args)
+                            for args in node_commands))
+        self.assertFalse(any(args == ["run", "build:development"] for args in npm_commands))
         self.git("branch", "-m", "other")
         with self.assertRaisesRegex(ValueError, "project main branch"):
             webdev.resolve({"work": str(resolve_work)})
@@ -340,7 +374,7 @@ if args == ['tool', 'dist', 'list']:
         self.git("commit", "-am", "Add a private build input")
         with patch.dict(os.environ, XDG_CONFIG_HOME=str(config)), self.assertRaises(subprocess.CalledProcessError) as failed:
             self.build_head("build-private")
-        self.assertEqual(failed.exception.cmd, ["npm", "run", "build:development"])
+        self.assertEqual(failed.exception.cmd, ["node", "scripts/typecheck.mjs", "--src-only"])
 
     @patch.object(webdev, "HISTORY_LIMIT", 1)
     def test_fetch_failure_preserves_warm_cache(self):
@@ -381,6 +415,283 @@ if args == ['tool', 'dist', 'list']:
         self.nice.assert_called_once_with(10)
         with patch.object(os, "nice", None):
             self.build_head("unsupported")
+
+    def test_build_log_records_stage_and_target_timings(self):
+        self.build_fixture()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.build_head("timings")
+        log = output.getvalue()
+        for label in ("fetch", "npm_install", "web_typecheck", "web_pake", "web_vite", "web_subapps",
+                      "runtimepkg_generate", "runtime_packages", "web_precompress",
+                      "target:personad-linux-amd64", "build_total"):
+            self.assertIn(f"development build timing: {label} ", log)
+
+    def test_node_memory_cap_and_binary_path_are_configured(self):
+        env = webdev.node_build_environment({"NODE_OPTIONS": "--max-old-space-size=8192 --foo=bar"})
+        self.assertIn("--max-old-space-size=6144", env["NODE_OPTIONS"])
+        self.assertIn("--foo=bar", env["NODE_OPTIONS"])
+        self.assertNotIn("8192", env["NODE_OPTIONS"])
+        web_env = webdev.web_build_environment(env, self.root / "web")
+        self.assertTrue(web_env["PATH"].startswith(str(self.root / "web" / "node_modules" / ".bin") + os.pathsep))
+        self.assertLessEqual(webdev.target_worker_count(), webdev.BUILD_TARGET_WORKERS)
+
+    def test_web_build_memory_gate(self):
+        gib = 1024 ** 3
+        with patch.object(webdev, "physical_memory_bytes", return_value=16 * gib):
+            self.assertFalse(webdev.web_build_overlaps())
+        with patch.object(webdev, "physical_memory_bytes", return_value=24 * gib):
+            self.assertTrue(webdev.web_build_overlaps())
+        with patch.object(webdev, "physical_memory_bytes", return_value=32 * gib):
+            self.assertTrue(webdev.web_build_overlaps())
+        with patch.object(webdev, "physical_memory_bytes", return_value=None):
+            self.assertFalse(webdev.web_build_overlaps())
+
+    def test_web_build_serializes_on_low_memory(self):
+        active = 0
+        max_active = 0
+        labels = []
+        lock = threading.Lock()
+
+        def fake_run(label, argv, **kwargs):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+                labels.append(label)
+            time.sleep(0.05)
+            with lock:
+                active -= 1
+            return b""
+
+        class FakePool:
+            def __init__(self):
+                self.failed = threading.Event()
+                self.error = None
+
+            def fail(self, error):
+                self.error = error
+                self.failed.set()
+
+        with patch.object(webdev, "run_timed", side_effect=fake_run):
+            webdev.run_web_build(self.root / "web", {}, webdev.ProcessRegistry(), FakePool(), parallel=False)
+        self.assertEqual(max_active, 1)
+        self.assertEqual(labels, ["web_pake", "web_typecheck", "web_vite", "web_subapps"])
+
+    def test_web_build_overlaps_on_large_memory(self):
+        active = 0
+        max_active = 0
+        lock = threading.Lock()
+
+        def fake_run(label, argv, **kwargs):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            if label in ("web_typecheck", "web_vite"):
+                time.sleep(0.2)
+            with lock:
+                active -= 1
+            return b""
+
+        class FakePool:
+            def __init__(self):
+                self.failed = threading.Event()
+                self.error = None
+
+            def fail(self, error):
+                self.error = error
+                self.failed.set()
+
+        started = time.monotonic()
+        with patch.object(webdev, "run_timed", side_effect=fake_run):
+            webdev.run_web_build(self.root / "web", {}, webdev.ProcessRegistry(), FakePool(), parallel=True)
+        self.assertGreaterEqual(max_active, 2)
+        self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_early_go_waits_for_web_on_low_memory(self):
+        root = self.root / "pool-low-memory"
+        root.mkdir()
+        artifacts = root / "artifacts"
+        artifacts.mkdir()
+        server = root / "server"
+        server.mkdir()
+        target = ("persona-node", "linux-amd64", "linux", "amd64")
+        pool = webdev.TargetBuildPool(
+            [target], server, {}, "public", "", {}, root, artifacts,
+            webdev.Progress("building"), 1, 1, webdev.ProcessRegistry(), False)
+        started = threading.Event()
+        with patch.object(pool, "build_target", side_effect=lambda target: started.set()):
+            pool.start()
+            try:
+                pool.runtime_ready.set()
+                self.assertFalse(started.wait(0.2))
+                pool.web_ready.set()
+                self.assertTrue(started.wait(2))
+            finally:
+                pool.runtime_ready.set()
+                pool.web_ready.set()
+                pool.join()
+
+    def test_early_go_overlaps_web_on_large_memory(self):
+        root = self.root / "pool-large-memory"
+        root.mkdir()
+        artifacts = root / "artifacts"
+        artifacts.mkdir()
+        server = root / "server"
+        server.mkdir()
+        target = ("persona-node", "linux-amd64", "linux", "amd64")
+        pool = webdev.TargetBuildPool(
+            [target], server, {}, "public", "", {}, root, artifacts,
+            webdev.Progress("building"), 1, 1, webdev.ProcessRegistry(), True)
+        started = threading.Event()
+        with patch.object(pool, "build_target", side_effect=lambda target: started.set()):
+            pool.runtime_ready.set()
+            pool.start()
+            try:
+                self.assertTrue(started.wait(2))
+            finally:
+                pool.web_ready.set()
+                pool.join()
+
+    def test_optional_platform_build_failure_is_skipped(self):
+        self.build_fixture()
+        commit = self.git("rev-parse", "HEAD")
+        work = self.root / "optional-failure"
+        work.mkdir()
+        env = {"FIXTURE_FAIL_OUTPUT": "personad-linux-riscv64"}
+        with patch.dict(os.environ, env), patch.object(webdev, "HISTORY_LIMIT", 1):
+            built = webdev.build({
+                "platforms": ["linux-amd64", "linux-riscv64"],
+                "manager_platforms": ["linux-amd64"], "work": str(work),
+                "candidate": {"commit": commit}, "version": "web-dev-fixture",
+                "build": 202611130001, "platform": "linux-amd64",
+            }, webdev.Progress("building"))
+        artifacts = Path(built["artifacts"])
+        manifest = json.loads((artifacts / "manifest.json").read_text())
+        self.assertNotIn("linux-riscv64", manifest["files"])
+        self.assertIn("linux-riscv64", manifest["nodes"]["persona-node"])
+        self.assertTrue((artifacts / "persona-node-linux-riscv64.gz").is_file())
+        self.assertFalse((artifacts / "personad-linux-riscv64.gz").exists())
+
+    def test_darwin_targets_are_signed_after_parallel_build(self):
+        self.build_fixture()
+        commit = self.git("rev-parse", "HEAD")
+        work = self.root / "macsign"
+        work.mkdir()
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        hub = runtime / "personad"
+        hub.write_bytes(b"installed hub")
+        sign_log = work / "macsign-args.jsonl"
+        (work / "macsign.py").write_text(
+            "import json, pathlib, sys\n"
+            "with open(" + repr(str(sign_log)) + ", 'a') as stream:\n"
+            "    stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        )
+        with patch.object(sys, "platform", "darwin"), patch.object(webdev, "HISTORY_LIMIT", 1):
+            webdev.build({
+                "platforms": ["darwin-arm64"], "manager_platforms": ["darwin-arm64"],
+                "work": str(work), "candidate": {"commit": commit},
+                "version": "web-dev-fixture", "build": 202611130001, "platform": "linux-amd64",
+                "runtime": str(runtime), "installed_hub_binary": str(hub),
+            }, webdev.Progress("building"))
+        signed = [json.loads(line) for line in sign_log.read_text().splitlines()]
+        programs = {args[args.index("binary") + 1].split("/")[-1] for args in signed}
+        self.assertEqual(programs, {
+            "personad-darwin-arm64", "persona-node-darwin-arm64", "persona-manager-darwin-arm64"})
+        self.assertTrue(all("--fallback" in args for args in signed))
+
+    def test_web_failure_stops_parallel_assets(self):
+        self.build_fixture()
+        config = self.root / "config"
+        (config / "persona").mkdir(parents=True)
+        (config / "persona/private-words.txt").write_text("fixtureprivateword\n")
+        (self.repo / "web/package.json").write_text('{"name":"fixtureprivateword"}')
+        self.git("commit", "-am", "Add a private build input")
+        started = time.monotonic()
+        with patch.object(webdev, "physical_memory_bytes", return_value=32 * 1024 ** 3), \
+                patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config), "FIXTURE_NODE_SLEEP": "5"}), \
+                self.assertRaises(subprocess.CalledProcessError):
+            self.build_head("parallel-web-failure")
+        self.assertLess(time.monotonic() - started, 4, "vite/pake were not cancelled after typecheck failed")
+        commands = [json.loads(line) for line in self.trace.read_text().splitlines()]
+        self.assertFalse(any("build-subapps.mjs" in args for _, args in commands))
+
+    def test_typecheck_and_vite_overlap(self):
+        self.build_fixture()
+        work = self.root / "web-parallel"
+        work.mkdir()
+        commit = self.git("rev-parse", "HEAD")
+        started = time.monotonic()
+        with patch.object(webdev, "physical_memory_bytes", return_value=32 * 1024 ** 3), \
+                patch.dict(os.environ, {
+                    "FIXTURE_TYPECHECK_SLEEP": "1", "FIXTURE_VITE_SLEEP": "1"}):
+            webdev.build({
+                "platforms": [], "work": str(work), "candidate": {"commit": commit},
+                "version": "web-dev-fixture", "build": 202611130001, "platform": "linux-amd64",
+            }, webdev.Progress("building"))
+        self.assertLess(time.monotonic() - started, 1.8)
+
+    def test_process_registry_terminates_child_group(self):
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        registry = webdev.ProcessRegistry()
+        registry.add(process)
+        registry.terminate()
+        self.assertIsNotNone(process.poll())
+
+    def test_target_pool_builds_two_targets_concurrently(self):
+        root = self.root / "pool"
+        root.mkdir()
+        artifacts = root / "artifacts"
+        artifacts.mkdir()
+        server = root / "server"
+        server.mkdir()
+        targets = [
+            ("persona-node", "linux-amd64", "linux", "amd64"),
+            ("persona-node", "darwin-arm64", "darwin", "arm64"),
+            ("persona-node", "windows-amd64", "windows", "amd64"),
+        ]
+        registry = webdev.ProcessRegistry()
+        pool = webdev.TargetBuildPool(
+            targets, server, {}, "public", "", {}, root, artifacts,
+            webdev.Progress("building"), 2, 1, registry)
+        active = 0
+        max_active = 0
+        lock = threading.Lock()
+
+        def fake_build(label, argv, **kwargs):
+            nonlocal active, max_active
+            if label.startswith("go_build:"):
+                with lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                time.sleep(0.2)
+                output = Path(argv[argv.index("-o") + 1])
+                output.write_bytes(b"binary")
+                with lock:
+                    active -= 1
+            return b""
+
+        def fake_compress(source, archive):
+            archive.write_bytes(b"archive")
+            return "b" * 64
+
+        def fake_digest(path):
+            return "a" * 64
+
+        with patch.object(webdev, "target_worker_count", return_value=2), \
+                patch.object(webdev, "run_timed", side_effect=fake_build), \
+                patch.object(webdev, "compress_program", side_effect=fake_compress), \
+                patch.object(webdev, "digest", side_effect=fake_digest), \
+                patch.object(sys, "platform", "linux"):
+            pool.start()
+            pool.runtime_ready.set()
+            pool.web_ready.set()
+            pool.join()
+        self.assertEqual(max_active, 2)
+        self.assertEqual(set(pool.results), {(program, platform) for program, platform, _, _ in targets})
 
     def history_fixture(self):
         runtime = self.root / "runtime"

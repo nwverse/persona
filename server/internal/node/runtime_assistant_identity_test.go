@@ -56,7 +56,7 @@ func TestCustomCwdRuntimeAssistantCommandGateAndBypass(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, hub := runtimeNode(t)
-			t.Cleanup(func() { n.gates().Close() })
+			t.Cleanup(func() { n.commandLink().Proxy().Close() })
 			assistantHub(hub)
 			_ = prepareRuntimeAssistantEnvironment(t, n, false)
 			n.mu.Lock()
@@ -323,7 +323,7 @@ func TestRuntimeAssistantIdentitySecurityBoundaries(t *testing.T) {
 	t.Cleanup(func() { larkgate.LarkContextFromCLI = oldCtx })
 
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	n.dir = filepath.Join(n.home, ".persona")
 	assistantHub(hub)
 	_ = prepareRuntimeAssistantEnvironment(t, n, false)

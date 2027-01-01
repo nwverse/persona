@@ -1,6 +1,10 @@
 package hub
 
-import "time"
+import (
+	"time"
+
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
+)
 
 // SecurityConfig controls ingress trust and limits failed authentication from public sources.
 // Durations are policy defaults, not measured traffic characteristics.
@@ -20,7 +24,9 @@ type SecurityConfig struct {
 	AuthCacheEntries       int  `json:"auth_cache_entries,omitempty"`
 	AuthLogIntervalSeconds int  `json:"auth_log_interval_seconds,omitempty"`
 	// ProxyProtocol: the client addresses a proxy in front passes on (proxy_protocol.go); nil reads no header.
-	ProxyProtocol *ProxyProtocolConfig `json:"proxy_protocol,omitempty"`
+	ProxyProtocol *httpauth.ProxyProtocolConfig `json:"proxy_protocol,omitempty"`
+	// TrustedProxy: opt-in Ed25519 JWS identity assertions from explicit reverse-proxy peers; nil disables assertions.
+	TrustedProxy *httpauth.TrustedProxyConfig `json:"trusted_proxy,omitempty"`
 }
 
 func positiveOr(value, fallback int) int {
