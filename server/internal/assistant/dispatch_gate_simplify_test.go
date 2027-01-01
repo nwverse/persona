@@ -121,3 +121,68 @@ func TestSameInboxDifferentTitlesBothDispatch(t *testing.T) {
 		}
 	}
 }
+
+// agent_start fills the resolved title/machine/cwd into the duplicate check: a running same-title Agent in the
+// same directory returns its entry, while a missing title, a different directory or the same to-do itself do not block.
+func TestAgentStartDuplicateGateUsesResolvedIdentity(t *testing.T) {
+	linkRunning := func(s *Service, f *fakeHub, id, session, title, cwd string) {
+		t.Helper()
+		if err := s.linkTodoAgent(t.Context(), id, "box", session, title, cwd, "claude"); err != nil {
+			t.Fatal(err)
+		}
+		f.setSessions("box", proto.Session{SessionID: session, MachineID: "box", Agent: "claude",
+			Status: proto.StatusWorking, State: proto.StateWorking, Cwd: cwd})
+	}
+	args := func(todoID, cwd, branch string) map[string]any {
+		m := map[string]any{"machine": "box", "cwd": cwd, "prompt": "Fix the login crash"}
+		if todoID != "" {
+			m["todo_id"] = todoID
+		}
+		if branch != "" {
+			m["worktree"] = map[string]string{"branch": branch}
+		}
+		return m
+	}
+
+	t.Run("same title and directory blocks before the worktree switch", func(t *testing.T) {
+		s, f, _ := briefService(t, "")
+		running := mustCreateTodo(t, t.Context(), s, "Fix login crash", "")
+		linkRunning(s, f, running.ID, "sess-running", "Fix login crash", "/code/app")
+		target := mustCreateTodo(t, t.Context(), s, "Fix login crash", "")
+		got, refused := tool(t, s, "agent_start", args(target.ID, "/code/app", "new-work"))
+		if !refused || !strings.Contains(got, running.ID) || !strings.Contains(got, "Nothing was dispatched") {
+			t.Fatalf("expected the running duplicate entry: refused=%v %s", refused, got)
+		}
+	})
+
+	t.Run("no resolved title is hint only", func(t *testing.T) {
+		s, f, _ := briefService(t, "")
+		running := mustCreateTodo(t, t.Context(), s, "Fix login crash", "")
+		linkRunning(s, f, running.ID, "sess-no-title", "Fix login crash", "/code/app")
+		got, refused := tool(t, s, "agent_start", args("", "/code/app", ""))
+		if refused || strings.Contains(got, "existing to-do") {
+			t.Fatalf("agent_start without a resolved title must not block: refused=%v %s", refused, got)
+		}
+	})
+
+	t.Run("different directory starts", func(t *testing.T) {
+		s, f, _ := briefService(t, "")
+		running := mustCreateTodo(t, t.Context(), s, "Fix login crash", "")
+		linkRunning(s, f, running.ID, "sess-other-dir", "Fix login crash", "/code/app")
+		target := mustCreateTodo(t, t.Context(), s, "Fix login crash", "")
+		got, refused := tool(t, s, "agent_start", args(target.ID, "/code/other", ""))
+		if refused || strings.Contains(got, "Nothing was dispatched") {
+			t.Fatalf("different directory must not block: refused=%v %s", refused, got)
+		}
+	})
+
+	t.Run("continuing the same todo is not its own duplicate", func(t *testing.T) {
+		s, f, _ := briefService(t, "")
+		target := mustCreateTodo(t, t.Context(), s, "Fix login crash", "")
+		linkRunning(s, f, target.ID, "sess-self", "Fix login crash", "/code/app")
+		got, refused := tool(t, s, "agent_start", args(target.ID, "/code/app", ""))
+		if refused && strings.Contains(got, target.ID) && strings.Contains(got, "matches this request") {
+			t.Fatalf("the to-do must not be blocked by its own Agent: %s", got)
+		}
+	})
+}

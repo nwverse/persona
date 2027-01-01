@@ -1539,6 +1539,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if swapped != "" {
 			note = " Note: " + swapped + "." + note
 		}
+		// Identity for the late start check uses only a title the caller actually resolved (the target to-do);
+		// a title model-derived from the prompt stays empty and is hint-only. Cwd is still the original directory,
+		// before the optional new-worktree switch below.
+		if targetTodo.ID != "" {
+			intent.Title = targetTodo.Title
+		}
+		intent.Machine, intent.Cwd = am.ID, a.Cwd
 		if repoDupWarnings, err := s.checkPlanRepositoryDuplicateWarnings(sctx, []PlanTask{intent}, nil); err != nil {
 			return "", err
 		} else if len(repoDupWarnings) > 0 {

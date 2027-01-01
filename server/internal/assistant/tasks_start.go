@@ -913,7 +913,7 @@ func (s *Service) heldByStart(ctx context.Context, t Todo, taking bool) error {
 	if p, i, err := s.currentPlanAssignment(ctx, t); err == nil {
 		pt, r := p.Tasks[i], cmp.Or(p.Tasks[i].Start, &StartRemedy{})
 		why = startfailure.PlanRefusal(inFlight, pt.RequestGate != "" || s.planRequestGate(pt) != "", idle && pt.startAttempt != nil, idle && pt.reconnectQueued(),
-			t.Supervision != nil && r.State == remedying && (!r.Until.IsZero() || t.FailedStart()), pt.Queue != nil, r.Attempt, startRemedyRetries)
+			t.Supervision != nil && r.State == remedying && (!r.Until.IsZero() || t.FailedStart()), pt.Queue != nil)
 	} else if idle && !errors.Is(err, errTaskNotInPlan) {
 		return err
 	}

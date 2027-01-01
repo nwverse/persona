@@ -302,6 +302,7 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 				savedPlacement = t.Placement
 				if t.Start != nil {
 					t.Start.Attempt, t.Start.By, t.Start.At = attempt, "assistant", time.Now().UTC()
+					t.Start.AutoAttempt = 0 // an explicit retry starts the automatic remedy budget again
 				}
 				t.WorkspaceError = nil
 				t.Error, t.ErrorCode, t.ErrorArgs, t.RetryWith = "", "", nil, nil
@@ -322,11 +323,7 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 	case todo.FailedStart(): // failed for good: reopened, in a new tab
 		// Marked first: the start retryTask runs reads its task as the plan has it, and tells the supervisor how it ends.
 		prev := pt.Start
-		autoAttempt := 0
-		if prev != nil {
-			autoAttempt = prev.AutoAttempt
-		}
-		mark := &StartRemedy{State: remedying, Attempt: attempt, AutoAttempt: autoAttempt, By: "assistant", Reason: todo.StartError, At: time.Now().UTC()}
+		mark := &StartRemedy{State: remedying, Attempt: attempt, AutoAttempt: 0, By: "assistant", Reason: todo.StartError, At: time.Now().UTC()}
 		if err := s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.Start = mark }); err != nil {
 			return "", err
 		}
@@ -396,6 +393,7 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 		t.RetryFromAgent, t.RetryFromAllowAll = pt.RetryFromAgent, pt.RetryFromAllowAll
 		next := *t.Start
 		next.Attempt, next.By, next.At = attempt, step.By, time.Now().UTC()
+		next.AutoAttempt = 0 // an explicit retry starts the automatic remedy budget again
 		t.Start = &next
 		t.WorkspaceError = nil
 		t.Error, t.ErrorCode, t.ErrorArgs, t.RetryWith = "", "", nil, nil
@@ -642,12 +640,7 @@ func (s *Service) remedyEntry(ctx context.Context, t Todo, e *prompts.SuperviseE
 	}
 	e.KeptUntil = r.Until.In(s.location(ctx)).Format("15:04")
 	e.Question, e.Screen = pt.ErrorArgs["line"], strings.TrimRight(pt.ErrorArgs["screen"], "\n")
-	e.RetriesLeft = remedyRetriesLeft(r.AutoAttempt)
 	if r.Code == proto.CodeShellWaiting {
 		e.Detail = "" // the question says it, with the screen
 	}
 }
-
-// remedyRetriesLeft reports the supervisor retries still offered under the automatic remedy budget. The hub's first
-// arming (AutoAttempt 1) keeps the full startRemedyRetries; each later arming consumes one. It never goes negative.
-func remedyRetriesLeft(autoAttempt int) int { return max(0, startRemedyRetries-autoAttempt+1) }

@@ -84,11 +84,15 @@ func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID 
 		tokens = dispatchmatch.RequestTokens(request.Text)
 	}
 	eligible := s.todos.dispatchCandidates(self, excludePlanID)
+	isSelf := func(todo Todo) bool { return task.TodoID != "" && todo.ID == task.TodoID }
 
 	// Exact title candidates. Only a still-running Agent in the same machine/directory scope is a real duplicate;
 	// the read-only scope approval gate below still applies regardless of scope. Different scopes, stopped Agents
 	// and recently closed reusable to-dos only contribute receipt hints.
 	for _, todo := range eligible {
+		if task.TodoID != "" && todo.ID == task.TodoID {
+			continue // continuing the same to-do must not match itself
+		}
 		if strings.TrimSpace(task.Title) == "" || !dispatchmatch.SameTitle(task.Title, todo.Title) {
 			continue
 		}
@@ -111,6 +115,9 @@ func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID 
 	// same launch operation; it returns the original entry. Multiple bindings stay advisory.
 	index, certainty, hardIdentity := dispatchmatch.RequestMatch(len(eligible), func(i int) (bool, bool, bool, bool) {
 		todo := eligible[i]
+		if isSelf(todo) {
+			return false, false, false, false
+		}
 		explicit := dispatchmatch.ExplicitToken(tokens, todo.ID, len(todo.Agents), func(j int) (string, bool) {
 			return todo.Agents[j].SessionID, todo.Agents[j].DismissedAt != nil
 		})
