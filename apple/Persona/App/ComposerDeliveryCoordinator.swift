@@ -844,6 +844,10 @@ final class ComposerDeliveryCoordinator {
             if haptic { Haptics.tap() }
             return true
         } catch {
+            if (error as? APIError)?.code == "launcher_other_kind" {
+                assistantLaunchers[key] = nil
+                assistantModels[key] = nil
+            }
             model.show(error)
             return false
         }

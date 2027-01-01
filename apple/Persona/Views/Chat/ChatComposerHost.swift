@@ -394,33 +394,47 @@ struct Composer: View, Equatable {
         let assistantConversation = AssistantModelChoice.isAssistantConversation(
             pageIsAssistant: assistantChrome, isMain: isMainAssistantChat, sessionAssistant: session?.assistant == true)
         let autoResumeStopped = canAutoResumeStopped
+        let criticalPrompts = ComposerBannerCoordinator.CriticalPrompts(
+            stoppedAgent: session?.isStopped == true && !autoResumeStopped,
+            terminalOnly: session?.isTerminalOnly == true,
+            readOnlySource: session?.canSend == false && !autoResumeStopped && session?.sourceSubtitle != nil,
+            missingSession: session == nil && model.missingSessionReason(key) != nil,
+            liveRetry: model.liveRetry(key) != nil,
+            offlineAgent: offlineManager == nil && session.flatMap { model.offlineAgent($0) } != nil,
+            managerOffline: offlineManager != nil,
+            startingOrError: session.map { $0.starting == true || $0.startError != nil } == true,
+            attention: session.map { !($0.attentionReason ?? "").isEmpty && $0.state == .needsYou } == true,
+            failure: session.map { !($0.failureReason ?? "").isEmpty && !status.isActive && retried != $0.failureReason } == true,
+            readinessOrFailure: isMain
+                ? (model.readiness.failure != nil || model.readiness.homeCardStep != nil
+                   || model.readiness.probeError != nil || model.readiness.probe != nil)
+                : (session?.assistant == true && model.readiness.failure != nil),
+            pendingConfirmation: !model.interactions(for: key).isEmpty,
+            backgroundTasksBlocked: session?.undelivered?.contains(where: \.isBackgroundBlocked) == true
+        )
+        let hasCriticalPrompt = criticalPrompts != .init()
+        let showsPushHealth = isMain && PushHealthStore.shared.notice(group: key.group) != nil
+        let mainAgentNotice: MainChatAgentNotice.Resolved? = isMain
+            ? MainChatAgentNotice.resolve(key: key, session: session, model: model)
+            : nil
+        let showsMainAgentNotice = MainChatAgentNotice.shouldShow(
+            hasMismatch: mainAgentNotice != nil,
+            hasCritical: hasCriticalPrompt,
+            hasModelFallback: showsModelFallback && !showsAgyQuota,
+            hasUltracodeLost: showsUltracodeLost,
+            hasCompaction: model.compactionNote(key) != nil,
+            hasPushHealth: showsPushHealth
+        )
         let advisory: ComposerAdvisoryBanner? = assistantChrome ? ComposerBannerCoordinator.advisory(for: .init(
-            critical: .init(
-                stoppedAgent: session?.isStopped == true && !autoResumeStopped,
-                terminalOnly: session?.isTerminalOnly == true,
-                readOnlySource: session?.canSend == false && !autoResumeStopped && session?.sourceSubtitle != nil,
-                missingSession: session == nil && model.missingSessionReason(key) != nil,
-                liveRetry: model.liveRetry(key) != nil,
-                offlineAgent: offlineManager == nil && session.flatMap { model.offlineAgent($0) } != nil,
-                managerOffline: offlineManager != nil,
-                startingOrError: session.map { $0.starting == true || $0.startError != nil } == true,
-                attention: session.map { !($0.attentionReason ?? "").isEmpty && $0.state == .needsYou } == true,
-                failure: session.map { !($0.failureReason ?? "").isEmpty && !status.isActive && retried != $0.failureReason } == true,
-                readinessOrFailure: isMain
-                    ? (model.readiness.failure != nil || model.readiness.homeCardStep != nil
-                       || model.readiness.probeError != nil || model.readiness.probe != nil)
-                    : (session?.assistant == true && model.readiness.failure != nil),
-                pendingConfirmation: !model.interactions(for: key).isEmpty,
-                backgroundTasksBlocked: session?.undelivered?.contains(where: \.isBackgroundBlocked) == true
-            ),
+            critical: criticalPrompts,
             advisories: .init(
                 modelFallback: showsModelFallback && !showsAgyQuota,
                 ultracodeLost: showsUltracodeLost,
                 compaction: model.compactionNote(key) != nil,
-                pushHealth: isMain && PushHealthStore.shared.notice(group: key.group) != nil,
-                tabsMoved: isMain && TabBarNotice.waiting(shell: shell),
-                voiceEnded: showsVoiceEnded,
-                suggestion: activeSuggestion != nil
+                pushHealth: showsPushHealth,
+                tabsMoved: !showsMainAgentNotice && isMain && TabBarNotice.waiting(shell: shell),
+                voiceEnded: !showsMainAgentNotice && showsVoiceEnded,
+                suggestion: !showsMainAgentNotice && activeSuggestion != nil
             )
         )) : nil
         let allowAdvisory: (ComposerAdvisoryBanner) -> Bool = { banner in
@@ -454,6 +468,7 @@ struct Composer: View, Equatable {
                 showsUltracodeLost: showsUltracodeLost,
                 showsAgyQuota: showsAgyQuota,
                 assistantModelPickAvailable: assistantModelPickAvailable,
+                mainAgentNotice: showsMainAgentNotice ? mainAgentNotice : nil,
                 activeSuggestion: activeSuggestion,
                 allowAdvisory: allowAdvisory,
                 pickAgyAccount: pickAgyAccount,
@@ -950,6 +965,7 @@ private struct ComposerAdvisoryBannersView: View {
     let showsUltracodeLost: Bool
     let showsAgyQuota: Bool
     let assistantModelPickAvailable: Bool
+    let mainAgentNotice: MainChatAgentNotice.Resolved?
     let activeSuggestion: String?
     let allowAdvisory: (ComposerAdvisoryBanner) -> Bool
     let pickAgyAccount: ((AgyAccountChoice) -> Void)?
@@ -977,6 +993,10 @@ private struct ComposerAdvisoryBannersView: View {
         }
         if isMain, allowAdvisory(.pushHealth) {
             PushHealthNotice(group: key.group)
+        }
+        if isMain, let mainAgentNotice {
+            MainChatAgentNotice(key: key, resolved: mainAgentNotice)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
         }
         if allowAdvisory(.compaction) {
             CompactionSlot(key: key) // an assistant conversation's Compact context (#1762)
@@ -1281,33 +1301,47 @@ private struct ComposerNotesStackView: View {
         let activeSuggestion = inCall ? nil : suggestion
         let assistantConversation = AssistantModelChoice.isAssistantConversation(
             pageIsAssistant: assistantChrome, isMain: isMainAssistantChat, sessionAssistant: session?.assistant == true)
+        let criticalPrompts = ComposerBannerCoordinator.CriticalPrompts(
+            stoppedAgent: session?.isStopped == true && !canAutoResumeStopped,
+            terminalOnly: session?.isTerminalOnly == true,
+            readOnlySource: session?.canSend == false && !canAutoResumeStopped && session?.sourceSubtitle != nil,
+            missingSession: session == nil && model.missingSessionReason(key) != nil,
+            liveRetry: model.liveRetry(key) != nil,
+            offlineAgent: offlineManager == nil && session.flatMap { model.offlineAgent($0) } != nil,
+            managerOffline: offlineManager != nil,
+            startingOrError: session.map { $0.starting == true || $0.startError != nil } == true,
+            attention: session.map { !($0.attentionReason ?? "").isEmpty && $0.state == .needsYou } == true,
+            failure: session.map { !($0.failureReason ?? "").isEmpty && !status.isActive && retried != $0.failureReason } == true,
+            readinessOrFailure: isMain
+                ? (model.readiness.failure != nil || model.readiness.homeCardStep != nil
+                   || model.readiness.probeError != nil || model.readiness.probe != nil)
+                : (session?.assistant == true && model.readiness.failure != nil),
+            pendingConfirmation: !model.interactions(for: key).isEmpty,
+            backgroundTasksBlocked: session?.undelivered?.contains(where: \.isBackgroundBlocked) == true
+        )
+        let hasCriticalPrompt = criticalPrompts != .init()
+        let showsPushHealth = isMain && PushHealthStore.shared.notice(group: key.group) != nil
+        let mainAgentNotice: MainChatAgentNotice.Resolved? = isMain
+            ? MainChatAgentNotice.resolve(key: key, session: session, model: model)
+            : nil
+        let showsMainAgentNotice = MainChatAgentNotice.shouldShow(
+            hasMismatch: mainAgentNotice != nil,
+            hasCritical: hasCriticalPrompt,
+            hasModelFallback: showsModelFallback && !showsAgyQuota,
+            hasUltracodeLost: showsUltracodeLost,
+            hasCompaction: model.compactionNote(key) != nil,
+            hasPushHealth: showsPushHealth
+        )
         let advisory: ComposerAdvisoryBanner? = assistantChrome ? ComposerBannerCoordinator.advisory(for: .init(
-            critical: .init(
-                stoppedAgent: session?.isStopped == true && !canAutoResumeStopped,
-                terminalOnly: session?.isTerminalOnly == true,
-                readOnlySource: session?.canSend == false && !canAutoResumeStopped && session?.sourceSubtitle != nil,
-                missingSession: session == nil && model.missingSessionReason(key) != nil,
-                liveRetry: model.liveRetry(key) != nil,
-                offlineAgent: offlineManager == nil && session.flatMap { model.offlineAgent($0) } != nil,
-                managerOffline: offlineManager != nil,
-                startingOrError: session.map { $0.starting == true || $0.startError != nil } == true,
-                attention: session.map { !($0.attentionReason ?? "").isEmpty && $0.state == .needsYou } == true,
-                failure: session.map { !($0.failureReason ?? "").isEmpty && !status.isActive && retried != $0.failureReason } == true,
-                readinessOrFailure: isMain
-                    ? (model.readiness.failure != nil || model.readiness.homeCardStep != nil
-                       || model.readiness.probeError != nil || model.readiness.probe != nil)
-                    : (session?.assistant == true && model.readiness.failure != nil),
-                pendingConfirmation: !model.interactions(for: key).isEmpty,
-                backgroundTasksBlocked: session?.undelivered?.contains(where: \.isBackgroundBlocked) == true
-            ),
+            critical: criticalPrompts,
             advisories: .init(
                 modelFallback: showsModelFallback && !showsAgyQuota,
                 ultracodeLost: showsUltracodeLost,
                 compaction: model.compactionNote(key) != nil,
-                pushHealth: isMain && PushHealthStore.shared.notice(group: key.group) != nil,
-                tabsMoved: isMain && TabBarNotice.waiting(shell: shell),
-                voiceEnded: showsVoiceEnded,
-                suggestion: activeSuggestion != nil
+                pushHealth: showsPushHealth,
+                tabsMoved: !showsMainAgentNotice && isMain && TabBarNotice.waiting(shell: shell),
+                voiceEnded: !showsMainAgentNotice && showsVoiceEnded,
+                suggestion: !showsMainAgentNotice && activeSuggestion != nil
             )
         )) : nil
         let allowAdvisory: (ComposerAdvisoryBanner) -> Bool = { banner in
@@ -1337,6 +1371,7 @@ private struct ComposerNotesStackView: View {
                 showsUltracodeLost: showsUltracodeLost,
                 showsAgyQuota: showsAgyQuota,
                 assistantModelPickAvailable: assistantModelPickAvailable,
+                mainAgentNotice: showsMainAgentNotice ? mainAgentNotice : nil,
                 activeSuggestion: activeSuggestion,
                 allowAdvisory: allowAdvisory,
                 pickAgyAccount: pickAgyAccount,

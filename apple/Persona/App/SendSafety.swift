@@ -337,6 +337,15 @@ extension AppModel {
                 self?.terminalAsk = key
             })
             return .failed
+        } catch let e as APIError where e.code == "launcher_other_kind" {
+            // The hub refused an explicit cross-engine pick before anything reached the node (#4662): drop the stale
+            // client-side pick so the legacy menu and Copy Info return to what the conversation actually runs.
+            markRefused(key, msg.id, code: e.code)
+            assistantLaunchers[key] = nil
+            assistantModels[key] = nil
+            noteFailure(key, msg.id, e.shown ?? e.localizedDescription)
+            show(e)
+            return .failed
         } catch {
             // A dialog open, say. Without a word of delivery only on the first try: an earlier one without an answer may have gone.
             let refused = (error as? APIError)?.fields["delivered"] == "none"

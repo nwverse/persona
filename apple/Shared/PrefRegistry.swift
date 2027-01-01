@@ -176,6 +176,7 @@ nonisolated extension PrefKey where Value == [String: String] {
     static let assistantManagerPicks = PrefKey("assistant.manager", default: [:])
     static let phoneAlarmsLabels = PrefKey("phoneAlarms.labels", default: [:])
     static let modelFallbackDismissed = PrefKey("modelFallback.dismissed", default: [:])
+    static let mainAgentNoticeDismissed = PrefKey("mainAgentNotice.dismissed", default: [:])
 }
 
 nonisolated extension PrefKey where Value == Int? {

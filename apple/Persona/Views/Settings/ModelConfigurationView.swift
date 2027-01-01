@@ -675,6 +675,21 @@ struct ModelPurposeEditorView: View {
                     }
                 }
                 .disabled(page.saving || page.loading)
+                if let mainMismatchNotice = Self.mainChatAgentNotice(
+                    owner: owner,
+                    purpose: purpose,
+                    draftProvider: page.draft.provider,
+                    providers: page.providers,
+                    mainSession: model.assistantMain.flatMap { model.session($0) }
+                ) {
+                    Section {
+                        Label(mainMismatchNotice, systemImage: Theme.Icon.info)
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("model-config-main-other-kind")
+                    }
+                }
                 Section {
                     DisclosureSection(isExpanded: $advancedExpanded) {
                         if purpose.supports("provider") { providerPicker }
@@ -737,6 +752,29 @@ struct ModelPurposeEditorView: View {
         guard owner == .defaultAssistant, model.assistantManagerID != nil,
               let name = TranslationModelNote.defaultName(model) else { return nil }
         return String(localized: "These settings belong to the default assistant “\(name)”.")
+    }
+
+    /// Explains in Settings › Models › Main Chat when the selected/effective provider uses another agent kind than the
+    /// currently running main chat (#4662; aligns with Web's `ModelPurposeEditor`). Updates live with `draftProvider`.
+    nonisolated static func mainChatAgentNotice(
+        owner: ModelSettingsOwner,
+        purpose: ModelPurpose,
+        draftProvider: String?,
+        providers: [ModelProvider],
+        mainSession: Session?
+    ) -> String? {
+        guard owner == .current, purpose.id == "assistant.main" || purpose.id == "assistant" else { return nil }
+        let configuredProvider = draftProvider?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetProvider = (configuredProvider?.isEmpty == false ? configuredProvider : nil)
+            ?? purpose.effective.provider
+        guard let mismatch = AssistantModelChoice.mainChatAgentMismatch(
+            session: mainSession,
+            configuredProviderID: targetProvider,
+            providers: providers
+        ) else { return nil }
+        let actual = AssistantModelChoice.providerTitle(mismatch.actualLauncher, in: providers)
+        let configured = AssistantModelChoice.providerTitle(mismatch.configuredLauncher, in: providers)
+        return String(localized: "The current main chat runs on \(actual). \(configured) applies to a new main chat, not this one.")
     }
 
     private var advancedExplanation: String {

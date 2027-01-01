@@ -152,7 +152,9 @@ extension Composer {
     @inline(never) func assistantModelTaskID() -> String {
         let s = model.session(key)
         let rule = assistantDefaultRuleFor(s)
-        return "\(key.sessionID)-\(s?.assistant == true)-\(s?.effectiveMachineID ?? key.machineID)-\(rule)-\(model.assistantLauncherRequestRevision)"
+        // A warm start draws the cached chat before the hub's hello: the read below waits for `assistant_model_pick`, so the
+        // id changes when it arrives, or the main chat's default (and its notice, #4662) is never read.
+        return "\(key.sessionID)-\(s?.assistant == true)-\(s?.effectiveMachineID ?? key.machineID)-\(rule)-\(model.assistantLauncherRequestRevision)-\(assistantModelPickAvailable)"
     }
 
     @inline(never) func refreshAssistantModels() async {
