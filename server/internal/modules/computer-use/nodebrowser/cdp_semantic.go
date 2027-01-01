@@ -423,7 +423,7 @@ func (l *cdpSnapshotLockSet) size() int {
 // structured payload, builds the semantic tree, updates the per-tab tracker and installs semantic refs for resolution.
 // It falls back to parsing the legacy snapshot lines when the structured payload is unavailable so Look still emits an
 // additive semantic_tree and semantic refs stay resolvable. The whole sequence is serialized per (session, tab).
-func cdpSnapshotAndSemantic(ctx context.Context, client *cdpClient, tabSID, session, alias string, full bool) (string, *proto.PersonaControlTree, error) {
+func cdpSnapshotAndSemantic(ctx context.Context, client *cdpClient, tabSID, session, alias string, full, track bool) (string, *proto.PersonaControlTree, error) {
 	key := cdpSemanticKey(session, alias)
 	unlock := cdpSnapshotLocks.lock(key)
 	defer unlock()
@@ -431,7 +431,7 @@ func cdpSnapshotAndSemantic(ctx context.Context, client *cdpClient, tabSID, sess
 	if err != nil {
 		return "", nil, err
 	}
-	tree := cdpCollectSemanticTree(ctx, client, tabSID, key, text)
+	tree := cdpCollectSemanticTree(ctx, client, tabSID, key, text, track)
 	return text, tree, nil
 }
 
@@ -484,7 +484,10 @@ func cdpParseSnapshotLines(text string) cdpSemanticRaw {
 	return raw
 }
 
-func cdpCollectSemanticTree(ctx context.Context, client *cdpClient, tabSID, key, snapshotText string) *proto.PersonaControlTree {
+// cdpCollectSemanticTree builds the tree and installs semantic refs for the tab. Only a tree that is actually
+// returned to the caller (Look) advances the per-tab revision and dirty-diff baseline; script page.snapshot() calls
+// pass track=false so their discarded observations cannot hide future Changed/Removed refs.
+func cdpCollectSemanticTree(ctx context.Context, client *cdpClient, tabSID, key, snapshotText string, track bool) *proto.PersonaControlTree {
 	rawVal, err := cdpEval(ctx, client, tabSID, cdpSemanticRawExpr, false)
 	var raw cdpSemanticRaw
 	haveRaw := false
@@ -496,7 +499,11 @@ func cdpCollectSemanticTree(ctx context.Context, client *cdpClient, tabSID, key,
 		raw = cdpParseSnapshotLines(snapshotText)
 	}
 	elements, refToIndex := cdpBuildSemanticElements(raw)
-	revision, changed, removed := cdpSemanticHistory.apply(key, elements)
+	var revision int64
+	var changed, removed []string
+	if track {
+		revision, changed, removed = cdpSemanticHistory.apply(key, elements)
+	}
 	if len(refToIndex) > 0 {
 		_, _ = cdpEval(ctx, client, tabSID, cdpSetSemanticRefsExpr(refToIndex), false)
 	}

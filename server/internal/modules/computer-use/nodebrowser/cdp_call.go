@@ -142,7 +142,7 @@ func cdpBrowserCall(ctx context.Context, params json.RawMessage) (*proto.Compute
 
 	result := map[string]any{}
 	if p.Look {
-		snap, tree, snapErr := cdpSnapshotAndSemantic(cctx, client, p1SessionID, p.Session, "p1", p.Full)
+		snap, tree, snapErr := cdpSnapshotAndSemantic(cctx, client, p1SessionID, p.Session, "p1", p.Full, true)
 		if snapErr != nil {
 			result["error"] = snapErr.Error()
 		} else {
@@ -852,7 +852,7 @@ func dispatchCDPHostOp(ctx context.Context, client *cdpClient, tabs *cdpCallTabs
 		if alias == "" {
 			alias = "p1"
 		}
-		snap, _, err := cdpSnapshotAndSemantic(ctx, client, tabSID, tabs.session, alias, full)
+		snap, _, err := cdpSnapshotAndSemantic(ctx, client, tabSID, tabs.session, alias, full, false)
 		if err != nil {
 			return nil, err
 		}

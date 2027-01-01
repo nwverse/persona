@@ -1720,3 +1720,217 @@ globalThis.document = {
 		})
 	}
 }
+
+func TestCDPSnapshotExprLabelledBySecureReferenceRedacted(t *testing.T) {
+	cases := []struct {
+		name         string
+		script       string
+		wantElements int
+	}{
+		{
+			name: "aria-labelledby pointing at secure role node skips its text",
+			script: `
+var button = __mk("button", { role: "button", "aria-labelledby": "secret" }, "", { left: 1, top: 2, width: 80, height: 24 });
+var secret = __mk("div", { id: "secret", role: "password" }, "SECRET_LABELLEDBY_DIRECT", { left: 2, top: 3, width: 30, height: 40 });
+globalThis.document = {
+  title: "LabelledBy Direct",
+  documentElement: { nodeType: 1, tagName: "HTML" },
+  body: { innerText: "SECRET_LABELLEDBY_BODY", textContent: "SECRET_LABELLEDBY_BODY" },
+  activeElement: null,
+  getElementById: function(id) { return id === "secret" ? secret : null; },
+  querySelector: function() { return null; },
+  querySelectorAll: function() { return [button, secret]; }
+};
+`,
+			wantElements: 2,
+		},
+		{
+			name: "aria-labelledby container with secure descendant skips its text",
+			script: `
+var button = __mk("button", { role: "button", "aria-labelledby": "lbl" }, "", { left: 1, top: 2, width: 80, height: 24 });
+var secretChild = __mk("span", { role: "password" }, "SECRET_SUBTREE_CHILD", { left: 2, top: 3, width: 30, height: 40 });
+var lbl = __mk("span", { id: "lbl" }, "SECRET_SUBTREE_LABEL_TEXT", { left: 3, top: 4, width: 20, height: 10 });
+lbl.querySelectorAll = function(sel) {
+  var s = String(sel).toLowerCase();
+  return s.indexOf("password") >= 0 || s.indexOf("[role]") >= 0 ? [secretChild] : [];
+};
+globalThis.document = {
+  title: "LabelledBy Subtree",
+  documentElement: { nodeType: 1, tagName: "HTML" },
+  body: { innerText: "SECRET_SUBTREE_BODY", textContent: "SECRET_SUBTREE_BODY" },
+  activeElement: null,
+  getElementById: function(id) { return id === "lbl" ? lbl : null; },
+  querySelector: function() { return null; },
+  querySelectorAll: function() { return [button, secretChild]; }
+};
+`,
+			wantElements: 2,
+		},
+		{
+			name: "label for wrapper with secure descendant skips its text",
+			script: `
+var field = __mk("input", { id: "field", type: "text" }, "", { left: 1, top: 2, width: 80, height: 24 });
+var secretChild = __mk("span", { role: "password" }, "SECRET_LABELFOR_CHILD", { left: 2, top: 3, width: 30, height: 40 });
+var lbl = __mk("label", { "for": "field" }, "SECRET_LABELFOR_TEXT", { left: 3, top: 4, width: 20, height: 10 });
+lbl.querySelectorAll = function(sel) {
+  var s = String(sel).toLowerCase();
+  return s.indexOf("password") >= 0 || s.indexOf("[role]") >= 0 ? [secretChild] : [];
+};
+globalThis.document = {
+  title: "LabelFor Subtree",
+  documentElement: { nodeType: 1, tagName: "HTML" },
+  body: { innerText: "SECRET_LABELFOR_BODY", textContent: "SECRET_LABELFOR_BODY" },
+  activeElement: null,
+  getElementById: function() { return null; },
+  querySelector: function(sel) { return String(sel).indexOf("label[for=") >= 0 ? lbl : null; },
+  querySelectorAll: function() { return [field, secretChild]; }
+};
+`,
+			wantElements: 2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := goja.New()
+			if _, err := vm.RunString(cdpSecureBypassBaseJS + tc.script); err != nil {
+				t.Fatalf("stub failed: %v", err)
+			}
+			val, err := vm.RunString(cdpSnapshotExpr(false))
+			if err != nil {
+				t.Fatalf("snapshot expr failed: %v", err)
+			}
+			snapText := val.String()
+			if strings.Contains(snapText, "SECRET") {
+				t.Fatalf("snapshot leaked secure text: %q", snapText)
+			}
+			if strings.Contains(snapText, "text:") {
+				t.Fatalf("snapshot body fallback not suppressed: %q", snapText)
+			}
+			rawVal, err := vm.RunString(`JSON.stringify(globalThis.__personaSemanticRaw)`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawJSON := rawVal.String()
+			if strings.Contains(rawJSON, "SECRET") {
+				t.Fatalf("semantic raw leaked secure text: %s", rawJSON)
+			}
+			var raw cdpSemanticRaw
+			if err := json.Unmarshal([]byte(rawJSON), &raw); err != nil {
+				t.Fatal(err)
+			}
+			if len(raw.Elements) != tc.wantElements {
+				t.Fatalf("semantic elements = %d, want %d: %+v", len(raw.Elements), tc.wantElements, raw.Elements)
+			}
+			secureCount := 0
+			for _, el := range raw.Elements {
+				if el.Secure {
+					secureCount++
+				}
+				if strings.Contains(el.Title, "SECRET") {
+					t.Fatalf("semantic element title leaked: %+v", el)
+				}
+			}
+			if secureCount == 0 {
+				t.Fatalf("expected secure element in tree: %+v", raw.Elements)
+			}
+			elems, _ := cdpTestTreeElements(raw)
+			treeJSON, _ := json.Marshal(&proto.PersonaControlTree{Revision: 1, Elements: elems})
+			if strings.Contains(string(treeJSON), "SECRET") {
+				t.Fatalf("semantic tree leaked secure text: %s", treeJSON)
+			}
+		})
+	}
+}
+
+func TestCDPSemanticScriptSnapshotDoesNotAdvanceLookBaseline(t *testing.T) {
+	withLinuxBrowser(t)
+	tmpHome := t.TempDir()
+	oldHome := egoHome
+	egoHome = func() string { return tmpHome }
+	t.Cleanup(func() { egoHome = oldHome })
+
+	fake := newFakeCDPServer(t)
+	t.Setenv(envBrowserCDPPort, strconv.Itoa(fake.port()))
+	ctx := context.Background()
+	if _, err := Call(ctx, json.RawMessage(`{"session":"baseline-sess","probe":true}`)); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	tid := cdpSessions.get("baseline-sess").pages["p1"]
+	state1 := `{"window":{"x":0,"y":0,"width":1280,"height":800,"scale":1},"elements":[` +
+		`{"n":1,"role":"button","title":"Save","identifier":"save","enabled":true,"x":1,"y":2,"width":3,"height":4,"path":"body:1/button:1#save"},` +
+		`{"n":2,"role":"link","title":"Docs","identifier":"docs","enabled":true,"x":5,"y":6,"width":7,"height":8,"path":"body:1/a:1#docs"}]}`
+	state2 := `{"window":{"x":0,"y":0,"width":1280,"height":800,"scale":1},"elements":[` +
+		`{"n":1,"role":"button","title":"Save","identifier":"save","enabled":true,"x":1,"y":2,"width":3,"height":4,"path":"body:1/button:1#save"},` +
+		`{"n":2,"role":"textbox","title":"Email","identifier":"email","enabled":true,"x":9,"y":10,"width":11,"height":12,"path":"body:1/input:1#email"}]}`
+	fake.mu.Lock()
+	fake.targets[tid].snapshot = "[ref=1] button \"Save\"\n[ref=2] link \"Docs\""
+	fake.targets[tid].semanticRaw = state1
+	fake.mu.Unlock()
+
+	decode := func(res *proto.ComputerResult) *proto.PersonaControlTree {
+		t.Helper()
+		var out map[string]any
+		if err := json.Unmarshal(res.Output, &out); err != nil {
+			t.Fatalf("unmarshal look output: %v (%s)", err, string(res.Output))
+		}
+		raw, _ := json.Marshal(out["semantic_tree"])
+		var tree proto.PersonaControlTree
+		if err := json.Unmarshal(raw, &tree); err != nil {
+			t.Fatalf("unmarshal tree: %v", err)
+		}
+		return &tree
+	}
+
+	baseRev := cdpSemanticHistory.evictedRevFloor + 1
+	look1, err := Call(ctx, json.RawMessage(`{"session":"baseline-sess","look":true}`))
+	if err != nil {
+		t.Fatalf("look 1: %v", err)
+	}
+	tree1 := decode(look1)
+	if tree1.Revision != baseRev || len(tree1.Elements) != 2 {
+		t.Fatalf("tree1 = %+v", tree1)
+	}
+	tree1Refs := cdpTestRefs(tree1.Elements)
+	saveRef, docsRef := tree1Refs[0], tree1Refs[1]
+
+	fake.mu.Lock()
+	fake.targets[tid].snapshot = "[ref=1] button \"Save\"\n[ref=2] textbox \"Email\""
+	fake.targets[tid].semanticRaw = state2
+	fake.onRunnerEval = func(rctx context.Context, fc *fakeCDPConn, runnerSID string, _ string) (json.RawMessage, error) {
+		r, err := fc.callHostBinding(rctx, runnerSID, 1, "snapshot", "p1", map[string]any{})
+		if err != nil {
+			return nil, err
+		}
+		if !r.ok {
+			return nil, fmt.Errorf("script snapshot failed: %s", string(r.payload))
+		}
+		return json.RawMessage(`{"value":"ok"}`), nil
+	}
+	fake.mu.Unlock()
+	if _, err := Call(ctx, json.RawMessage(`{"session":"baseline-sess","script":"await page.snapshot(); return 'ok'"}`)); err != nil {
+		t.Fatalf("script snapshot: %v", err)
+	}
+	if entry := cdpSemanticHistory.entries[cdpSemanticKey("baseline-sess", "p1")]; entry == nil || entry.revision != baseRev {
+		t.Fatalf("script snapshot changed tracker entry: %+v, want revision %d", entry, baseRev)
+	}
+
+	look2, err := Call(ctx, json.RawMessage(`{"session":"baseline-sess","look":true}`))
+	if err != nil {
+		t.Fatalf("look 2: %v", err)
+	}
+	tree2 := decode(look2)
+	if tree2.Revision != baseRev+1 {
+		t.Fatalf("tree2 revision = %d, want %d", tree2.Revision, baseRev+1)
+	}
+	refs2 := cdpTestRefs(tree2.Elements)
+	if len(refs2) != 2 || refs2[0] != saveRef {
+		t.Fatalf("tree2 elements = %+v, want Save ref %q plus new Email", tree2.Elements, saveRef)
+	}
+	emailRef := refs2[1]
+	if len(tree2.Changed) != 1 || tree2.Changed[0] != emailRef {
+		t.Fatalf("tree2 changed = %v, want [%s]", tree2.Changed, emailRef)
+	}
+	if len(tree2.Removed) != 1 || tree2.Removed[0] != docsRef {
+		t.Fatalf("tree2 removed = %v, want [%s]", tree2.Removed, docsRef)
+	}
+}

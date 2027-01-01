@@ -134,7 +134,7 @@ func cdpSnapshotExpr(full bool) string {
           const parts = [];
           for (const id of ids) {
             const refEl = document.getElementById ? document.getElementById(id) : null;
-            if (refEl) parts.push(refEl.innerText || refEl.textContent || "");
+            if (refEl && !hasSecureSubtree(refEl)) parts.push(refEl.innerText || refEl.textContent || "");
           }
           const joined = clip(parts.join(" "), 120);
           if (joined) return joined;
@@ -143,7 +143,7 @@ func cdpSnapshotExpr(full bool) string {
       if (el.id) {
         try {
           const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-          if (lbl) return clip(lbl.innerText || lbl.textContent, 120);
+          if (lbl && !hasSecureSubtree(lbl)) return clip(lbl.innerText || lbl.textContent, 120);
         } catch (_) {}
       }
     }
@@ -155,6 +155,7 @@ func cdpSnapshotExpr(full bool) string {
       const name = el.getAttribute("name");
       return name ? clip(name, 120) : "";
     }
+    if (hasSecureSubtree(el)) return "";
     return clip(el.innerText || el.textContent, 120);
   };
   const secureOf = (el) => {
@@ -163,6 +164,21 @@ func cdpSnapshotExpr(full bool) string {
     const tag = el.tagName.toLowerCase();
     const typeAttr = String(el.getAttribute("type") || "").toLowerCase();
     return roleTokens.indexOf("password") >= 0 || (tag === "input" && (typeAttr === "password" || el.type === "password"));
+  };
+  const hasSecureSubtree = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (secureOf(node)) return true;
+    try {
+      if (node.querySelectorAll) {
+        const found = node.querySelectorAll('input[type="password"], [role]');
+        if (found) {
+          for (let j = 0; j < found.length; j++) {
+            if (secureOf(found[j])) return true;
+          }
+        }
+      }
+    } catch (_) {}
+    return false;
   };
   const hasSecureDomMatch = () => {
     const selectors = ['input[type="password"]', '[role]', '[role="password"]', '[role="password" i]'];
