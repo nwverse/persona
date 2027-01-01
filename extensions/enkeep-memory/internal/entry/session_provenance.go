@@ -289,6 +289,10 @@ func isPersonaDispatchedHint(hint SessionQuoteHint) bool {
 // falls back to the whole-conversation hint. Persona dispatch, relay, revocation
 // and weak-path signals remain untouched and still fail closed.
 func OwnerSessionHint(ev Evidence, hint SessionQuoteHint) SessionQuoteHint {
+	if strings.TrimSpace(hint.StickyBy) == ReasonRevokedUnverifiedLegacy {
+		hint.SessionClass = ""
+		return hint
+	}
 	if strings.TrimSpace(string(ev.SessionClass)) != "" {
 		hint.SessionClass = ev.SessionClass
 	}

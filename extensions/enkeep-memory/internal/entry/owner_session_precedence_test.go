@@ -39,6 +39,9 @@ func TestVerifiedOwnerEvidenceOwnClassPrecedenceAndVetoes(t *testing.T) {
 	if verified(base, SessionQuoteHint{SessionClass: SessionDispatchedTask, ByPersona: true}) {
 		t.Fatal("persona-dispatched prompt must remain excluded")
 	}
+	if verified(base, SessionQuoteHint{StickyBy: ReasonRevokedUnverifiedLegacy}) {
+		t.Fatal("revoked-unverified session hint must remain decisive over the row class")
+	}
 	emptyOwn := base
 	emptyOwn.SessionClass = ""
 	if verified(emptyOwn, SessionQuoteHint{SessionClass: SessionCodingAgent}) {
