@@ -115,6 +115,19 @@ func (s *Service) setDirectionAutoReviewPolicy(ctx context.Context, id string, p
 	return policy, nil
 }
 
+// setDirectionSupervisionInterval sets how often direction id is followed up; nil follows the assistant's choice (#52142).
+func (s *Service) setDirectionSupervisionInterval(ctx context.Context, id string, minutes *int) error {
+	s.prefs.change.Lock()
+	leads := s.supervisionRoleOf(ctx, id).IsLeader()
+	edit := directionowner.NewEdit(id, s.directionMachineNow(ctx, id), leads, true, func() bool { return leads })
+	saved, err := s.directions().SaveInterval(ctx, edit, minutes)
+	s.prefs.change.Unlock()
+	if saved {
+		s.syncSupervisionInterval(ctx)
+	}
+	return err
+}
+
 func notesChangedInfo(err error) (string, *time.Time, bool) {
 	var ch *directionowner.NotesChanged
 	if errors.As(err, &ch) {
@@ -127,7 +140,7 @@ func (s *Service) directionNotesRoutes() {
 	convpins.DirectionNotesRoutes(s.handle,
 		func(ctx context.Context, id string, p assistantwire.AutoReviewPolicy) (assistantwire.AutoReviewPolicy, error) {
 			return s.setDirectionAutoReviewPolicy(ctx, id, p, nil, false)
-		},
+		}, s.setDirectionSupervisionInterval,
 		func(ctx context.Context, id, notes string, hasFrom bool, fromAt *time.Time) (string, *time.Time, error) {
 			if hasFrom {
 				return s.setDirectionNotes(ctx, id, notes, &directionowner.NotesFrom{At: fromAt})

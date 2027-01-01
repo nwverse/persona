@@ -62,11 +62,11 @@ func TestReturnedCustodyBypassesTheRoutineCooldown(t *testing.T) {
 		s.supervise.init()
 		s.toldRecipient("lead", told)
 		held := supervisequeue.Signal{Todo: "todo_other", Kind: supervisequeue.SigNoProgress, Key: "np-1", At: told.Add(30 * time.Second)}
-		if order := s.gateDigestBatches([]string{"lead"}, map[string][]supervisequeue.Signal{"lead": {held}}, now, 0, 10*time.Minute); len(order) != 0 {
+		if order := s.gateDigestBatchesForPolicy(t.Context(), []string{"lead"}, map[string][]supervisequeue.Signal{"lead": {held}}, now, (supervisionDigestPolicy{}), 10*time.Minute); len(order) != 0 {
 			t.Fatalf("a notice inside the cooldown was not held: %v", order)
 		}
 		groups := map[string][]supervisequeue.Signal{"lead": {returned}}
-		order := s.gateDigestBatches([]string{"lead"}, groups, now, 0, 10*time.Minute)
+		order := s.gateDigestBatchesForPolicy(t.Context(), []string{"lead"}, groups, now, supervisionDigestPolicy{}, 10*time.Minute)
 		if !slices.Equal(order, []string{"lead"}) || len(groups["lead"]) != 2 || len(s.supervise.pending) != 0 {
 			t.Fatalf("%s/%s was held by the routine cooldown: order=%v groups=%v pending=%v", returned.Kind, returned.Report, order, groups["lead"], s.supervise.pending)
 		}
@@ -82,7 +82,7 @@ func TestStartedSignalBypassesRoutineCooldownAfterFailedStart(t *testing.T) {
 	groups := map[string][]supervisequeue.Signal{
 		"main": {{Todo: "todo_retry", Kind: supervisequeue.SigStarted, Key: "started-1", At: now}},
 	}
-	order := s.gateDigestBatches([]string{"main"}, groups, now, 0, 10*time.Minute)
+	order := s.gateDigestBatchesForPolicy(t.Context(), []string{"main"}, groups, now, supervisionDigestPolicy{}, 10*time.Minute)
 	if !slices.Equal(order, []string{"main"}) || len(groups["main"]) != 1 || len(s.supervise.pending) != 0 {
 		t.Fatalf("sigStarted was held by 10m routine cooldown: order=%v groups=%v pending=%v", order, groups, s.supervise.pending)
 	}
@@ -115,7 +115,7 @@ func TestSupervisionBatchAnchorsFirstRoutineSignal(t *testing.T) {
 	first := supervisequeue.Signal{Todo: "first", Kind: supervisequeue.SigStalled, Key: "one", At: now.Add(-2 * time.Minute)}
 	second := supervisequeue.Signal{Todo: "second", Kind: supervisequeue.SigNoProgress, Key: "two", At: now.Add(-time.Minute)}
 	groups := map[string][]supervisequeue.Signal{"recipient": {first, second}}
-	if order := s.gateDigestBatches([]string{"recipient"}, groups, now, 45*time.Minute, 0); len(order) != 0 {
+	if order := s.gateDigestBatchesForPolicy(t.Context(), []string{"recipient"}, groups, now, supervisequeue.NewDigestPolicy(false, 45*time.Minute, 0, 0), 0); len(order) != 0 {
 		t.Fatalf("routine batch released early: %v", order)
 	}
 	want := first.At.Add(45 * time.Minute)
@@ -142,7 +142,7 @@ func TestSupervisionBatchRecipientsHaveIndependentDeadlines(t *testing.T) {
 		"due":   {{Todo: "due-task", Kind: supervisequeue.SigStalled, Key: "due", At: now.Add(-time.Hour)}},
 		"later": {{Todo: "later-task", Kind: supervisequeue.SigStalled, Key: "later", At: now.Add(-time.Hour)}},
 	}
-	order := s.gateDigestBatches([]string{"due", "later"}, groups, now, time.Hour, 0)
+	order := s.gateDigestBatchesForPolicy(t.Context(), []string{"due", "later"}, groups, now, supervisequeue.NewDigestPolicy(false, time.Hour, 0, 0), 0)
 	failSupervisionIf(t, !slices.Equal(order, []string{"due"}), "released recipients = %v, want only due", order)
 	if len(groups["due"]) != 1 || len(s.supervise.pending) != 1 {
 		t.Fatalf("wrong release/hold: groups=%v pending=%v", groups, s.supervise.pending)

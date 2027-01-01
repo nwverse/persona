@@ -1060,22 +1060,24 @@ func (s *Service) releaseHolds(list []proto.Session) {
 	}
 }
 
-func (p supervisionDigestPolicy) wait(now, last time.Time, list []supervisequeue.Signal, timing superviseTimings) (time.Duration, bool) {
-	if p.Interval > 0 {
-		return relay.RoundDue(now, last, list, timing.gather, timing.every)
+func supervisionWait(p supervisionDigestPolicy, now, last time.Time, list []supervisequeue.Signal, timing superviseTimings) (time.Duration, bool) {
+	rounds, rest := p.Split(list)
+	wait, ok := digestWaitWithBatch(now, last, rest, timing, p.Batch())
+	if p.Enabled() {
+		wait, ok = digestWaitForPolicy(now, rest, timing)
 	}
-	if p.Enabled {
-		return digestWaitForPolicy(now, list, timing)
+	if next, paced := relay.RoundDue(now, last, rounds, timing.gather, timing.every); paced && (!ok || next < wait) {
+		return next, true
 	}
-	return digestWaitWithBatch(now, last, list, timing, p.Batch)
+	return wait, ok
 }
 
 // Both the timer and the dispatch check use the same per-key deadlines.
 func (s *Service) scheduleDigestLocked(now time.Time) {
 	b := &s.supervise
 	policy := s.supervisionDigestPolicy(context.Background())
-	b.syncBatchInterval(policy.Batch)
-	if b.rounds.ReleaseGathered(policy.Interval) {
+	b.syncBatchInterval(policy.Batch())
+	if b.rounds.ReleaseGathered(policy) {
 		b.releaseBatchesLocked()
 	}
 	list := slices.Collect(maps.Values(b.pending))
@@ -1088,7 +1090,7 @@ func (s *Service) scheduleDigestLocked(now time.Time) {
 		}
 		return true
 	})
-	if wait, ok := policy.wait(now, b.last, list, s.superviseTimings()); ok {
+	if wait, ok := supervisionWait(policy, now, b.last, list, s.superviseTimings()); ok {
 		s.armDigestLocked(now.Add(wait))
 	}
 }
@@ -1297,7 +1299,7 @@ func (s *Service) superviseLoop(ctx context.Context) {
 		s.handOverFormerMainTasks(ctx) // what a replaced main conversation still holds goes to the main one (main_handover.go)
 		s.backgroundStranded(ctx)      // what waits for a background supervisor that is gone is told again (supervise_background.go)
 		s.superviseWatch(ctx, time.Now())
-		if s.supervisionDigestPolicy(ctx).Interval > 0 && s.refreshPendingDigestPriority(true) {
+		if p := s.supervisionDigestPolicy(ctx); p.Paced() && s.refreshPendingDigestPriority(p) {
 			s.rescheduleSupervision() // a changed priority or deadline ends a signal's wait for the next round
 		}
 		s.drainHeldRelays(ctx, time.Now()) // nothing held for the owner is left behind (relay_drain.go)

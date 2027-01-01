@@ -26,17 +26,19 @@ type directionEndedTask struct {
 }
 
 type directionReadResult[S any] struct {
-	ID               string                                `json:"id"`
-	Name             string                                `json:"name"`
-	Project          string                                `json:"project,omitempty"`
-	EndedAt          *time.Time                            `json:"ended_at,omitempty"`
-	Notes            string                                `json:"notes"`
-	NotesAt          *time.Time                            `json:"notes_at,omitempty"`
-	AutoReviewPolicy assistantwire.AutoReviewPolicy        `json:"auto_review_policy,omitempty"`
-	Progress         *assistantwire.LeaderProgressSnapshot `json:"progress,omitempty"`
-	Sessions         []S                                   `json:"sessions"`
-	EndedTasks       []directionEndedTask                  `json:"ended_tasks"`
-	More             bool                                  `json:"more"`
+	ID               string                         `json:"id"`
+	Name             string                         `json:"name"`
+	Project          string                         `json:"project,omitempty"`
+	EndedAt          *time.Time                     `json:"ended_at,omitempty"`
+	Notes            string                         `json:"notes"`
+	NotesAt          *time.Time                     `json:"notes_at,omitempty"`
+	AutoReviewPolicy assistantwire.AutoReviewPolicy `json:"auto_review_policy,omitempty"`
+	// SupervisionInterval is how often the direction is followed up, in minutes; absent when it follows the assistant's.
+	SupervisionInterval *int                                  `json:"supervision_interval_minutes,omitempty"`
+	Progress            *assistantwire.LeaderProgressSnapshot `json:"progress,omitempty"`
+	Sessions            []S                                   `json:"sessions"`
+	EndedTasks          []directionEndedTask                  `json:"ended_tasks"`
+	More                bool                                  `json:"more"`
 	// SessionsUnavailable: what places sessions (the filing book, the recorded openers, the deletion record) could not
 	// be read, so Sessions is empty rather than partial; the ended tasks do not depend on it.
 	SessionsUnavailable bool `json:"sessions_unavailable,omitempty"`
@@ -54,8 +56,8 @@ func CanReadDirection(ext, current, known, conversationOnly, hiddenFromExt, elig
 }
 
 // NewDirectionRead builds the HTTP detail response. Sessions and ended tasks are independent reads.
-func NewDirectionRead[S any](id, name, project string, endedAt *time.Time, notes string, notesAt *time.Time, policy assistantwire.AutoReviewPolicy, progress *assistantwire.LeaderProgressSnapshot, sessions []S) directionReadResult[S] {
-	return directionReadResult[S]{ID: id, Name: name, Project: project, EndedAt: endedAt, Notes: notes, NotesAt: notesAt, AutoReviewPolicy: policy, Progress: progress, Sessions: sessions}
+func NewDirectionRead[S any](id, name, project string, endedAt *time.Time, notes string, notesAt *time.Time, policy assistantwire.AutoReviewPolicy, interval *int, progress *assistantwire.LeaderProgressSnapshot, sessions []S) directionReadResult[S] {
+	return directionReadResult[S]{ID: id, Name: name, Project: project, EndedAt: endedAt, Notes: notes, NotesAt: notesAt, AutoReviewPolicy: policy, SupervisionInterval: interval, Progress: progress, Sessions: sessions}
 }
 
 func (out *directionReadResult[S]) AddEnded(id, title string, done, cancelled *time.Time, isCancelled bool) {

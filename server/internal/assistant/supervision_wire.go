@@ -2,6 +2,8 @@ package assistant
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
@@ -22,16 +24,7 @@ func taskSupervisionOf(s *Service) *supervision.Component {
 	return supervision.New(supervisionHost{s, s})
 }
 
-// supervisionDigestPolicy is the routine-wake policy in effect. Enabled is the explicit new master switch. LegacyBatch
-// keeps the pre-#24025 manager-configured batch interval working when the master has never been written; an explicit
-// false switches all optional per-recipient batching off while retaining the ordinary recipient cooldown.
-type supervisionDigestPolicy struct {
-	Enabled      bool // the unified policy, not merely the legacy batch interval
-	Batch        time.Duration
-	TodoInterval time.Duration
-	DedupWindow  time.Duration
-	Interval     time.Duration // how often to follow up (#52130): the least time between two rounds of one conversation
-}
+type supervisionDigestPolicy = supervisequeue.DigestPolicy
 
 // The urgency verdicts the enabled digest records on a signal (supervisequeue.Signal.digestUrgency).
 const (
@@ -43,24 +36,19 @@ func validSupervisionDigestMinutes(v *int) bool { return supervision.ValidMinute
 
 // supervisionDigestPolicyOf is v's routine-wake policy.
 func supervisionDigestPolicyOf(v Settings) supervisionDigestPolicy {
-	var p supervisionDigestPolicy
-	p.Enabled, p.Batch, p.TodoInterval, p.DedupWindow = supervision.PolicyOf(supervisionBatchMinutesOf(v),
+	return supervisequeue.NewDigestPolicy(supervision.PolicyOf(supervisionBatchMinutesOf(v),
 		v.SupervisionDigestEnabled, v.SupervisionBatchMinutes, v.SupervisionTodoIntervalMinutes,
-		v.SupervisionDedupWindowMinutes)
-	if p.Interval = time.Duration(settings.SupervisionIntervalMinutesOf(v.SupervisionIntervalMinutes)) * time.Minute; p.Interval > 0 {
-		p.Batch, p.TodoInterval = 0, 0 // one interval spaces the rounds; the deduplication window is about content
-	}
-	return p
+		v.SupervisionDedupWindowMinutes)).Every(time.Duration(settings.SupervisionIntervalMinutesOf(v.SupervisionIntervalMinutes)) * time.Minute)
 }
 
 // supervisionTuned: older digest or batch settings are in effect, which no choice of how often to follow up has.
 func supervisionTuned(v Settings) bool {
 	p := supervisionDigestPolicyOf(v)
-	return p.Enabled || p.Batch > 0
+	return p.Enabled() || p.Batch() > 0
 }
 
 func (s *Service) supervisionDigestPolicy(ctx context.Context) supervisionDigestPolicy {
-	return supervisionDigestPolicyOf(s.settings(ctx))
+	return supervisionDigestPolicyOf(s.settings(ctx)).WithDirections(s.directions().Intervals(ctx))
 }
 
 func supervisionDigestSwitchOn(v Settings) bool {
@@ -68,7 +56,7 @@ func supervisionDigestSwitchOn(v Settings) bool {
 }
 
 func supervisionBatchViewMinutes(v Settings, policy supervisionDigestPolicy) int {
-	return supervision.BatchViewMinutes(policy.Enabled, policy.Batch, supervisionBatchMinutesOf(v))
+	return supervision.BatchViewMinutes(policy.Enabled(), policy.Batch(), supervisionBatchMinutesOf(v))
 }
 
 func supervisionTodoIntervalMinutesOf(v Settings) int {
@@ -81,24 +69,24 @@ func supervisionDedupWindowMinutesOf(v Settings) int {
 
 // refreshPendingDigestPriority rechecks structured priority before the scheduler filters on a previous batch deadline.
 // A to-do promoted to P0 while its notice was already held must become immediate without waiting for that deadline.
-// With an interval (rounds), so must one that is due before the next round or waits on the owner. Todo reads happen
+// Where an interval holds, so must one that is due before the next round or waits on the owner. Todo reads happen
 // outside b.mu to preserve the existing lock order (todo locks before supervise.mu).
-func (s *Service) refreshPendingDigestPriority(rounds bool) (raised bool) {
+func (s *Service) refreshPendingDigestPriority(p supervisionDigestPolicy) (raised bool) {
 	b := &s.supervise
 	b.mu.Lock()
-	list, next := make([]supervisequeue.Signal, 0, len(b.pending)), time.Time{}
-	for _, g := range b.pending {
-		list = append(list, g)
+	rounds, rest := p.Split(slices.Collect(maps.Values(b.pending)))
+	b.mu.Unlock()
+	var next time.Time
+	for _, g := range rounds {
 		if !g.BatchUntil.IsZero() && (next.IsZero() || g.BatchUntil.Before(next)) {
 			next = g.BatchUntil
 		}
 	}
-	b.mu.Unlock()
-	if rounds {
-		s.markPressing(list, maxTime(next, time.Now()))
-	} else {
-		taskSupervisionOf(s).MarkPriority(digestNotices(list), nil)
+	s.markPressing(rounds, maxTime(next, time.Now()))
+	if p.Enabled() {
+		taskSupervisionOf(s).MarkPriority(digestNotices(rest), nil)
 	}
+	list := append(rounds, rest...)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, g := range list {

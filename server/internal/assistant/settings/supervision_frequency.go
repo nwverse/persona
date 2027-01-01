@@ -11,10 +11,15 @@ const MaxSupervisionIntervalMinutes = 1440
 
 // SupervisionIntervalMinutesOf is the saved interval, and as it happens when nothing valid is saved.
 func SupervisionIntervalMinutesOf(value *int) int {
-	if value == nil || *value < 0 || *value > MaxSupervisionIntervalMinutes {
+	if value == nil || !ValidSupervisionInterval(value) {
 		return 0
 	}
 	return *value
+}
+
+// ValidSupervisionInterval reports whether minutes may be saved as an interval; nil saves none.
+func ValidSupervisionInterval(minutes *int) bool {
+	return minutes == nil || *minutes >= 0 && *minutes <= MaxSupervisionIntervalMinutes
 }
 
 // SupervisionFrequencyCustom stands for a follow-up timing that is none of the choices.
@@ -50,7 +55,7 @@ func SupervisionFrequencyOf(minutes int, tuned bool) string {
 // whether what was asked for is valid: a known choice or a valid interval, not both.
 func ChooseSupervisionFrequency(name *string, minutes **int) bool {
 	if name == nil {
-		return *minutes == nil || **minutes >= 0 && **minutes <= MaxSupervisionIntervalMinutes
+		return ValidSupervisionInterval(*minutes)
 	}
 	n, ok := SupervisionFrequencyMinutes(*name)
 	if !ok || *minutes != nil {

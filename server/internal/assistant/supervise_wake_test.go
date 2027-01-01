@@ -87,7 +87,7 @@ func TestRoutineSignalsForOneConversationWaitOutTheCooldownTogether(t *testing.T
 	s := withKnowledge(&Service{})
 	s.supervise.init()
 	first := map[string][]supervisequeue.Signal{"lead": {{Todo: "todo_a", Kind: supervisequeue.SigNoProgress, Key: "a1", At: now}}}
-	order := s.gateDigestBatches([]string{"lead"}, first, now, 0, cooldown)
+	order := s.gateDigestBatchesForPolicy(t.Context(), []string{"lead"}, first, now, supervisionDigestPolicy{}, cooldown)
 	failSupervisionIf(t, !slices.Equal(order, []string{"lead"}), "a conversation told nothing recently was held: %v", order)
 	s.toldRecipient("lead", now)
 
@@ -96,11 +96,11 @@ func TestRoutineSignalsForOneConversationWaitOutTheCooldownTogether(t *testing.T
 		"lead":  {{Todo: "todo_b", Kind: supervisequeue.SigNoProgress, Key: "b1", At: at}},
 		"other": {{Todo: "todo_c", Kind: supervisequeue.SigReport, Key: "c1", At: at}},
 	}
-	order = s.gateDigestBatches([]string{"lead", "other"}, groups, at, 0, cooldown)
+	order = s.gateDigestBatchesForPolicy(t.Context(), []string{"lead", "other"}, groups, at, supervisionDigestPolicy{}, cooldown)
 	failSupervisionIf(t, !slices.Equal(order, []string{"other"}), "released %v, want only the conversation not told recently", order)
 	at = at.Add(time.Minute)
 	groups = map[string][]supervisequeue.Signal{"lead": {{Todo: "todo_d", Kind: supervisequeue.SigStalled, Key: "d1", At: at}}}
-	nextOrder := s.gateDigestBatches([]string{"lead"}, groups, at, 0, cooldown)
+	nextOrder := s.gateDigestBatchesForPolicy(t.Context(), []string{"lead"}, groups, at, supervisionDigestPolicy{}, cooldown)
 	failSupervisionIf(t, len(nextOrder) != 0, "a second routine signal within the cooldown went out: %v", nextOrder)
 	due := now.Add(cooldown)
 	var held []supervisequeue.Signal
@@ -114,7 +114,7 @@ func TestRoutineSignalsForOneConversationWaitOutTheCooldownTogether(t *testing.T
 	failSupervisionIf(t, !ok || wait != due.Sub(at), "digest due in %v (%v), want %v", wait, ok, due.Sub(at))
 	// At the deadline both go as one message.
 	groups = map[string][]supervisequeue.Signal{"lead": held}
-	order = s.gateDigestBatches([]string{"lead"}, groups, due, 0, cooldown)
+	order = s.gateDigestBatchesForPolicy(t.Context(), []string{"lead"}, groups, due, supervisionDigestPolicy{}, cooldown)
 	failSupervisionIf(t, !slices.Equal(order, []string{"lead"}) || len(groups["lead"]) != 2, "at the deadline: order %v, group %v", order, groups["lead"])
 	failSupervisionIf(t, len(s.supervise.pending) != 0 || !s.supervise.batch["lead"].IsZero(), "released conversation still holds: pending=%v batch=%v", s.supervise.pending, s.supervise.batch)
 }
@@ -193,11 +193,11 @@ func TestDecisionSignalsBypassTheCooldown(t *testing.T) {
 		s.supervise.init()
 		s.toldRecipient("lead", now)
 		routine := map[string][]supervisequeue.Signal{"lead": {{Todo: "todo_routine", Kind: supervisequeue.SigNoProgress, Key: "r", At: now.Add(time.Minute)}}}
-		firstOrder := s.gateDigestBatches([]string{"lead"}, routine, now.Add(time.Minute), 0, cooldown)
+		firstOrder := s.gateDigestBatchesForPolicy(t.Context(), []string{"lead"}, routine, now.Add(time.Minute), supervisionDigestPolicy{}, cooldown)
 		failSupervisionIf(t, len(firstOrder) != 0, "%s: the routine signal was not held", kind)
 		at := now.Add(2 * time.Minute)
 		urgent := map[string][]supervisequeue.Signal{"lead": {{Todo: "todo_urgent", Kind: kind, Key: "u", At: at}}}
-		order := s.gateDigestBatches([]string{"lead"}, urgent, at, 0, cooldown)
+		order := s.gateDigestBatchesForPolicy(t.Context(), []string{"lead"}, urgent, at, supervisionDigestPolicy{}, cooldown)
 		failSupervisionIf(t, !slices.Equal(order, []string{"lead"}), "%s waited for the cooldown", kind)
 		kinds := []string{}
 		for _, g := range urgent["lead"] {
@@ -228,7 +228,7 @@ func TestQuestionAndBlockedReportsRemainImmediateAndRepeatAfterTheShortWindow(t 
 			}
 			s.toldRecipient("lead", now)
 			groups := map[string][]supervisequeue.Signal{"lead": {g}}
-			order := s.gateDigestBatches([]string{"lead"}, groups, now, 0, 10*time.Minute)
+			order := s.gateDigestBatchesForPolicy(t.Context(), []string{"lead"}, groups, now, supervisionDigestPolicy{}, 10*time.Minute)
 			failSupervisionIf(t, !slices.Equal(order, []string{"lead"}), "decision report waited for cooldown: %v", order)
 			wait, ok := digestWait(now, now, []supervisequeue.Signal{g}, shortSuperviseTimings)
 			failSupervisionIf(t, !ok || wait != shortSuperviseTimings.gather, "decision report waited for shared spacing: %v, %v", wait, ok)

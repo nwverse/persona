@@ -260,9 +260,11 @@ type leaderView struct {
 	Notes            string                         `json:"notes,omitempty"`
 	NotesAt          *time.Time                     `json:"notes_at"`
 	AutoReviewPolicy assistantwire.AutoReviewPolicy `json:"auto_review_policy,omitempty"`
-	By               string                         `json:"by"`
-	At               time.Time                      `json:"at"`
-	EndedAt          *time.Time                     `json:"ended_at,omitempty"`
+	// SupervisionInterval: how often the direction is followed up, in minutes; absent when it follows the assistant's.
+	SupervisionInterval *int       `json:"supervision_interval_minutes,omitempty"`
+	By                  string     `json:"by"`
+	At                  time.Time  `json:"at"`
+	EndedAt             *time.Time `json:"ended_at,omitempty"`
 }
 
 // directionLeaderView is one direction's read model, shared by creation, progress writes and GET leaders.
@@ -273,7 +275,7 @@ func directionLeaderView(id string, d *directionowner.Direction, title string, p
 	}
 	v := leaderView{LeaderChangedEvent: assistantwire.LeaderChangedEvent{ID: id, Title: title, Name: name,
 		Project: d.Project, Ended: d.EndedAt != nil}, Progress: d.Progress, Notes: d.Notes, NotesAt: d.NotesAt,
-		AutoReviewPolicy: d.AutoReviewPolicy, By: d.By, At: d.At, EndedAt: d.EndedAt}
+		AutoReviewPolicy: d.AutoReviewPolicy, SupervisionInterval: d.SupervisionInterval, By: d.By, At: d.At, EndedAt: d.EndedAt}
 	if seatID != "" {
 		v.tenureID = namedClientID("direction-tenure\x00" + managerID + "\x00" + id + "\x00" + seatID)
 	}

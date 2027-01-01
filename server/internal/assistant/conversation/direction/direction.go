@@ -72,6 +72,9 @@ type Direction struct {
 	NotesInEffect    *string                        `json:"notes_in_effect,omitempty"`
 	RoleInEffect     string                         `json:"role_in_effect,omitempty"`
 	AutoReviewPolicy assistantwire.AutoReviewPolicy `json:"auto_review_policy,omitempty"`
+	// SupervisionInterval: how often this direction is followed up, in minutes (#52142). Nil follows the assistant's; 0
+	// is as it happens.
+	SupervisionInterval *int `json:"supervision_interval_minutes,omitempty"`
 	// ConversationOnly marks a record materialized on demand for a non-leader conversation's notes,
 	// auto-review policy, or progress so Sync does not mark it ended or emit leader.changed.
 	ConversationOnly bool `json:"conversation_only,omitempty"`
@@ -99,6 +102,7 @@ func (d *Direction) copied() Direction {
 	c := *d
 	c.Outside, c.EndedAt, c.LastEndedAt, c.Told = dup(d.Outside), dup(d.EndedAt), dup(d.LastEndedAt), dup(d.Told)
 	c.Progress, c.NotesAt, c.NotesLastAt, c.NotesInEffect = dup(d.Progress), dup(d.NotesAt), dup(d.NotesLastAt), dup(d.NotesInEffect)
+	c.SupervisionInterval = dup(d.SupervisionInterval)
 	return c
 }
 

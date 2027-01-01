@@ -122,12 +122,12 @@ func (s *Service) reserveBatch(ctx context.Context, entries []prompts.SuperviseE
 	cfg := s.settings(ctx)
 	policy := supervisionDigestPolicyOf(cfg)
 	window := superviseDedupWindow
-	if policy.Enabled {
-		window = policy.DedupWindow
+	if policy.Enabled() {
+		window = policy.DedupWindow()
 	}
-	dirWindow := supervisequeue.EffectiveDirectionDenoiseWindow(policy.Enabled, policy.DedupWindow)
-	supervisequeue.PruneHistory(next, now, window, dirWindow, policy.Enabled, func(f superviseFingerprint) (time.Time, bool) {
-		return f.At, f.Permanent || f.Stale || f.Todo != "" && (!f.Routine || !policy.Enabled)
+	dirWindow := supervisequeue.EffectiveDirectionDenoiseWindow(policy.Enabled(), policy.DedupWindow())
+	supervisequeue.PruneHistory(next, now, window, dirWindow, policy.Enabled(), func(f superviseFingerprint) (time.Time, bool) {
+		return f.At, f.Permanent || f.Stale || f.Todo != "" && (!f.Routine || !policy.Enabled())
 	})
 	var out []prompts.SuperviseEntry
 	var kept []supervisequeue.Signal
@@ -238,8 +238,8 @@ func (s *Service) reserveBatch(ctx context.Context, entries []prompts.SuperviseE
 			altKey, _ := digestFingerprint(entry, alt)
 			seen, ok = next[altKey]
 		}
-		bound := seen.Stale || seen.Todo != "" && (!seen.Routine || !policy.Enabled)
-		if ok && seen.Hash == hash && !current.Untold && supervisequeue.Duplicate(signals[i].Key, current.Key, seen.Key, current.PendingPredecessors, undelivered, seen.Permanent, bound, policy.Enabled, now, seen.At, window) {
+		bound := seen.Stale || seen.Todo != "" && (!seen.Routine || !policy.Enabled())
+		if ok && seen.Hash == hash && !current.Untold && supervisequeue.Duplicate(signals[i].Key, current.Key, seen.Key, current.PendingPredecessors, undelivered, seen.Permanent, bound, policy.Enabled(), now, seen.At, window) {
 			if !seen.Permanent || seen.Key != "" {
 				s.logf("supervise: signal deduplicated without delivery: todo=%s kind=%s key=%s seen_at=%s reserved_key=%q", signals[i].Todo, signals[i].Kind, signals[i].Key, seen.At.UTC().Format(time.RFC3339Nano), seen.Key)
 			}
@@ -269,7 +269,7 @@ func (s *Service) reserveBatch(ctx context.Context, entries []prompts.SuperviseE
 		}
 		fingerprint := superviseFingerprint{Hash: hash, At: now.UTC(), Key: signals[i].Key, Permanent: signals[i].MatterWake() || signals[i].Kind == bgjob.Completed || signals[i].Kind == supervisequeue.SigAcceptanceRecheck || signals[i].Kind == supervisequeue.SigAdmissionWait || signals[i].Kind == supervisequeue.SigParkContactDue || signals[i].Kind == supervisequeue.SigParkPRReviewDue || signals[i].Kind == supervisequeue.SigPRConflict ||
 			signals[i].Kind == supervisequeue.SigDraftPR || signals[i].Kind == supervisequeue.SigParkedSummary || signals[i].Kind == supervisequeue.SigPREvent || signals[i].Kind == supervisequeue.SigPRMerged || signals[i].Kind == supervisequeue.SigNeedsUserExternalInfo,
-			Routine: policy.Enabled && signals[i].StalledShell == "" && !relay.DigestAtOnce(signals[i]),
+			Routine: policy.Enabled() && signals[i].StalledShell == "" && !relay.DigestAtOnce(signals[i]),
 			Stale:   signals[i].Kind == supervisequeue.SigStaleTodo}
 		if signals[i].Kind == supervisequeue.SigParkContactDue || signals[i].Kind == supervisequeue.SigParkPRReviewDue || signals[i].Kind == supervisequeue.SigAllStopped || signals[i].Kind == supervisequeue.SigParkedSummary || signals[i].Kind == supervisequeue.SigPREvent || signals[i].Kind == supervisequeue.SigPRMerged || signals[i].Kind == supervisequeue.SigNeedsUserExternalInfo || signals[i].Kind == supervisequeue.SigRecovered || keptUntilChange(signals[i]) || signals[i].Kind == supervisequeue.SigStaleTodo {
 			fingerprint.Todo = signals[i].Todo

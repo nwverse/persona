@@ -12,35 +12,38 @@ type Rounds struct {
 	mu sync.Mutex
 	// When each last got a round, and when one was last accepted for it, which its queue may still hold.
 	started, accepted map[string]time.Time
-	// The interval that what is gathered, and what is queued, is held under now. Zero: nothing is held.
-	gathered, queued time.Duration
+	// The interval that what is gathered for a conversation, and what is queued for it, is held under now.
+	gathered, queued map[string]time.Duration
 }
 
-// HoldGathered and HoldQueued note that a signal, or a queued round, waits because of interval.
-func (r *Rounds) HoldGathered(interval time.Duration) { r.hold(&r.gathered, interval) }
-func (r *Rounds) HoldQueued(interval time.Duration)   { r.hold(&r.queued, interval) }
+// HoldGathered and HoldQueued note that a signal, or a queued round, waits for conversation to because of interval.
+func (r *Rounds) HoldGathered(to string, interval time.Duration) { r.hold(&r.gathered, to, interval) }
+func (r *Rounds) HoldQueued(to string, interval time.Duration)   { r.hold(&r.queued, to, interval) }
 
-func (r *Rounds) hold(held *time.Duration, interval time.Duration) {
+func (r *Rounds) hold(held *map[string]time.Duration, to string, interval time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	*held = interval
-}
-
-// ReleaseGathered and ReleaseQueued report whether what waits does so for another interval than the one in effect. It
-// then has to be looked at again, and counts as held no more.
-func (r *Rounds) ReleaseGathered(interval time.Duration) bool {
-	return r.release(&r.gathered, interval)
-}
-func (r *Rounds) ReleaseQueued(interval time.Duration) bool { return r.release(&r.queued, interval) }
-
-func (r *Rounds) release(held *time.Duration, interval time.Duration) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if *held == 0 || *held == interval {
-		return false
+	if *held == nil {
+		*held = map[string]time.Duration{}
 	}
-	*held = 0
-	return true
+	(*held)[to] = interval
+}
+
+// ReleaseGathered and ReleaseQueued report whether something waits for another interval than the one in effect for its
+// conversation. All of it then has to be looked at again, and counts as held no more.
+func (r *Rounds) ReleaseGathered(p DigestPolicy) bool { return r.release(&r.gathered, p) }
+func (r *Rounds) ReleaseQueued(p DigestPolicy) bool   { return r.release(&r.queued, p) }
+
+func (r *Rounds) release(held *map[string]time.Duration, p DigestPolicy) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for to, interval := range *held {
+		if p.For(to).interval != interval {
+			clear(*held)
+			return true
+		}
+	}
+	return false
 }
 
 // Start notes that a round reached conversation to at at, and Accept that one was accepted for it.
@@ -81,7 +84,7 @@ func (r *Rounds) Wait(to string, now time.Time, interval time.Duration) time.Dur
 
 // Restore takes in what another manager process noted (Started). What it held is looked at again.
 func (r *Rounds) Restore(started map[string]time.Time) {
-	r.HoldGathered(-1)
+	r.HoldGathered("", -1)
 	for to, at := range started {
 		r.Start(to, at)
 	}
