@@ -16,12 +16,10 @@ import { ThinkingRow } from "./ThinkingRow";
 import { turnCapsule } from "./TurnStatusCapsule";
 import { clusterWorkChildren, preloadWorkDetails, summarizeWorkSteps, WorkGroup, WorkNodes, type WorkProps } from "./WorkGroup";
 import { ClusterRow } from "./ClusterRow";
-import { preloadWorkGroup } from "./WorkGroupLazy";
-import { preloadMessageActions } from "../shell/chat/MessageActionsLazy";
 import { t } from "../../i18n";
 
 beforeAll(async () => {
-  await Promise.all([turnCapsule.load(), preloadWorkDetails(), preloadWorkGroup(), preloadMessageActions()]);
+  await Promise.all([turnCapsule.load(), preloadWorkDetails()]);
 });
 
 const T0 = Date.parse("2026-11-04T10:00:00Z");

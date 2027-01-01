@@ -9,7 +9,6 @@ import { outboxKey, type OutboxEntry } from "../../lib/outbox";
 import { toast } from "../../ui/atoms";
 import { t } from "../../i18n";
 import { ChatView } from "../shell/chat/ChatView";
-import { preloadMessageActions } from "../shell/chat/MessageActionsLazy";
 import { ComposerSource, footerRows } from "../shell/chat/AgentStatusLine";
 import { loadCloseoutCard } from "./closeout-chunks";
 import { CloseoutEvidence } from "./closeout-evidence-chunk";
@@ -118,9 +117,6 @@ function sender(assistant = true) {
 
 const image = { mime: "image/png", data: "aW1hZ2U=" };
 let fetcher: ReturnType<typeof vi.fn>;
-beforeAll(async () => {
-  await preloadMessageActions();
-});
 beforeEach(() => {
   setRoute("c1", null);
   captured.onSend = undefined;

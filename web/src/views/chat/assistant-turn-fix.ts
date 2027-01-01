@@ -1,12 +1,12 @@
-import { safeguardsError } from "./api-errors";
-import { TURN_FIX_CODES, turnErrorFix, type TurnFix } from "./readiness";
-import { getSession, hubHas, useStore } from "./store";
-import { isBackgroundSupervisor } from "./background-supervisor";
-import { requestModelPicker } from "./model-switch";
-import { assistantPickerKey } from "./model-catalog-scope";
-import type { AssistantInfo, Session } from "./types";
-import { t } from "../i18n";
-import { turnErrorHelp } from "../views/after-paint";
+import { safeguardsError } from "../../lib/api-errors";
+import { TURN_FIX_CODES, turnErrorFix, type TurnFix } from "../../lib/readiness";
+import { getSession, hubHas, useStore } from "../../lib/store";
+import { isBackgroundSupervisor } from "../../lib/background-supervisor";
+import { requestModelPicker } from "../../lib/model-switch";
+import { assistantPickerKey } from "../../lib/model-catalog-scope";
+import type { AssistantInfo, Session } from "../../lib/types";
+import { t } from "../../i18n";
+import { turnErrorHelp } from "../after-paint";
 
 const ASSISTANT_MODEL_PICK_FEATURE = "assistant_model_pick";
 
@@ -35,13 +35,13 @@ export function useAssistantTurnFix(session: Session | undefined, on: boolean): 
   if (kept) {
     fix.restore = turnFixAction(
       t("chat-modelpill.restore_last_good"),
-      () => void import("./execution-restore").then((m) => m.restoreLastGood(getSession(mid, sid) ?? session, assistantPickerKey(mid, sid))),
+      () => void import("../../lib/execution-restore").then((m) => m.restoreLastGood(getSession(mid, sid) ?? session, assistantPickerKey(mid, sid))),
     );
   }
   if (kept && session.model_pick) {
     fix.back = turnFixAction(
       t(followsDefaultOf(assistant, session) ? "chat-modelpill.follow_default" : "chat-modelpill.undo_pick"),
-      () => void import("./assistant-pick").then((m) => m.dropConversationPick(getSession(mid, sid) ?? session)),
+      () => void import("../../lib/assistant-pick").then((m) => m.dropConversationPick(getSession(mid, sid) ?? session)),
     );
   }
   return fix;

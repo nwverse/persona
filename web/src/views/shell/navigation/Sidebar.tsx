@@ -4,7 +4,7 @@ import { pendingPlanCounts } from "../../../lib/pending-plan-counts";
 import { useFeed } from "../../../lib/feed";
 import { chooseAgentRowStyle, chooseAgentSort, useAgentRowStyle, type AgentRowStyle, useAgentSort, useAgentsDisplay, useBotmuxHidden, useHideAgentIntroducedUnread, useSelectiveOnlyUnread, type AgentSort, type AgentsDisplay } from "../../../lib/agents-display";
 import { priorityOrder, priorityTrees, useActivityDates, useActivityPhases, useActivityRanks, useStabilizedActivityOrder } from "../../../lib/agent-sort";
-import { smartAgentOrder, smartPriorityTrees, useSmartFocusRevision } from "../../../lib/smart-agent-sort";
+import { useSmartFocusRevisionLazy as useSmartFocusRevision, useSmartSortModule } from "../../../lib/sidebar-lazy-helpers";
 import { endSplitDrag, startSplitDrag } from "../../../lib/split-drag";
 import { useChannels } from "../../../lib/channel-source";
 import { canMoveConversationToAgents, endPlacementDrag, readPlacementDrag, startPlacementDrag, useActivePlacementDrag } from "../../../lib/conversation-placement";
@@ -1988,15 +1988,16 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const machineOrder = useMemo(() => machines.map((m) => m.id), [machines]);
   // smart / priority ordering: keep comparator identity stable across session clicks so open GroupedSessions never
   // rebuild their SectionLists or discard loaded pages; smartAgentOrder reads live focus scores on mode/list updates.
+  const boundedSmartMod = useSmartSortModule(sort === "smart" && grouping !== "state");
   const rowOrder = useMemo(
     () => (
-      sort === "smart" && grouping !== "state"
-        ? { compare: smartAgentOrder({ pins, mutes }) }
+      sort === "smart" && grouping !== "state" && boundedSmartMod
+        ? { compare: boundedSmartMod.smartAgentOrder({ pins, mutes }) }
         : sort === "priority" && grouping !== "state"
           ? { compare: priorityOrder() }
           : machineSessionPresentation(machines)
     ),
-    [machines, sort, grouping, pins, mutes],
+    [machines, sort, grouping, pins, mutes, boundedSmartMod],
   );
   const rowNeedsYou = useCallback((s: Session) => s.view ? s.view.counted === true : runtimeNeedsYou(s) && !rowCards(getState().interactions, s.machine_id, s.session_id).heldOnly, []);
   const filterMenu = useAgentFilterMenu();
@@ -2486,15 +2487,16 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const priorityOn = sort === "priority" && shownGrouping !== "state";
   // the hub's order of the spaces, the iPhone's (#19150): By machine takes it where the hub sends one
   const spaceOrder = useSpaceOrder(priorityOn || smartOn);
+  const smartMod = useSmartSortModule(smartOn);
   const bySmart = useMemo(
-    () => (smartOn ? smartAgentOrder({ pins, mutes, rankOf: activityRanks, dateOf: activityDates }) : undefined),
+    () => (smartOn && smartMod ? smartMod.smartAgentOrder({ pins, mutes, rankOf: activityRanks, dateOf: activityDates }) : undefined),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- focusRev triggers smart comparator refresh when not hovered
-    [smartOn, pins, mutes, activityRanks, activityDates, focusRev],
+    [smartOn, smartMod, pins, mutes, activityRanks, activityDates, focusRev],
   );
   const smartTrees = useMemo(
-    () => (smartOn ? smartPriorityTrees({ pins, mutes, rankOf: activityRanks, dateOf: activityDates }, spaceOrder) : undefined),
+    () => (smartOn && smartMod ? smartMod.smartPriorityTrees({ pins, mutes, rankOf: activityRanks, dateOf: activityDates }, spaceOrder) : undefined),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- focusRev triggers smart tree refresh when not hovered
-    [smartOn, pins, mutes, activityRanks, activityDates, spaceOrder, focusRev],
+    [smartOn, smartMod, pins, mutes, activityRanks, activityDates, spaceOrder, focusRev],
   );
   const priority = useMemo(() => (priorityOn ? priorityTrees(activityRanks, activityDates, spaceOrder) : undefined), [priorityOn, activityRanks, activityDates, spaceOrder]);
   // the rule Forward to takes too while the sidebar has drawn nothing (lib/agent-row-order.ts)

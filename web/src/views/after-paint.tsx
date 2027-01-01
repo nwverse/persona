@@ -21,6 +21,8 @@ import type * as ReplyModelMod from "./chat/ReplyModel";
 import type * as SentMod from "./assistant/Sent";
 import type * as SideReq from "./chat/SideRequestLabel";
 import type * as Peer from "./chat/PeerMessages";
+import { preloadMessagesAfterPaint } from "./chat/MessagesAfterPaint";
+export { InjectedHint, MergedBubble } from "./chat/MessagesAfterPaint";
 import { ENGINE_DIVIDER_HEIGHT, MODEL_DIVIDER_HEIGHT } from "./chat/virtual/estimate";
 import type * as NavHistory from "./NavHistoryMenu";
 
@@ -194,7 +196,7 @@ const botBlocked = { preload: () => import("../lib/bot-blocked") };
  *  asks for with Data Saver on too: they are drawn when the network or the server is failing, when their own fetch
  *  would likely fail as well. And what closes the chats of a blocked bot, which is no convenience to save. */
 export function preloadAfterPaint(only?: "notice"): Promise<unknown> {
-  const parts = only === "notice" ? [LazyNotice, LazyHint, botBlocked] : [SplitDropZones, LazyNotice, LazyHint, LazyContextGroup, LazyQuoteStack, LazyReplyModelLabel, LazySentLine, LazyCompactDivider, NavHistoryMenu, LazyNavHistoryTooltip, LazyEngineSwitchDivider, LazyModelChangeDivider, LazyCardReplyNote, LazySideRequestFrame, LazyCollapsedComposerModel, LazyPeerMessage, LazyLoopTick, LazyForwardBars, LazyForwardBlock, LazyForwardCards, { preload: turnErrorHelp.load }, botBlocked];
+  const parts = only === "notice" ? [LazyNotice, LazyHint, botBlocked] : [SplitDropZones, LazyNotice, LazyHint, LazyContextGroup, LazyQuoteStack, LazyReplyModelLabel, LazySentLine, LazyCompactDivider, { preload: preloadMessagesAfterPaint }, NavHistoryMenu, LazyNavHistoryTooltip, LazyEngineSwitchDivider, LazyModelChangeDivider, LazyCardReplyNote, LazySideRequestFrame, LazyCollapsedComposerModel, LazyPeerMessage, LazyLoopTick, LazyForwardBars, LazyForwardBlock, LazyForwardCards, { preload: turnErrorHelp.load }, botBlocked];
   const all = Promise.all(parts.map((part) => part.preload()));
   all.catch(() => window.addEventListener("online", () => void preloadAfterPaint(only).catch(() => {}), { once: true }));
   return all;

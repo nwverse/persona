@@ -35,7 +35,6 @@ import { Suspense } from "react";
 import { initI18n, t } from "../../i18n";
 import { PageBoundary } from "../PageBoundary";
 import { ChatView as Chat } from "../shell/chat/ChatView";
-import { preloadMessageActions } from "../shell/chat/MessageActionsLazy";
 const chunk = vi.hoisted(() => {
   let reject!: (error: Error) => void;
   const pending = new Promise<never>((_, no) => { reject = no; });
@@ -45,7 +44,6 @@ vi.mock("./UndeliveredBubbles", async () => { await chunk.pending; return {}; })
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 it("keeps the composer and its draft when the kept-message module fails", async () => {
-  await preloadMessageActions();
   await initI18n("en");
   // The existing one-time reload already happened; exercise the persistent local error.
   sessionStorage.setItem("persona.chunkReload", String(Date.now()));

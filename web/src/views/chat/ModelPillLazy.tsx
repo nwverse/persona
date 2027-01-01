@@ -2,7 +2,7 @@ import { memo, Suspense, type ComponentProps } from "react";
 import { onDemand } from "../../lib/on-demand";
 import type * as ModelPillMod from "./ModelPill";
 
-export { useAssistantTurnFix } from "../../lib/assistant-turn-fix";
+export { useAssistantTurnFix } from "./assistant-turn-fix";
 
 const modelPillMod = onDemand(() => import("./ModelPill"));
 

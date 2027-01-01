@@ -159,7 +159,9 @@ import { agentCommands, canClearTerminalSession, canRequestTerminalClear, canUse
 import { goalCommand } from "../../../lib/goal-command";
 import { ACCOUNT_RESTRICTED_CODE, accountRestrictedError, compactResendKind } from "../../../lib/api-errors";
 import { canStartFreshSession, ASSISTANT_SEGMENTS_FEATURE, COMPACT_FEATURE } from "../../../lib/compaction";
-import { canResendFailedTurn, compactResendSupport, failedTurnHasCompletedWork, failedTurnToResend, resolveFailedTurnPayload, type OutgoingPayload } from "../../../lib/compact-resend";
+import type { OutgoingPayload } from "../../../lib/compact-resend";
+const compactResendMod = onDemand(() => import("../../../lib/compact-resend"));
+export const preloadCompactResend = () => compactResendMod.load();
 import { CLEAR_MAIN_FEATURE, clearMainContext, isClearCommand, mainCommands } from "../../../lib/main-clear";
 import { splitTurnAsks } from "../../../lib/turn-asks";
 import { focusedCardKey, focusedFirst } from "../../../lib/card-focus";
@@ -222,7 +224,7 @@ import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "../../c
 import { readLoadedMainDefault, readLoadedModelList, readLoadedReplyAliases, sessionModelHost, subscribeLoadedModelLists, switchRefused } from "../../../lib/model-catalog-scope";
 import { NARROW, PHONE, SHORT, useFinePointer, useMedia } from "../../../lib/viewport";
 import { Answer, UserBubble } from "../../chat/SegmentView";
-import { SessionAwaitingProvider } from "../../chat/WorkGroupLazy";
+import { SessionAwaitingProvider } from "../../chat/WorkGroup";
 import { LatestMessageTime } from "../../chat/latest-message-time";
 import { scrollsAFold } from "../../chat/fold-scroll";
 import type { CommentMarks as CommentMarksComponent } from "../../chat/CommentMarks";
@@ -5470,6 +5472,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const retry = useCallback(() => deliver({ text: t("chat-chatview.continue_text"), images: [] }, uuid()), [deliver]);
   const retryEmpty = useCallback(async (user: UserMessage, signal: AbortSignal) => {
     const captured = user.client_msg_id ? deliveredPayloads.current.get(user.client_msg_id) : undefined;
+    const { resolveFailedTurnPayload } = await compactResendMod.load();
     const resolved = await resolveFailedTurnPayload({ user, captured }, mid, sid, undefined, signal);
     if (signal.aborted || chatNow.current !== `${mid}/${sid}`) return true;
     if (!resolved.ok) return false;
@@ -6285,39 +6288,43 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const hubSupportsAssistantCompact = useStore((s) => hubHas(s.features, COMPACT_FEATURE));
   const hubSupportsAssistantSegments = useStore((s) => hubHas(s.features, ASSISTANT_SEGMENTS_FEATURE));
   const bannerCompactKind = bannerError ? compactResendKind(bannerError.info.code, session?.turn_error_code) : null;
-  const compactResend = compactResendSupport(session, {
-    assistant,
-    hubSupportsAssistantCompact,
-    hubSupportsAssistantSegments,
-    errorKind: bannerCompactKind,
-    blocked: Boolean(gate.blocked),
-    offline: Boolean(offlineLine),
-    composerDisabled,
-    routed: hasTaskRoute,
-    working,
-    outgoing: outgoing > 0,
-    stopped: resumeOnSend,
-  });
   const isBannerCompactResend = bannerCompactKind !== null;
   // the owner's message a safeguards refusal stopped (#38992), sent again only on their press and only while the turn had
   // done nothing yet: work already done must not be done twice. `refusedBanner` is when ErrorBanner says "Send again".
   const refusedBanner = assistant && bannerError?.info.code === "safeguards" && (turnFix ? Boolean(turnFix.resend) : true);
-  const resendsRefused = Boolean(refusedBanner && bannerError && canRetry && !failedTurnHasCompletedWork(lines, bannerError.id, session));
+  const compactResendLib = compactResendMod.useModule(Boolean(bannerError && (isBannerCompactResend || refusedBanner)));
+  const compactResend = compactResendLib
+    ? compactResendLib.compactResendSupport(session, {
+        assistant,
+        hubSupportsAssistantCompact,
+        hubSupportsAssistantSegments,
+        errorKind: bannerCompactKind,
+        blocked: Boolean(gate.blocked),
+        offline: Boolean(offlineLine),
+        composerDisabled,
+        routed: hasTaskRoute,
+        working,
+        outgoing: outgoing > 0,
+        stopped: resumeOnSend,
+      })
+    : { supported: false, mode: null };
+  const resendsRefused = Boolean(refusedBanner && bannerError && canRetry && compactResendLib && !compactResendLib.failedTurnHasCompletedWork(lines, bannerError.id, session));
   const failedTurnCandidate = useMemo(
     () =>
-      (isBannerCompactResend || resendsRefused) && bannerError
-        ? failedTurnToResend(lines, bannerError.id, {
+      (isBannerCompactResend || resendsRefused) && bannerError && compactResendLib
+        ? compactResendLib.failedTurnToResend(lines, bannerError.id, {
             internalCompactIds: internalCompactIds.current,
             captured: deliveredPayloads.current,
           })
         : null,
-    [isBannerCompactResend, resendsRefused, bannerError, lines],
+    [isBannerCompactResend, resendsRefused, bannerError, lines, compactResendLib],
   );
   const canOfferCompactResend = Boolean(
-    isBannerCompactResend && compactResend.supported && (compactResend.mode === "assistant-fresh-segment" || canResendFailedTurn(failedTurnCandidate)),
+    isBannerCompactResend && compactResend.supported && (compactResend.mode === "assistant-fresh-segment" || Boolean(compactResendLib?.canResendFailedTurn(failedTurnCandidate))),
   );
-  const canResendRefused = resendsRefused && canResendFailedTurn(failedTurnCandidate);
+  const canResendRefused = resendsRefused && Boolean(compactResendLib?.canResendFailedTurn(failedTurnCandidate));
   const resendRefused = async () => {
+    const { resolveFailedTurnPayload } = await compactResendMod.load();
     const resolved = await resolveFailedTurnPayload(failedTurnCandidate, mid, sid);
     if (chatNow.current !== `${mid}/${sid}`) return true;
     return resolved.ok && deliver(resolved.payload, uuid());

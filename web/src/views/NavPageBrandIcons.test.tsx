@@ -4,7 +4,12 @@
 // mobile NavGrid + More menu, ExtensionNavPage top bar, Settings › Sidebar pages, and ⌘K Palette.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { preloadSidebarPageList } from "./SidebarPageListLazy";
+
+beforeAll(async () => {
+  await preloadSidebarPageList();
+});
 import type { UIPlace } from "../lib/extension-ui";
 
 vi.hoisted(() => {
