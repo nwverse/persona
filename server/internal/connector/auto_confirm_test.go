@@ -186,7 +186,7 @@ func TestGuardedAutoConfirmHappyPathAndByteIdenticalArgs(t *testing.T) {
 			if protocol != ApprovalProtocolGuardedAutoConfirmV1 {
 				return Action{Name: name, Visible: "example service"}, "Submit action", nil, nil
 			}
-			return Action{Name: name, Visible: "example service"}, "Submit small request\nDetails line", &AutoConfirmGrant{
+			return Action{Name: name, Visible: "example service", OutboundReviewState: proto.OutboundReviewStateExternalOperationComplete}, "Submit small request\nDetails line", &AutoConfirmGrant{
 				Token:     secretToken,
 				ExpiresAt: now.Add(45 * time.Second),
 			}, nil
@@ -261,7 +261,7 @@ func TestGuardedAutoConfirmHappyPathAndByteIdenticalArgs(t *testing.T) {
 		return now.Add(50 * time.Second)
 	}
 	c.describeHook = func(_ context.Context, name string, _ json.RawMessage, protocol string) (Action, string, *AutoConfirmGrant, error) {
-		return Action{Name: name, Visible: "example service"}, "Submit expiring", &AutoConfirmGrant{
+		return Action{Name: name, Visible: "example service", OutboundReviewState: proto.OutboundReviewStateExternalOperationComplete}, "Submit expiring", &AutoConfirmGrant{
 			Token:     "tok_expires_before_do",
 			ExpiresAt: now.Add(30 * time.Second),
 		}, nil
@@ -275,7 +275,7 @@ func TestGuardedAutoConfirmHappyPathAndByteIdenticalArgs(t *testing.T) {
 
 	// Failed DoWithApproval returns the error directly and never retries plain Do or records Sent.
 	c.describeHook = func(_ context.Context, name string, _ json.RawMessage, protocol string) (Action, string, *AutoConfirmGrant, error) {
-		return Action{Name: name, Visible: "example service"}, "Submit failing", &AutoConfirmGrant{
+		return Action{Name: name, Visible: "example service", OutboundReviewState: proto.OutboundReviewStateExternalOperationComplete}, "Submit failing", &AutoConfirmGrant{
 			Token:     "tok_will_fail",
 			ExpiresAt: clock.Add(30 * time.Second),
 		}, nil
@@ -335,7 +335,7 @@ func TestGuardedAutoConfirmPrecedenceAndFallbacks(t *testing.T) {
 				if grantFn != nil {
 					g = grantFn(protocol)
 				}
-				return Action{Name: name, Visible: "example service"}, "Summary for " + name, g, nil
+				return Action{Name: name, Visible: "example service", OutboundReviewState: proto.OutboundReviewStateExternalOperationComplete}, "Summary for " + name, g, nil
 			},
 		}
 		r := NewRegistry(rules)
@@ -664,9 +664,9 @@ func TestGuardedAutoConfirmLegacyConnectorAndExplicitSourceOptIn(t *testing.T) {
 		hasIdent:   true,
 		describeHook: func(_ context.Context, name string, _ json.RawMessage, protocol string) (Action, string, *AutoConfirmGrant, error) {
 			if protocol == ApprovalProtocolGuardedAutoConfirmV1 {
-				return Action{Name: name, Visible: "example service"}, "Submit", &AutoConfirmGrant{Token: "tok_local", ExpiresAt: now.Add(30 * time.Second)}, nil
+				return Action{Name: name, Visible: "example service", OutboundReviewState: proto.OutboundReviewStateExternalOperationComplete}, "Submit", &AutoConfirmGrant{Token: "tok_local", ExpiresAt: now.Add(30 * time.Second)}, nil
 			}
-			return Action{Name: name, Visible: "example service"}, "Submit", nil, nil
+			return Action{Name: name, Visible: "example service", OutboundReviewState: proto.OutboundReviewStateExternalOperationComplete}, "Submit", nil, nil
 		},
 	}
 	r2 := NewRegistry(nil)

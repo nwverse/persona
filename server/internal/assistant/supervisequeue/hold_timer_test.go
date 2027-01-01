@@ -136,3 +136,25 @@ func TestHoldCallbacksFencesStaleCallback(t *testing.T) {
 		}
 	})
 }
+
+func TestHoldCallbacksPausedWaitDisarmsWithoutScheduling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var callbacks HoldCallbacks
+		timers := HoldTimers{}
+		unexpected := func() { t.Error("paused hold must not fire a timer") }
+		mu.Lock()
+		callbacks.ScheduleLocked(&mu, timers, "conv", time.Second, unexpected)
+		if timers["conv"] == nil {
+			t.Fatal("expected initial timer to be indexed")
+		}
+		callbacks.ScheduleLocked(&mu, timers, "conv", PausedWait, unexpected)
+		if timers["conv"] != nil {
+			t.Fatal("PausedWait must clear any pending timer without indexing a new one")
+		}
+		mu.Unlock()
+		<-time.After(2 * time.Second)
+		synctest.Wait()
+		callbacks.Close(&mu, &timers)
+	})
+}

@@ -14,23 +14,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // heldCheckpoint is a Codex in a pane whose turn just ended in a repository, with the turn's checkpoint held in its ref
-// write by a Git hook until release. logged is what the node logs.
-func heldCheckpoint(t *testing.T) (n *testNode, h *terminal, logged *lockedLog, release func()) {
+// write by a Git hook until release. logged is the node's own logger output, which the standalone harness wires to n.logs.
+func heldCheckpoint(t *testing.T) (n *testNode, h *terminal, logged *sessionLog, release func()) {
 	t.Helper()
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatalf("git not found in PATH: %v", err)
 	}
-	logged = &lockedLog{}
-	stderr := errreport.Stderr
-	errreport.Stderr = logged
-	t.Cleanup(func() { errreport.Stderr = stderr })
 	n = startNode(t, nil)
 	// Restore git, and sleep for its hook, onto PATH because startNode isolates PATH to an empty temp dir.
 	t.Setenv("PATH", strings.Join([]string{filepath.Dir(gitBin), "/usr/bin", "/bin", os.Getenv("PATH")}, string(os.PathListSeparator)))
@@ -73,7 +68,7 @@ func heldCheckpoint(t *testing.T) (n *testNode, h *terminal, logged *lockedLog, 
 		_, err := os.Stat(filepath.Join(marks, "held"))
 		return err == nil
 	})
-	return n, h, logged, release
+	return n, h, &n.logs, release
 }
 
 // sending sends a message, and fails the test if it is answered or typed while the checkpoint is held.

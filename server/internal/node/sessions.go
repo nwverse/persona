@@ -297,8 +297,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	out = append(out, n.ompOfflineRows(seen)...)
 	// Cursor CLI's conversations, once Cursor is on for this computer (cursor_history.go); a running companion's rows
 	// and the ones a Cursor pane runs are seen already.
-	n.cursorPanes.SetLinked(linkedCursorPanes(rows))
-	out = append(out, n.cursorOfflineRows(seen)...)
+	n.cursor.SetLinkedPanes(linkedCursorPanes(rows))
+	out = append(out, n.cursor.OfflineRows(n.home, seen)...)
 	for i := from; i < len(out); i++ {
 		n.decorateIn(&out[i], pass)
 		n.markStoppedIn(&out[i], pass) // read-only (stopped.go, #4754)
@@ -605,7 +605,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *listRound) {
 	pc, _ := n.ccPlugins.Compaction(s.SessionID)
 	n.hooks.ApplyIdleCompaction(s, pc.Started, pc.Pid, pc.ProcStart, peer.PluginCompactionTTL, func() { n.ccPlugins.EndCompaction(s.SessionID, pc.Pid) }, func() bool { return n.claudeTranscriptOpen(s.SessionID, "", pass) }, processAlive, time.Now())
 	n.processes.ShowMark(n.recoveryRecords(), s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
-	n.decorateAssistantExitError(s)
+	n.processes.DecorateExitError(s)
 	if hasState && st.TaskExecution() {
 		classifyTaskTurnFailure(s)
 	}
@@ -736,7 +736,8 @@ func (n *Node) pollAgents(ctx context.Context) {
 			if backoff.Skip(h.Kind(), now, kicked[h.Kind()]) {
 				continue
 			}
-			if n.hostDue(h.Kind(), last[h.Kind()], kicked[h.Kind()]) {
+			sig, _ := n.watcherSignal(h.Kind())
+			if termherdr.Due(n.hosts, &n.panes, sig, h.Kind(), last[h.Kind()], kicked[h.Kind()]) {
 				due = append(due, h)
 			}
 		}

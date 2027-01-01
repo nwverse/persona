@@ -153,10 +153,11 @@ func w63Check(t *testing.T, ok bool, msg string) {
 }
 
 // followed: conversation id's chain ends with p, and is there until then.
-func followed(k *residentShare, id string, p *nodeassistant.Process) bool {
-	had := k.recoveries.Of(id) != nil
-	k.recoveries.DropOf(id, p)
-	return had && k.recoveries.Of(id) == nil
+func followed(n *Node, id string, p *nodeassistant.Process) bool {
+	recoveries := n.processes.Recoveries()
+	had := recoveries.Of(id) != nil
+	recoveries.DropOf(id, p)
+	return had && recoveries.Of(id) == nil
 }
 
 // A same-id restart detaches the old process but keeps the recovery chain (same pointer, so its cancel/handover and
@@ -170,16 +171,16 @@ func TestW63RestartDetachKeepsRecoveryChain(t *testing.T) {
 	n.seat().Keep(p)
 	r := n.retried(p, "fallback-model")
 	w63Check(t, n.detachAssistantForRestart(p, nil, true), "restart detach refused the active process")
-	w63Check(t, k.recoveries.Of(id) == r && k.holder(id) != p, "detach lost the chain or kept the authority")
+	w63Check(t, n.processes.Recoveries().Of(id) == r && k.holder(id) != p, "detach lost the chain or kept the authority")
 	q := testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "claude"})
 	n.noteAssistantRecoveryProcess(withAssistantRecovery(context.Background(), r, true), q)
-	w63Check(t, k.recoveries.Switched(id, r) && followed(k, id, q), "rebind did not move the retained chain to the successor")
+	w63Check(t, n.processes.Recoveries().Switched(id, r) && followed(n, id, q), "rebind did not move the retained chain to the successor")
 	p2 := testProc(agentexec.ProcessStart{ID: "w63-stop", Agent: "claude"})
 	n.processes.Register(p2.ID(), "", p2)
 	n.seat().Keep(p2)
 	n.retried(p2)
 	n.seat().Forget(p2, false)
-	w63Check(t, k.recoveries.Of(p2.ID()) == nil && k.holder(p2.ID()) == nil, "terminal retire did not clear the chain")
+	w63Check(t, n.processes.Recoveries().Of(p2.ID()) == nil && k.holder(p2.ID()) == nil, "terminal retire did not clear the chain")
 }
 
 func TestShutdownKeepsExplicitStops(t *testing.T) {

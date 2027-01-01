@@ -86,7 +86,7 @@ func TestHistoryLaneNormalizeClampsAndDedups(t *testing.T) {
 	h := HistoryLaneConfig{
 		Enabled:          true,
 		Shadow:           false,
-		Sources:          []string{"Lark", "lark", " openwechat ", "", "*"},
+		Sources:          []string{"Lark", "lark", " whatsapp ", "", "*"},
 		HistoryHorizon:   " 2026-03-01 ",
 		Windows:          []string{"13:00-17:00", "13:00-17:00", "00:30-02:45", "bad"},
 		MaxConcurrency:   99,
@@ -107,7 +107,7 @@ func TestHistoryLaneNormalizeClampsAndDedups(t *testing.T) {
 		t.Errorf("horizon not trimmed: %q", n.HistoryHorizon)
 	}
 	// Case-insensitive de-dup of sources keeps the first spelling; "*" stays.
-	if len(n.Sources) != 3 || n.Sources[0] != "Lark" || n.Sources[1] != "openwechat" || n.Sources[2] != "*" {
+	if len(n.Sources) != 3 || n.Sources[0] != "Lark" || n.Sources[1] != "whatsapp" || n.Sources[2] != "*" {
 		t.Errorf("sources normalize = %v", n.Sources)
 	}
 	// Valid windows de-duplicated and invalid dropped.
@@ -191,14 +191,14 @@ func TestParseConfigHistoryLane(t *testing.T) {
 
 func TestHistoryLaneSourceAllowedAndEra(t *testing.T) {
 	h := DefaultHistoryLane()
-	if !h.SourceAllowed("lark") || !h.SourceAllowed("openwechat") {
+	if !h.SourceAllowed("lark") || !h.SourceAllowed("whatsapp") {
 		t.Error("empty source list must cover every source")
 	}
 	h.Sources = []string{"Lark"}
 	if !h.SourceAllowed("lark") || !h.SourceAllowed("LARK") {
 		t.Error("source match must be case-insensitive")
 	}
-	if h.SourceAllowed("openwechat") {
+	if h.SourceAllowed("whatsapp") {
 		t.Error("source outside the list must be excluded")
 	}
 	h.Sources = []string{"*"}

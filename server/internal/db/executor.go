@@ -118,3 +118,15 @@ func (h SQLHandle) ReadSnapshot(ctx context.Context, fn func(pgx.Tx) error) erro
 	}
 	return ReadSnapshot(ctx, h.db, fn)
 }
+
+// RequireWriterLeaseTx verifies inside tx that the database holds an active, live manager writer
+// lease, locking the lease row FOR KEY SHARE and stamping persona.writer_epoch for the rest of tx.
+// Unlike checkProjectionWriter, it fails closed with ErrWriterLeaseLost when no writer lease is bound
+// to the database or when tx was not opened with a lease.
+func RequireWriterLeaseTx(ctx context.Context, tx pgx.Tx) error {
+	w, ok := tx.(*writerTx)
+	if !ok || w.db == nil || w.lease == nil {
+		return ErrWriterLeaseLost
+	}
+	return w.db.checkWriterLeaseTx(ctx, w, w.lease)
+}

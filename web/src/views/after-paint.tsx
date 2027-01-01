@@ -22,7 +22,6 @@ import type * as SentMod from "./assistant/Sent";
 import type * as SideReq from "./chat/SideRequestLabel";
 import type * as Peer from "./chat/PeerMessages";
 import { ENGINE_DIVIDER_HEIGHT, MODEL_DIVIDER_HEIGHT } from "./chat/virtual/estimate";
-import type * as NavHistory from "./NavHistoryMenu";
 
 /** Where a session dragged over a single chat can be dropped to split the view (App.tsx SingleChatSplitDropDock).
  *  Says nothing when its chunk cannot be had (`ownNotice`): a drag is no request to open something, and a notice at
@@ -47,21 +46,6 @@ type HintProps = ComponentProps<typeof Notice.ItemsLoadErrorHint>;
 const loadNotice = () => import("./chat/ItemsLoadErrorNotice");
 const LazyNotice = lazyPage<NoticeProps>(() => loadNotice().then((m) => m.ItemsLoadErrorNotice));
 const LazyHint = lazyPage<HintProps>(() => loadNotice().then((m) => m.ItemsLoadErrorHint));
-const loadNavHistory = () => import("./NavHistoryMenu");
-export const NavHistoryMenu = lazyOverlay<NavHistory.NavHistoryMenuProps>(() => loadNavHistory().then((m) => m.NavHistoryPopover));
-const LazyNavHistoryTooltip = lazyPage<NavHistory.NavHistoryTooltipProps>(() => loadNavHistory().then((m) => m.NavHistoryTooltip));
-
-/** Hover/focus destination tooltip for NavHistoryArrows, from the same after-paint chunk as its menu. */
-export function NavHistoryTooltip(props: NavHistory.NavHistoryTooltipProps) {
-  return (
-    <AfterPaintBoundary>
-      <LazyNavHistoryTooltip {...props} />
-    </AfterPaintBoundary>
-  );
-}
-
-/** Preloads both the history dropdown menu and destination tooltip chunk. */
-export const preloadNavHistoryOverlays = () => Promise.all([NavHistoryMenu.preload(), LazyNavHistoryTooltip.preload()]);
 
 const LazyEngineSwitchDivider = lazyPage<ComponentProps<typeof Divider.EngineSwitchDivider>>(() => import("./chat/EngineSwitchDivider").then((m) => m.EngineSwitchDivider));
 const LazyModelChangeDivider = lazyPage<ComponentProps<typeof ModelDivider.ModelChangeDivider>>(() => import("./chat/ModelChangeDivider").then((m) => m.ModelChangeDivider));
@@ -194,7 +178,7 @@ const botBlocked = { preload: () => import("../lib/bot-blocked") };
  *  asks for with Data Saver on too: they are drawn when the network or the server is failing, when their own fetch
  *  would likely fail as well. And what closes the chats of a blocked bot, which is no convenience to save. */
 export function preloadAfterPaint(only?: "notice"): Promise<unknown> {
-  const parts = only === "notice" ? [LazyNotice, LazyHint, botBlocked] : [SplitDropZones, LazyNotice, LazyHint, LazyContextGroup, LazyQuoteStack, LazyReplyModelLabel, LazySentLine, LazyCompactDivider, NavHistoryMenu, LazyNavHistoryTooltip, LazyEngineSwitchDivider, LazyModelChangeDivider, LazyCardReplyNote, LazySideRequestFrame, LazyCollapsedComposerModel, LazyPeerMessage, LazyLoopTick, LazyForwardBars, LazyForwardBlock, LazyForwardCards, { preload: turnErrorHelp.load }, botBlocked];
+  const parts = only === "notice" ? [LazyNotice, LazyHint, botBlocked] : [SplitDropZones, LazyNotice, LazyHint, LazyContextGroup, LazyQuoteStack, LazyReplyModelLabel, LazySentLine, LazyCompactDivider, LazyEngineSwitchDivider, LazyModelChangeDivider, LazyCardReplyNote, LazySideRequestFrame, LazyCollapsedComposerModel, LazyPeerMessage, LazyLoopTick, LazyForwardBars, LazyForwardBlock, LazyForwardCards, { preload: turnErrorHelp.load }, botBlocked];
   const all = Promise.all(parts.map((part) => part.preload()));
   all.catch(() => window.addEventListener("online", () => void preloadAfterPaint(only).catch(() => {}), { once: true }));
   return all;

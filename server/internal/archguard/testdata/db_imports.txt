@@ -5,9 +5,7 @@
 # See server/internal/archguard/db_root_test.go and docs/server/architecture.md "Database store boundary".
 github.com/nwverse/persona/sdk/go/wire
 internal/assistantwire
-internal/bgjobwire
 internal/capabilitywire
-internal/captureswire
 internal/connectorwire
 internal/conversationlog/logread
 internal/conversationlog/logwire
@@ -33,4 +31,3 @@ internal/textfmt
 internal/transcript
 internal/usagemeter
 internal/wireids
-internal/workspaceboard

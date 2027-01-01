@@ -71,7 +71,7 @@ func TestSessionsExistsUnavailableOrCancelledFailsClosed(t *testing.T) {
 
 func TestPartialInventoryInvalidatesPresenceUntilNextCompletePublish(t *testing.T) {
 	n := &Node{}
-	n.eng.botmuxSaid.Store(true)
+	n.eng.botmux.Choose(false, false)
 	id := devicewire.SessionsExistsParams{SessionID: "present"}
 	rows := []proto.Session{{SessionID: "present", Status: proto.StatusWorking}}
 	n.inventory.RememberProbe(rows, false, time.Now())

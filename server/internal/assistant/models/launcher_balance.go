@@ -86,7 +86,7 @@ func (s *Component) LauncherBalances(ctx context.Context) (accounts []proto.Usag
 			continue
 		}
 		candidates := launcherkey.Candidates(
-			launcherkey.NewProvider(l.Name, l.KeySealed, l.ViaMachine, l.share(), l.ScopeMachines), machineKeys[l.Name], s.host.SameMachine)
+			launcherkey.NewProvider(l.Name, l.KeySealed, l.ViaMachine, l.share(), l.ScopeMachines), machineKeys[l.Name], s.samePhysicalMachine)
 		if len(candidates) == 0 {
 			continue // no key the manager may read: nothing to ask the provider with
 		}

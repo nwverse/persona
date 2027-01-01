@@ -54,6 +54,8 @@
     <string name="settings_hub_ops_backup_purpose_local_managers">Local Manager configurations, ownership, upgrade state, and keys paired with their database dumps.</string>
     <string name="settings_hub_ops_backup_purpose_assistant_workspace">Built-in Assistant instructions, skills, and workspace state prepared by the Manager.</string>
     <string name="settings_hub_ops_backup_purpose_manager_assistant_workspace">Assistant workspace for another local Manager on this computer.</string>
+    <string name="settings_hub_ops_backup_purpose_assistant_tmp">Temporary working files and repository clones created by Assistant tasks; they can be recreated or fetched again.</string>
+    <string name="settings_hub_ops_backup_purpose_manager_assistant_tmp">Temporary working files and repository clones in another Manager\'s Assistant workspace; they can be recreated or fetched again.</string>
     <string name="settings_hub_ops_backup_purpose_assistant_tracks">Assistant track instructions, history, and files referenced by the Manager.</string>
     <string name="settings_hub_ops_backup_purpose_manager_tracks">Track workspaces for another local Manager on this computer.</string>
     <string name="settings_hub_ops_backup_purpose_assistant_settings">Assistant hooks and settings loaded by the installed tooling.</string>

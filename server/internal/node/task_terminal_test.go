@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -169,7 +170,7 @@ func TestTaskTerminalCloseRefusesUnsafeState(t *testing.T) {
 				f.setScreen(target.PaneID, "❯ Owner draft")
 			case "viewer":
 				n.mu.Lock()
-				n.terms.Set(panePrefix+target.PaneID, &termStream{})
+				n.terms.Set(scan.PanePrefix+target.PaneID, &termStream{})
 				n.mu.Unlock()
 			case "rebound":
 				n.bindPaneSeen(target.PaneID, sidB, time.Now)

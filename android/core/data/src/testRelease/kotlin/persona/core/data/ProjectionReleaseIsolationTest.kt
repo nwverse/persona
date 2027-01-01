@@ -13,6 +13,8 @@ class ProjectionReleaseIsolationTest {
         for (name in listOf("persona.core.data.ShadowNeedsYouAdapter", "persona.core.data.ShadowSessionSearchAdapter",
             "persona.core.data.ShadowInboxAdapter", "persona.core.data.ShadowEntriesAdapter",
             "persona.core.data.ShadowTriageAdapter", "persona.core.data.ShadowDeepLinksAdapter",
+            "persona.core.data.ShadowSideFoldAdapter", "persona.core.data.ShadowCardActionsAdapter",
+            "persona.core.data.ShadowModelNamesAdapter", "persona.core.data.ShadowModelNamesAdapter\$Sample",
             "persona.core.data.ShadowTaskSnapshotKt", "persona.core.data.ShadowProjectionWorker",
             "persona.core.data.ProjectionKind", "persona.core.data.ProjectionRule",
             "persona.core.data.ProjectionDiagnostic", "persona.core.rustcore.RustCoreProjections")) {

@@ -137,7 +137,7 @@ func (c *Component) withKeyMachines(ctx context.Context, views []LauncherView) [
 
 // inScopeList: machine is one of ids (as the devices know it: an id another one absorbed counts).
 func (c *Component) inScopeList(ids []string, machine string) bool {
-	return slices.ContainsFunc(ids, func(id string) bool { return id == machine || c.host.SameMachine(id, machine) })
+	return slices.ContainsFunc(ids, func(id string) bool { return id == machine || c.samePhysicalMachine(id, machine) })
 }
 
 // ScopeReason is why provider l may not run on machine by its scope ("" when it may): the key of its message.
@@ -387,7 +387,7 @@ func (c *Component) openFor(ctx context.Context, l StoredLauncher, keys []Machin
 }
 
 func (c *Component) keySealedFor(l StoredLauncher, keys []MachineKey, machine string) string {
-	return launcherkey.Sealed(l.KeySealed, l.Name, machine, keys, c.host.SameMachine)
+	return launcherkey.Sealed(l.KeySealed, l.Name, machine, keys, c.samePhysicalMachine)
 }
 
 // NodeLaunchersFor is what machine is told: the providers in its scope without their secrets (catalog), and, for a
@@ -588,7 +588,7 @@ func (c *Component) checkScope(ctx context.Context, in scopeInput) error {
 		return nil // the hub does not answer: not the request's fault
 	}
 	for _, id := range named {
-		if !slices.ContainsFunc(devices, func(d assistantwire.Device) bool { return d.ID == id || c.host.SameMachine(d.ID, id) }) {
+		if !slices.ContainsFunc(devices, func(d assistantwire.Device) bool { return d.ID == id || c.samePhysicalMachine(d.ID, id) }) {
 			return i18n.Err("assistant-models_launchers.err_scope_unknown_machine", i18n.Args{"machine": strconv.Quote(id)})
 		}
 	}

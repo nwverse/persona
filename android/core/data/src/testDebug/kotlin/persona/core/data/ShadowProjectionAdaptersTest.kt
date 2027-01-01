@@ -590,6 +590,33 @@ class ShadowProjectionAdaptersTest {
         }
     }
 
+    @Test fun liveSideCardAndModelEntryPointsUseTheSameWorkerWithoutReturningNativeValues() {
+        val previous = ProjectionAdapters.enabled
+        val worker = ProjectionAdapters.worker
+        val side = row.copy(sessionId = "side", foldedAs = "side", foldedUnder = row.sessionId, bot = null)
+        val parent = row.copy(children = persona.core.contracts.SessionChildren(total = 1, needsYou = 1, sides = 1, sidesNeedsYou = 1))
+        val rows = listOf(parent, side).map(::AgentSession)
+        val listed = persona.core.domain.sort.foldRows(rows, hierarchy = true)
+        val held = persona.core.domain.sort.sideSessions(listOf(side), parent.key)
+        val rollup = persona.core.domain.sort.sideRollup(parent, held)
+        try {
+            ProjectionAdapters.enabled = true
+            ProjectionAdapters.sideFold(rows, listed, true)
+            ProjectionAdapters.sidePanel(parent, listOf(side), held, rollup)
+            ProjectionAdapters.cardRoutes(listOf(card.copy(sessionId = "side", foldedUnder = row.sessionId, foldedAs = "side")), true)
+            ProjectionAdapters.cardActions(card.copy(kind = "plan"), false)
+            ProjectionAdapters.modelCompact("Example Model")
+            ProjectionAdapters.replyModel("example-model", "Example Model")
+            worker.awaitIdle()
+            val end = checkNotNull(worker.last)
+            assertEquals(ProjectionKind.ModelSame, end.domain)
+            assertTrue(end.compared >= 7)
+            assertEquals(0, end.mismatches + end.failures + end.dropped)
+            assertSame(side, held.single())
+            assertEquals(parent, listed.single().session)
+        } finally { ProjectionAdapters.enabled = previous }
+    }
+
     @Test fun everyAcceptedPrefixIsFifoAndReportsEachDropExactlyOnce() {
         for (capacity in 1..4) for (submitted in 1..6) {
             val release = CountDownLatch(1)

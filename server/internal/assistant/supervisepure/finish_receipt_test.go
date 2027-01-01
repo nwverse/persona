@@ -3,10 +3,9 @@ package supervisepure
 import (
 	"encoding/json"
 	"errors"
+	"pgregory.net/rapid"
 	"strings"
 	"testing"
-
-	"pgregory.net/rapid"
 )
 
 func TestFinishReceiptSilentCarriesClosingHint(t *testing.T) {
@@ -115,7 +114,7 @@ func TestBackgroundToolProgressFinishReceipts(t *testing.T) {
 		{`{"visibility":"user"`, false},
 		{"", false}, {"null", false}, {"[]", false}, {"{}", false},
 	} {
-		if got := BackgroundToolProgress("supervision_finish", tc.result); got != tc.want {
+		if got := BackgroundToolProgress(BackgroundFinishReceipt(), tc.result); got != tc.want {
 			t.Errorf("progress(%q) = %v, want %v", tc.result, got, tc.want)
 		}
 	}
@@ -130,7 +129,7 @@ func TestBackgroundToolProgressProperties(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := BackgroundToolProgress("supervision_finish", string(raw)); got != want {
+			if got := BackgroundToolProgress(BackgroundFinishReceipt(), string(raw)); got != want {
 				t.Fatalf("progress(%s) = %v, want %v", raw, got, want)
 			}
 		}
@@ -152,12 +151,12 @@ func TestBackgroundToolProgressOtherTools(t *testing.T) {
 		result := rapid.String().Draw(t, "result")
 		for _, tool := range []string{"task_review", "agent_send", "task_scope", "task_decided",
 			"task_plan", "interaction_answer", "ask_escalate", "notify_user"} {
-			if !BackgroundToolProgress(tool, result) {
+			if !BackgroundToolProgress(BackgroundAnyResult(), result) {
 				t.Fatalf("%s lost progress for %q", tool, result)
 			}
 		}
 		for _, tool := range []string{"", "todo_get", "supervision_finish ", "SUPERVISION_FINISH"} {
-			if BackgroundToolProgress(tool, `{"visibility":"user"}`) {
+			if BackgroundToolProgress(BackgroundNone(), `{"visibility":"user"}`) {
 				t.Fatalf("%q credited", tool)
 			}
 		}

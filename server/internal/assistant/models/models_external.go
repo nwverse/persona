@@ -256,8 +256,8 @@ func (s *Component) SyncExternalDirectory(ctx context.Context, d assistantwire.D
 	var missing error
 	if live, cached := devicelist.LiveContext(ctx); cached {
 		ctx = live
-		if !s.host.InRequestDeviceMemo(ctx) {
-			ctx = s.host.WithRequestDeviceMemo(ctx)
+		if !devicelist.HasInventoryMemo(ctx) {
+			ctx = WithRequestDeviceMemo(ctx)
 		}
 		if fresh, ok := s.host.Device(ctx, d.ID); ok {
 			d = fresh
@@ -492,7 +492,7 @@ func (s *Component) LaunchersChanged(machine string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), LauncherSyncTimeout+5*time.Second)
 		defer cancel()
-		ctx = s.host.WithRequestDeviceMemo(ctx)
+		ctx = WithRequestDeviceMemo(ctx)
 		if d, ok := s.host.Device(ctx, machine); ok && d.ExternalInventory {
 			_ = s.SyncExternalDirectory(ctx, d, true)
 		}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -46,12 +47,12 @@ func TestShellSettlesOnWindowsGitBash(t *testing.T) {
 
 // A new Windows pane at its Windows PowerShell or cmd.exe prompt is a shell at rest once its screen is quiet, as a pwsh
 // or Git Bash pane is: herdr's default PowerShell pane no longer waits out shellSettleWait before a start types, and a
-// cmd.exe pane's refusal comes at once (#8107). Windows' paneShellProgram stands in on every OS; a program that is no
+// cmd.exe pane's refusal comes at once (#8107). Windows' termherdr.PaneShellProgram stands in on every OS; a program that is no
 // shell still holds the wait to its end.
 func TestShellSettlesOnWindowsPowerShellAndCmd(t *testing.T) {
-	old := paneShellProgram
-	paneShellProgram = termhost.IsWindowsShellProgram
-	t.Cleanup(func() { paneShellProgram = old })
+	old := termherdr.PaneShellProgram
+	termherdr.PaneShellProgram = termhost.IsWindowsShellProgram
+	t.Cleanup(func() { termherdr.PaneShellProgram = old })
 	for _, tc := range []struct {
 		name, argv0, screen string
 		shell               bool
@@ -94,8 +95,8 @@ func TestPaneShellProgramByPlatform(t *testing.T) {
 		"pwsh": true, "/bin/bash": true, "-zsh": true,
 		"claude.exe": false, "node": false, "bash.exe.bak": false, "": false,
 	} {
-		if got := paneShellProgram(name); got != want {
-			t.Errorf("paneShellProgram(%q) on %s = %t, want %t", name, runtime.GOOS, got, want)
+		if got := termherdr.PaneShellProgram(name); got != want {
+			t.Errorf("termherdr.PaneShellProgram(%q) on %s = %t, want %t", name, runtime.GOOS, got, want)
 		}
 	}
 }

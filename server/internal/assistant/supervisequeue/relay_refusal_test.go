@@ -100,6 +100,9 @@ func TestRelayFailureClassification(t *testing.T) {
 	for _, code := range RelayToolSetupCodes {
 		cases = append(cases, row{code, coded(code), FailureSetup})
 	}
+	for _, code := range RelayPausedSetupCodes {
+		cases = append(cases, row{code, coded(code), FailureSetup})
+	}
 	// Antigravity's answer when Persona's tools did not load: no prompt was taken, and it is not refused for good (#31628).
 	cases = append(cases, row{"agy_mcp_unavailable", &rpc.Error{Code: "agy_mcp_unavailable",
 		Message: "Antigravity could not load Persona tools. Try again.", Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}, FailureSetup})
@@ -435,6 +438,84 @@ func TestRelayOriginRefusalOverRPC(t *testing.T) {
 	} {
 		if classifyRelayTestError(err) != FailureInDoubt {
 			t.Fatal("origin refusal overrode uncertain delivery evidence")
+		}
+	}
+}
+
+func TestCodexHomeMismatchWireReasonDirectCompatAndPlainStartFailed(t *testing.T) {
+	wireErr := &rpc.Error{
+		Code:    assistantwire.CodeAssistantStartFailed,
+		Message: "This Codex launcher uses a different Codex home than this conversation.",
+		Data:    json.RawMessage(`{"reason":"codex_home_mismatch","delivered":"none","retryable":false}`),
+	}
+	directErr := &rpc.Error{
+		Code:    assistantwire.CodeCodexHomeMismatch,
+		Message: "This Codex launcher uses a different Codex home than this conversation.",
+		Data:    json.RawMessage(`{"delivered":"none","retryable":false}`),
+	}
+	for name, err := range map[string]error{
+		"wire_reason":         wireErr,
+		"wire_reason_wrapped": fmt.Errorf("send: %w", wireErr),
+		"direct_code":         directErr,
+		"direct_code_wrapped": fmt.Errorf("send: %w", directErr),
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, coded := ErrorCode(err)
+			if !coded {
+				t.Fatalf("ErrorCode(%v) not coded", err)
+			}
+			failure := ClassifyRelayFailure(err, raw, coded, "switching", assistantwire.CodeMachineOffline, assistantwire.CodeNodeClosed)
+			if failure != FailureSetup {
+				t.Fatalf("ClassifyRelayFailure = %d, want FailureSetup (%d)", failure, FailureSetup)
+			}
+			if !SendNotTaken(err, failure, raw, assistantwire.CodeMachineOffline) {
+				t.Fatalf("SendNotTaken = false, want true")
+			}
+			if got := HeldCode(err); got != assistantwire.CodeCodexHomeMismatch {
+				t.Fatalf("HeldCode = %q, want %q", got, assistantwire.CodeCodexHomeMismatch)
+			}
+			if got := SetupErrorCode(err); got != assistantwire.CodeCodexHomeMismatch {
+				t.Fatalf("SetupErrorCode = %q, want %q", got, assistantwire.CodeCodexHomeMismatch)
+			}
+			if pace := PaceOf(HeldCode(err)); pace.gap != PausedWait || pace.end != never || !pace.together {
+				t.Fatalf("PaceOf(HeldCode) = %+v, want paused setup pace", pace)
+			}
+			if _, permanent := PermanentRPCError(err); permanent {
+				t.Fatal("codex_home_mismatch must not be classified as permanent RPC error")
+			}
+		})
+	}
+
+	// Plain assistant_start_failed without reason=codex_home_mismatch must keep its existing non-paused behavior.
+	for name, err := range map[string]error{
+		"plain_empty_data": &rpc.Error{Code: assistantwire.CodeAssistantStartFailed, Data: json.RawMessage(`{"delivered":"none"}`)},
+		"plain_other":      &rpc.Error{Code: assistantwire.CodeAssistantStartFailed, Data: json.RawMessage(`{"reason":"other","delivered":"none"}`)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, coded := ErrorCode(err)
+			if got := ClassifyRelayFailure(err, raw, coded, "switching", assistantwire.CodeMachineOffline, assistantwire.CodeNodeClosed); got != FailureNotNow {
+				t.Fatalf("ClassifyRelayFailure = %d, want FailureNotNow (%d)", got, FailureNotNow)
+			}
+			if got := HeldCode(err); got != assistantwire.CodeAssistantStartFailed || PausedSetupCode(got) {
+				t.Fatalf("HeldCode = %q, want non-paused %q", got, assistantwire.CodeAssistantStartFailed)
+			}
+			if got := SetupErrorCode(err); got != assistantwire.CodeAssistantStartFailed {
+				t.Fatalf("SetupErrorCode = %q, want %q", got, assistantwire.CodeAssistantStartFailed)
+			}
+		})
+	}
+
+	// Conflicting delivery evidence must fail closed to FailureInDoubt for both wire forms.
+	for _, err := range []error{
+		&rpc.Error{Code: assistantwire.CodeAssistantStartFailed, Data: json.RawMessage(`{"reason":"codex_home_mismatch","delivered":"yes"}`)},
+		&rpc.Error{Code: assistantwire.CodeAssistantStartFailed, Data: json.RawMessage(`{"reason":"codex_home_mismatch","delivered":"unknown"}`)},
+		&rpc.Error{Code: assistantwire.CodeCodexHomeMismatch, Data: json.RawMessage(`{"delivered":"yes"}`)},
+		&rpc.Error{Code: assistantwire.CodeCodexHomeMismatch, Data: json.RawMessage(`{"delivered":"unknown"}`)},
+	} {
+		raw, coded := ErrorCode(err)
+		failure := ClassifyRelayFailure(err, raw, coded, "switching", assistantwire.CodeMachineOffline, assistantwire.CodeNodeClosed)
+		if failure != FailureInDoubt || SendNotTaken(err, failure, raw, assistantwire.CodeMachineOffline) {
+			t.Fatalf("conflicting delivery evidence allowed replay: err=%v failure=%d", err, failure)
 		}
 	}
 }

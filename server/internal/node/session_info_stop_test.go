@@ -71,7 +71,7 @@ func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome s
 				n.takeovers.lockHeld = func(codexdaemon.Source) bool { return true }
 			}
 		},
-		ExternalStart: func() func() { _, finish := n.beginExternalStartup(t.Context(), id); return finish },
+		ExternalStart: func() func() { _, finish := n.processes.BeginExternalStart(t.Context(), id); return finish },
 		RuntimeKnown: func(on bool) {
 			if on {
 				rememberRuntimeSession(t, n.runtimes, "worker", "Worker", id)

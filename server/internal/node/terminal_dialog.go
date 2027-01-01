@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
@@ -66,7 +65,15 @@ func (n *Node) dialogIn(ctx context.Context, pane string) (*screen.Dialog, error
 	if err != nil {
 		return nil, err
 	}
-	return screen.ParseDialog(text), nil
+	dialog := screen.ParseDialog(text)
+	if dialog != nil && strings.Contains(text, "• Queued follow-up inputs") && screen.ReadCodex(text).View == screen.CodexAsyncPane {
+		editor := dialog.Options[len(dialog.Options)-1]
+		if editor.Label != "Other" || editor.Detail != "" {
+			draft := strings.TrimSpace(editor.Label + "\n" + editor.Detail)
+			return nil, sessionexec.Refusal(screen.InputDraft, termflow.DraftMessage(draft), nil)
+		}
+	}
+	return dialog, nil
 }
 
 // answerable is d, read from pane, when it is the dialog with revision rev and may be answered; else the refusal. The
@@ -219,18 +226,6 @@ func failure(code, message string, data map[string]any) error {
 		e.Data, _ = json.Marshal(data)
 	}
 	return e
-}
-
-// hostFailure is the failure code (terminal_open_failed, tab_close_failed…) of something the engine would not do, err
-// its words, which the hub's words name (data detail, #17057). It still matches what err matches (errors.Is, As), and
-// a coded refusal err already is stays as it is: it says more.
-func hostFailure(ctx context.Context, code string, err error) error {
-	var re *rpc.Error
-	if errors.As(err, &re) && re.Code != "" {
-		return err
-	}
-	return host.Mark(failure(code, i18n.T(i18n.From(ctx), "rpc-errors."+code, i18n.Args{"detail": err.Error()}),
-		map[string]any{"detail": err.Error()}), err)
 }
 
 // paneReady is the generic CLI readiness check; the CLI types override it.

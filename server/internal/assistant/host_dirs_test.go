@@ -49,7 +49,7 @@ func TestReuseHintsSkipHostDirsAndOtherMachines(t *testing.T) {
 	} {
 		var got []string
 		for _, h := range s.reuseHints(ctx, "conv1", tc.machine, tc.cwd, 4) {
-			got = append(got, h.sessionID)
+			got = append(got, h.Session())
 		}
 		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
 			t.Errorf("reuseHints(%q, %q) = %v, want %v", tc.machine, tc.cwd, got, tc.want)

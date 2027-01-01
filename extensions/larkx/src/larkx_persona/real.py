@@ -3089,6 +3089,93 @@ class RealBackend:
 
         return {"chats": [chats_by_id[cid] for cid in order], "messages": decoded_messages}
 
+    def feed_groups(self, wanted_groups, *, page_size=100, max_pages=20):
+        """Read personal custom feed groups and their CHAT member IDs via LarkAgentX read-only feed RPCs.
+
+        Returns {"complete": True, "groups": {group_name: frozenset(chat_ids)}, "group_ids": {group_name: group_id}}
+        only when every required page finished cleanly. Any incomplete page, stalled cursor, or error returns
+        {"complete": False, "reason": ...} so callers fail closed and never widen triage scope.
+        """
+        from .feed import match_feed_groups, parse_feed_group_items_response, parse_feed_groups_response
+        specs = tuple(str(x).strip() for x in (wanted_groups or ()) if isinstance(x, str) and str(x).strip())
+        if not specs:
+            return {"complete": True, "groups": {}, "group_ids": {}}
+        if not hasattr(self._client, "api"):
+            return {"complete": False, "reason": "sdk_api_unavailable"}
+
+        page_size = max(1, min(int(page_size or 100), 200))
+        max_pages = max(1, min(int(max_pages or 20), 100))
+
+        groups_by_id = {}
+        deleted_group_ids = set()
+        cursor = ""
+        seen_cursors = set()
+        for page in range(max_pages):
+            params = {"count": page_size, "isRebuilding": True, "version": 1}
+            if cursor:
+                params["cursor"] = cursor
+            resp = self._api_call("feed.PullFeedGroupsRequest", params)
+            if not isinstance(resp, dict):
+                return {"complete": False, "reason": "invalid_groups_response"}
+            groups, deleted, has_more, next_cursor, need_rebuilding = parse_feed_groups_response(resp)
+            if need_rebuilding and page > 0:
+                return {"complete": False, "reason": "groups_need_rebuilding"}
+            deleted_group_ids.update(deleted)
+            for g in groups:
+                groups_by_id[g["id"]] = g
+            if not has_more:
+                break
+            if not next_cursor or next_cursor == cursor or next_cursor in seen_cursors:
+                return {"complete": False, "reason": "groups_cursor_stalled"}
+            seen_cursors.add(cursor)
+            cursor = next_cursor
+        else:
+            return {"complete": False, "reason": "groups_page_limit"}
+
+        for gid in deleted_group_ids:
+            groups_by_id.pop(gid, None)
+        matched = match_feed_groups(list(groups_by_id.values()), specs)
+        if not matched:
+            return {"complete": True, "groups": {}, "group_ids": {}}
+
+        members_by_name = {}
+        group_ids_by_name = {}
+        for gid, gname in matched.items():
+            added = set()
+            removed = set()
+            icursor = ""
+            seen_icursors = set()
+            for page in range(max_pages):
+                item_args = {"count": page_size, "isRebuilding": True}
+                if icursor:
+                    item_args["cursor"] = icursor
+                resp = self._api_call("feed.PullFeedGroupItemsRequest", {
+                    "args": {str(gid): item_args},
+                    "version": 1,
+                })
+                if not isinstance(resp, dict):
+                    return {"complete": False, "reason": "invalid_group_items_response"}
+                found, cids, excl, has_more, next_cursor, need_rebuilding = parse_feed_group_items_response(resp, gid)
+                if not found:
+                    return {"complete": False, "reason": "missing_group_items_entry"}
+                if need_rebuilding and page > 0:
+                    return {"complete": False, "reason": "group_items_need_rebuilding"}
+                added.update(cids)
+                removed.update(excl)
+                if not has_more:
+                    break
+                if not next_cursor or next_cursor == icursor or next_cursor in seen_icursors:
+                    return {"complete": False, "reason": "group_items_cursor_stalled"}
+                seen_icursors.add(icursor)
+                icursor = next_cursor
+            else:
+                return {"complete": False, "reason": "group_items_page_limit"}
+            resolved = added - removed
+            members_by_name[gname] = members_by_name.get(gname, frozenset()) | frozenset(resolved)
+            group_ids_by_name.setdefault(gname, gid)
+
+        return {"complete": True, "groups": members_by_name, "group_ids": group_ids_by_name}
+
     def chat_read_states(self, chat_ids):
         """Batch read-position, unread, mute, collapsed, done, and unreadable state for chat_ids."""
         from .feed import parse_chat_read_state

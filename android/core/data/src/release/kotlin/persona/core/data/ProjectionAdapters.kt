@@ -13,6 +13,8 @@ import persona.core.domain.inbox.InboxGroup
 import persona.core.domain.inbox.InboxItem
 import persona.core.domain.inbox.InboxListResult
 import persona.core.domain.inbox.InboxListSettings
+import persona.core.domain.sort.AgentSession
+import persona.core.domain.sort.SideRollup
 import persona.core.domain.tasks.AssistantEntries
 import persona.core.domain.tasks.Triage
 import persona.core.inbox.InboxSnapshot
@@ -20,6 +22,13 @@ import persona.core.inbox.InboxSnapshot
 /** The compiler removes the entire branch, including argument evaluation, before shrinking. */
 object ProjectionAdapters {
     const val enabled = false
+    fun sideFold(rows: List<AgentSession>, listed: List<AgentSession>, hierarchy: Boolean) = Unit
+    fun sidePanel(parent: Session?, children: List<Session>, held: List<Session>, local: SideRollup) = Unit
+    fun cardRoutes(cards: List<Interaction>, sideFold: Boolean) = Unit
+    fun cardActions(card: Interaction, localDiscard: Boolean) = Unit
+    fun decisionCards(todos: List<Todo>, leaders: Set<String>, manager: String?) = Unit
+    fun modelCompact(full: String) = Unit
+    fun replyModel(answered: String, picked: String?) = Unit
     fun entries(conversation: String, main: String?, todos: List<Todo>, sessions: List<Session>, cards: List<Interaction>,
         plans: Map<String, TaskPlan>, feed: List<FeedItem>, now: Long, restored: Map<String, Long>, hierarchy: Boolean,
         local: AssistantEntries) = Unit
