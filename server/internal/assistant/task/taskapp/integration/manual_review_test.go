@@ -111,7 +111,7 @@ func TestManualReviewOriginalTask(t *testing.T) {
 			}
 			params := h.starts[0]
 			h.mu.Unlock()
-			if params["enforce_readonly"] != true || params["resume_session_id"] != nil || !strings.Contains(params["prompt"].(string), "Check shutdown safety") {
+			if params["enforce_readonly"] != nil || params["resume_session_id"] != nil || !strings.Contains(params["prompt"].(string), "Check shutdown safety") {
 				t.Fatalf("launch: %+v", params)
 			}
 			st.mu.Lock()

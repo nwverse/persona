@@ -511,12 +511,15 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			return nil, rpc.NotSent(&rpc.Error{Code: "invalid_params", Message: "workspace routing identity mismatch"})
 		}
 	}
-	if p.Method == "session.items" && isBackfillItemsParams(p.Params) {
+	if isBackfillDeviceCall(p.Method, p.Backfill) {
 		release, err := h.acquireBackfillRead(ctx, m)
 		if err != nil {
 			return nil, err
 		}
 		defer release()
+		ctx = devicewire.WithBackfillRead(ctx)
+	} else if isForegroundDeviceCallRead(p.Method, p.Params) {
+		defer h.enterForegroundRead(m)()
 	}
 	if devicewire.IsSessionStart(p.Method) {
 		m.mu.Lock()

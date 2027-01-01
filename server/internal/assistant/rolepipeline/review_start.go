@@ -72,14 +72,15 @@ func ReviewOnInstructions(err error, r *assistantwire.ResolvedLaunchWire, fit di
 	return true
 }
 
-// relyOnInstructions is the launch to try next when err is a computer's refusal to hold a review's Agent to read-only.
+// relyOnInstructions is the launch to try next when err is an older computer's refusal to hold a review's Agent to
+// read-only before anything ran, and the launch has not already been marked ReadonlyModeInstructions.
 func relyOnInstructions(resolved assistantwire.ResolvedLaunchWire, err error) (assistantwire.ResolvedLaunchWire, bool) {
 	refusal, ok := errors.AsType[*rpc.Error](err)
 	var data struct {
 		Delivered string `json:"delivered"`
 	}
 	if !ok || refusal.Code != "readonly_unsupported" || json.Unmarshal(refusal.Data, &data) != nil || data.Delivered != "none" ||
-		!resolved.PipelineReview || !resolved.EnforcesReadonly() {
+		!resolved.PipelineReview || resolved.ReadonlyMode == assistantwire.ReadonlyModeInstructions {
 		return resolved, false
 	}
 	return resolved.WithReadonlyMode(assistantwire.ReadonlyModeInstructions), true

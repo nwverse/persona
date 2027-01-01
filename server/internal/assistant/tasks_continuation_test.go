@@ -326,7 +326,7 @@ func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
 			mustDo(t, err)
 			waitFor(t, "writable replacement on original to-do", func() bool { return len(todoNow(e.s, id).Agents) == 2 })
 			starts := e.f.started()
-			if len(starts) != 2 || starts[0]["permission_mode"] != "plan" || starts[1]["permission_mode"] != "bypassPermissions" {
+			if len(starts) != 2 || starts[0]["permission_mode"] != "default" || starts[1]["permission_mode"] != "bypassPermissions" {
 				t.Fatalf("Codex permission transition: %+v", starts)
 			}
 			prompt, _ := starts[1]["prompt"].(string)

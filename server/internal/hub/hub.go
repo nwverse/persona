@@ -107,10 +107,9 @@ type Hub struct {
 	store                Store        // nil in unit tests: nothing is persisted
 	lockTests            lockTestWake // wakes the lock test dispatcher when a test is scheduled (locktest.go)
 
-	terms        terminals        // the terminal tab's live streams (terminal.go)
-	fulls        fullRelays       // the web's full herdr views (herdrclient.go)
-	backfillGate readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
-	trust        struct {
+	terms terminals  // the terminal tab's live streams (terminal.go)
+	fulls fullRelays // the web's full herdr views (herdrclient.go)
+	trust struct {
 		trust.State
 		revocations machineremove.RevokeBook
 	}
