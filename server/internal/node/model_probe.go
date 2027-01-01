@@ -50,7 +50,7 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 	if m, managed := n.managed.Launcher(name); managed {
 		return m.AgentType(), nil
 	}
-	if _, ok := n.codexLauncher(ctx, name); ok {
+	if _, ok := n.codexCommands().Launcher(ctx, name); ok {
 		return "codex", nil
 	}
 	key := n.home + "\x00" + name + "\x00" + model

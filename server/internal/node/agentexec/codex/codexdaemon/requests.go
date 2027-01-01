@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -167,7 +169,7 @@ func (c *Remote) approvalParentSession(t Thread) string {
 	}
 	parent := t.parent
 	if !codexrewrite.IsUUID(parent) {
-		if !codexhome.AssistantRolloutIn(src.home, src.path) || c.pool.history.ThreadID(src.home, src.path) != src.thread {
+		if !codexhome.AssistantRolloutIn(src.home, src.path) || codexhistory.RolloutThreadID(src.home, src.path) != src.thread {
 			return ""
 		}
 		origin := codexdesktop.ReadOriginNow(src.path)
