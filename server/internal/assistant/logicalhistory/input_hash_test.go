@@ -8,6 +8,7 @@ import (
 	"maps"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -41,6 +42,7 @@ func TestCanonicalizeLogicalInputParams(t *testing.T) {
 		{"agy_mode": "boost"},
 		{"agy_mode": "teamwork"},
 		{"lang": "ja"},
+		{models.NamedModelParam: true},
 	} {
 		attempt := maps.Clone(input)
 		maps.Copy(attempt, policy)

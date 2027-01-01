@@ -87,20 +87,3 @@ func (s *Service) leadPinPick(ctx context.Context, machine, sid string) (models.
 		},
 		func() bool { return s.logicalHistory().LogicalAdapterPick(ctx, machine, row, l) == nil }, s.models().LauncherLeavesProfile(ctx))
 }
-
-func (s *Service) logicalLeadPinPick(ctx context.Context, machine, sid, execMachine, curLauncher, curEngine, curModel string) (models.ModelPick, bool) {
-	if !s.isLeader(ctx, sid) {
-		return models.ModelPick{}, false
-	}
-	l, model, effort, ok := s.models().DirectionPinLauncher(ctx, sid)
-	if !ok {
-		return models.ModelPick{}, false
-	}
-	return convswitch.PlanLogicalLeadPin(machine, execMachine, curLauncher, curEngine, curModel, l, model, effort,
-		func(on, name string) string {
-			return s.models().AskedLauncherAgent(models.WithUnhidden(ctx, name), on, name)
-		},
-		func(on, name string) (string, error) {
-			return s.segmentEngine(ctx, on)(name)
-		}, s.models().LauncherLeavesProfile(ctx))
-}
