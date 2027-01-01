@@ -52,7 +52,10 @@ class StarPromptStore(context: Context, private val clock: () -> Long = System::
 
     @Synchronized
     private fun apply(event: StarPromptEvent): Boolean {
-        val step = starPromptAfter(current.value, event, clock())
+        val before = current.value
+        val now = clock()
+        val step = starPromptAfter(before, event, now)
+        if (observeDesignDecisions) observeStarPrompt(before, event, now, step)
         write(step.state)
         current.value = step.state
         return step.toast

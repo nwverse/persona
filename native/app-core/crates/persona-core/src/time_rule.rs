@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+use std::fmt::Write;
+
 use crate::projection_input::Record;
 use crate::state::{days_in_month, utc_timestamp};
 use crate::turns::civil_from_days;
@@ -36,15 +39,6 @@ impl LocalDay {
         let (y, m, d) = civil_from_days(days);
         Self(y.try_into().ok()?, m as u8, d as u8).checked()
     }
-
-    // Called only after utc_timestamp has validated the entire RFC 3339 string.
-    fn written(s: &str) -> Option<Self> {
-        Some(Self(
-            s[..4].parse().ok()?,
-            s[5..7].parse().ok()?,
-            s[8..10].parse().ok()?,
-        ))
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,20 +55,33 @@ pub enum Calendar {
 pub fn classify(at: &str, now: &str, calendar: &Calendar) -> Option<TimeForm> {
     let start = utc_timestamp(at)?;
     let end = utc_timestamp(now)?;
-    let (day, today) = match *calendar {
-        Calendar::Timestamps {} => (LocalDay::written(at)?, LocalDay::written(now)?),
-        Calendar::Offset { minutes } => (LocalDay::at_offset(start, minutes)?, LocalDay::at_offset(end, minutes)?),
-        Calendar::Local { at, now } => (at.checked()?, now.checked()?),
+    // Validate the supplied calendar even for future instants. The wire days have
+    // already passed the RFC 3339 parser and are canonical YYYY-MM-DD strings.
+    let days = match *calendar {
+        Calendar::Timestamps {} => None,
+        Calendar::Offset { minutes } => {
+            Some((LocalDay::at_offset(start, minutes)?, LocalDay::at_offset(end, minutes)?))
+        }
+        Calendar::Local { at, now } => Some((at.checked()?, now.checked()?)),
     };
     let elapsed = end - start;
     if elapsed < 0 {
         return Some(TimeForm::JustNow);
     }
-    if day != today {
-        let LocalDay(y, m, d) = day;
+    if let Some((day, today)) = days {
+        if day != today {
+            let LocalDay(y, m, d) = day;
+            let mut date = String::with_capacity(10);
+            write!(date, "{y:04}-{m:02}-{d:02}").expect("writing to a string");
+            return Some(TimeForm::Date {
+                date,
+                shows_year: y != today.0,
+            });
+        }
+    } else if at[..10] != now[..10] {
         return Some(TimeForm::Date {
-            date: format!("{y:04}-{m:02}-{d:02}"),
-            shows_year: y != today.0,
+            date: at[..10].to_owned(),
+            shows_year: at[..4] != now[..4],
         });
     }
     if elapsed < 45 * SECOND {
@@ -94,9 +101,11 @@ pub fn classify(at: &str, now: &str, calendar: &Calendar) -> Option<TimeForm> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
-    at: String,
-    now: String,
+struct Input<'a> {
+    #[serde(borrow)]
+    at: Cow<'a, str>,
+    #[serde(borrow)]
+    now: Cow<'a, str>,
     calendar: Record<Calendar>,
 }
 

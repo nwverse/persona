@@ -152,7 +152,7 @@ func (c *Component) postViewAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conversation, key := r.PathValue("id"), r.PathValue("key")
-	if c.host.HandleModuleCardAction(w, r, st, conversation, key, in) {
+	if c.handleModuleCardAction(w, r, st, conversation, key, in) {
 		return
 	}
 	old, err := st.AssistantViewAction(r.Context(), conversation, key)

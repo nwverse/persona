@@ -21,8 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/infotagwait"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
-	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
@@ -216,38 +214,42 @@ func TestModelsHostExplicitPorts(t *testing.T) {
 	})
 }
 
-type stubViewsPageRoutines struct {
-	views.PageRoutines
-	accessChanged func(context.Context)
-}
-
-func (s stubViewsPageRoutines) AccessChanged(ctx context.Context) { s.accessChanged(ctx) }
-
 type stubPageRoutinePages struct{ pageroutine.Pages }
 
-// StartingPageScope and PageRoutines().AccessChanged are explicit compile-time requirements on views.Host (no
-// optional type assertions). Drive the real assembly adapter through views.Host directly and verify NewViews and
-// NewPageRoutine fail fast when required ports are omitted.
+// PageCallerBlock, PageOwnerSpaceHidden, RedactPageAlert and views.WithPageRoutines are explicit compile-time
+// requirements on views.Host / views.New (no optional type assertions). Drive the real assembly adapter directly and
+// verify NewViews and NewPageRoutine fail fast when required ports are omitted.
 func TestViewsAndPageRoutineExplicitPorts(t *testing.T) {
 	ctx := t.Context()
 	var scopeMachine, scopeSession string
-	var accessChanged bool
-	routines := stubViewsPageRoutines{accessChanged: func(context.Context) { accessChanged = true }}
+	var hiddenSpace, hiddenOwner string
+	var redactOwner string
 	var h views.Host = viewsHost{viewsPorts: viewsPorts{
-		StartingPageScope: func(_ context.Context, machine, session string) (outward, routine, starting bool) {
+		PageCallerBlock: func(_ context.Context, machine, session string, listing, full bool) views.PageCallerGuard {
 			scopeMachine, scopeSession = machine, session
-			return true, true, true
+			if listing && full {
+				return views.PageCallerStartingRoutine
+			}
+			return views.PageCallerOutward
 		},
-		PageRoutines: func() views.PageRoutines { return routines },
+		PageOwnerSpaceHidden: func(_ context.Context, callerSpace, ownerRef string) bool {
+			hiddenSpace, hiddenOwner = callerSpace, ownerRef
+			return true
+		},
+		RedactPageAlert: func(_ context.Context, _ i18n.Lang, ownerRef, title, body string) (string, string) {
+			redactOwner = ownerRef
+			return "redacted:" + title, "redacted:" + body
+		},
 	}}
 
-	outward, routine, starting := h.StartingPageScope(ctx, "machine-1", "session-1")
-	if !outward || !routine || !starting || scopeMachine != "machine-1" || scopeSession != "session-1" {
-		t.Fatalf("StartingPageScope did not delegate: %v/%v/%v, %q/%q", outward, routine, starting, scopeMachine, scopeSession)
+	if got := h.PageCallerBlock(ctx, "machine-1", "session-1", true, true); got != views.PageCallerStartingRoutine || scopeMachine != "machine-1" || scopeSession != "session-1" {
+		t.Fatalf("PageCallerBlock did not delegate: %v, %q/%q", got, scopeMachine, scopeSession)
 	}
-	h.PageRoutines().AccessChanged(ctx)
-	if !accessChanged {
-		t.Fatal("PageRoutines().AccessChanged did not delegate")
+	if !h.PageOwnerSpaceHidden(ctx, "", "conv-1") || hiddenSpace != "" || hiddenOwner != "conv-1" {
+		t.Fatalf("PageOwnerSpaceHidden did not delegate: %q/%q", hiddenSpace, hiddenOwner)
+	}
+	if title, body := h.RedactPageAlert(ctx, i18n.En, "conv-1", "T", "B"); title != "redacted:T" || body != "redacted:B" || redactOwner != "conv-1" {
+		t.Fatalf("RedactPageAlert did not delegate: %q/%q (%q)", title, body, redactOwner)
 	}
 
 	pages := stubPageRoutinePages{}
@@ -906,40 +908,16 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewAutoFresh", func(t *testing.T) {
 		full := AutoFreshPorts{
-			ConversationSwitchBusy:    func(string, string, proto.Session) bool { return false },
-			Convswitch:                func() *convswitch.Component { return nil },
-			HasPendingMainInteraction: func(string, string) bool { return false },
-			HistoryTimeout:            func() time.Duration { return time.Second },
-			IsGuest:                   func(context.Context, string, string) bool { return false },
-			IsStopping:                func() bool { return false },
-			LogicalHistory:            func() *logicalhistory.Component { return nil },
-			MainAutoCompact:           &maincompact.Book{},
-			MeetingTurnNow:            func(string, string) bool { return false },
-			Models:                    func() *models.Component { return nil },
-			Policy:                    func() segmentrotate.Policy { return segmentrotate.Policy{} },
-			QueuedFor:                 func(string) int { return 0 },
-			Roles:                     func(context.Context) autofresh.Roles { return autofresh.Roles{} },
-			Rotates:                   func(context.Context, string, string) bool { return false },
-			SegmentsEnabled:           func(context.Context) bool { return true },
-			TargetMachine:             func(context.Context, string) string { return "m1" },
+			Policy:        func() segmentrotate.Policy { return segmentrotate.Policy{} },
+			Roles:         func(context.Context) autofresh.Roles { return autofresh.Roles{} },
+			Rotates:       func(context.Context, string, string) bool { return false },
+			TargetMachine: func(context.Context, string) string { return "m1" },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewAutoFresh(nil, full) })
 		assertRequiredPorts(t, full, []portDrop[AutoFreshPorts]{
-			{"ConversationSwitchBusy", func(p *AutoFreshPorts) { p.ConversationSwitchBusy = nil }},
-			{"Convswitch", func(p *AutoFreshPorts) { p.Convswitch = nil }},
-			{"HasPendingMainInteraction", func(p *AutoFreshPorts) { p.HasPendingMainInteraction = nil }},
-			{"HistoryTimeout", func(p *AutoFreshPorts) { p.HistoryTimeout = nil }},
-			{"IsGuest", func(p *AutoFreshPorts) { p.IsGuest = nil }},
-			{"IsStopping", func(p *AutoFreshPorts) { p.IsStopping = nil }},
-			{"LogicalHistory", func(p *AutoFreshPorts) { p.LogicalHistory = nil }},
-			{"MainAutoCompact", func(p *AutoFreshPorts) { p.MainAutoCompact = nil }},
-			{"MeetingTurnNow", func(p *AutoFreshPorts) { p.MeetingTurnNow = nil }},
-			{"Models", func(p *AutoFreshPorts) { p.Models = nil }},
 			{"Policy", func(p *AutoFreshPorts) { p.Policy = nil }},
-			{"QueuedFor", func(p *AutoFreshPorts) { p.QueuedFor = nil }},
 			{"Roles", func(p *AutoFreshPorts) { p.Roles = nil }},
 			{"Rotates", func(p *AutoFreshPorts) { p.Rotates = nil }},
-			{"SegmentsEnabled", func(p *AutoFreshPorts) { p.SegmentsEnabled = nil }},
 			{"TargetMachine", func(p *AutoFreshPorts) { p.TargetMachine = nil }},
 		}, func(p AutoFreshPorts) { NewAutoFresh(nonNilBase, p) })
 		if NewAutoFresh(nonNilBase, full) == nil {

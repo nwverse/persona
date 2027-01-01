@@ -21,7 +21,7 @@ import (
 func manifestFor(t *testing.T, module string) modapi.Info {
 	t.Helper()
 	if module == "github" {
-		return modapi.Info{ID: "github", API: modapi.API, Origin: modapi.OriginBuiltin, Feature: "module.github", Title: "GitHub", Categories: []string{"data"}, Tier: modapi.TierFeatured, HotReload: true, HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetConnector, ID: "github"}}
+		return modapi.Info{ID: "github", API: modapi.API, Origin: modapi.OriginBuiltin, Feature: "module.github", Title: "GitHub", Categories: []string{"data"}, Tier: modapi.TierFeatured, HotReload: true, HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetExtension, ID: "github"}}
 	}
 	if module == "imessage" {
 		// Messages has no module.json since #32124: server/internal/modules/all/imessage_standard.go reports this.
@@ -249,12 +249,13 @@ func TestCapabilityCatalogProjectHosts(t *testing.T) {
 	input := NewInput(Read([]assistantwire.IntegrationExtensionRead{
 		builtinExtension("imessage", "imessage"), builtinExtension("iphone", "phone-extra"),
 		builtinExtension("custom-voice", "voice"), builtinExtension("recording", "recording"),
+		builtinExtension("github", "github"),
 	}, nil), Read([]channel.View{{ID: "voice", Source: channel.SourcePlugin, Plugin: "custom-voice", State: channel.StateConnected}}, nil),
 		Read([]assistantwire.IntegrationConnectorRead{
 			{ID: "imessage", OwnerExtension: "imessage", Availability: integrationAvailable()},
 			{ID: "larkcli", Module: "lark", Builtin: true, Availability: integrationAvailable()},
 			{ID: "mail", Module: "mail", Builtin: true, StoresData: true, Availability: integrationAvailable()},
-			{ID: "github", Module: "github", Builtin: true, StoresData: true, Availability: integrationAvailable()},
+			{ID: "github", OwnerExtension: "github", Builtin: true, StoresData: true, Availability: integrationAvailable()},
 		}, nil), Source[assistantwire.IntegrationSubscriptionRead]{}, []assistantwire.IntegrationServiceRead{
 			{ID: "feishu-bot", ModuleFeature: "module.lark", Channel: channel.Feishu, Connector: "larkcli",
 				Availability: integrationAvailable(), CredentialsReadOnly: true, Capability: assistantwire.IntegrationFilterCapabilityChannels},
@@ -267,7 +268,7 @@ func TestCapabilityCatalogProjectHosts(t *testing.T) {
 		id     assistantwire.IntegrationResourceID
 	}{
 		{"lark", "service", "feishu-bot"}, {"imessage", "extension", "imessage"}, {"mail", "service", "mail"},
-		{"github", "connector", "github"}, {"phone-extra", "extension", "iphone"}, {"voice", "extension", "custom-voice"},
+		{"github", "extension", "github"}, {"phone-extra", "extension", "iphone"}, {"voice", "extension", "custom-voice"},
 		{"recording", "extension", "recording"},
 	}
 	var modules []ModuleState
@@ -296,7 +297,7 @@ func TestCapabilityCatalogProjectHosts(t *testing.T) {
 		root assistantwire.CapabilityResourceID
 	}{
 		{"channel", "feishu", "feishu-bot"}, {"connector", "larkcli", "feishu-bot"}, {"connector", "lark", "lark"},
-		{"connector", "imessage", "imessage"}, {"connector", "mail", "mail"}, {"channel", "voice", "custom-voice"},
+		{"connector", "imessage", "imessage"}, {"connector", "github", "github"}, {"connector", "mail", "mail"}, {"channel", "voice", "custom-voice"},
 	} {
 		if item := capabilityDetail(t, c, alias.kind, alias.id).Item; item.Ref.ID != alias.root {
 			t.Errorf("%s/%s resolved to %+v", alias.kind, alias.id, item.Ref)
@@ -484,7 +485,7 @@ func TestCapabilityCatalogDormantAndUncompiled(t *testing.T) {
 		kind    assistantwire.IntegrationKind
 		id      assistantwire.IntegrationResourceID
 		restart bool
-	}{{"service", "mail", true}, {"extension", "imessage", false}, {"connector", "github", false}} {
+	}{{"service", "mail", true}, {"extension", "imessage", false}, {"extension", "github", false}} {
 		detail := capabilityDetail(t, c, target.kind, target.id)
 		if m := detail.Item.ModuleLifecycle; m == nil || m.Enabled != target.restart || m.Loaded || m.RestartRequired != target.restart ||
 			detail.Item.Availability.State != assistantwire.CapabilityStateModuleOff || len(detail.Sections) != 0 {
@@ -611,6 +612,170 @@ func TestCapabilityCatalogMissingExtensionProvider(t *testing.T) {
 		assertEffective(t, detail.Item, "ready", "", "none")
 		assertProviderMissing(t, detail.Item, false)
 	})
+}
+
+func TestCapabilityCatalogRetiredExtensionPlaceholdersAreHiddenFromList(t *testing.T) {
+	manifests := map[string]modapi.Info{
+		"github":   manifestFor(t, "github"),
+		"imessage": manifestFor(t, "imessage"),
+		"volc": {
+			ID: "volc", API: modapi.API, Origin: modapi.OriginBuiltin, Feature: "module.volc",
+			Title: "Volcengine speech", Categories: []string{"voice_media"}, Tier: modapi.TierAdvanced,
+			HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetExtension, ID: "volc"},
+		},
+		"health": manifestFor(t, "health"),
+	}
+	for id, manifest := range manifests {
+		t.Run(id, func(t *testing.T) {
+			// The metadata shell is compiled and loaded; only the standalone provider is absent.
+			c := NewCapabilities("assistant", Input{}, []ModuleState{
+				NewModuleState(manifest, true, true, false, false),
+			}, nil, i18n.En)
+			if list := c.Catalog(); list.Total != 0 || len(list.Items) != 0 {
+				t.Fatalf("catalog = %+v, want the uninstalled placeholder omitted from the list", list.Items)
+			}
+			// Direct detail routes and legacy addresses still resolve for bookmarks.
+			root, ok := c.Root(Resource(assistantwire.IntegrationKindExtension, assistantwire.IntegrationResourceID(id)))
+			if !ok {
+				t.Fatalf("extension/%s root no longer resolves", id)
+			}
+			item := c.Detail(root, nil, nil).Item
+			if item.Availability.State != assistantwire.CapabilityStateNeedsSetup || item.Availability.Reason != "" {
+				t.Fatalf("%s availability = %+v, want neutral needs_setup", id, item.Availability)
+			}
+			if item.Origin != assistantwire.CapabilityOriginBuiltinExtension || item.ModuleLifecycle == nil {
+				t.Fatalf("%s placeholder = %+v", id, item)
+			}
+			assertEffective(t, item, "unavailable", "missing_dependency", "install")
+			assertProviderMissing(t, item, true)
+			// builtin_module:<id> resolves to the canonical extension:<id> placeholder without creating a duplicate card.
+			if aliasRoot, ok := c.Root(Resource(builtinModuleKind, assistantwire.IntegrationResourceID(id))); !ok || aliasRoot != root {
+				t.Fatalf("%s builtin_module alias resolved to (%+v, %v), want %+v", id, aliasRoot, ok, root)
+			}
+			if _, duplicate := c.items[Resource(builtinModuleKind, assistantwire.IntegrationResourceID(id))]; duplicate {
+				t.Fatalf("%s spawned a duplicate builtin_module item", id)
+			}
+		})
+	}
+}
+
+func TestCapabilityCatalogSavedOffRetiredPlaceholderIsHiddenFromList(t *testing.T) {
+	c := NewCapabilities("assistant", Input{}, []ModuleState{
+		NewModuleState(manifestFor(t, "health"), false, false, true, false),
+	}, []string{"health"}, i18n.En)
+	if list := c.Catalog(); list.Total != 0 {
+		t.Fatalf("saved-off placeholder listed: %+v", list.Items)
+	}
+	item := capabilityDetail(t, c, "extension", "health").Item
+	assertEffective(t, item, "disabled", "disabled", "enable")
+	if item.Availability.State != assistantwire.CapabilityStateModuleOff {
+		t.Fatalf("off placeholder availability = %+v", item.Availability)
+	}
+}
+
+func TestCapabilityCatalogOfficialGitHubFusesOntoExtensionCard(t *testing.T) {
+	provider := assistantwire.IntegrationExtensionRead{
+		ID: "github", Name: "GitHub", Origin: assistantwire.IntegrationOriginInstalledExtension,
+		Availability:  integrationAvailable(),
+		Contributions: map[string][]string{"connectors": {"github"}},
+		Provider:      assistantwire.IntegrationModuleProvider{Module: "github", Official: true, Loaded: true},
+	}
+	input := NewInput(Read([]assistantwire.IntegrationExtensionRead{provider}, nil),
+		Read[channel.View](nil, nil), Read([]assistantwire.IntegrationConnectorRead{
+			{ID: "github", OwnerExtension: "github", Builtin: true, StoresData: true, Availability: integrationAvailable()},
+		}, nil), Read[assistantwire.IntegrationSubscriptionRead](nil, nil), nil)
+	c := NewCapabilities("assistant", input, []ModuleState{
+		NewModuleState(manifestFor(t, "github"), true, true, false, false),
+	}, nil, i18n.En)
+
+	if total := c.Catalog().Total; total != 1 {
+		t.Fatalf("catalog total = %d, want a single fused extension:github card", total)
+	}
+	if _, ok := c.Root(Resource(builtinModuleKind, "github")); ok {
+		t.Fatal("duplicate builtin_module/github card")
+	}
+	item := capabilityDetail(t, c, "extension", "github").Item
+	if item.Origin != assistantwire.CapabilityOriginInstalledExtension || item.RelationshipIssue != "" {
+		t.Fatalf("fused GitHub item = %+v", item)
+	}
+	if item.Availability.State != assistantwire.CapabilityStateAvailable {
+		t.Fatalf("availability = %+v, want available", item.Availability)
+	}
+	lifecycle := item.ModuleLifecycle
+	if lifecycle == nil || !lifecycle.Compiled || !lifecycle.Loaded || !lifecycle.Enabled || lifecycle.RestartRequired {
+		t.Fatalf("fused GitHub lifecycle = %+v", lifecycle)
+	}
+	assertEffective(t, item, "ready", "", "none")
+	assertProviderMissing(t, item, false)
+
+	// The legacy connector address keeps resolving to the fused extension card.
+	root, ok := c.Root(Resource(assistantwire.IntegrationKindConnector, "github"))
+	if !ok || root != Resource(assistantwire.IntegrationKindExtension, "github") {
+		t.Fatalf("connector/github root = %+v ok=%v, want extension/github", root, ok)
+	}
+	connector := capabilityDetail(t, c, "connector", "github").Item
+	if connector.Ref.Kind != assistantwire.CapabilityKindExtension || connector.Ref.ID != "github" {
+		t.Fatalf("connector/github resolved to %+v", connector.Ref)
+	}
+}
+
+func TestCapabilityCatalogRejectedExtensionModuleKeepsWireProviderMissing(t *testing.T) {
+	c := NewCapabilities("assistant", Input{}, []ModuleState{
+		NewModuleState(manifestFor(t, "health"), true, false, false, true),
+	}, nil, i18n.En)
+	if c.Catalog().Total != 1 {
+		t.Fatalf("rejected module should stay listed in catalog, got %+v", c.Catalog().Items)
+	}
+	item := capabilityDetail(t, c, "extension", "health").Item
+	if item.Availability.State != assistantwire.CapabilityStateUnavailable ||
+		item.Availability.Reason != assistantwire.CapabilityAvailabilityReasonRuntimeError {
+		t.Fatalf("rejected module availability = %+v, want runtime_error", item.Availability)
+	}
+	assertEffective(t, item, "unavailable", "module_load_failed", "inspect_error")
+	// Preserve provider_missing=true so older Web clients keep routing the rejected built-in extension to
+	// BuiltinModuleDetail during rolling upgrades; newer clients special-case module_load_failed.
+	assertProviderMissing(t, item, true)
+}
+
+func TestCapabilityCatalogRestartPendingPlaceholderStaysVisible(t *testing.T) {
+	// Cold HostTargetExtension module (recording) with a pending switch change (enabled != !appliedOff)
+	// must stay in Catalog() so the restart badge and action remain visible.
+	pendingDisable := NewCapabilities("assistant", Input{}, []ModuleState{
+		NewModuleState(manifestFor(t, "recording"), false, true, false, false),
+	}, []string{"recording"}, i18n.En)
+	if pendingDisable.Catalog().Total != 1 {
+		t.Fatalf("restart-pending disable catalog = %+v, want 1 visible item", pendingDisable.Catalog().Items)
+	}
+	if !pendingDisable.Catalog().Items[0].ModuleLifecycle.RestartRequired {
+		t.Fatalf("expected RestartRequired=true, got %+v", pendingDisable.Catalog().Items[0].ModuleLifecycle)
+	}
+
+	pendingEnable := NewCapabilities("assistant", Input{}, []ModuleState{
+		NewModuleState(manifestFor(t, "recording"), true, false, true, false),
+	}, nil, i18n.En)
+	if pendingEnable.Catalog().Total != 1 {
+		t.Fatalf("restart-pending enable catalog = %+v, want 1 visible item", pendingEnable.Catalog().Items)
+	}
+	if !pendingEnable.Catalog().Items[0].ModuleLifecycle.RestartRequired {
+		t.Fatalf("expected RestartRequired=true, got %+v", pendingEnable.Catalog().Items[0].ModuleLifecycle)
+	}
+}
+
+func TestCapabilityCatalogInstalledExtensionRuntimeFailureStaysAttention(t *testing.T) {
+	provider := assistantwire.IntegrationExtensionRead{
+		ID: "github", Origin: assistantwire.IntegrationOriginInstalledExtension,
+		Availability: integrationUnavailable(assistantwire.IntegrationReasonRuntimeError),
+		Provider:     assistantwire.IntegrationModuleProvider{Module: "github", Official: true, Loaded: true},
+	}
+	c := NewCapabilities("assistant", Input{extensions: Read([]assistantwire.IntegrationExtensionRead{provider}, nil)},
+		[]ModuleState{NewModuleState(manifestFor(t, "github"), true, true, false, false)}, nil, i18n.En)
+	item := capabilityDetail(t, c, "extension", "github").Item
+	if item.Availability.State != assistantwire.CapabilityStateUnavailable ||
+		item.Availability.Reason != assistantwire.CapabilityAvailabilityReasonRuntimeError {
+		t.Fatalf("installed runtime failure = %+v", item.Availability)
+	}
+	assertEffective(t, item, "unavailable", "runtime_error", "inspect_error")
+	assertProviderMissing(t, item, false)
 }
 
 func TestCapabilityCatalogInstalledProviderChildConnectorDependencyMissing(t *testing.T) {
@@ -770,4 +935,117 @@ func TestCapabilityCatalogHealthClaimedExtensionHostTarget(t *testing.T) {
 			t.Fatalf("core-only claimed health lifecycle = %+v", item.ModuleLifecycle)
 		}
 	})
+}
+
+func TestCapabilityCatalogHiddenPlaceholdersKeepModuleAndLegacyConnectorResolution(t *testing.T) {
+	saved := make(map[string]extension.RetiredBuiltin)
+	for _, id := range extension.RetiredBuiltinIDs() {
+		manifest, _ := extension.RetiredBuiltinManifest(id)
+		evidence, _ := extension.RetiredBuiltinEvidence(id)
+		entry := extension.NewRetiredBuiltin(manifest, evidence...)
+		if contribs, ok := extension.RetiredModuleContributions(id); ok {
+			entry = entry.WithModuleContributions(contribs...)
+		}
+		saved[id] = entry
+	}
+	t.Cleanup(func() { extension.SetRetiredBuiltins(saved, nil) })
+	extension.SetRetiredBuiltins(map[string]extension.RetiredBuiltin{
+		"github": extension.NewRetiredBuiltin([]byte(`{"id":"github"}`)).WithModuleContributions("connectors/github"),
+	}, nil)
+
+	modules := []ModuleState{
+		NewModuleState(manifestFor(t, "health"), true, true, false, false),
+		NewModuleState(manifestFor(t, "recording"), true, false, false, false),
+		NewModuleState(manifestFor(t, "github"), true, true, false, false),
+	}
+	c := NewCapabilities("assistant", Input{}, modules, nil, i18n.En)
+	if c.Catalog().Total != 0 {
+		t.Fatalf("catalog items = %+v, want all uninstalled placeholders omitted", c.Catalog().Items)
+	}
+
+	// Hidden placeholders still resolve via builtin_module:<id> so rolling-upgrade and deep links do not 404,
+	// and DetailFor preserves a matching read-only section so older/native client verifiers accept the alias.
+	for _, id := range []assistantwire.IntegrationResourceID{"health", "recording", "github"} {
+		requested := Resource(builtinModuleKind, id)
+		root, ok := c.Root(requested)
+		if !ok || root != Resource(assistantwire.IntegrationKindExtension, id) {
+			t.Fatalf("Root(builtin_module:%s) = (%+v, %v), want extension:%s", id, root, ok, id)
+		}
+		detail := c.DetailFor(requested, root, nil, nil)
+		assertProviderMissing(t, detail.Item, true)
+		if !slices.ContainsFunc(detail.Sections, func(s assistantwire.CapabilitySection) bool {
+			return s.Ref.Kind == assistantwire.CapabilityKindBuiltinModule && s.Ref.ID == assistantwire.CapabilityResourceID(id) &&
+				s.Edit == assistantwire.CapabilitySectionEditReadOnly
+		}) {
+			t.Fatalf("DetailFor(builtin_module:%s) sections = %+v, want matching read-only alias section", id, detail.Sections)
+		}
+		if direct := c.DetailFor(root, root, nil, nil); len(direct.Sections) != 0 {
+			t.Fatalf("DetailFor(extension:%s) sections = %+v, want empty for direct request", id, direct.Sections)
+		}
+	}
+
+	// Uninstalled retired connector module keeps its historical connector/<id> route resolvable and exposes the
+	// declared contribution name and a matching read-only alias section for older/native client verifiers.
+	connRequested := Resource(assistantwire.IntegrationKindConnector, "github")
+	root, ok := c.Root(connRequested)
+	if !ok || root != Resource(assistantwire.IntegrationKindExtension, "github") {
+		t.Fatalf("Root(connector:github) = (%+v, %v), want extension:github", root, ok)
+	}
+	ghDetail := c.DetailFor(connRequested, root, nil, nil)
+	if !slices.ContainsFunc(ghDetail.Item.Contributions, func(entry assistantwire.CapabilityContribution) bool {
+		return entry.Point == "connectors" && slices.Contains(entry.Names, "github")
+	}) {
+		t.Fatalf("detail contributions = %+v, want connectors:[github] for canonical alias validation", ghDetail.Item.Contributions)
+	}
+	if !slices.ContainsFunc(ghDetail.Sections, func(s assistantwire.CapabilitySection) bool {
+		return s.Ref.Kind == assistantwire.CapabilityKindConnector && s.Ref.ID == "github" &&
+			s.Kind == assistantwire.CapabilitySectionKindConnection && s.Edit == assistantwire.CapabilitySectionEditReadOnly
+	}) {
+		t.Fatalf("DetailFor(connector:github) sections = %+v, want matching read-only connection alias section", ghDetail.Sections)
+	}
+
+	// Failed connector reads must not be masked as "not installed" by the retired connector alias.
+	failedConnectors := Input{connectors: Read[assistantwire.IntegrationConnectorRead](nil, errors.New("connector read failed"))}
+	cFailedConn := NewCapabilities("assistant", failedConnectors, []ModuleState{NewModuleState(manifestFor(t, "github"), true, true, false, false)}, nil, i18n.En)
+	if _, ok := cFailedConn.Root(Resource(assistantwire.IntegrationKindConnector, "github")); ok {
+		t.Fatal("Root(connector:github) resolved despite failed connector source read")
+	}
+	if !cFailedConn.MissingSourceFailed(Resource(assistantwire.IntegrationKindConnector, "github")) {
+		t.Fatal("MissingSourceFailed(connector:github) = false, want true when connector reads failed")
+	}
+	if root, ok := cFailedConn.Root(Resource(assistantwire.IntegrationKindExtension, "github")); !ok || root != Resource(assistantwire.IntegrationKindExtension, "github") {
+		t.Fatalf("Root(extension:github) = (%+v, %v), want extension:github while extension reads succeeded", root, ok)
+	}
+
+	// A live third-party owner of connector/github must not be hijacked by the retired alias.
+	liveInput := Input{
+		extensions: Read([]assistantwire.IntegrationExtensionRead{{
+			ID: "custom-gh", Name: "Custom GH", Origin: assistantwire.IntegrationOriginInstalledExtension,
+			Availability:  integrationAvailable(),
+			Contributions: map[string][]string{"connectors": {"github"}},
+		}}, nil),
+		connectors: Read([]assistantwire.IntegrationConnectorRead{{
+			ID: "github", OwnerExtension: "custom-gh", Availability: integrationAvailable(),
+		}}, nil),
+	}
+	cLive := NewCapabilities("assistant", liveInput, []ModuleState{NewModuleState(manifestFor(t, "github"), true, true, false, false)}, nil, i18n.En)
+	liveRoot, ok := cLive.Root(Resource(assistantwire.IntegrationKindConnector, "github"))
+	if !ok || liveRoot != Resource(assistantwire.IntegrationKindExtension, "custom-gh") {
+		t.Fatalf("live connector/github hijacked: got (%+v, %v), want extension:custom-gh", liveRoot, ok)
+	}
+
+	// Trimmed/core-only builds omit compiled modules, so an official disabled/stopped provider enters the
+	// provider-only path without a live connector. Legacy connector/github must still resolve to extension:github.
+	providerOnlyInput := Input{
+		extensions: Read([]assistantwire.IntegrationExtensionRead{{
+			ID: "github", Name: "GitHub", Origin: assistantwire.IntegrationOriginInstalledExtension,
+			Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateDisabled},
+			Provider:     assistantwire.IntegrationModuleProvider{Module: "github", Official: true, Loaded: false},
+		}}, nil),
+	}
+	cProviderOnly := NewCapabilities("assistant", providerOnlyInput, nil, nil, i18n.En)
+	providerRoot, ok := cProviderOnly.Root(Resource(assistantwire.IntegrationKindConnector, "github"))
+	if !ok || providerRoot != Resource(assistantwire.IntegrationKindExtension, "github") {
+		t.Fatalf("provider-only Root(connector:github) = (%+v, %v), want extension:github", providerRoot, ok)
+	}
 }

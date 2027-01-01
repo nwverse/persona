@@ -3,9 +3,9 @@
 // Strict ArkTS compatible and host-testable.
 
 import { legacyProduct } from './WireCompatibility.ts';
+import { projectedKnownDriverId } from './AgentNamesProjection.ts';
 import {
   driverProviderAgent,
-  foldKnownDriverId,
   resolveDriver,
   resolveDriverDisplayTitle
 } from './DriverDescriptor.ts';
@@ -142,7 +142,7 @@ export function normalizeAgentID(raw: string, descriptor?: DriverDescriptorWire)
     const resolved = resolveDriver({ agent: raw, driver: descriptor });
     if (resolved.id) return resolved.id.toLowerCase();
   }
-  const known = foldKnownDriverId(raw);
+  const known = projectedKnownDriverId(raw);
   if (known) return known;
   return (raw || '').trim().toLowerCase() || 'claude';
 }
@@ -157,7 +157,7 @@ export function knownEngineOrEmpty(
     if (resolved.id) return resolved.id.toLowerCase();
   }
   if (!raw || !raw.trim()) return emptyIsClaude ? 'claude' : '';
-  return foldKnownDriverId(raw);
+  return projectedKnownDriverId(raw);
 }
 
 function providerAgent(raw: string, provider: string): string {

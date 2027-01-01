@@ -221,10 +221,11 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
     <IntegrationDetailCloseProvider onClose={props.onClose}>{node}</IntegrationDetailCloseProvider>
   );
 
-  // Capabilities catalog v1 built-in modules and dormant (`module_off`) built-in hosts open directly
-  // in the unified BuiltinModuleDetail so users can re-enable them in place without dead domain fetches.
+  // Capabilities catalog v1 built-in modules and catalog-only (`module_off`, provider-missing, or rejected
+  // load-failure) built-in hosts open directly in the unified BuiltinModuleDetail so users can inspect or
+  // recover them in place without dead domain fetches.
   if (resource.kind === "builtin_module" ||
-    ((model.moduleOff || model.extensionProviderMissing) && model.moduleLifecycle)) {
+    ((model.moduleOff || model.extensionProviderMissing || model.moduleLoadFailed) && model.moduleLifecycle)) {
     return withClose(
       <BuiltinModuleDetail
         key={resourceKey}

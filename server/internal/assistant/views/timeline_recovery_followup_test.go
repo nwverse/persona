@@ -71,7 +71,8 @@ func (f *fakeTimelineRecoveryStore) MoveTimelineTurnJudgments(_ context.Context,
 }
 
 func newRecoveryTestComponent() *Component {
-	return New(&timelineCacheHost{life: context.Background(), history: "current-history", fp: "fp"})
+	h := &timelineCacheHost{life: context.Background(), history: "current-history", fp: "fp"}
+	return h.newComponent()
 }
 
 // seedRecoveryRows builds a correct ContentHash for every extracted turn in items, in the

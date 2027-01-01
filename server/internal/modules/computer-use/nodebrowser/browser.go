@@ -901,6 +901,19 @@ function __personaBrowserSiteInit(policy, sites, session) {
     }
   }
 
+  // Whether the tab is still on the browser's own new tab page, where a new task space's first tab opens, and has been
+  // nowhere else. A tab that was used, or whose history cannot be read, is held to the policy like any other.
+  async function unusedNewTab(rawPage) {
+    const text = trimmed(await rawPage.url());
+    if (text !== "chrome://newtab/" && text !== "chrome://new-tab-page/") return false;
+    try {
+      const history = await rawPage.cdp("Page.getNavigationHistory", {});
+      return nativeArrayIsArray(history.entries) && history.entries.length === 1;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function currentOriginAllowed(value) {
     const text = trimmed(value);
     return text === "" || text === "about:blank" || navigationAllowed(text);
@@ -960,6 +973,8 @@ function __personaBrowserSiteInit(policy, sites, session) {
         const tree = await rawPage.cdp("Page.getFrameTree", {});
         state.mainFrameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id || "";
       }
+      // Emptied, not allowed: no script runs on the browser's internal page.
+      if (await unusedNewTab(rawPage)) await rawPage.goto("about:blank");
       await rawPage.cdp("Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document" }] });
       state.enabled = true;
       const current = await rawPage.url();

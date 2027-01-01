@@ -2150,11 +2150,11 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	s.taskSpacesSessionsChanged(ctx, d)
 	todoRunsChangedForSessions(s, "raw", d.MachineID, d.Sessions, !s.fleetOn()) // the local fleet already invalidates on publication; recheck below after processing
 	s.taskStageSessions(ctx, d)
-	s.archives().Native().Listed(d.MachineID)                           // agent_archive_native.go
-	agentswitch.New(agentSwitchHost{s}, &s.switchQ).Listed(d.MachineID) // a queued launcher switch whose turn ended (internal/assistant/agentswitch)
-	s.convswitch().Wake()                                               // queued Assistant conversation batch items (internal/assistant/convswitch)
-	s.models().FollowStarts(ctx, d)                                     // the app's starts, for launcher health (launcher_health_starts.go)
-	s.directionTreeSessions(d)                                          // an Agent of the direction tree may have moved (direction_tree.go)
+	s.archives().Native().Listed(d.MachineID) // agent_archive_native.go
+	s.agentSwitch().Listed(d.MachineID)       // a queued launcher switch whose turn ended (internal/assistant/agentswitch)
+	s.convswitch().Wake()                     // queued Assistant conversation batch items (internal/assistant/convswitch)
+	s.models().FollowStarts(ctx, d)           // the app's starts, for launcher health (launcher_health_starts.go)
+	s.directionTreeSessions(d)                // an Agent of the direction tree may have moved (direction_tree.go)
 	s.agentNaming().SessionsChanged(d)
 	s.autoFresh().ObserveCompactions(d.MachineID, d.Sessions)
 	if ids := s.noteNodeSessionsOwned(d.MachineID, d.Sessions); len(ids) > 0 {
