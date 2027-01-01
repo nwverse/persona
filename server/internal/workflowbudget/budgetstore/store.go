@@ -1,4 +1,9 @@
-package db
+// Package budgetstore persists workflow budget ledgers, dual-source session
+// usage watermarks, and global spending-cap windows in PostgreSQL over the
+// domain-neutral db.Executor seam.
+//
+//persona:layer application
+package budgetstore
 
 import (
 	"cmp"
@@ -11,8 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/wireids"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 const maxBudgetCostUSD = 1e9
@@ -20,40 +24,77 @@ const maxBudgetCostUSD = 1e9
 // ErrWorkflowBudgetCompleted is returned when attempting to resume a completed workflow budget.
 var ErrWorkflowBudgetCompleted = errors.New("workflow budget is completed")
 
-type WorkflowBudgetScope struct {
-	WorkflowID         assistantwire.WorkflowID
-	LineageID          rpc.LineageID
-	RootTodoID         wireids.TodoID
-	OriginConversation wireids.ConversationID
-	ScopeKind          assistantwire.BudgetScopeKind
-	Policy             assistantwire.WorkflowBudgetPolicy
-	DeadlineAt         time.Time
+type (
+	// WorkflowBudgetScope identifies a durable workflow budget ledger row and its root limits.
+	WorkflowBudgetScope = assistantwire.WorkflowBudgetScope
+	// WorkflowBudgetReserveParams describes an atomic pre-dispatch budget reservation.
+	WorkflowBudgetReserveParams = assistantwire.WorkflowBudgetReserveParams
+	// WorkflowUsageSource names the closed set of watermarked workflow session usage sources.
+	WorkflowUsageSource = assistantwire.WorkflowUsageSource
+	// WorkflowUsageParams carries post-turn model or session usage deltas for budget reconciliation.
+	WorkflowUsageParams = assistantwire.WorkflowUsageParams
+	// WorkflowBudgetResult reports the outcome of a workflow budget reservation or usage write.
+	WorkflowBudgetResult = assistantwire.WorkflowBudgetResult
+)
+
+const (
+	WorkflowUsageSourceNone              = assistantwire.WorkflowUsageSourceNone
+	WorkflowUsageSourceNodeSession       = assistantwire.WorkflowUsageSourceNodeSession
+	WorkflowUsageSourceTranscriptSession = assistantwire.WorkflowUsageSourceTranscriptSession
+)
+
+// Store owns PostgreSQL persistence for workflow_budgets,
+// workflow_budget_watermarks, and spendcap_windows without expanding *db.DB.
+type Store struct {
+	exec db.Executor
 }
 
-type WorkflowBudgetReserveParams struct {
-	Scope                           WorkflowBudgetScope
-	Override                        assistantwire.WorkflowBudgetPolicy
-	OverrideDeadline                time.Time
-	HasOverride                     bool
-	ReserveTokens                   int64
-	AddAttempts, Depth, AddChildren int
+// New builds a Store over any db.Executor implementation.
+func New(exec db.Executor) *Store {
+	return &Store{exec: exec}
 }
 
-type WorkflowUsageParams struct {
-	Scope                                                                                     WorkflowBudgetScope
-	Source                                                                                    string
-	MachineID                                                                                 wireids.MachineID
-	SessionID                                                                                 wireids.SessionID
-	Incremental                                                                               bool
-	InputTokens, OutputTokens, CacheReadTokens, CacheWriteTokens, CostMicroUSD, ReleaseTokens int64
+// NewFromDB wraps database through db.NewExecutor so every statement and
+// transaction uses the guarded pool, role bulkheads, and manager writer-lease
+// fence.
+func NewFromDB(database *db.DB) *Store {
+	return New(db.NewExecutor(database))
 }
 
-type WorkflowBudgetResult struct {
-	Allowed, ShadowBreached, JustPaused bool
-	AppliedTokens, AppliedCostMicroUSD  int64
-	BreachedDimension                   assistantwire.BudgetDimension
-	Reason                              string
-	Snapshot                            assistantwire.WorkflowBudgetSnapshot
+// StoreOf returns raw when it already exposes a *Store or, when raw is a
+// non-nil *db.DB (or wraps one), adapts it via NewFromDB. Returns nil when raw
+// cannot provide a workflow budget store.
+func StoreOf(raw any) *Store {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case *Store:
+		return v
+	case *db.DB:
+		if v == nil {
+			return nil
+		}
+		return NewFromDB(v)
+	case db.SQLHandle:
+		return New(v)
+	case *db.SQLHandle:
+		if v == nil {
+			return nil
+		}
+		return New(v)
+	}
+	if p, ok := raw.(interface{ WorkflowBudgetStore() *Store }); ok {
+		return p.WorkflowBudgetStore()
+	}
+	return nil
+}
+
+func (s *Store) executor() (db.Executor, error) {
+	if s == nil || s.exec == nil {
+		return nil, db.ErrNilExecutor
+	}
+	return s.exec, nil
 }
 
 type scannedBudget struct {
@@ -64,9 +105,13 @@ type scannedBudget struct {
 
 const budgetCols = `workflow_id,lineage_id,root_todo_id,origin_conversation,scope_kind,state,paused_dimension,paused_reason,paused_at,pause_notice_sent,max_tokens,max_cost_microusd,deadline_at,max_attempts,max_depth,max_children,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,total_tokens,reserved_tokens,cost_microusd,attempts_used,max_depth_seen,children_spawned,shadow_breach_count,shadow_last_dimension,shadow_last_at,revision,created_at,updated_at,clock_timestamp()`
 
-func (d *DB) budgetTx(ctx context.Context, fn func(pgx.Tx) error) error {
-	return d.Transaction(ctx, func(tx pgx.Tx) error {
-		if err := d.checkWriterLeaseTx(ctx, tx, d.writerLease.Load()); err != nil {
+func (s *Store) budgetTx(ctx context.Context, fn func(pgx.Tx) error) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
+	return exec.Transaction(ctx, func(tx pgx.Tx) error {
+		if err := db.CheckWriterLeaseEpochTx(ctx, exec, tx, 0); err != nil {
 			return err
 		}
 		return fn(tx)
@@ -195,11 +240,11 @@ func checkReserveLimits(b scannedBudget, dead time.Time, ov assistantwire.Workfl
 // ReserveWorkflowBudget atomically checks root and optional child-override ceilings under FOR UPDATE.
 // Root breaches transition the shared row to paused in enforce mode; child-override-only breaches reject
 // only the child request without pausing the shared parent workflow.
-func (d *DB) ReserveWorkflowBudget(ctx context.Context, p WorkflowBudgetReserveParams) (WorkflowBudgetResult, error) {
+func (s *Store) ReserveWorkflowBudget(ctx context.Context, p WorkflowBudgetReserveParams) (WorkflowBudgetResult, error) {
 	var out WorkflowBudgetResult
 	mode := cmp.Or(p.Scope.Policy.Mode, assistantwire.BudgetModeShadow)
 	resTok, addAtt, depth, addChild := max(p.ReserveTokens, 0), max(p.AddAttempts, 0), max(p.Depth, 0), max(p.AddChildren, 0)
-	err := d.budgetTx(ctx, func(tx pgx.Tx) error {
+	err := s.budgetTx(ctx, func(tx pgx.Tx) error {
 		b, err := ensureBudgetForUpdateTx(ctx, tx, p.Scope)
 		if err != nil {
 			return err
@@ -276,15 +321,21 @@ func applyPostUsageTx(ctx context.Context, tx pgx.Tx, b scannedBudget, mode assi
 	return WorkflowBudgetResult{Allowed: !pauseNow, AppliedTokens: dTot, AppliedCostMicroUSD: dCost, ShadowBreached: shadowNow, JustPaused: pauseNow, BreachedDimension: dim, Reason: reason, Snapshot: u.snap}, nil
 }
 
-func (d *DB) RecordWorkflowUsage(ctx context.Context, p WorkflowUsageParams) (WorkflowBudgetResult, error) {
-	return d.recordOrReconcileUsage(ctx, p, false)
+// RecordWorkflowUsage applies direct model token and cost usage to a workflow budget row.
+func (s *Store) RecordWorkflowUsage(ctx context.Context, p WorkflowUsageParams) (WorkflowBudgetResult, error) {
+	return s.recordOrReconcileUsage(ctx, p, false)
 }
 
-func (d *DB) ReconcileWorkflowSessionUsage(ctx context.Context, p WorkflowUsageParams) (WorkflowBudgetResult, error) {
-	if (p.Source != "node_session" && p.Source != "transcript_session") || p.MachineID == "" || p.SessionID == "" {
+// ReconcileWorkflowSessionUsage deduplicates node/transcript usage via per-source watermarks
+// before applying net deltas to the workflow budget row.
+func (s *Store) ReconcileWorkflowSessionUsage(ctx context.Context, p WorkflowUsageParams) (WorkflowBudgetResult, error) {
+	if _, err := s.executor(); err != nil {
+		return WorkflowBudgetResult{}, err
+	}
+	if !p.Source.ValidSession() || p.MachineID == "" || p.SessionID == "" {
 		return WorkflowBudgetResult{}, errors.New("valid source, machine_id, and session_id are required")
 	}
-	return d.recordOrReconcileUsage(ctx, p, true)
+	return s.recordOrReconcileUsage(ctx, p, true)
 }
 
 func normalizeWorkflowUsage(p WorkflowUsageParams) (inT, outT, crT, cwT, tot, cost, rel int64) {
@@ -309,13 +360,16 @@ func computeWatermarkDeltas(inT, outT, crT, cwT, cost int64, incremental bool, m
 	return nIn, nOut, nCR, nCW, nTot, nCost, dIn, dOut, dCR, dCW, dTot, dCost
 }
 
-func (d *DB) recordOrReconcileUsage(ctx context.Context, p WorkflowUsageParams, watermarked bool) (WorkflowBudgetResult, error) {
+func (s *Store) recordOrReconcileUsage(ctx context.Context, p WorkflowUsageParams, watermarked bool) (WorkflowBudgetResult, error) {
+	if _, err := s.executor(); err != nil {
+		return WorkflowBudgetResult{}, err
+	}
 	inT, outT, crT, cwT, tot, cost, rel := normalizeWorkflowUsage(p)
 	if !watermarked && tot == 0 && cost == 0 && rel == 0 {
 		return WorkflowBudgetResult{Allowed: true}, nil
 	}
 	var out WorkflowBudgetResult
-	err := d.budgetTx(ctx, func(tx pgx.Tx) error {
+	err := s.budgetTx(ctx, func(tx pgx.Tx) error {
 		b, err := ensureBudgetForUpdateTx(ctx, tx, p.Scope)
 		if err != nil {
 			return err
@@ -324,13 +378,13 @@ func (d *DB) recordOrReconcileUsage(ctx context.Context, p WorkflowUsageParams, 
 		if watermarked {
 			var mIn, mOut, mCR, mCW, mCost, sIn, sOut, sCR, sCW, sCost int64
 			if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(input_tokens),0),COALESCE(MAX(output_tokens),0),COALESCE(MAX(cache_read_tokens),0),COALESCE(MAX(cache_write_tokens),0),COALESCE(MAX(cost_microusd),0),COALESCE(MAX(input_tokens) FILTER (WHERE source_kind=$4),0),COALESCE(MAX(output_tokens) FILTER (WHERE source_kind=$4),0),COALESCE(MAX(cache_read_tokens) FILTER (WHERE source_kind=$4),0),COALESCE(MAX(cache_write_tokens) FILTER (WHERE source_kind=$4),0),COALESCE(MAX(cost_microusd) FILTER (WHERE source_kind=$4),0) FROM workflow_budget_watermarks WHERE workflow_id=$1 AND machine_id=$2 AND session_id=$3`,
-				string(b.snap.WorkflowID), string(p.MachineID), string(p.SessionID), p.Source).Scan(&mIn, &mOut, &mCR, &mCW, &mCost, &sIn, &sOut, &sCR, &sCW, &sCost); err != nil {
+				string(b.snap.WorkflowID), string(p.MachineID), string(p.SessionID), string(p.Source)).Scan(&mIn, &mOut, &mCR, &mCW, &mCost, &sIn, &sOut, &sCR, &sCW, &sCost); err != nil {
 				return err
 			}
 			var nIn, nOut, nCR, nCW, nTot, nCost int64
 			nIn, nOut, nCR, nCW, nTot, nCost, dIn, dOut, dCR, dCW, dTot, dCost = computeWatermarkDeltas(inT, outT, crT, cwT, cost, p.Incremental, mIn, mOut, mCR, mCW, mCost, sIn, sOut, sCR, sCW, sCost)
 			if _, err := tx.Exec(ctx, `INSERT INTO workflow_budget_watermarks (workflow_id,source_kind,machine_id,session_id,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,total_tokens,cost_microusd,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,clock_timestamp()) ON CONFLICT (workflow_id,machine_id,session_id,source_kind) DO UPDATE SET input_tokens=EXCLUDED.input_tokens,output_tokens=EXCLUDED.output_tokens,cache_read_tokens=EXCLUDED.cache_read_tokens,cache_write_tokens=EXCLUDED.cache_write_tokens,total_tokens=EXCLUDED.total_tokens,cost_microusd=EXCLUDED.cost_microusd,updated_at=clock_timestamp()`,
-				string(b.snap.WorkflowID), p.Source, string(p.MachineID), string(p.SessionID), nIn, nOut, nCR, nCW, nTot, nCost); err != nil {
+				string(b.snap.WorkflowID), string(p.Source), string(p.MachineID), string(p.SessionID), nIn, nOut, nCR, nCW, nTot, nCost); err != nil {
 				return err
 			}
 			if dTot == 0 && dCost == 0 && rel == 0 {
@@ -345,13 +399,16 @@ func (d *DB) recordOrReconcileUsage(ctx context.Context, p WorkflowUsageParams, 
 }
 
 // ReleaseWorkflowReservation decrements reserved_tokens for a failed/cancelled dispatch or turn-end excess without triggering breaches.
-func (d *DB) ReleaseWorkflowReservation(ctx context.Context, workflowID assistantwire.WorkflowID, tokens int64) (assistantwire.WorkflowBudgetSnapshot, bool, error) {
+func (s *Store) ReleaseWorkflowReservation(ctx context.Context, workflowID assistantwire.WorkflowID, tokens int64) (assistantwire.WorkflowBudgetSnapshot, bool, error) {
+	if _, err := s.executor(); err != nil {
+		return assistantwire.WorkflowBudgetSnapshot{}, false, err
+	}
 	if workflowID == "" || tokens <= 0 {
 		return assistantwire.WorkflowBudgetSnapshot{}, false, nil
 	}
 	var out assistantwire.WorkflowBudgetSnapshot
 	var found bool
-	err := d.budgetTx(ctx, func(tx pgx.Tx) error {
+	err := s.budgetTx(ctx, func(tx pgx.Tx) error {
 		u, err := scanBudget(tx.QueryRow(ctx, `UPDATE workflow_budgets SET reserved_tokens=GREATEST(0,reserved_tokens-$2),revision=revision+1,updated_at=clock_timestamp() WHERE workflow_id=$1 RETURNING `+budgetCols, clampLen(string(workflowID), 128), tokens))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -364,20 +421,30 @@ func (d *DB) ReleaseWorkflowReservation(ctx context.Context, workflowID assistan
 	return out, found, err
 }
 
-func (d *DB) LoadWorkflowBudget(ctx context.Context, workflowID assistantwire.WorkflowID) (assistantwire.WorkflowBudgetSnapshot, bool, error) {
-	b, err := scanBudget(d.pool.QueryRow(ctx, `SELECT `+budgetCols+` FROM workflow_budgets WHERE workflow_id=$1`, clampLen(string(workflowID), 128)))
+// LoadWorkflowBudget reads a single workflow budget snapshot by workflow ID.
+func (s *Store) LoadWorkflowBudget(ctx context.Context, workflowID assistantwire.WorkflowID) (assistantwire.WorkflowBudgetSnapshot, bool, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return assistantwire.WorkflowBudgetSnapshot{}, false, err
+	}
+	b, err := scanBudget(exec.QueryRow(ctx, `SELECT `+budgetCols+` FROM workflow_budgets WHERE workflow_id=$1`, clampLen(string(workflowID), 128)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return assistantwire.WorkflowBudgetSnapshot{}, false, nil
 	}
 	return b.snap, err == nil, err
 }
 
-func (d *DB) ListWorkflowBudgets(ctx context.Context, stateFilter assistantwire.BudgetState, limit int) ([]assistantwire.WorkflowBudgetSnapshot, error) {
+// ListWorkflowBudgets lists workflow budget snapshots ordered by most recently updated.
+func (s *Store) ListWorkflowBudgets(ctx context.Context, stateFilter assistantwire.BudgetState, limit int) ([]assistantwire.WorkflowBudgetSnapshot, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	q, args := `SELECT `+budgetCols+` FROM workflow_budgets ORDER BY updated_at DESC LIMIT $1`, []any{min(cmp.Or(max(limit, 0), 50), 500)}
 	if stateFilter != "" {
 		q, args = `SELECT `+budgetCols+` FROM workflow_budgets WHERE state=$1 ORDER BY updated_at DESC LIMIT $2`, []any{string(stateFilter), args[0]}
 	}
-	rows, err := d.pool.Query(ctx, q, args...)
+	rows, err := exec.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -393,11 +460,12 @@ func (d *DB) ListWorkflowBudgets(ctx context.Context, stateFilter assistantwire.
 	return out, rows.Err()
 }
 
-func (d *DB) ResumeWorkflowBudget(ctx context.Context, workflowID assistantwire.WorkflowID, req assistantwire.WorkflowBudgetResumeRequest) (assistantwire.WorkflowBudgetSnapshot, bool, error) {
+// ResumeWorkflowBudget transitions a paused workflow budget back to active and applies optional ceiling bumps.
+func (s *Store) ResumeWorkflowBudget(ctx context.Context, workflowID assistantwire.WorkflowID, req assistantwire.WorkflowBudgetResumeRequest) (assistantwire.WorkflowBudgetSnapshot, bool, error) {
 	var out assistantwire.WorkflowBudgetSnapshot
 	var found bool
 	wf := clampLen(string(workflowID), 128)
-	err := d.budgetTx(ctx, func(tx pgx.Tx) error {
+	err := s.budgetTx(ctx, func(tx pgx.Tx) error {
 		cur, err := scanBudget(tx.QueryRow(ctx, `SELECT `+budgetCols+` FROM workflow_budgets WHERE workflow_id=$1 FOR UPDATE`, wf))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -419,12 +487,17 @@ func (d *DB) ResumeWorkflowBudget(ctx context.Context, workflowID assistantwire.
 	return out, found, err
 }
 
-func (d *DB) LoadSpendCapWindow(ctx context.Context, window string, periodStart time.Time) (assistantwire.SpendingCapWindowUsage, time.Time, bool, error) {
+// LoadSpendCapWindow reads one persisted global spending-cap window by window kind and period start.
+func (s *Store) LoadSpendCapWindow(ctx context.Context, window string, periodStart time.Time) (assistantwire.SpendingCapWindowUsage, time.Time, bool, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return assistantwire.SpendingCapWindowUsage{}, time.Time{}, false, err
+	}
 	var u assistantwire.SpendingCapWindowUsage
 	var costMicro int64
 	var notifiedAt sql.NullTime
 	var updatedAt time.Time
-	err := d.pool.QueryRow(ctx, `SELECT window_kind,period_start,resets_at,calls,model_calls,agent_runs,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,total_tokens,cost_microusd,breached,breach_metric,owner_notified,owner_notified_at,updated_at FROM spendcap_windows WHERE window_kind=$1 AND period_start=$2`,
+	err = exec.QueryRow(ctx, `SELECT window_kind,period_start,resets_at,calls,model_calls,agent_runs,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,total_tokens,cost_microusd,breached,breach_metric,owner_notified,owner_notified_at,updated_at FROM spendcap_windows WHERE window_kind=$1 AND period_start=$2`,
 		window, periodStart.UTC()).Scan(&u.Window, &u.PeriodStart, &u.ResetsAt, &u.Calls, &u.ModelCalls, &u.AgentRuns, &u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens, &u.TotalTokens, &costMicro, &u.Breached, &u.BreachMetric, &u.OwnerNotified, &notifiedAt, &updatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return assistantwire.SpendingCapWindowUsage{}, time.Time{}, false, nil
@@ -441,52 +514,44 @@ func (d *DB) LoadSpendCapWindow(ctx context.Context, window string, periodStart 
 
 // SpendCapWriter subscribes before reading the binding so a renewal racing a failed write
 // cannot be missed. A notification is only a hint. The write still checks the epoch in Postgres.
-func (d *DB) SpendCapWriter() (epoch, takeBackFrom int64, expires time.Time, renewed <-chan struct{}) {
-	ch := d.writerRenewed.Load()
-	for ch == nil {
-		next := make(chan struct{})
-		if d.writerRenewed.CompareAndSwap(nil, &next) {
-			ch = &next
-		} else {
-			ch = d.writerRenewed.Load()
-		}
+func (s *Store) SpendCapWriter() (epoch, takeBackFrom int64, expires time.Time, renewed <-chan struct{}) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, 0, time.Time{}, nil
 	}
-	l := d.writerLease.Load()
-	if l == nil {
-		return 0, 0, time.Time{}, *ch
-	}
-	if l.Probation {
-		return l.Epoch, 0, time.Time{}, *ch
-	}
-	return l.Epoch, l.takeBackFrom, l.ExpiresAt, *ch
+	return db.WriterLeaseInfo(exec)
 }
 
-func (d *DB) UpsertSpendCapWindow(ctx context.Context, u assistantwire.SpendingCapWindowUsage) error {
-	return d.UpsertSpendCapWindows(ctx, []assistantwire.SpendingCapWindowUsage{u}, 0)
+// UpsertSpendCapWindow commits one spending-cap window under the current writer lease binding.
+func (s *Store) UpsertSpendCapWindow(ctx context.Context, u assistantwire.SpendingCapWindowUsage) error {
+	return s.UpsertSpendCapWindows(ctx, []assistantwire.SpendingCapWindowUsage{u}, 0)
 }
 
-// UpsertSpendCapWindowAtEpoch pins both windows to the original writer even if the
+// UpsertSpendCapWindowAtEpoch pins the window write to the original writer even if the
 // store changes its binding while waiting for a connection.
-func (d *DB) UpsertSpendCapWindowAtEpoch(ctx context.Context, u assistantwire.SpendingCapWindowUsage, epoch int64) error {
-	if epoch <= 0 {
-		return ErrWriterLeaseLost
+func (s *Store) UpsertSpendCapWindowAtEpoch(ctx context.Context, u assistantwire.SpendingCapWindowUsage, epoch int64) error {
+	if _, err := s.executor(); err != nil {
+		return err
 	}
-	return d.UpsertSpendCapWindows(ctx, []assistantwire.SpendingCapWindowUsage{u}, epoch)
+	if epoch <= 0 {
+		return db.ErrWriterLeaseLost
+	}
+	return s.UpsertSpendCapWindows(ctx, []assistantwire.SpendingCapWindowUsage{u}, epoch)
 }
 
 // UpsertSpendCapWindows commits all dirty periods under one writer fence. An
 // epoch of zero uses the current binding for stores without a pinned writer.
-func (d *DB) UpsertSpendCapWindows(ctx context.Context, windows []assistantwire.SpendingCapWindowUsage, epoch int64) error {
+func (s *Store) UpsertSpendCapWindows(ctx context.Context, windows []assistantwire.SpendingCapWindowUsage, epoch int64) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
 	if len(windows) == 0 {
 		return nil
 	}
-	ctx = Background(ctx)
-	return d.Transaction(ctx, func(tx pgx.Tx) error {
-		lease := d.writerLease.Load()
-		if epoch != 0 && (lease == nil || lease.Epoch != epoch) {
-			return ErrWriterLeaseLost
-		}
-		if err := d.checkWriterLeaseTx(ctx, tx, lease); err != nil {
+	ctx = db.Background(ctx)
+	return exec.Transaction(ctx, func(tx pgx.Tx) error {
+		if err := db.CheckWriterLeaseEpochTx(ctx, exec, tx, epoch); err != nil {
 			return err
 		}
 		for _, u := range windows {

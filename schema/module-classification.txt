@@ -1397,6 +1397,7 @@ go server/internal/webpush core
 go server/internal/webpush/webpushtest core
 go server/internal/wireids core
 go server/internal/workflowbudget core
+go server/internal/workflowbudget/budgetstore core
 go server/internal/workspaceboard core
 go server/internal/workspaceboard/boardstore core
 go server/internal/workspaceboard/integration core
