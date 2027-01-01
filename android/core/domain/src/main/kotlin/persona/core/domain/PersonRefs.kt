@@ -88,8 +88,12 @@ object PersonRefs {
 
     private val PASCAL_INTERNAL_UPPER_RE = Regex("^[A-Z][a-z]+[A-Z]")
 
+    /** Hub `people_lookup` query upper bound in Unicode code points (matches `maxQueryRunes = 128`
+     *  in `server/internal/extmgr/peoplelookup/service.go` and `people_lookup.schema.json`). */
+    private const val MAX_QUERY_CODE_POINTS = 128
+
     private val PERSONA_PERSON_RE = Regex(
-        """^persona://person/(?:([a-z0-9][a-z0-9_-]{0,31})/)?([^/?#\s]{1,128})$""",
+        """^persona://person/(?:([a-z0-9][a-z0-9_-]{0,31})/)?([^/?#\s]{1,384})$""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -108,7 +112,7 @@ object PersonRefs {
     )
 
     private val PERSONA_LINK_SCAN_RE = Regex(
-        """persona://person/(?:[a-z0-9][a-z0-9_-]{0,31}/)?[^/?#\s)"'`<>]{1,128}""",
+        """persona://person/(?:[a-z0-9][a-z0-9_-]{0,31}/)?[^/?#\s)"'`<>]+""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -142,8 +146,9 @@ object PersonRefs {
         val id = runCatching { URLDecoder.decode(rawId.replace("+", "%2B"), "UTF-8") }
             .getOrDefault(rawId)
             .trim()
-        if (id.isEmpty() || id.length > 128 || id.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
+        if (id.isEmpty() || id.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
         val query = if (source != null) "persona://person/$source/$id" else "persona://person/$id"
+        if (query.codePointCount(0, query.length) > MAX_QUERY_CODE_POINTS) return null
         return PersonCandidate(query = query, source = source)
     }
 

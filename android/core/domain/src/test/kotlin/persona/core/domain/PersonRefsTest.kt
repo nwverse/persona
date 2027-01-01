@@ -30,6 +30,50 @@ class PersonRefsTest {
         assertNull(PersonRefs.parsePersonaPersonHref("persona://person/lark/bad%0Aid"))
     }
 
+    @Test fun enforces128CodePointFullQueryBoundOnPersonaPersonUris() {
+        // Source-less: "persona://person/" is 17 code points -> max id is 111 (17 + 111 = 128).
+        val maxSourcelessId = "a".repeat(111)
+        assertEquals(
+            PersonCandidate(query = "persona://person/$maxSourcelessId", source = null),
+            PersonRefs.parsePersonaPersonHref("persona://person/$maxSourcelessId"),
+        )
+        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/${"a".repeat(112)}"))
+        val longId120 = "u".repeat(120)
+        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/$longId120"))
+
+        // Source-scoped: "persona://person/github/" is 24 code points -> max id is 104 (24 + 104 = 128).
+        val maxGithubId = "b".repeat(104)
+        assertEquals(
+            PersonCandidate(query = "persona://person/github/$maxGithubId", source = "github"),
+            PersonRefs.parsePersonaPersonHref("persona://person/github/$maxGithubId"),
+        )
+        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/github/${"b".repeat(105)}"))
+        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/lark/$longId120"))
+
+        // Supplementary Unicode code points count as 1 code point each (matching Go utf8.RuneCountInString).
+        val maxAstralId = "\uD83D\uDE00".repeat(111)
+        assertEquals(
+            PersonCandidate(query = "persona://person/$maxAstralId", source = null),
+            PersonRefs.parsePersonaPersonHref("persona://person/$maxAstralId"),
+        )
+        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/${"\uD83D\uDE00".repeat(112)}"))
+
+        // Percent-encoded UTF-8 whose decoded full query fits within 128 code points is accepted.
+        val encodedFits = "%E2%82%AC".repeat(20) // 180 ASCII chars encoded, 17 + 20 = 37 code points decoded
+        assertEquals(
+            PersonCandidate(query = "persona://person/${"\u20AC".repeat(20)}", source = null),
+            PersonRefs.parsePersonaPersonHref("persona://person/$encodedFits"),
+        )
+
+        // Markdown batch extraction skips only the overlong links while keeping valid siblings.
+        val md = "[TooLong](persona://person/$longId120) [TooLongScoped](persona://person/lark/$longId120) " +
+            "[Valid](persona://person/alice_chen) and `bob_li`."
+        assertEquals(
+            listOf("persona://person/alice_chen", "bob_li"),
+            PersonRefs.extractMarkdownCandidates(md),
+        )
+    }
+
     @Test fun extractsValidInlineCodeHandlesAndRejectsCodeNoise() {
         assertEquals(PersonCandidate("morganlin"), PersonRefs.codePersonCandidate("morganlin"))
         assertEquals(PersonCandidate("taylor.1024"), PersonRefs.codePersonCandidate("taylor.1024"))

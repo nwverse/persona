@@ -61,8 +61,23 @@ const NON_PERSON_SHAPE_RE = /^(?:\d+|[0-9a-f]{7,40}|v\d+(?:\.\d+)+)$/i;
 /** Multi-segment dotted paths/domains (2+ dots like a.b.c or example.com.cn). */
 const MULTI_DOT_RE = /\..*\./;
 
+/** Hub `people_lookup` query upper bound in Unicode code points (matches `maxQueryRunes = 128`
+ *  in `server/internal/extmgr/peoplelookup/service.go` and `people_lookup.schema.json`). */
+const MAX_QUERY_CODE_POINTS = 128;
+
+/** Count Unicode code points (matching Go `utf8.RuneCountInString` and JSON Schema `maxLength`). */
+function codePointLength(s: string): number {
+  let count = 0;
+  for (let i = 0; i < s.length; i++) {
+    const cp = s.codePointAt(i);
+    if (cp !== undefined && cp > 0xffff) i++;
+    count++;
+  }
+  return count;
+}
+
 /** Explicit persona://person/<source>/<id> or persona://person/<id> URL. */
-const PERSONA_PERSON_RE = /^persona:\/\/person\/(?:([a-z0-9][a-z0-9_-]{0,31})\/)?([^/?#\s]{1,128})$/i;
+const PERSONA_PERSON_RE = /^persona:\/\/person\/(?:([a-z0-9][a-z0-9_-]{0,31})\/)?([^/?#\s]{1,384})$/i;
 
 /** Generic `<prefix>:<id>` shorthand syntax in inline code. The prefix itself is validated
  *  strictly against the active provider-declared prefixes from `GET /api/v1/people-lookup/state`
@@ -124,8 +139,10 @@ export function parsePersonaPersonHref(href: string): { query: string; source?: 
   } catch {
     id = m[2].trim();
   }
-  if (!id || id.length > 128 || /[\r\n\0]/.test(id)) return null;
-  return { query: source ? `persona://person/${source}/${id}` : `persona://person/${id}`, source };
+  if (!id || /[\r\n\0]/.test(id)) return null;
+  const query = source ? `persona://person/${source}/${id}` : `persona://person/${id}`;
+  if (codePointLength(query) > MAX_QUERY_CODE_POINTS) return null;
+  return { query, source };
 }
 
 /** Whether a bare inline `<code>` token is a plausible person handle candidate (strict filter to avoid code noise).
@@ -211,7 +228,7 @@ export function extractMarkdownPersonCandidates(source: string, allowedPrefixes?
   const withoutFences = source.replace(/^[ \t]*(?:`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*(?:`{3,}|~{3,})[ \t]*$|\Z)/gm, "\n");
 
   // 1. Explicit persona://person/... links anywhere outside fences.
-  const personaLinkRe = /persona:\/\/person\/(?:[a-z0-9][a-z0-9_-]{0,31}\/)?[^/?#\s)"'`<>]{1,128}/gi;
+  const personaLinkRe = /persona:\/\/person\/(?:[a-z0-9][a-z0-9_-]{0,31}\/)?[^/?#\s)"'`<>]+/gi;
   for (const m of withoutFences.matchAll(personaLinkRe)) {
     const parsed = parsePersonaPersonHref(m[0]);
     if (parsed) queries.add(parsed.query);
