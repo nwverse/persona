@@ -325,7 +325,9 @@ func (l *link) serve(ctx context.Context, c *Config, o Options, rep *reporter, m
 			go func(id string) {
 				if err := l.forward(ctx, id, o.Target); err != nil && ctx.Err() == nil {
 					o.Logf("link: stream %s: %s", id, ErrorText(i18n.En, err))
-					_ = l.send(ctx, Message{Type: "open_failed", ID: id, Error: err.Error()})
+					var streamErr *streamOpenError
+					retryable := errors.As(err, &streamErr)
+					_ = l.send(ctx, Message{Type: "open_failed", ID: id, Error: err.Error(), Retryable: retryable})
 					rep.streamFailure(ctx, l.gen, err.Error())
 				}
 			}(m.ID)
@@ -891,6 +893,12 @@ func (l *link) localGone(memory *routeMemory) bool {
 	return true
 }
 
+// streamOpenError marks a failure after the local node socket was reached while dialing the Hub stream.
+type streamOpenError struct{ err error }
+
+func (e *streamOpenError) Error() string { return e.err.Error() }
+func (e *streamOpenError) Unwrap() error { return e.err }
+
 // forward opens only the resident node socket and bridges it to the hub's stream.
 func (l *link) forward(ctx context.Context, id, target string) error {
 	node, err := dialNode(ctx, target)
@@ -901,12 +909,12 @@ func (l *link) forward(ctx context.Context, id, target string) error {
 		return nodeMissing(runtime.GOOS, target)
 	}
 	defer node.Close()
-	dctx, dcancel := context.WithTimeout(ctx, dialTimeout) // the handshake only: the stream lives as long as the link
+	dctx, dcancel := context.WithTimeout(ctx, streamDialTimeout) // the handshake only: the stream lives as long as the link
 	defer dcancel()
 	ws, resp, err := diagnosticDial(dctx, wsURL(cmp.Or(l.baseURL, l.ep.URL), StreamPath+"?id="+id), &websocket.DialOptions{
 		HTTPClient: l.streams, HTTPHeader: bearer(l.token), CompressionMode: StreamCompression}, "stream", l.ep.Kind, 1)
 	if err != nil {
-		return NewTextError("link-errors.stream_open_failed", handshakeError(resp, err))
+		return &streamOpenError{err: NewTextError("link-errors.stream_open_failed", handshakeError(resp, err))}
 	}
 	nc := websocket.NetConn(ctx, ws, websocket.MessageBinary)
 	defer nc.Close()

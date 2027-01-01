@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -152,6 +153,34 @@ func TestLinkHearsTheNodeOfflineWhenItIs(t *testing.T) {
 		_ = c.conn.CloseNow()
 		eventually(t, 5*time.Second, "link "+version+" gone", func() bool { return d.cfgMachine("lap").currentLink() == nil })
 	}
+}
+
+// A fresh Link stream can fail while new TCP connections are being lost. The manager retries that handshake inside
+// its existing connect budget instead of marking the path unavailable and waiting for exponential path backoff.
+func TestLinkStreamOpenFailureRetriesWithinHandshake(t *testing.T) {
+	prevPathRetry := pathRetry
+	pathRetry = 10 * time.Second
+	t.Cleanup(func() { pathRetry = prevPathRetry })
+
+	d := newTestDevices(t)
+	n := &residentNode{}
+	d.Configure(devicewire.Config{HubID: "hub-test", HubName: "test", Machines: []json.RawMessage{linkEntry("Laptop")}})
+	m := d.cfgMachine("lap")
+	runMachine(t, m)
+	serve := n.overLink(t, d, "lap")
+	var opens atomic.Int32
+	open := func(c *testLinkClient, id string) {
+		if opens.Add(1) == 1 {
+			c.send(t, link.Message{Type: "open_failed", ID: id, Error: "dial tcp: i/o timeout"})
+			return
+		}
+		serve(c, id)
+	}
+	_, _ = dialTestLinkOpening(t, d, link.Message{Type: "hello", Machine: "lap", Version: "test"}, open)
+	eventually(t, 3*time.Second, "a second stream open", func() bool { return opens.Load() >= 2 })
+	eventually(t, 5*time.Second, "the node comes online over the retried stream", func() bool {
+		return m.snapshot().Online
+	})
 }
 
 // What a link is told of the node goes out newest last, however the goroutines sending it run: a node that went

@@ -35,6 +35,27 @@ const kindLink = "link"
 // linkOpenTimeout is how long the manager waits for Persona Link to open a stream it asked for (a setting).
 const linkOpenTimeout = 15 * time.Second
 
+// errLinkStreamOpen marks a transient failure to open the node stream on an otherwise live Link control connection.
+var errLinkStreamOpen = errors.New("Persona Link stream did not open")
+
+// linkStreamOpenError keeps the node-facing error text while exposing the retry classification.
+type linkStreamOpenError struct{ err error }
+
+func (e *linkStreamOpenError) Error() string { return e.err.Error() }
+func (e *linkStreamOpenError) Is(target error) bool {
+	return target == errLinkStreamOpen
+}
+
+// transientLinkStreamError recognizes network/handshake failures from older Link builds that do not send retryable.
+func transientLinkStreamError(msg string) bool {
+	msg = strings.ToLower(msg)
+	return strings.Contains(msg, "context deadline exceeded") ||
+		strings.Contains(msg, "i/o timeout") ||
+		strings.Contains(msg, "dial tcp") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, " eof")
+}
+
 // mgrLink is one machine's live link.
 type mgrLink struct {
 	m       *Machine
@@ -191,7 +212,11 @@ func (d *Devices) acceptLink(conn *websocket.Conn, a devicewire.Accept) {
 		}
 		switch msg.Type {
 		case "open_failed":
-			l.deliver(msg.ID, linkStream{err: fmt.Errorf("Persona Link: %s", textfmt.Clip(msg.Error, 300))})
+			err := fmt.Errorf("Persona Link: %s", textfmt.Clip(msg.Error, 300))
+			if msg.Retryable || transientLinkStreamError(msg.Error) {
+				err = &linkStreamOpenError{err: err}
+			}
+			l.deliver(msg.ID, linkStream{err: err})
 		case "rename":
 			go d.linkRename(l, msg)
 		case "presence":
@@ -275,7 +300,7 @@ func (l *mgrLink) open(ctx context.Context) (*websocket.Conn, chan struct{}, err
 			}
 			return s.conn, s.done, nil
 		case <-timer.C:
-			err = errors.New("Persona Link did not open the stream in time")
+			err = &linkStreamOpenError{err: errors.New("Persona Link did not open the stream in time")}
 		case <-l.ctx.Done():
 			err = context.Cause(l.ctx)
 		case <-ctx.Done():

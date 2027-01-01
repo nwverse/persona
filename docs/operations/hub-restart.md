@@ -295,7 +295,9 @@ The shared client approach (done on web and Android; for iOS / Mac see the issue
   before writing can retry; writes whose result is unknown cannot. A node still absent after the existing grace is genuinely offline. Persona Link computers
   retain their immediate-offline behavior when their link leaves. When the manager itself stops for planned maintenance, its links receive 1001; a Link that
   finds the hub answering `assistant_offline` while waiting for that manager retries on a short bounded schedule until the manager is back, so a multi-minute
-  stop does not leave the client waiting out minute-scale exponential backoff.
+  stop does not leave the client waiting out minute-scale exponential backoff. A node-stream handshake is also a fresh connection: if it times out while new
+  connections are being lost, the manager retries that handshake inside its existing connect budget instead of marking the path unavailable and waiting out
+  path backoff; Persona Link bounds the stream handshake more tightly than the control WebSocket.
 - A resident reload passes the attach listener and run lock through exec, so the same socket stays listening and reconnects queue in its backlog.
   Idle-process shutdown happens before that handover, not during its transport gap. Relays also retain the previous bounded refusal/missing-socket retry for older
   resident nodes; without a socket file (no resident node installed) they serve the connection themselves, as before.

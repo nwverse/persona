@@ -85,6 +85,7 @@ type Message struct {
 	Online        bool       `json:"online,omitempty"`       // node (hub → persona-link): whether the hub got through to the resident node
 	ID            string     `json:"id,omitempty"`           // correlates stream opens and renames with their replies
 	Error         string     `json:"error,omitempty"`        // open_failed, node, renamed: why not
+	Retryable     bool       `json:"retryable,omitempty"`    // open_failed: a transient stream handshake failure the manager may retry
 	Active        bool       `json:"active,omitempty"`       // Presence TTL is the remaining validity of an active report in milliseconds
 	Notifies      bool       `json:"notifies,omitempty"`
 	TTLMS         int64      `json:"ttl_ms,omitempty"`

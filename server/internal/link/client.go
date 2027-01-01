@@ -50,12 +50,13 @@ func nodeMissing(goos, target string) error {
 
 // These are settings, not measurements.
 const (
-	stagger     = 300 * time.Millisecond // ordinary candidate head start (docs/operations/link.md "Route selection")
-	dialTimeout = 8 * time.Second        // one candidate: TCP, TLS and the WebSocket handshake
-	checkPing   = 3 * time.Second        // a ping after the network changed
-	refusedWait = 5 * time.Minute        // after the hub refused the credential, unless link.json changes
-	replaceWait = 30 * time.Second       // after another persona-link of this machine took over
-	pairCheck   = 2 * time.Second        // how often a connected link looks whether link.json was paired again
+	stagger           = 300 * time.Millisecond // ordinary candidate head start (docs/operations/link.md "Route selection")
+	dialTimeout       = 8 * time.Second        // one control candidate: TCP, TLS and the WebSocket handshake
+	streamDialTimeout = 5 * time.Second        // a fresh node stream; shorter than the control candidate budget after new-connection loss
+	checkPing         = 3 * time.Second        // a ping after the network changed
+	refusedWait       = 5 * time.Minute        // after the hub refused the credential, unless link.json changes
+	replaceWait       = 30 * time.Second       // after another persona-link of this machine took over
+	pairCheck         = 2 * time.Second        // how often a connected link looks whether link.json was paired again
 )
 
 // A concurrent pairing invalidates writes from this link.

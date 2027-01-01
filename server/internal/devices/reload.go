@@ -37,7 +37,8 @@ func staleManagerEpochError(err error) bool {
 }
 
 func handshakeInterrupted(err error) bool {
-	return restartingError(err) || errors.Is(err, rpc.ErrClosed) || errors.Is(err, io.EOF)
+	return restartingError(err) || errors.Is(err, rpc.ErrClosed) || errors.Is(err, io.EOF) ||
+		errors.Is(err, errLinkStreamOpen)
 }
 
 // residentRestartBarrier is an optional state.load flag, so older managers still answer a harmless read.
