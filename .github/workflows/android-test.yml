@@ -227,23 +227,26 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           # Shared config-time inputs fingerprinted by Gradle 9.8.2 Configuration Cache: version-catalog accessors,
-          # build-logic convention outputs, and instrumented plugin/classpath-snapshot transforms (~90 MB zstd, written
-          # once per build-script/build-logic hash on main by lint-spacepro; #52694). Kept separate from gradle-deps v2
-          # and gradle-kotlin-dsl v1 so existing cache entries remain 100% warm.
+          # build-logic convention outputs, instrumented plugin/classpath-snapshot transforms, and compiled init/applied
+          # Groovy script classes under jars-9 (including setup-gradle@v4's build-result-capture plugin `dsl` dir;
+          # ~94 MB zstd total with jars-9 adding ~56 KB, written once per build-script/build-logic hash on main by
+          # lint-spacepro; #52694, #52752). Kept separate from gradle-deps v2 and gradle-kotlin-dsl v1 so existing cache
+          # entries remain 100% warm.
           path: |
             ~/.gradle/caches/9.8.2/dependencies-accessors
             ~/.gradle/caches/9.8.2/transforms
+            ~/.gradle/caches/jars-9
             android/build-logic/convention/build
-          key: ${{ runner.os }}-gradle-cc-base-v1-${{ hashFiles('android/**/*.gradle.kts', 'android/build-logic/convention/src/**', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties') }}
+          key: ${{ runner.os }}-gradle-cc-base-v2-${{ hashFiles('android/**/*.gradle.kts', 'android/build-logic/convention/src/**', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties') }}
       - name: Restore per-lane Gradle Configuration Cache
         id: gradle-cc
         if: steps.preinstalled.outputs.remote_gradle_cache == 'true' && steps.gradle-cc-base.outputs.cache-hit == 'true' && matrix.lane != 'build-guards' && matrix.lane != 'build-apk'
         uses: actions/cache/restore@v4
         with:
           # Exact-match per-lane serialized task graph (~0.7 MB zstd); only restored when gradle-cc-base also matched
-          # the exact build-script/build-logic hash, avoiding stale config-cache overhead on build-script PRs (#52694).
+          # the exact build-script/build-logic hash, avoiding stale config-cache overhead on build-script PRs (#52694, #52752).
           path: android/.gradle/configuration-cache
-          key: ${{ runner.os }}-gradle-cc-v1-${{ matrix.lane }}-${{ hashFiles('android/**/*.gradle.kts', 'android/build-logic/convention/src/**', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties', '.github/workflows/android-test.yml', 'scripts/ci/android.sh', 'scripts/ci/android-shards.py') }}
+          key: ${{ runner.os }}-gradle-cc-v2-${{ matrix.lane }}-${{ hashFiles('android/**/*.gradle.kts', 'android/build-logic/convention/src/**', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties', '.github/workflows/android-test.yml', 'scripts/ci/android.sh', 'scripts/ci/android-shards.py') }}
       - uses: gradle/actions/setup-gradle@v4
         with:
           # When cluster-internal remote HTTP Build Cache is active, disable setup-gradle's slow full-home
@@ -417,7 +420,7 @@ jobs:
                   if not keep:
                       shutil.rmtree(entry, ignore_errors=True)
           PY
-          find "$HOME/.gradle/caches/9.8.2/dependencies-accessors" "$HOME/.gradle/caches/9.8.2/transforms" \
+          find "$HOME/.gradle/caches/9.8.2/dependencies-accessors" "$HOME/.gradle/caches/9.8.2/transforms" "$HOME/.gradle/caches/jars-9" \
             -maxdepth 3 \( -name '*.lock' -o -name 'gc.properties' \) -delete 2>/dev/null || true
       - name: Save Gradle configuration-time base cache
         if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && matrix.lane == 'lint-spacepro' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.gradle-cc-base.outputs.cache-hit != 'true'
@@ -426,6 +429,7 @@ jobs:
           path: |
             ~/.gradle/caches/9.8.2/dependencies-accessors
             ~/.gradle/caches/9.8.2/transforms
+            ~/.gradle/caches/jars-9
             android/build-logic/convention/build
           key: ${{ steps.gradle-cc-base.outputs.cache-primary-key }}
       - name: Clean per-lane Gradle Configuration Cache locks before saving
@@ -439,7 +443,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: android/.gradle/configuration-cache
-          key: ${{ runner.os }}-gradle-cc-v1-${{ matrix.lane }}-${{ hashFiles('android/**/*.gradle.kts', 'android/build-logic/convention/src/**', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties', '.github/workflows/android-test.yml', 'scripts/ci/android.sh', 'scripts/ci/android-shards.py') }}
+          key: ${{ runner.os }}-gradle-cc-v2-${{ matrix.lane }}-${{ hashFiles('android/**/*.gradle.kts', 'android/build-logic/convention/src/**', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties', '.github/workflows/android-test.yml', 'scripts/ci/android.sh', 'scripts/ci/android-shards.py') }}
       - name: Save public Robolectric runtime dependencies
         if: success() && steps.preinstalled.outputs.robolectric != 'true' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.robolectric.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
