@@ -15,7 +15,7 @@ import (
 type memStore struct {
 	settings map[string]json.RawMessage
 	markets  map[string]extension.MarketRecord
-	failSpec string
+	failKey  string
 }
 
 func newMemStore() *memStore {
@@ -34,6 +34,9 @@ func (s *memStore) Setting(_ context.Context, key string, out any) (bool, error)
 }
 
 func (s *memStore) PutSetting(_ context.Context, key string, value any) error {
+	if s.failKey != "" && key == s.failKey {
+		return errors.New("synthetic setting write failure")
+	}
 	b, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -43,24 +46,22 @@ func (s *memStore) PutSetting(_ context.Context, key string, value any) error {
 }
 
 func (s *memStore) PutExtensionMarket(_ context.Context, rec extension.MarketRecord) error {
-	if s.failSpec != "" && rec.Spec == s.failSpec {
-		return errors.New("synthetic write failure")
+	if s.failKey != "" && rec.SigningKey == s.failKey {
+		return errors.New("synthetic market write failure")
 	}
 	s.markets[rec.ID] = rec
 	return nil
 }
 
 type captureHooks struct {
-	t        *testing.T
 	updated  []extension.MarketRecord
+	cleared  []bool
 	inserted []extension.MarketRecord
 }
 
 func (h *captureHooks) RecordUpdated(rec extension.MarketRecord, clearIndex bool) {
-	if clearIndex {
-		h.t.Error("spec migration unexpectedly cleared cached index")
-	}
 	h.updated = append(h.updated, rec)
+	h.cleared = append(h.cleared, clearIndex)
 }
 
 func (h *captureHooks) RecordInserted(rec extension.MarketRecord) {
@@ -83,7 +84,10 @@ func withOfficial(t *testing.T, o extension.OfficialMarket) {
 	t.Cleanup(func() { extension.Official = was })
 }
 
-func TestRunMigratesLegacySpecInPlacePreservingIDTokenAndAddedAt(t *testing.T) {
+// Existing legacy official market rows keep their persisted ID, Spec, TokenSealed, AddedAt, and marker unchanged so
+// rolling back to an N-1 binary against the same Postgres database preserves official identity, pin, and provenance.
+// A refresh is queued so the upgraded binary reads from Official.Spec (github:nwverse/persona@catalog) immediately.
+func TestRunPreservesLegacyRowAndMarkerForRollbackWhileQueueingRefresh(t *testing.T) {
 	key := testKey(t)
 	o := extension.OfficialMarket{
 		Spec:        "github:example/persona@catalog",
@@ -107,7 +111,7 @@ func TestRunMigratesLegacySpecInPlacePreservingIDTokenAndAddedAt(t *testing.T) {
 	_ = st.PutExtensionMarket(t.Context(), rec)
 	_ = st.PutSetting(t.Context(), "extension_official_market", map[string]string{"spec": legacySpec.String()})
 
-	hooks := &captureHooks{t: t}
+	hooks := &captureHooks{}
 	ids, err := Run(t.Context(), o, "extension_official_market", "", "rotated", st,
 		map[string]extension.MarketRecord{legacyID: rec}, hooks)
 	if err != nil {
@@ -116,23 +120,22 @@ func TestRunMigratesLegacySpecInPlacePreservingIDTokenAndAddedAt(t *testing.T) {
 	if len(ids) != 1 || ids[0] != legacyID {
 		t.Fatalf("refresh ids = %v, want [%s]", ids, legacyID)
 	}
-	if len(hooks.updated) != 1 || hooks.updated[0].Spec != o.Spec || hooks.updated[0].ID != legacyID ||
-		hooks.updated[0].TokenSealed != "sealed-token-blob" || !hooks.updated[0].AddedAt.Equal(addedAt) {
-		t.Fatalf("updated record = %+v", hooks.updated)
+	if len(hooks.updated) != 0 || len(hooks.inserted) != 0 {
+		t.Fatalf("expected rollback-safe no-rewrite on legacy row, got updated=%v inserted=%v", hooks.updated, hooks.inserted)
 	}
 	got := st.markets[legacyID]
-	if got.Spec != o.Spec || got.TokenSealed != "sealed-token-blob" {
-		t.Fatalf("persisted record = %+v", got)
+	if got.ID != legacyID || got.Spec != legacySpec.String() || got.TokenSealed != "sealed-token-blob" || !got.AddedAt.Equal(addedAt) {
+		t.Fatalf("persisted legacy record changed unexpectedly: %+v", got)
 	}
 	var marker struct {
 		Spec string `json:"spec"`
 	}
-	if ok, err := st.Setting(t.Context(), "extension_official_market", &marker); err != nil || !ok || marker.Spec != o.Spec {
-		t.Fatalf("marker = %+v (ok=%v err=%v)", marker, ok, err)
+	if ok, err := st.Setting(t.Context(), "extension_official_market", &marker); err != nil || !ok || marker.Spec != legacySpec.String() {
+		t.Fatalf("marker = %+v (ok=%v err=%v), want preserved legacy spec for N-1 rollback", marker, ok, err)
 	}
 }
 
-func TestRunRespectsLegacyRemovalWithoutReAdding(t *testing.T) {
+func TestRunRespectsLegacyRemovalWithoutReAddingOrBreakingRollbackMarker(t *testing.T) {
 	o := extension.OfficialMarket{
 		Spec:        "github:example/persona@catalog",
 		LegacySpecs: []string{"github:example/persona-extensions"},
@@ -153,53 +156,9 @@ func TestRunRespectsLegacyRemovalWithoutReAdding(t *testing.T) {
 	var marker struct {
 		Spec string `json:"spec"`
 	}
-	if ok, err := st.Setting(t.Context(), "extension_official_market", &marker); err != nil || !ok || marker.Spec != o.Spec {
-		t.Fatalf("marker = %+v (ok=%v err=%v)", marker, ok, err)
+	if ok, err := st.Setting(t.Context(), "extension_official_market", &marker); err != nil || !ok || marker.Spec != "github:example/persona-extensions" {
+		t.Fatalf("marker = %+v (ok=%v err=%v), want preserved legacy removal marker", marker, ok, err)
 	}
-}
-
-func TestRunWriteFailureIsRetryableAndAvoidsDuplicateCurrentSpec(t *testing.T) {
-	key := testKey(t)
-	o := extension.OfficialMarket{
-		Spec:        "github:example/persona@catalog",
-		LegacySpecs: []string{"github:example/persona-extensions"},
-		SigningKey:  key,
-	}
-	withOfficial(t, o)
-
-	t.Run("retryable write failure", func(t *testing.T) {
-		st := newMemStore()
-		st.failSpec = o.Spec
-		rec := extension.MarketRecord{ID: "old-id", Spec: "github:example/persona-extensions", SigningKey: key}
-		st.markets[rec.ID] = rec
-		if _, err := Run(t.Context(), o, "extension_official_market", "", "rotated", st,
-			map[string]extension.MarketRecord{rec.ID: rec}, nil); err == nil {
-			t.Fatal("expected error on failed migration write")
-		}
-		if st.markets[rec.ID].Spec != "github:example/persona-extensions" {
-			t.Fatalf("failed write mutated persisted spec: %+v", st.markets[rec.ID])
-		}
-		st.failSpec = ""
-		if ids, err := Run(t.Context(), o, "extension_official_market", "", "rotated", st,
-			map[string]extension.MarketRecord{rec.ID: rec}, nil); err != nil || len(ids) != 1 || st.markets[rec.ID].Spec != o.Spec {
-			t.Fatalf("retry failed: ids=%v err=%v rec=%+v", ids, err, st.markets[rec.ID])
-		}
-	})
-
-	t.Run("does not create duplicate spec when current official already exists", func(t *testing.T) {
-		st := newMemStore()
-		cur := extension.MarketRecord{ID: "cur-id", Spec: o.Spec, SigningKey: key}
-		old := extension.MarketRecord{ID: "old-id", Spec: "github:example/persona-extensions", SigningKey: key}
-		st.markets[cur.ID], st.markets[old.ID] = cur, old
-		ids, err := Run(t.Context(), o, "extension_official_market", "", "rotated", st,
-			map[string]extension.MarketRecord{cur.ID: cur, old.ID: old}, nil)
-		if err != nil || len(ids) != 0 {
-			t.Fatalf("unexpected migration: ids=%v err=%v", ids, err)
-		}
-		if st.markets[old.ID].Spec != "github:example/persona-extensions" {
-			t.Fatalf("legacy row was overwritten with duplicate spec: %+v", st.markets[old.ID])
-		}
-	})
 }
 
 func TestRunSeedsFreshOfficialMarketWithCatalogBranch(t *testing.T) {
@@ -211,7 +170,7 @@ func TestRunSeedsFreshOfficialMarketWithCatalogBranch(t *testing.T) {
 	}
 	withOfficial(t, o)
 	st := newMemStore()
-	hooks := &captureHooks{t: t}
+	hooks := &captureHooks{}
 	ids, err := Run(t.Context(), o, "extension_official_market", "", "rotated", st,
 		map[string]extension.MarketRecord{}, hooks)
 	if err != nil {
@@ -222,9 +181,15 @@ func TestRunSeedsFreshOfficialMarketWithCatalogBranch(t *testing.T) {
 	if len(ids) != 1 || ids[0] != wantID || len(hooks.inserted) != 1 || hooks.inserted[0].Spec != o.Spec {
 		t.Fatalf("seeded = ids:%v inserted:%+v", ids, hooks.inserted)
 	}
+	var marker struct {
+		Spec string `json:"spec"`
+	}
+	if ok, err := st.Setting(t.Context(), "extension_official_market", &marker); err != nil || !ok || marker.Spec != o.Spec {
+		t.Fatalf("marker = %+v (ok=%v err=%v), want %q", marker, ok, err, o.Spec)
+	}
 }
 
-func TestRunLegacyMigrationCombinedWithApprovedPinRotation(t *testing.T) {
+func TestRunRotatesApprovedPinOnLegacyRowWhileKeepingSpec(t *testing.T) {
 	oldKey, newKey := testKey(t), testKey(t)
 	o := extension.OfficialMarket{
 		Spec:                "github:example/persona@catalog",
@@ -241,34 +206,18 @@ func TestRunLegacyMigrationCombinedWithApprovedPinRotation(t *testing.T) {
 		SigningKey:  oldKey,
 	}
 	st.markets[rec.ID] = rec
-	var cleared bool
-	hooks := &rotationHooks{onUpdate: func(_ extension.MarketRecord, clear bool) {
-		if clear {
-			cleared = true
-		}
-	}}
+	hooks := &captureHooks{}
 	ids, err := Run(t.Context(), o, "extension_official_market", "", "pin rotated", st,
 		map[string]extension.MarketRecord{rec.ID: rec}, hooks)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ids) != 1 || ids[0] != "legacy-id" || !cleared {
-		t.Fatalf("combined migration+rotation = ids:%v cleared:%v", ids, cleared)
+	if len(ids) != 1 || ids[0] != "legacy-id" || len(hooks.cleared) != 1 || !hooks.cleared[0] {
+		t.Fatalf("rotation = ids:%v cleared:%v", ids, hooks.cleared)
 	}
 	got := st.markets["legacy-id"]
-	if got.Spec != o.Spec || got.SigningKey != newKey || got.TokenSealed != "sealed-tok" ||
-		got.Signature.State != extension.SigKeyChanged {
-		t.Fatalf("persisted combined record = %+v", got)
+	if got.Spec != "github:example/persona-extensions" || got.SigningKey != newKey ||
+		got.TokenSealed != "sealed-tok" || got.Signature.State != extension.SigKeyChanged {
+		t.Fatalf("persisted rotated record = %+v", got)
 	}
 }
-
-type rotationHooks struct {
-	onUpdate func(extension.MarketRecord, bool)
-}
-
-func (h *rotationHooks) RecordUpdated(rec extension.MarketRecord, clearIndex bool) {
-	if h.onUpdate != nil {
-		h.onUpdate(rec, clearIndex)
-	}
-}
-func (h *rotationHooks) RecordInserted(extension.MarketRecord) {}

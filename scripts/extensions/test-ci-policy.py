@@ -207,20 +207,20 @@ class PublishPolicyTests(unittest.TestCase):
     def test_mirror_verifies_distribution_catalog_matches_signed_predecessor(self):
         mirror = job(self.text, "sign").split("Mirror signed catalog to legacy distribution repository", 1)[1]
         self.assertIn('if [ ! -f "$RUNNER_TEMP/dist-repo/persona-extensions.json" ]', mirror)
-        self.assertIn(
-            'if ! cmp -s "$GITHUB_WORKSPACE/persona-extensions.json" '
-            '"$RUNNER_TEMP/dist-repo/persona-extensions.json"',
-            mirror,
-        )
+        self.assertIn("scripts/extensions/sign-index.py check-mirror-advance", mirror)
+        self.assertIn('--current "$RUNNER_TEMP/dist-repo/persona-extensions.json"', mirror)
+        self.assertIn('--candidate "$RUNNER_TEMP/signed/persona-extensions.json"', mirror)
+        self.assertIn('--predecessor "$GITHUB_WORKSPACE/persona-extensions.json"', mirror)
         clone = mirror.index('git clone --depth 1 "ssh://git@github.com/nwverse/persona-extensions.git"')
         existence = mirror.index('if [ ! -f "$RUNNER_TEMP/dist-repo/persona-extensions.json" ]')
-        comparison = mirror.index("cmp -s")
+        check = mirror.index("check-mirror-advance")
         copy = mirror.index('cp "$RUNNER_TEMP/signed/persona-extensions.json"')
         self.assertLess(clone, existence)
-        self.assertLess(existence, comparison)
-        self.assertLess(comparison, copy)
+        self.assertLess(existence, check)
+        self.assertLess(check, copy)
         guard = mirror[existence:copy]
-        self.assertIn("refusing to overwrite a concurrent update", guard)
+        self.assertIn("mirror: unchanged", guard)
+        self.assertIn("Legacy distribution mirror check refused overwrite", guard)
 
 
     def test_packages_job_fetches_prior_commit_and_reports_skipped_extensions(self):

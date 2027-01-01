@@ -850,6 +850,7 @@ go server/internal/extmgr/jobrelay core
 go server/internal/extmgr/jobrunner core
 go server/internal/extmgr/larkxdm core
 go server/internal/extmgr/mailhost core
+go server/internal/extmgr/marketseed core
 go server/internal/extmgr/memoryhost core
 go server/internal/extmgr/memoryrpc core
 go server/internal/extmgr/moduleslot core

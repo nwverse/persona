@@ -490,8 +490,33 @@ jobs:
             echo "::warning::Legacy distribution repository has no persona-extensions.json; refusing to overwrite."
             exit 0
           fi
-          if ! cmp -s "$GITHUB_WORKSPACE/persona-extensions.json" "$RUNNER_TEMP/dist-repo/persona-extensions.json"; then
-            echo "::warning::Legacy distribution catalog differs from signed predecessor; refusing to overwrite a concurrent update."
+          # Fetch the legacy mirror's signed source_commit (if from this monorepo) so monotonic catch-up
+          # verification works on a shallow checkout after a prior transient mirror failure.
+          legacy_sha=$(python3 -I -c '
+          import json, sys
+          try:
+              w = json.load(open(sys.argv[1]))
+              gen = json.loads(w["payload"]).get("generation", {})
+              if gen.get("repository") == "nwverse/persona":
+                  print(gen.get("source_commit", ""))
+          except Exception:
+              pass' "$RUNNER_TEMP/dist-repo/persona-extensions.json")
+          if [ -n "$legacy_sha" ] && printf '%s\n' "$legacy_sha" | grep -Eq '^[0-9a-f]{40}$'; then
+            git fetch --no-tags --filter=blob:none origin "$legacy_sha" 2>/dev/null || true
+          fi
+          set +e
+          verdict=$(python3 -I scripts/extensions/sign-index.py check-mirror-advance \
+            --current "$RUNNER_TEMP/dist-repo/persona-extensions.json" \
+            --candidate "$RUNNER_TEMP/signed/persona-extensions.json" \
+            --predecessor "$GITHUB_WORKSPACE/persona-extensions.json" 2>"$RUNNER_TEMP/mirror-check.err")
+          check_status=$?
+          set -e
+          if [ "$check_status" -ne 0 ]; then
+            echo "::warning::Legacy distribution mirror check refused overwrite: $(cat "$RUNNER_TEMP/mirror-check.err")"
+            exit 0
+          fi
+          if [ "$verdict" = "mirror: unchanged" ]; then
+            echo "Legacy nwverse/persona-extensions main already matches the signed catalog."
             exit 0
           fi
           cd "$RUNNER_TEMP/dist-repo"

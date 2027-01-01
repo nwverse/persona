@@ -1,4 +1,4 @@
-// Package marketseed owns official marketplace startup seeding, in-place legacy spec migration, and approved pin
+// Package marketseed owns official marketplace startup seeding, legacy-official compatibility, and approved pin
 // rotation policy for extmgr. It runs on caller-provided callbacks so the root package stays within its size budget.
 //
 //persona:layer library
@@ -26,12 +26,24 @@ type Hooks interface {
 	RecordInserted(rec extension.MarketRecord)
 }
 
-// Run performs startup migration from retired LegacySpecs, approved signing-key rotation, removal-respecting marker
-// advancement, and first-time official marketplace seeding. It returns the market IDs that should be refreshed.
+// Run performs startup official marketplace seeding and approved signing-key rotation while preserving bidirectional
+// rolling-upgrade (N-1 rollback) compatibility:
+//
+//   - Existing hubs that already have a legacy official market row (Official.LegacySpecs, e.g.
+//     github:nwverse/persona-extensions) keep their persisted MarketRecord.ID and MarketRecord.Spec unchanged in
+//     Postgres so an N-1 binary rolled back against the same database still recognizes the official market, keeps its
+//     compiled-in pin and official provenance, and never seeds a duplicate row. At runtime, extension.Market.FetchSigned
+//     routes legacy official rows to Official.Spec (github:nwverse/persona@catalog) first with fallback to the stored
+//     legacy spec, and marketseed queues a background refresh on startup.
+//   - Owners who previously removed the legacy official market keep it removed (marker is left untouched if already
+//     matching Official.Spec or a LegacySpec, avoiding any one-way marker rewrite that would confuse a rolled-back N-1
+//     binary into re-seeding the removed market).
+//   - Fresh hubs seed Official.Spec (github:nwverse/persona@catalog) with the compiled-in signing key.
 func Run(
 	ctx context.Context,
 	o extension.OfficialMarket,
-	markerKey, marketsDir, pinRotatedText string,
+	markerKey, _ string,
+	pinRotatedText string,
 	store Store,
 	records map[string]extension.MarketRecord,
 	hooks Hooks,
@@ -50,8 +62,10 @@ func Run(
 	if err != nil {
 		return nil, err
 	}
+	// Preserve a legacy marker value if already set so an N-1 rollback still recognizes that the owner saw (and may
+	// have deleted) the official marketplace and does not re-seed a duplicate.
 	mark := func() error {
-		if found && done.Spec == o.Spec {
+		if found && (done.Spec == o.Spec || o.IsLegacy(done.Spec)) {
 			return nil
 		}
 		registered := done
@@ -69,46 +83,7 @@ func Run(
 		}
 	}
 
-	// 1. Migrate an existing legacy official market row in place to Official.Spec, keeping its ID, token, cache, and AddedAt.
-	hasCurrentOfficial := false
-	for _, rec := range records {
-		if extension.IsOfficialMarket(rec.Spec) && !o.IsLegacy(rec.Spec) {
-			hasCurrentOfficial = true
-			break
-		}
-	}
-	if !hasCurrentOfficial {
-		ids := make([]string, 0, len(records))
-		for id := range records {
-			ids = append(ids, id)
-		}
-		slices.Sort(ids)
-		for _, id := range ids {
-			rec := records[id]
-			if !o.IsLegacy(rec.Spec) {
-				continue
-			}
-			oldSpec, oldSpecErr := extension.ParseMarket(rec.Spec)
-			rec.Spec = canonicalSpec.String()
-			if err := store.PutExtensionMarket(ctx, rec); err != nil {
-				return nil, err
-			}
-			if oldSpecErr == nil && oldSpec.Kind == "git" && marketsDir != "" {
-				(&extension.Market{Spec: oldSpec, Dir: marketsDir}).RemoveCheckout()
-			}
-			records[id] = rec
-			if hooks != nil {
-				hooks.RecordUpdated(rec, false)
-			}
-			queueRefresh(rec.ID)
-			if err := mark(); err != nil {
-				return nil, err
-			}
-			break
-		}
-	}
-
-	// 2. Apply approved official signing-key rotation across all official aliases.
+	// 1. Apply approved official signing-key rotation across all official aliases (current and legacy).
 	rotated := false
 	ids := make([]string, 0, len(records))
 	for id := range records {
@@ -145,22 +120,28 @@ func Run(
 		return refreshIDs, nil
 	}
 
-	// 3. Respect an owner's previous removal of the official market (current or legacy spec).
-	if found && (done.Spec == o.Spec || o.IsLegacy(done.Spec)) {
-		if done.Spec != o.Spec {
-			if err := mark(); err != nil {
-				return nil, err
+	// 2. If any official market row already exists (current or legacy), keep it without rewriting its persisted spec
+	// so N-1 rollback remains lossless; queue a refresh for legacy rows so they pick up Official.Spec immediately.
+	hasOfficial := false
+	for _, id := range ids {
+		rec := records[id]
+		if extension.IsOfficialMarket(rec.Spec) {
+			hasOfficial = true
+			if o.IsLegacy(rec.Spec) {
+				queueRefresh(rec.ID)
 			}
+		}
+	}
+	if hasOfficial {
+		if err := mark(); err != nil {
+			return nil, err
 		}
 		return refreshIDs, nil
 	}
-	for _, rec := range records {
-		if extension.IsOfficialMarket(rec.Spec) {
-			if err := mark(); err != nil {
-				return nil, err
-			}
-			return refreshIDs, nil
-		}
+
+	// 3. Respect an owner's previous removal of the official market (whether recorded under Official.Spec or LegacySpecs).
+	if found && (done.Spec == o.Spec || o.IsLegacy(done.Spec)) {
+		return refreshIDs, nil
 	}
 
 	// 4. First-time seed for a fresh hub.
