@@ -379,6 +379,7 @@ func (s *Service) backfillPromotedDirectionTodos(ctx context.Context) {
 
 // routeRoutes are the owner's taps on a direction (docs/protocol/protocol.md "REST (App → hub)").
 func (s *Service) routeRoutes() {
+	frontlane.RegisterRoutes(s.handle, s.feedHiddenFromExtension, s.directionMachineNow, s.frontLane)
 	type offerView struct {
 		Conversation string `json:"conversation"`
 		routeOffer
@@ -712,23 +713,12 @@ func (h directionHandoffHost) FinishHandoff(ctx context.Context, _, _ string) {
 // frontLaneTakes says whether the owner's message p was answered beside the main conversation, so that it is not
 // delivered. What the hub's session.user_spoke opened for a turn is then taken back: there is none.
 func (s *Service) frontLaneTakes(ctx context.Context, p SendParams) (bool, error) {
-	cfg := s.settings(ctx)
-	st, ok := s.store().(frontlane.Store)
-	if _, back := p.Params[assistantwire.FrontLaneBackParam].(string); !ok || !back && (p.SessionID != cfg.Main || !cfg.Features.On(featurechannel.FeatureFrontLane())) {
-		return false, nil // a message that is taken back has its claim, whatever changed since
+	_, back := p.Params[assistantwire.FrontLaneBackParam].(string) // it has its claim, whatever changed since
+	lane, ok := s.frontLane(ctx, p.MachineID, p.SessionID, back)
+	if !ok {
+		return false, nil
 	}
-	ref := SessionRef{MachineID: p.MachineID, SessionID: p.SessionID}
-	router, _ := s.moduleKernel(ctx).OwnerMessageRouter()
-	taken, err := frontlane.New(&s.avail.lane, st, router, s.frontLaneHands(),
-		func() (string, bool) { return s.availability().FrontLaneState(ref) },
-		func(ctx context.Context, text string) modapi.OwnerMessage { return s.frontLaneMessage(ctx, p, text) },
-		func(ctx context.Context, id string, a assistantwire.FrontLaneAnswer) error {
-			_, err := s.appendFeedOnce(ctx, id, p.SessionID, feedNotice, "", noticeBody{FrontLane: &a, Text: frontlane.Plain(s.lang(ctx), a)})
-			return err
-		},
-		func(state, outcome, by string, took time.Duration) {
-			s.availability().FrontLaneDecided(ref, state, outcome, by, took)
-		}).Take(ctx, p)
+	taken, err := lane.Take(ctx, p)
 	if taken {
 		id, _ := p.Params["client_msg_id"].(string)
 		s.availability().AvailOwnerFailed(p.MachineID, p.SessionID)
@@ -738,16 +728,22 @@ func (s *Service) frontLaneTakes(ctx context.Context, p SendParams) (bool, error
 	return taken, err
 }
 
-// tellFrontLane tells the main conversation what was answered beside it, with the owner's message in params.
-func (s *Service) tellFrontLane(ctx context.Context, p SendParams, params map[string]any) {
-	cfg := s.settings(ctx)
+// frontLane is the front lane of conversation id on machine. false: it has none, as any but the main one, or the owner
+// has it off (unless always).
+func (s *Service) frontLane(ctx context.Context, machine, id string, always bool) (frontlane.Lane, bool) {
+	cfg, ref := s.settings(ctx), SessionRef{MachineID: machine, SessionID: id}
 	st, ok := s.store().(frontlane.Store)
-	if !ok || p.SessionID != cfg.Main || !cfg.Features.On(featurechannel.FeatureFrontLane()) {
-		return
+	if !ok || !always && (id != cfg.Main || !cfg.Features.On(featurechannel.FeatureFrontLane())) {
+		return frontlane.Lane{}, false
 	}
-	if err := frontlane.Tell(ctx, st, s.frontLaneTitle, p.SessionID, params); err != nil {
-		s.logf("front lane: %v", err) // the message goes without it, and the next one tells
-	}
+	router, _ := s.moduleKernel(ctx).OwnerMessageRouter()
+	state, decided := s.availability().FrontLane(ref)
+	return frontlane.New(&s.avail.lane, st, router, s.frontLaneHands(), state,
+		func(ctx context.Context, text string) modapi.OwnerMessage { return s.frontLaneMessage(ctx, ref, text) },
+		func(ctx context.Context, item string, a assistantwire.FrontLaneAnswer) error {
+			_, err := s.appendFeedOnce(ctx, item, id, feedNotice, "", noticeBody{FrontLane: &a, Text: frontlane.Plain(s.lang(ctx), a)})
+			return err
+		}, decided), true
 }
 
 // frontLaneHands are the leads the front lane hands messages to.
@@ -795,9 +791,9 @@ func (s *Service) frontLaneChanged(e relayfold.Handover) {
 	}
 }
 
-// frontLaneMessage is the owner's message p as the front lane is given it.
-func (s *Service) frontLaneMessage(ctx context.Context, p SendParams, text string) modapi.OwnerMessage {
-	doing, _ := s.session(ctx, p.MachineID, p.SessionID)
+// frontLaneMessage is the owner's message to conversation c as the front lane is given it.
+func (s *Service) frontLaneMessage(ctx context.Context, c SessionRef, text string) modapi.OwnerMessage {
+	doing, _ := s.session(ctx, c.MachineID, c.SessionID)
 	return modapi.OwnerMessage{Text: text, Doing: strings.TrimSpace(doing.Activity + "\n" + doing.LastText), Leads: s.frontLaneLeads(ctx, s.settings(ctx)),
 		Read: func(ctx context.Context, what modapi.OwnerMessageRead, query string) string {
 			if what == modapi.OwnerMessageNow {
@@ -807,7 +803,7 @@ func (s *Service) frontLaneMessage(ctx context.Context, p SendParams, text strin
 			if tool == "" {
 				return ""
 			}
-			res, err := s.runTool(withToolCaller(ctx, p.MachineID, p.SessionID), p.MachineID, p.SessionID, tool, args)
+			res, err := s.runTool(withToolCaller(ctx, c.MachineID, c.SessionID), c.MachineID, c.SessionID, tool, args)
 			if err != nil {
 				return ""
 			}

@@ -481,6 +481,7 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"POST /api/v1/assistant/conversations":          "manager",
 		"GET /api/v1/assistant/conversations/{id}/feed": "path", assistantwire.RouteConversationSwarm: "path",
 		"POST /api/v1/assistant/conversations/{id}/stop":           "path",
+		"POST /api/v1/assistant/conversations/{id}/front-lane":     "path",
 		"POST /api/v1/assistant/conversations/{id}/quiet-messages": "path",
 		// The token manager owns the Spaces routes; category routes additionally follow the conversation in their path.
 		"GET /api/v1/assistant/tracks": "manager", "POST /api/v1/assistant/tracks": "manager",

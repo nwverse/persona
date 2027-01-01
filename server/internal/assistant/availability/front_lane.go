@@ -40,15 +40,15 @@ func (c *Component) ShadowFrontLane(r assistantwire.SessionRef, id string, decid
 	}()
 }
 
-// FrontLaneState is what r's conversation is doing, and whether that is work.
-func (c *Component) FrontLaneState(r assistantwire.SessionRef) (state string, works bool) {
-	state = c.stateNow(r)
-	return state, state != WaitIdle
-}
-
-// FrontLaneDecided counts a decision that was acted on.
-func (c *Component) FrontLaneDecided(r assistantwire.SessionRef, state, outcome, by string, took time.Duration) {
-	c.frontLaneEvent(r, FrontLaneEvent, state, outcome, by, took)
+// FrontLane is what the front lane of r's conversation needs here: what the conversation is doing and whether that is
+// work, and the count of a decision that was acted on.
+func (c *Component) FrontLane(r assistantwire.SessionRef) (state func() (string, bool), decided func(state, outcome, by string, took time.Duration)) {
+	return func() (string, bool) {
+			state := c.stateNow(r)
+			return state, state != WaitIdle
+		}, func(state, outcome, by string, took time.Duration) {
+			c.frontLaneEvent(r, FrontLaneEvent, state, outcome, by, took)
+		}
 }
 
 func (c *Component) frontLaneEvent(r assistantwire.SessionRef, kind, state, outcome, by string, took time.Duration) {

@@ -1431,7 +1431,10 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		}
 		s.reactions().Carry(ctx, p, owner, own, marked, hasContent, params)
 		if owner && (p.Human || p.ReplyInput || p.ChannelOwner) && !marked && hasContent {
-			s.tellFrontLane(ctx, p, params)
+			lane, _ := s.frontLane(ctx, p.MachineID, p.SessionID, false)
+			if err := lane.Tell(ctx, p.SessionID, params); err != nil {
+				s.logf("front lane: %v", err) // the message goes without it, and the next one tells
+			}
 		}
 		if owner && (p.Human || p.ReplyInput || p.ChannelOwner) && !marked && id != "" {
 			sharedelegation.RecordAssistantOwnerText(ctx, s.store(), p.MachineID, p.SessionID, id, text)
@@ -1461,8 +1464,9 @@ func (s *Service) shadowFrontLane(ctx context.Context, p SendParams, id, text st
 	if !ok || p.SessionID != cfg.Main || !cfg.Features.On(featurechannel.FeatureFrontLaneShadow()) || cfg.Features.On(featurechannel.FeatureFrontLane()) {
 		return
 	}
-	s.availability().ShadowFrontLane(assistantwire.SessionRef{MachineID: p.MachineID, SessionID: p.SessionID}, id, func(ctx context.Context) modapi.OwnerMessageRoute {
-		return router.RouteOwnerMessage(ctx, s.frontLaneMessage(ctx, p, text))
+	ref := assistantwire.SessionRef{MachineID: p.MachineID, SessionID: p.SessionID}
+	s.availability().ShadowFrontLane(ref, id, func(ctx context.Context) modapi.OwnerMessageRoute {
+		return router.RouteOwnerMessage(ctx, s.frontLaneMessage(ctx, ref, text))
 	})
 }
 

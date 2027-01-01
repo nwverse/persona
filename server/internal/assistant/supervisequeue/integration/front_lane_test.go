@@ -539,6 +539,36 @@ func TestFrontLaneHandsToLead(t *testing.T) {
 			t.Errorf("the receipt says %+v", r)
 		}
 	})
+	run("a call asks who would take its words, and nothing else happens", nil, func(t *testing.T, w *world) {
+		ask := func() string {
+			rec := httptest.NewRecorder()
+			w.svc.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/main-conv/front-lane", strings.NewReader(`{"text":"`+words+`"}`)))
+			synctest.Wait()
+			return strings.TrimSpace(rec.Body.String())
+		}
+		w.start(proto.StatusWorking, proto.StatusIdle)
+		if got := ask(); got != `{"outcome":"route","lead":"lead-conv","machine_id":"server"}` {
+			t.Errorf("the main conversation works, and the lane says %s", got)
+		}
+		if leads := (*w.asked)[0].Leads; len(leads) != 1 {
+			t.Errorf("it may choose among %+v", leads)
+		}
+		w.sessions(proto.StatusIdle, proto.StatusIdle)
+		if got := ask(); got != `{"outcome":"main"}` || len(*w.asked) != 1 {
+			t.Errorf("the main conversation is idle, and the lane says %s, asking %d times", got, len(*w.asked))
+		}
+		if len(w.hub.snapshotSends()) != 0 || len(w.st.claims) != 0 || len(w.st.feed) != 0 {
+			t.Errorf("asking did something: %+v %+v %+v", w.hub.snapshotSends(), w.st.claims, w.st.feed)
+		}
+	})
+	run("with the switch off a call hears that it is the conversation's", map[string]any{"front_lane": false}, func(t *testing.T, w *world) {
+		w.start(proto.StatusWorking, proto.StatusIdle)
+		rec := httptest.NewRecorder()
+		w.svc.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/main-conv/front-lane", strings.NewReader(`{"text":"`+words+`"}`)))
+		if got := strings.TrimSpace(rec.Body.String()); got != `{"outcome":"main"}` || len(*w.asked) != 0 {
+			t.Errorf("the lane says %s, asking %d times", got, len(*w.asked))
+		}
+	})
 	run("an idle lead has it at once, and its result comes back", nil, func(t *testing.T, w *world) {
 		w.start(proto.StatusWorking, proto.StatusIdle)
 		for range 2 {

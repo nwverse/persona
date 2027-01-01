@@ -411,7 +411,7 @@ func TestTellAndRecover(t *testing.T) {
 	tell := func(id, text string) string {
 		t.Helper()
 		params := map[string]any{"client_msg_id": id, "text": text}
-		if err := Tell(t.Context(), st, w.desk.title, "main", params); err != nil {
+		if err := w.lane.Tell(t.Context(), "main", params); err != nil {
 			t.Fatal(err)
 		}
 		return params["text"].(string)

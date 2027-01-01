@@ -3101,6 +3101,17 @@ for the main conversation, and so does a lead that is not offered.
   the part in `front_lane_back_part`.
 - More than two requests go to the main conversation. A message sent right after one that was split is decided about by itself.
 
+### Asked by a call
+
+`POST /api/v1/assistant/conversations/{id}/front-lane` with `{"text"}` says who should take words that reach Persona
+another way, such as a call's: `{"outcome","lead"?,"machine_id"?}` (`frontlane.Lane.Ask`, #52330). It reads what a typed
+message's decision reads, within the same 2 seconds, and does nothing: no claim, no hand-over, no receipt, no work event,
+and the text is not kept. Whoever asks sends the words itself, with the rights it has anyway, and only once.
+
+The outcome is `main` whenever the words are not surely a lead's: with the switch off, in an idle conversation or any but
+the main one, without a lead to offer, and for two requests in one text. An extension needs `assistant.ask`. A lead it is not
+shown ("Never shown to extensions") is left out before the model sees the list.
+
 ### A correction
 
 A message that corrects, narrows or stops what the main conversation is doing is claimed as `steer`. It stays the main
