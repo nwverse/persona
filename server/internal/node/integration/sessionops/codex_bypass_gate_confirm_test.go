@@ -221,15 +221,33 @@ func TestNativeCodexBypassMCPGateToolsAndUploadConfirm(t *testing.T) {
 	n.node.Assistants().Register("", provKey, p)
 	t.Cleanup(func() { n.node.Assistants().Forget(sid, provKey, p) })
 
-	// 1. Provisional startup mcp.tools exposes the gate MCP tool.
+	// 1. Provisional startup mcp.tools exposes the gate MCP tool both before Named(sid)
+	//    and in the Named(sid) -> ThreadOpened window while still indexed only by provKey.
 	provTools := dialHookRaw(t, n, map[string]any{"kind": "mcp.tools", "assistant": true, "session_id": provKey})
 	if !strings.Contains(strings.Join(hookToolNames(provTools), ","), gatedTool) {
 		t.Fatalf("provisional native codex mcp.tools hid %q: %v", gatedTool, hookToolNames(provTools))
 	}
+	p.Named(sid)
+	windowTools := dialHookRaw(t, n, map[string]any{"kind": "mcp.tools", "assistant": true, "session_id": provKey})
+	if !strings.Contains(strings.Join(hookToolNames(windowTools), ","), gatedTool) {
+		t.Fatalf("named-before-register native codex mcp.tools hid %q: %v", gatedTool, hookToolNames(windowTools))
+	}
+	mu.Lock()
+	beforeWindowCall := hubMCPCalls
+	mu.Unlock()
+	dialHookRaw(t, n, map[string]any{
+		"kind": "mcp.call", "name": gatedTool, "args": map[string]any{"args": []string{"GET", "/me"}},
+		"assistant": true, "session_id": sid,
+	})
+	mu.Lock()
+	afterWindowCall := hubMCPCalls
+	mu.Unlock()
+	if afterWindowCall != beforeWindowCall+1 {
+		t.Fatalf("pre-registration mcp.call unexpectedly executed local gate tool (%d -> %d)", beforeWindowCall, afterWindowCall)
+	}
 
 	// 2. Named session in bypassPermissions inside a Space exposes and invokes the gate tool
 	//    with phone confirmation for --upload writes.
-	p.Named(sid)
 	n.node.Assistants().Register(sid, provKey, p)
 	namedTools := dialHookRaw(t, n, map[string]any{"kind": "mcp.tools", "assistant": true, "session_id": sid})
 	if !strings.Contains(strings.Join(hookToolNames(namedTools), ","), gatedTool) {
@@ -240,6 +258,9 @@ func TestNativeCodexBypassMCPGateToolsAndUploadConfirm(t *testing.T) {
 	if err := os.WriteFile(mediaPath, []byte("fake-video-bytes"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	mu.Lock()
+	beforeApprovedHub := hubMCPCalls
+	mu.Unlock()
 	res := dialHookRaw(t, n, map[string]any{
 		"kind":       "mcp.call",
 		"name":       gatedTool,
@@ -253,8 +274,8 @@ func TestNativeCodexBypassMCPGateToolsAndUploadConfirm(t *testing.T) {
 	mu.Lock()
 	gotCards, gotHubCalls := len(cards), hubMCPCalls
 	mu.Unlock()
-	if gotCards != 1 || gotHubCalls != 0 {
-		t.Fatalf("cards=%d hubCalls=%d, want 1 card and 0 hub fallback calls", gotCards, gotHubCalls)
+	if gotCards != 1 || gotHubCalls != beforeApprovedHub {
+		t.Fatalf("cards=%d hubCalls=%d->%d, want 1 card and 0 hub fallback calls", gotCards, beforeApprovedHub, gotHubCalls)
 	}
 	apiMu.Lock()
 	gotReqs := append([]struct{ Method, Path, Auth, Body string }(nil), apiReqs...)
@@ -349,8 +370,37 @@ func TestNativeCodexBypassMCPGateToolsAndUploadConfirm(t *testing.T) {
 		}
 	}
 
-	// Swap in a local Claude process on the same PID: must NOT list or invoke gate tools.
+	// Swap in an Inbox native Codex process on the same PID: must NOT list or invoke gate tools
+	// (even for a rule-allowed GET /me), preserving manager-side Inbox tool refusals.
 	n.node.Assistants().Forget(sid, provKey, p)
+	const inboxSID = "01a19300-7e92-7073-9bb8-d2ad3126f888"
+	inboxProc := nodeassistant.NewProcess(agentexec.ProcessStart{ID: inboxSID, Agent: "codex", Cwd: spaceCwd, Cmd: selfCmd, Origin: modelswitch.OriginInbox}, agentexec.ProcessRun{}, modelswitch.Execution{Origin: modelswitch.OriginInbox}, nil)
+	inboxConn := nodeassistant.NewCodexConn(inboxProc, agentexec.CodexLink{Key: "proc-inbox"}, nil)
+	inboxConn.Opened(inboxSID, codex.ThreadPermissions{}, nodekit.CodexPolicy{}, "", "", "", false)
+	n.node.Assistants().Register(inboxSID, "proc-inbox", inboxProc)
+	inboxTools := dialHookRaw(t, n, map[string]any{"kind": "mcp.tools", "assistant": true, "session_id": inboxSID})
+	if strings.Contains(strings.Join(hookToolNames(inboxTools), ","), gatedTool) {
+		t.Fatalf("inbox native codex unexpectedly listed %q: %v", gatedTool, hookToolNames(inboxTools))
+	}
+	mu.Lock()
+	beforeInboxHub := hubMCPCalls
+	mu.Unlock()
+	dialHookRaw(t, n, map[string]any{
+		"kind": "mcp.call", "name": gatedTool, "args": map[string]any{"args": []string{"GET", "/me"}},
+		"assistant": true, "session_id": inboxSID,
+	})
+	mu.Lock()
+	afterInboxHub := hubMCPCalls
+	mu.Unlock()
+	apiMu.Lock()
+	inboxAPIReqs := len(apiReqs)
+	apiMu.Unlock()
+	if afterInboxHub != beforeInboxHub+1 || inboxAPIReqs != 1 {
+		t.Fatalf("inbox native codex bypassed manager refusal on GET /me: hub=%d->%d apiReqs=%d", beforeInboxHub, afterInboxHub, inboxAPIReqs)
+	}
+	n.node.Assistants().Forget(inboxSID, "proc-inbox", inboxProc)
+
+	// Swap in a local Claude process on the same PID: must NOT list or invoke gate tools.
 	claudeProc := nodeassistant.NewProcess(agentexec.ProcessStart{ID: "claude-local-1", Agent: "claude", Cwd: spaceCwd, Cmd: selfCmd}, agentexec.ProcessRun{}, modelswitch.Execution{}, nil)
 	n.node.Assistants().Register("claude-local-1", "", claudeProc)
 	t.Cleanup(func() { n.node.Assistants().Forget("claude-local-1", "", claudeProc) })

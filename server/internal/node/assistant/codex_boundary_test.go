@@ -48,17 +48,25 @@ func TestOwnerNativeCodexGateAndPreToolHook(t *testing.T) {
 	if owner.NativeCodexGate("proc-native", true) != nativeProc {
 		t.Fatal("provisional key must match native codex when allowProvisional is true")
 	}
+	// Startup window: Named(id) has run, but ThreadOpened has not formally registered bySession[id] yet.
 	nativeProc.Named("thr-1")
+	if owner.NativeCodexGate("thr-1", true) != nativeProc {
+		t.Fatal("named provisional native codex must match during startup discovery (allowProvisional=true)")
+	}
+	if owner.NativeCodexGate("thr-1", false) != nil {
+		t.Fatal("named provisional native codex must still require formal registration for calls (allowProvisional=false)")
+	}
 	owner.Register("thr-1", "proc-native", nativeProc)
 	if owner.NativeCodexGate("thr-1", false) != nativeProc || owner.NativeCodexCwd("thr-1") != cwd {
 		t.Fatalf("named native codex lookup failed: proc=%v cwd=%q", owner.NativeCodexGate("thr-1", false), owner.NativeCodexCwd("thr-1"))
 	}
 
-	// Guests, visitors, routers, and non-Codex local processes must be excluded.
+	// Guests, visitors, inbox, routers, and non-Codex local processes must be excluded.
 	for name, start := range map[string]agentexec.ProcessStart{
 		"claude":  {ID: "s-claude", Agent: "claude", Cwd: cwd},
 		"guest":   {ID: "s-guest", Agent: "codex", Cwd: cwd, Guest: true},
 		"visitor": {ID: "s-visitor", Agent: "codex", Cwd: cwd, Visitor: true},
+		"inbox":   {ID: "s-inbox", Agent: "codex", Cwd: cwd, Origin: modelswitch.OriginInbox},
 	} {
 		p := NewProcess(start, agentexec.ProcessRun{}, modelswitch.Execution{}, nil)
 		if start.Agent == "codex" {
