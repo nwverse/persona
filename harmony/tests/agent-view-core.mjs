@@ -114,6 +114,10 @@ export function hostInputClip(input) {
   return project(12, 'input_clip', input);
 }
 
+export function hostRewindEdit(input) {
+  return project(12, 'rewind_edit', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);

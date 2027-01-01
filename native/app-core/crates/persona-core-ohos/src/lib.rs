@@ -264,6 +264,11 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_rewind_edit(input: String) -> Result<String> {
+        persona_core::rewind_edit::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_todo_counts(input: String) -> Result<String> {
         persona_core::todo_counts::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }

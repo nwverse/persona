@@ -1,5 +1,7 @@
 //! Opt-in host release measurements. Parse once; time the shared projections, not the bindings or JSON codec.
 
+#[path = "../../../tests/hotpath_corpus.rs"]
+mod inputs;
 #[path = "../../../tests/hotpath_meter.rs"]
 mod meter;
 
@@ -490,6 +492,113 @@ fn counts() {
     }
     assert_eq!(tokens.len(), 52);
     corpus("token_count.labels52", &tokens, |&(rounding, n)| rounding.count(n));
+}
+
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn native_projection_hotpaths() {
+    use persona_core::star_prompt::{StarPromptEvent, StarPromptState};
+    use persona_core::{agent_names::Reader, injected, look_colors, navigation, reply_language, usage_windows};
+
+    assert!(!black_box(cfg!(debug_assertions)), "use --release");
+    println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
+    let replies = inputs::replies();
+    let texts: Vec<_> = replies
+        .iter()
+        .map(|r| (r["text"].as_str().unwrap(), r["full_size"].as_u64().unwrap_or(0)))
+        .collect();
+    let languages: Vec<_> = texts[22..].iter().map(|&(s, n)| reply_language::detect(s, n)).collect();
+    assert_eq!(json!(languages), json!(["en", "en", "zh", "ja"]));
+    corpus("reply_language.replies26", &texts, |&(s, n)| {
+        reply_language::detect(s, n)
+    });
+
+    let crops = inputs::crops();
+    for (rgba, expected) in &crops {
+        assert_eq!(look_colors::project_json(rgba).unwrap(), json!(expected).to_string());
+    }
+    corpus("look_colors.png5", &crops[..5], |(rgba, _)| {
+        look_colors::seed(rgba).unwrap()
+    });
+    corpus("look_colors.crop128", &crops[5..], |(rgba, _)| {
+        look_colors::seed(rgba).unwrap()
+    });
+
+    let arrangements = inputs::sidebars();
+    let sidebars: Vec<navigation::Input> = arrangements
+        .iter()
+        .cloned()
+        .map(|r| serde_json::from_value(r).unwrap())
+        .collect();
+    let out = navigation::arrange_sidebar(&sidebars[5]);
+    assert_eq!(
+        (
+            out.visible_keys.len(),
+            out.shown.len() + out.more.len(),
+            out.sections.len()
+        ),
+        (84, 84, 13)
+    );
+    corpus("navigation.sidebars6", &sidebars, navigation::arrange_sidebar);
+    let aliases = inputs::aliases();
+    let mut keys: Vec<_> = aliases
+        .iter()
+        .flat_map(|a| a["pages"]["order"].as_array().unwrap())
+        .collect();
+    keys.extend(
+        arrangements[5]["catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|page| &page["k"]),
+    );
+    let keys: Vec<_> = keys.iter().map(|k| k.as_str().unwrap()).collect();
+    assert_eq!(keys.len(), 137);
+    corpus("navigation.keys137", &keys, |key| navigation::canonical_page_key(key));
+
+    let usage: Vec<usage_windows::Input> = inputs::usage()
+        .into_iter()
+        .map(|r| serde_json::from_value(r).unwrap())
+        .collect();
+    let out = usage_windows::project(&usage[1]);
+    assert_eq!(out.visible.len(), 32);
+    assert_eq!(out.rows[0].windows, [0, 1, 3]);
+    corpus("usage_windows.accounts4+64", &usage, usage_windows::project);
+
+    let names: Vec<(Reader, Vec<String>)> = inputs::names()
+        .into_iter()
+        .map(|mut r| {
+            (
+                serde_json::from_value(r["reader"].take()).unwrap(),
+                serde_json::from_value(r["kinds"].take()).unwrap(),
+            )
+        })
+        .collect();
+    assert!(names.iter().all(|(_, kinds)| kinds.len() == 138));
+    corpus("agent_names.3x138", &names, |(reader, kinds)| reader.names(kinds));
+
+    let messages = inputs::messages();
+    let texts: Vec<_> = messages.iter().map(|r| r["text"].as_str().unwrap()).collect();
+    assert_eq!(
+        texts.iter().filter(|s| injected::parse(s).unwrap().is_some()).count(),
+        31
+    );
+    corpus("injected.messages146", &texts, |s| injected::parse(s).unwrap());
+
+    let steps: Vec<(StarPromptState, Option<StarPromptEvent>, i64)> = inputs::prompts()
+        .into_iter()
+        .map(|mut r| {
+            (
+                serde_json::from_value(r["state"].take()).unwrap(),
+                serde_json::from_value(r["event"].take()).unwrap(),
+                r["now"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(steps.len(), 141);
+    corpus("star_prompt.steps141", &steps, |&(state, event, now)| {
+        state.step(event, now).unwrap()
+    });
 }
 
 #[test]

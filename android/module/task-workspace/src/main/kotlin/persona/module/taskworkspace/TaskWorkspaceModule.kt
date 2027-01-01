@@ -86,11 +86,31 @@ object TaskWorkspaceModule : PersonaModule {
             override suspend fun getMergeTrain(manager: String?) =
                 live().getMergeTrain(manager)
 
-            override suspend fun getDirectionOkrBoard(
+            override suspend fun getDirectionOkr(
                 directionId: String,
-                query: WorkspaceOkrBoardQuery,
                 manager: String?,
-            ) = live().getDirectionOkrBoard(directionId, query, manager)
+            ) = live().getDirectionOkr(directionId, manager)
+
+            override suspend fun getOkrNotesPage(
+                directionId: String,
+                krId: String,
+                cursor: String?,
+                limit: Int?,
+                manager: String?,
+            ) = live().getOkrNotesPage(directionId, krId, cursor, limit, manager)
+
+            override suspend fun getOkrPointsPage(
+                directionId: String,
+                metricId: String,
+                cursor: String?,
+                limit: Int?,
+                manager: String?,
+            ) = live().getOkrPointsPage(directionId, metricId, cursor, limit, manager)
+
+            override suspend fun getOkrOverview(manager: String?) = live().getOkrOverview(manager)
+
+            override suspend fun getTaskDetail(taskId: String, manager: String?) =
+                live().getTaskDetail(taskId, manager)
         },
     )
 

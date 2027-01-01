@@ -221,33 +221,15 @@ func (h *styleHost) Route(pattern string) http.HandlerFunc { return h.base.Route
 
 func (h *styleHost) Handle(pattern string, fn http.HandlerFunc) { h.base.Handle(pattern, fn) }
 
-func (h *styleHost) SavedZone(context.Context) (*time.Location, bool) { return time.UTC, true }
+func (h *styleHost) SavedProfile(context.Context) (knowledge.SavedProfileView, bool) {
+	return knowledge.NewSavedProfileView(time.UTC, nil), true
+}
 
-func (h *styleHost) Owner(context.Context) string { return h.f.hello.Owner }
-
-func (h *styleHost) OwnerLanguage() i18n.Lang {
-	return i18n.Lang(h.f.hello.Locale).Or(i18n.Default)
+func (h *styleHost) RecordingRetention() knowledge.RecordingRetentionView {
+	return knowledge.NewRecordingRetentionView(0, 0, 0)
 }
 
 func (h *styleHost) PurposeModel(string) *ai.Client { return nil }
-
-func (h *styleHost) TopicsNow() bool { return false }
-
-func (h *styleHost) RecordingHook(*kb.Engine) {}
-
-func (h *styleHost) AttendResume(*kb.Engine) {}
-
-func (h *styleHost) Connected() bool { return true }
-
-func (h *styleHost) EventPublisher() knowledge.EventPublisher { return nil }
-
-func (h *styleHost) RecordingWait(time.Duration) {}
-
-func (h *styleHost) RecordingTextDaysNow() int { return 0 }
-
-func (h *styleHost) RecordingAudioDaysNow() int { return 0 }
-
-func (h *styleHost) MinutesDaysNow() int { return 0 }
 
 func (h *styleHost) TranscriptionReadyCached() bool { return false }
 

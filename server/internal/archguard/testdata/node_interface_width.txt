@@ -7,10 +7,6 @@
 # python3 scripts/ci/lower_baselines.py --only node-interface-width lowers the numbers and drops the line of an
 # interface that is gone. Nothing raises them.
 assistant.ProxyEnvDeps                            2 
-compactbeforeinput.Gate                           11
-agentexec/claude.TakeoverWriterPort               11
-computerport.BrowserBridge                        11
-larkgateport.Gate                                 11
 computerport.CuaBridge                            10
 assistant.WarmProxy                               9
 machineops/local.CopyHost                         7

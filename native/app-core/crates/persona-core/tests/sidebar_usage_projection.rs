@@ -556,6 +556,38 @@ fn product_names_and_fallbacks_are_reader_specific() {
 }
 
 #[test]
+fn absent_anchors_move_runs_and_invisible_groups_keep_titles() {
+    let catalog = json!([{"k":"a"}, {"k":"knowledge"}, {"k":"b"}, {"k":"c"}, {"k":"todos"},
+        {"k":"kb","group":{"id":"duplicate"}}, {"k":"p:x/tail","group":{"id":"x","title":"X"}}]);
+    let pages = json!({"order":["missing", "todo", "another", "kb", "knowledge"],
+                      "groups":[{"id":"u:1","title":" Work "}]});
+    let mut request = json!({"catalog":catalog,"record":{"pages":pages}});
+    let hidden = project(navigation::project_json, &request);
+    assert_eq!(
+        hidden["sections"],
+        json!([{"id":"","pages":[]},{"id":"u:1","title":"Work","pages":[]},
+        {"id":"x","title":"X","pages":[]}])
+    );
+    request["record"]["sidebar_enabled"] = json!(["kb", "a", "b", "c", "todos", "p:x/tail"]);
+    let shown = project(navigation::project_json, &request);
+    assert_eq!(shown["visible_keys"], json!(["b", "c", "todos", "a", "kb", "p:x/tail"]));
+    assert_eq!(shown["shown"], json!(["p:x/tail"]));
+}
+
+#[test]
+fn borrowed_and_escaped_names_agree_for_every_reader() {
+    for reader in ["session", "apple_usage", "android_usage"] {
+        let raw =
+            format!(r#"{{"reader":"{reader}","kinds":["pi","p\u0069","X-β","X-\u03b2","TRAE CLI","TRAE\u0020CLI"]}}"#);
+        let names = read(&agent_names::project_json(&raw).unwrap());
+        let pairs = names.as_array().unwrap();
+        assert_eq!(pairs.len(), 6);
+        assert!(pairs.as_chunks::<2>().0.iter().all(|[plain, escaped]| plain == escaped));
+        assert_eq!(names[2], "X-β");
+    }
+}
+
+#[test]
 fn rejects_positional_ambiguous_and_answer_bearing_requests() {
     for (project, invalid) in [
         (

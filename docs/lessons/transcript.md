@@ -2,6 +2,15 @@
 
 Pitfalls, unusual behavior, and the trade-offs made at the time (originally in "Lessons" in `CLAUDE.md`; see the index in `docs/lessons/README.md`). Add new lessons to the relevant section, or start a section if none fits.
 
+## An edit label is not a rewind decision (#52822)
+
+A busy conversation can still show Edit, and a message with images on an older node can show Edit as new
+while allowing a conversation rewind. Check both decisions independently. Only a peer advertising any-point
+rewind can offer a stop, and only owner text goes back into the composer.
+
+Older branch payloads can omit the anchor already present in the active version group. An empty anchor is
+explicit: it precedes the first message. Missing or invalid time hints must not hide explicitly anchored cards.
+
 ## A tool name must be a string (#52259)
 
 Serde can decode `{"Edit":null}` as the unit variant `Edit`. That would turn a malformed tool name into a
