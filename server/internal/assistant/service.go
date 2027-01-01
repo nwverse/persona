@@ -687,7 +687,7 @@ func (s *Service) topics() *topics.Component {
 		return c
 	}
 	s.topicsComponent.CompareAndSwap(nil, assembly.NewTopics(s, s, newTopicsPorts(s),
-		topics.WithCollaborators(s.logicalHistory, s.models, s.guestBook, func() string { return s.id }),
+		topics.WithCollaborators(s.logicalHistory, s.models, func() *meetingbook.Port { p := s.guestBook(); return &p }, func() string { return s.id }),
 		topics.WithExtensionSource(func() any { return s.ext }),
 		topics.WithSpaceHidden(s.extensionHides),
 		topics.WithSpaceDomain(func(ctx context.Context, space string) string { return s.spaceProfile(ctx, space).Domain }),

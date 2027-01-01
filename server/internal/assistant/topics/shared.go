@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
@@ -13,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
+
+var errLogicalHistoryUnavailable = errors.New("topics: logical history unavailable")
 
 // What the topics used of the root package's small helpers, here so they do not reach back for them. Each is a copy
 // of the root's (named after it), which keeps its own.
@@ -89,18 +92,30 @@ func (c *Component) logicalFullItem(ctx context.Context, conv *db.LogicalConvers
 	if c.logicalItemHook != nil {
 		return c.logicalItemHook(ctx, conv, method, p)
 	}
-	return c.logicalHistory().FullItem(ctx, conv, method, p)
+	lh := c.logicalHistory()
+	if lh == nil {
+		return nil, errLogicalHistoryUnavailable
+	}
+	return lh.FullItem(ctx, conv, method, p)
 }
 
 func (c *Component) logicalHistoryPage(ctx context.Context, st LogicalStore, conv *db.LogicalConversation, p durablehistory.Params) (durablehistory.Page, error) {
 	if c.logicalPageHook != nil {
 		return c.logicalPageHook(ctx, st, conv, p)
 	}
-	return c.logicalHistory().Page(ctx, st, conv, p)
+	lh := c.logicalHistory()
+	if lh == nil {
+		return durablehistory.Page{}, errLogicalHistoryUnavailable
+	}
+	return lh.Page(ctx, st, conv, p)
 }
 
 func (c *Component) physicalHistoryCall(ctx context.Context, machine, method string, p any, out any) error {
-	return c.logicalHistory().PhysicalCall(ctx, machine, method, p, out)
+	lh := c.logicalHistory()
+	if lh == nil {
+		return errLogicalHistoryUnavailable
+	}
+	return lh.PhysicalCall(ctx, machine, method, p, out)
 }
 
 func (c *Component) knowledgeModel() JSONModel {
@@ -120,8 +135,12 @@ func (c *Component) isGuest(ctx context.Context, machine, session string) bool {
 	if c.guestsOf == nil {
 		return false
 	}
-	_, guest, err := c.guestsOf().GuestOf(ctx, machine, session)
-	if err != nil {
+	g := c.guestsOf()
+	if g == nil {
+		return false
+	}
+	_, guest, err := g.GuestOf(ctx, machine, session)
+	if err != nil && c.host != nil {
 		c.host.Logf("assistant: %v", err)
 	}
 	return guest

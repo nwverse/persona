@@ -88,7 +88,7 @@ type Component struct {
 	outward     func(context.Context, string, string) bool
 	logicalOf   func() *logicalhistory.Component
 	modelsOf    func() *models.Component
-	guestsOf    func() meetingbook.Port
+	guestsOf    func() *meetingbook.Port
 	assistantID func() string
 	feedbackSem chan struct{}
 	// feedbackWG joins the bounded asynchronous topic-close writes in tests;
@@ -137,7 +137,7 @@ func New(h Host, opts ...BridgeOption) *Component {
 func WithCollaborators(
 	logical func() *logicalhistory.Component,
 	modelsOf func() *models.Component,
-	guests func() meetingbook.Port,
+	guests func() *meetingbook.Port,
 	assistantID func() string,
 ) BridgeOption {
 	return func(cfg *bridgeConfig) {

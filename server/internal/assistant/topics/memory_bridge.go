@@ -25,7 +25,7 @@ type bridgeConfig struct {
 	outwardReader   func(context.Context, string, string) bool
 	logicalOf       func() *logicalhistory.Component
 	modelsOf        func() *models.Component
-	guestsOf        func() meetingbook.Port
+	guestsOf        func() *meetingbook.Port
 	assistantID     func() string
 }
 
