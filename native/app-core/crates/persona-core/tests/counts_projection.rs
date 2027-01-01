@@ -112,6 +112,11 @@ fn every_source_subset_target_epoch_revision_and_lifecycle_event() {
                     verify(arrival(candidate), &after);
                 }
             }
+            // The transport also sends an explicit null before the adapter emits arrivedEmpty.
+            verify(
+                json!({"event":"arrived","hub":hub,"manager":manager,"view":null}),
+                &slots,
+            );
             for event in ["arrivedEmpty", "wentOffline", "leftRoster", "unavailable"] {
                 let mut after = slots.clone();
                 if matches!(event, "leftRoster" | "unavailable") {
@@ -199,10 +204,11 @@ fn extension_ids_contribute_only_while_present_and_never_come_from_copied_totals
             if remaining != 0 {
                 totals["future"] = json!(remaining * n);
             }
-            let result = counts_views::project_json(&input.to_string()).unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&result).unwrap(),
-                json!({"kept":kept,"totals":totals})
+            check(
+                "counts_views",
+                "extension",
+                &input,
+                &json!({"kept":kept,"totals":totals}),
             );
         }
     }

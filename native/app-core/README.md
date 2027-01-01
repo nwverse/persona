@@ -679,8 +679,9 @@ or replaces a production reader. The manager still owns the numbers; a surface s
   and returns `{kept,totals}`. The eight events follow D10/D13. A null arrival, offline manager or restarted hub
   keeps the view. Only a **strictly higher** revision replaces it within an epoch. Any different epoch replaces it.
   Manager removal or unavailability affects just that pair; sign-out or missing hub support removes that hub.
-  The result is ordered by hub then manager. Each raw view (at most 16 KiB) survives unchanged, including unknown
-  fields. The reducer adds `counts[id].n` for present IDs only, never copied totals or lengths of row lists.
+  The result is ordered by hub then manager. Each raw view survives unchanged, including unknown fields. The
+  hub's 16 KiB limit applies per view, counting its original UTF-8 bytes including internal whitespace, not the
+  enclosing replay request. The reducer adds `counts[id].n` for present IDs only, never copied totals or row lengths.
   Unknown events, ambiguous sources, invalid ordering or count fields and overflowing sums fail the request.
 - `token_count` takes `{tokens}` as signed 64-bit integer JSON and returns `{text}`. Pass the original digits, not
   a JavaScript number round trip. The default `decimal` rounding uses integer arithmetic for three significant
@@ -693,11 +694,13 @@ in Android Release. The optional `coreProjectCountsViews` and `coreProjectTokenC
 pure TypeScript reader in charge on absence, failure or rejected output. Use `binary64` to compare with that formatter.
 
 Rust, the C11 client, host JNI and the ArkTS host use the same [ordered case names](tests/counts_manifest.json).
-The [optional differential](tests/counts_differential.mjs) runs the original cases, 736 combinations of sources
-and events, a 13-step sequence and 320 signed numeric probes. It checks the Kotlin readers against JNI, Web and
-HarmonyOS against the Rust host, and the original Go formatter and relay via a test overlay. The hub relays
-views; it does not implement the client's retention policy. Run from `native/app-core` with the Android test
-toolchain, Node.js 24, the locked Web dependencies, Python 3 and Go, separately from `scripts/ci/core.sh`:
+The [optional differential](tests/counts_differential.mjs) runs the original cases, 800 combinations of sources
+and events (including explicit nulls), a 13-step sequence, 32 open-ID probes and 320 signed numeric probes.
+It checks the Kotlin readers against JNI, Web and HarmonyOS against the Rust host, and the original Go formatter
+and relay via a test overlay. For open IDs the Kotlin decoder sees only its generated fields; the full payload and
+all totals are checked separately. The hub relays views; it does not implement the client's retention policy.
+Run from `native/app-core` with the Android test toolchain, Node.js 24, the locked Web dependencies, Python 3
+and Go, separately from `scripts/ci/core.sh`:
 
 ```sh
 cargo build --locked -p persona-core-ohos --example host_replay

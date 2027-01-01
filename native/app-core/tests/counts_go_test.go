@@ -24,10 +24,15 @@ func TestNativeCountsReaders(t *testing.T) {
 	}
 	relayed := 0
 	check := func(manager string, view json.RawMessage) {
-		raw, ok := keptCountsView(view)
-		if !ok {
-			t.Fatalf("rejected payload %d", relayed)
+		var raw json.RawMessage
+		if string(view) != "null" {
+			var ok bool
+			raw, ok = keptCountsView(view)
+			if !ok {
+				t.Fatalf("rejected payload %d", relayed)
+			}
 		}
+		// On disconnect the actual hub sends countsMessage(manager, nil).
 		var frame countsRelay
 		if err := json.Unmarshal(countsMessage(manager, raw), &frame); err != nil {
 			t.Fatal(err)

@@ -28,9 +28,13 @@ function requests() {
     assert.equal(found.length, count, `${kind} ${source}`);
     return found;
   }
-  const views = [...group('counts_views', 'fixture', 14), ...group('counts_views', 'matrix', 16 * 46),
-    ...group('counts_views', 'sequence', 13)].map(raw => JSON.parse(raw));
-  const tokens = [...group('token_count', 'fixture', 26), ...group('token_count', 'matrix', 320)]
+  const matrix = group('counts_views', 'matrix', 16 * 50);
+  assert.equal(new Set(matrix).size, matrix.length);
+  const views = [...group('counts_views', 'fixture', 14), ...matrix,
+    ...group('counts_views', 'sequence', 13), ...group('counts_views', 'extension', 32)].map(raw => JSON.parse(raw));
+  const numeric = group('token_count', 'matrix', 320);
+  assert.equal(new Set(numeric).size, numeric.length);
+  const tokens = [...group('token_count', 'fixture', 26), ...numeric]
     .map(raw => /^\{"tokens":(-?\d+)\}$/.exec(raw)[1]);
   assert.equal(rows.length, views.length + tokens.length);
   return { views, tokens };
@@ -53,14 +57,16 @@ function goAndKotlin(file, dir) {
     cwd: root, stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8', timeout: 900000, maxBuffer: 8 * 1024 * 1024,
   });
   // A successful build with the wrong test filter or without the trace would prove nothing.
-  assert.match(gradle, /JNI and Kotlin differential: 763 transitions, 346 labels/);
+  assert.match(gradle, /JNI and Kotlin differential: 859 transitions, 346 labels/);
   return JSON.parse(readFileSync(output, 'utf8'));
 }
 
 function replay(reduce, { given, when }) {
   const before = {};
   for (const row of given.kept) (before[row.hub] ??= {})[row.manager] = row.view;
-  const after = reduce(before, when);
+  const event = when.event === 'arrived' && when.view === null
+    ? { event: 'arrivedEmpty', hub: when.hub, manager: when.manager } : when;
+  const after = reduce(before, event);
   const kept = [];
   const totals = {};
   for (const hub of Object.keys(after).sort()) {
