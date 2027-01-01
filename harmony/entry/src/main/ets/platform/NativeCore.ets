@@ -214,6 +214,16 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         }
       };
     }
+    if (typeof native.coreProjectCardActions === 'function') {
+      hooks.coreProjectCardActions = (input: string): string => {
+        try {
+          return native.coreProjectCardActions(input);
+        } catch (_) {
+          // Do not turn a failed replay into a successful result with no card.
+          return '';
+        }
+      };
+    }
     if (typeof native.coreProjectDeepLinks === 'function') {
       hooks.coreProjectDeepLinks = (input: string): string => {
         try {
@@ -270,6 +280,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectChatSearch) names.push('coreProjectChatSearch');
   if (hooks.coreProjectInbox) names.push('coreProjectInbox');
   if (hooks.coreProjectDeepLinks) names.push('coreProjectDeepLinks');
+  if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

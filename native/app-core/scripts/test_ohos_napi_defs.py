@@ -36,6 +36,7 @@ RECORDS = [
     "function coreProjectChatSearch(input: string): string",
     "function coreProjectInbox(input: string): string",
     "function coreProjectDeepLinks(input: string): string",
+    "function coreProjectCardActions(input: string): string",
     "function coreProjectAnswer(input: string): string",
     "function coreDisplayAnswer(label: string): string",
     "function coreProjectStreamChunks(input: string): string",
