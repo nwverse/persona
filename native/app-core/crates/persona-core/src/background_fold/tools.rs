@@ -9,6 +9,7 @@ pub(super) struct Call<'a> {
     name: &'a str,
     urgent: bool,
     action: bool,
+    dispatcher: bool,
     input: &'a Value,
     incomplete: bool,
 }
@@ -80,7 +81,8 @@ impl<'a> Call<'a> {
         let mut name = bare(name);
         let mut input = item.tool_input.as_ref().unwrap_or(&Value::Null);
         let incomplete = item.incomplete() || clipped(input);
-        if matches!(name, "persona_tool_call" | "persona_call") {
+        let dispatcher = matches!(name, "persona_tool_call" | "persona_call");
+        if dispatcher {
             let envelope = input.as_object().ok_or("invalid tool envelope")?;
             if envelope.keys().any(|s| {
                 !matches!(s.as_str(), "name" | "arguments")
@@ -105,6 +107,7 @@ impl<'a> Call<'a> {
             name,
             urgent,
             action,
+            dispatcher,
             input,
             incomplete,
         })
@@ -115,6 +118,12 @@ impl<'a> Call<'a> {
     }
 
     pub(super) fn observe(&self, facts: &mut Evidence) {
+        // A clipped dispatcher cannot prove its inner call was harmless. Veto both kinds of
+        // quiet evidence even if the result never arrives or the visible inner tool is ordinary.
+        if self.dispatcher && self.incomplete {
+            facts.promoted_or_failed = true;
+            facts.quiet_schedule = Some(false);
+        }
         if self.urgent {
             facts.block(Lock::FailureOrAlert);
         } else if self.input["owner_quote"].as_str().is_some_and(|s| !s.trim().is_empty())

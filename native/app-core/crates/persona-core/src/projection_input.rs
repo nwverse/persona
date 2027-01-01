@@ -44,7 +44,7 @@ pub(super) struct MessageSource {
     pub title: Option<String>,
     pub owner_quoted: bool,
     pub owner_subscribed: bool,
-    pub bound: bool,
+    pub relay_id: String,
 }
 
 /// Only the first leading source record counts. A malformed record or the owner's sentinel
@@ -59,7 +59,7 @@ pub(super) fn message_source(body: &str) -> Option<MessageSource> {
         match key {
             "kind" => source.kind = value.as_str()?.to_owned(),
             "author" => owner = value.as_str()? == "user",
-            "relay_id" => source.bound = !value.as_str()?.is_empty(),
+            "relay_id" => source.relay_id = value.as_str()?.to_owned(),
             "owner_subscribed" => source.owner_subscribed = value.as_bool()?,
             "owner_quoted" => source.owner_quoted = value.as_bool()?,
             "title" => source.title = Some(value.as_str()?.to_owned()),

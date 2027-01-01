@@ -141,6 +141,21 @@ pub struct Projection<'a> {
     pub marked: Option<&'a ItemId>,
 }
 
+// prompts.ItemSource accepts a persisted conversation only for the matching A2A delivery.
+// Older supervision segments may lack relay_id, but a contradictory one is never trusted.
+fn matches_delivery(id: &str, source: &crate::projection_input::MessageSource) -> bool {
+    if id.is_empty() {
+        return true;
+    }
+    match source.kind.as_str() {
+        "conversation" => id.starts_with("persona-a2a-") && source.relay_id == id,
+        "supervision" => id.strip_prefix("segment-once:").is_some_and(|relay| {
+            relay.starts_with("relay-") && (source.relay_id.is_empty() || source.relay_id == relay)
+        }),
+        _ => false,
+    }
+}
+
 impl Item {
     fn text(&self) -> &str {
         self.text.as_deref().unwrap_or_default()
@@ -157,9 +172,8 @@ impl Item {
     // Resolve the opening once so the two decisions see the same legacy injection and owner level.
     fn provenance(&self) -> (Result<Origin, Lock>, bool) {
         let opening = text::opening(self.text());
-        let unbound = self.kind == Kind::Text
-            && self.client_msg_id.as_deref().unwrap_or_default().is_empty()
-            && self.from.as_deref().unwrap_or_default().is_empty();
+        let client_id = self.client_msg_id.as_deref().unwrap_or_default();
+        let local_text = self.kind == Kind::Text && self.from.as_deref().unwrap_or_default().is_empty();
         let metadata = opening.source.and_then(crate::projection_input::message_source);
         // An owner sentinel or malformed source vetoes text inference only. A quoted envelope
         // cannot erase the hub's explicit source or injection, including a failure's display mark.
@@ -169,19 +183,21 @@ impl Item {
         } else {
             None
         };
-        let persisted = metadata.filter(|_| unbound).map(|meta| Source {
-            kind: Origin::deserialize(Value::String(meta.kind)).unwrap_or(Origin::Unknown),
-            title: meta.title,
-            owner_quoted: Some(meta.owner_quoted),
-            owner_subscribed: Some(meta.owner_subscribed),
-        });
+        let persisted = metadata
+            .filter(|meta| local_text && matches_delivery(client_id, meta))
+            .map(|meta| Source {
+                kind: Origin::deserialize(Value::String(meta.kind)).unwrap_or(Origin::Unknown),
+                title: meta.title,
+                owner_quoted: Some(meta.owner_quoted),
+                owner_subscribed: Some(meta.owner_subscribed),
+            });
         let source = self.source.as_deref().or(persisted.as_ref());
         if source.is_some_and(|s| s.owner_quoted == Some(true) || s.owner_subscribed == Some(true))
             || prompt == Some(Prompt::User)
         {
             return (Err(Lock::OwnerContent), false);
         }
-        let relay = opening.relay && unbound && !pasted;
+        let relay = opening.relay && local_text && client_id.is_empty() && !pasted;
         let automated = prompt.is_some() || source.is_some_and(|s| s.kind != Origin::Unknown) || relay;
         if !automated || opening.quoted {
             return (Err(Lock::OwnerContent), automated);

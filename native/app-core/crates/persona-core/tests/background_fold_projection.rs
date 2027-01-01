@@ -470,7 +470,115 @@ fn legacy_supervision_uses_the_first_level_of_a_complete_template() {
 }
 
 #[test]
-fn only_unbound_legacy_text_inherits_a_leading_source() {
+fn incomplete_dispatch_prevents_both_quiet_paths_even_for_an_ordinary_tool() {
+    for dispatcher in ["persona_tool_call", "mcp__persona__persona_call", "read_file"] {
+        for clip in ["full_size", "stored", "marker", "result", "complete", "unpaired"] {
+            let args = if clip == "marker" {
+                json!({"zz_persona_clipped":true})
+            } else {
+                json!({})
+            };
+            let wrapped = dispatcher != "read_file";
+            let mut use_item = call(
+                "a",
+                dispatcher,
+                if wrapped {
+                    json!({"name":"read_file","arguments":args})
+                } else {
+                    args
+                },
+            );
+            let mut output = result("a", "{}", false);
+            match clip {
+                "full_size" => use_item["full_size"] = json!(4096),
+                "stored" | "unpaired" => use_item["stored"] = json!({"complete":false}),
+                "result" => output["stored"] = json!({"complete":false}),
+                _ => (),
+            }
+            let mut body = vec![use_item];
+            if clip != "unpaired" {
+                body.push(output);
+            }
+            let incomplete = (clip == "unpaired").then_some(UNKNOWN);
+            let veto = wrapped && !matches!(clip, "result" | "complete");
+            // The envelope vetoes suppression, not the ordinary action's fold eligibility.
+            check(&round("scheduled_task", body.clone()), verdict(incomplete, None));
+            let mut silent = body.clone();
+            silent.extend([
+                call("b", "supervision_finish", json!({})),
+                result("b", r#"{"visibility":"silent"}"#, false),
+                answer(NOISE, true),
+            ]);
+            let mark = silent.len() + 1;
+            check(
+                &round("supervision", silent),
+                if veto {
+                    verdict(Some(FAILURE), Some(mark))
+                } else {
+                    verdict(incomplete, None)
+                },
+            );
+            let answer_id = body.len() + 2;
+            body.extend([
+                answer("Finished.", false),
+                call("b", "schedule_run_quiet", json!({})),
+                result("b", r#"{"quiet":true}"#, false),
+            ]);
+            check(
+                &round("scheduled_task", body),
+                if veto {
+                    verdict(Some(OWNER), Some(answer_id))
+                } else {
+                    verdict(incomplete, None)
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn persisted_legacy_sources_must_match_the_managers_delivery() {
+    for (id, kind, relay, bound) in [
+        ("persona-a2a-probe", "conversation", "persona-a2a-probe", true),
+        ("persona-a2a-probe", "conversation", "persona-a2a-stale", false),
+        ("persona-a2a-probe", "conversation", "", false),
+        ("persona-a2a-probe", "supervision", "persona-a2a-probe", false),
+        ("segment-once:relay-s", "supervision", "relay-s", true),
+        ("segment-once:relay-s", "supervision", "", true),
+        ("segment-once:relay-s", "supervision", "relay-old", false),
+        ("segment-once:relay-s", "conversation", "relay-s", false),
+        ("normal-id", "supervision", "normal-id", false),
+        ("segment-once:fake", "supervision", "fake", false),
+    ] {
+        for control in ["plain", "from", "quoted", "sentinel"] {
+            for failure in [false, true] {
+                let mut input = round("conversation", if failure { vec![answer(NOISE, true)] } else { vec![] });
+                let first = &mut input["items"][0];
+                first.as_object_mut().unwrap().remove("source");
+                first["client_msg_id"] = json!(id);
+                let mut source = json!({"kind":kind,"relay_id":relay});
+                match control {
+                    "from" => first["from"] = json!("peer"),
+                    "quoted" => source["owner_quoted"] = json!(true),
+                    "sentinel" => source["author"] = json!("user"),
+                    _ => (),
+                }
+                first["text"] = json!(format!(
+                    r#"<persona-context kind="message-source">{source}</persona-context>Check."#
+                ));
+                let expected = if bound && control == "plain" {
+                    verdict(failure.then_some(FAILURE), failure.then_some(2))
+                } else {
+                    verdict(Some(OWNER), None)
+                };
+                check(&input, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_app_and_peer_messages_never_inherit_a_leading_source() {
     for (attr, identity, automated) in [
         ("kind", None, true),
         ("otherkind", None, false),

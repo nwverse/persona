@@ -122,7 +122,7 @@ fn source_metadata(body: &str) -> Option<injected::Source> {
     let source = crate::projection_input::message_source(body)?;
     match source.kind.as_str() {
         "extension" => Some(injected::Source::Extension),
-        "supervision" if source.bound => Some(injected::Source::BoundSupervision),
+        "supervision" if !source.relay_id.is_empty() => Some(injected::Source::BoundSupervision),
         "notice" if source.owner_subscribed => Some(injected::Source::SubscribedNotice),
         _ => Some(injected::Source::Other),
     }

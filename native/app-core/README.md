@@ -308,13 +308,17 @@ runs, conversation relays and supervision. It does not split pages, classify fee
 live verdict. A legacy opening without `injected` can carry a user-level supervision digest, a resume after a
 usage limit or a wake in its text. These stay visible. Quoting a marker alone does not establish provenance.
 A pasted owner envelope stops inference from text, not an explicit hub source. An old relay must include
-matching sender and reply IDs; only an adjacent owner quote with a message ID protects that relay.
+matching sender and reply IDs; only an adjacent owner quote with a message ID protects that relay. With a
+client message ID, the persisted source must match a manager delivery: an A2A conversation must carry the
+same relay ID, and a supervision segment must not contradict its delivery ID. Ordinary app messages and peer
+messages cannot establish this provenance by quoting a source block.
 Unknown origins and incomplete calls stay visible; invalid identities, mixed rounds and ambiguous tool pairings
 reject the request rather than borrowing another call's result.
 
 A closing answer takes precedence over the last failure for marking. Later work clears progress prose, not a
-failure. Every `schedule_run_quiet` call needs a valid receipt to suppress the closing answer. Only a clean
-supervision finish can suppress subsequent runtime noise. A refusal or interruption still counts. A lock need
+failure. Every `schedule_run_quiet` call needs a valid receipt to suppress the closing answer. A clipped
+dispatch envelope invalidates that evidence and a clean supervision finish, even for a non-action tool.
+Only a clean supervision finish can suppress subsequent runtime noise. A refusal or interruption still counts. A lock need
 not imply a mark: Web needs the hub's page lock to keep a run cut off mid-command outside the group.
 
 The bounded tests cross four sources, prior errors, tool outcomes and final items, then vary silent receipts,
