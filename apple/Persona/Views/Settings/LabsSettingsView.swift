@@ -609,12 +609,14 @@ struct LabExperimentSettingRows: View {
 #if os(iOS)
 struct DeviceLabsSection: View {
     @StoredValue var terminalNativeVT: Bool
+    @StoredValue var showTouches: Bool
     /// What the manager's channel decides for it; nil without channels.
     var decision: FeatureDecision?
     private let defaults: UserDefaults
 
     init(decision: FeatureDecision? = nil, defaults: UserDefaults = .standard) {
         _terminalNativeVT = StoredValue(wrappedValue: false, TerminalPrefs.nativeVT, store: defaults)
+        _showTouches = StoredValue(wrappedValue: TouchOverlayPrefs.defaultEnabled, TouchOverlayPrefs.enabledKey, store: defaults)
         self.decision = decision
         self.defaults = defaults
     }
@@ -640,6 +642,21 @@ struct DeviceLabsSection: View {
                 rule: FeatureChannelText.defaultRule(decision),
                 backToDefault: decision != nil && chosen ? { defaults.removeObject(forKey: TerminalPrefs.nativeVT) } : nil,
                 accessibilityID: "settings.labs.terminalNativeVT"
+            )
+            SettingsSwitchRow(
+                title: String(localized: "Show Touches [Settings Labs]"),
+                detail: String(localized: "Off by default. Highlight tap locations and swipe trails on screen for device recordings. [Settings Labs]"),
+                symbol: Theme.Icon.tap,
+                accessibilityID: "settings.labs.showTouches",
+                isOn: Binding(
+                    get: { showTouches },
+                    set: { next in
+                        showTouches = next
+                        if defaults === UserDefaults.standard {
+                            TouchOverlayController.shared.setEnabled(next)
+                        }
+                    }
+                )
             )
         } header: {
             SettingsHeading(String(localized: "This Device [Settings Scope]"))

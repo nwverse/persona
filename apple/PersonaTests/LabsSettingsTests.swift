@@ -30,6 +30,30 @@ struct LabsSettingsTests {
         #expect(defaults.persistentDomain(forName: suite)?["terminalNativeVT"] as? Bool == false)
         #expect(!DeviceLabsSection(defaults: defaults).terminalNativeVT)
     }
+
+    @Test func showTouchesDefaultsOffAndPersistsBothSwitchValues() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let section = DeviceLabsSection(defaults: defaults)
+        let stored = StoredValue(wrappedValue: TouchOverlayPrefs.defaultEnabled, TouchOverlayPrefs.enabledKey, store: defaults)
+        let toggle = section.$showTouches
+        #expect(defaults.object(forKey: TouchOverlayPrefs.enabledKey) == nil)
+        #expect(!toggle.wrappedValue && !stored.wrappedValue && !TouchOverlayPrefs.isEnabled(defaults: defaults))
+
+        toggle.wrappedValue = true
+        #expect(stored.wrappedValue)
+        #expect(TouchOverlayPrefs.isEnabled(defaults: defaults))
+        #expect(defaults.persistentDomain(forName: suite)?[TouchOverlayPrefs.enabledKey] as? Bool == true)
+        #expect(DeviceLabsSection(defaults: defaults).showTouches)
+
+        toggle.wrappedValue = false
+        #expect(!stored.wrappedValue)
+        #expect(!TouchOverlayPrefs.isEnabled(defaults: defaults))
+        #expect(defaults.persistentDomain(forName: suite)?[TouchOverlayPrefs.enabledKey] as? Bool == false)
+        #expect(!DeviceLabsSection(defaults: defaults).showTouches)
+    }
     #endif
 
     private static let offState = #"""
