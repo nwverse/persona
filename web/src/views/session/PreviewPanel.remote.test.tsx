@@ -680,4 +680,110 @@ describe("PreviewPanel remote URL mode", () => {
     await flush();
     expect(host.querySelector('[data-preview-bar="handoff"]')).toBeNull();
   });
+
+  it("keeps a dismissed handoff banner dismissed until navigation or a new blocked event changes context", async () => {
+    act(() => root.render(<PreviewPanel key="handoff-dismiss" mid="m1" sid="s1" cwd="" url="https://docs.example.com/start" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    const socket = sockets.list[0];
+    const applink = "https://applink.larkoffice.com/client/moments/detail?postId=1";
+    const feishu = "https://applink.feishu.cn/client/moments/detail?postId=1";
+    const pageEvent = (url: string, hostname: string, reason = "app_link") => ({
+      t: "page", url, title: "App", loading: false, back: false, forward: false,
+      handoff_reason: reason, handoff_url: url, handoff_host: hostname,
+    });
+    const dismiss = () =>
+      host.querySelector('[data-preview-bar="handoff"] button[aria-label="' + t("preview.dismiss") + '"]') as HTMLButtonElement | null;
+    await act(async () => {
+      socket.open();
+      socket.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      socket.message(pageEvent(applink, "applink.larkoffice.com"));
+    });
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')).not.toBeNull();
+    await act(async () => dismiss()!.click());
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')).toBeNull();
+
+    // Repeated page events for the same URL and host do not resurrect the dismissed banner.
+    await act(async () => {
+      socket.message(pageEvent(applink, "applink.larkoffice.com"));
+      socket.message(pageEvent(applink, "applink.larkoffice.com"));
+    });
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')).toBeNull();
+
+    // Leaving the handoff host resets the dismissal so a later visit can show the banner again.
+    await act(async () => socket.message({ t: "page", url: "https://docs.example.com/next", title: "Next", loading: false, back: false, forward: false }));
+    await flush();
+    await act(async () => socket.message(pageEvent(applink, "applink.larkoffice.com")));
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')).not.toBeNull();
+    await act(async () => dismiss()!.click());
+    await flush();
+
+    // A different handoff host reappears even while the previous dismissal is remembered.
+    await act(async () => socket.message(pageEvent(feishu, "applink.feishu.cn")));
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')?.getAttribute("data-preview-handoff-host")).toBe("applink.feishu.cn");
+    await act(async () => dismiss()!.click());
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')).toBeNull();
+
+    // A new blocked event clears the dismissal memory, so the same handoff page shows the banner again.
+    await act(async () => socket.message({ t: "blocked", code: "link_url_invalid", error: "invalid link URL", url: "lark://applink/client/open" }));
+    await flush();
+    expect(host.querySelector('[data-preview-bar="blocked"]')).not.toBeNull();
+    await act(async () => socket.message(pageEvent(feishu, "applink.feishu.cn")));
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')?.getAttribute("data-preview-handoff-host")).toBe("applink.feishu.cn");
+  });
+
+  it("forwards allow_private_network on open-url for an already authorized private preview", async () => {
+    act(() => root.render(<PreviewPanel key="handoff-private-on" mid="m1" sid="s1" cwd="" url="http://10.0.0.5/admin" allowPrivateNetwork onClose={() => {}} />));
+    await flush();
+    const socket = sockets.list[0];
+    expect(new URL(socket.url).searchParams.get("allow_private_network")).toBe("1");
+    const applink = "https://applink.larkoffice.com/client/moments/detail?postId=2";
+    await act(async () => {
+      socket.open();
+      socket.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      socket.message({
+        t: "page", url: applink, title: "Lark", loading: false, back: false, forward: false,
+        handoff_reason: "app_link", handoff_url: applink, handoff_host: "applink.larkoffice.com",
+      });
+    });
+    await flush();
+    const button = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("preview.handoff_open_browser"));
+    expect(button).toBeTruthy();
+    await act(async () => button!.click());
+    await flush();
+    const call = vi.mocked(api).mock.calls.find(([path]) => String(path).includes("/open-url")) as
+      [string, { json: { url: string; request_id: string; allow_private_network?: boolean } }] | undefined;
+    expect(call?.[1].json.allow_private_network).toBe(true);
+    expect(Object.keys(call?.[1].json ?? {}).sort()).toEqual(["allow_private_network", "request_id", "url"]);
+  });
+
+  it("keeps allow_private_network off on open-url when private access was not authorized", async () => {
+    act(() => root.render(<PreviewPanel key="handoff-private-off" mid="m1" sid="s1" cwd="" url="https://docs.example.com/start" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    const socket = sockets.list[0];
+    const applink = "https://applink.larkoffice.com/client/moments/detail?postId=3";
+    await act(async () => {
+      socket.open();
+      socket.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      socket.message({
+        t: "page", url: applink, title: "Lark", loading: false, back: false, forward: false,
+        handoff_reason: "app_link", handoff_url: applink, handoff_host: "applink.larkoffice.com",
+      });
+    });
+    await flush();
+    const button = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("preview.handoff_open_browser"));
+    expect(button).toBeTruthy();
+    await act(async () => button!.click());
+    await flush();
+    const call = vi.mocked(api).mock.calls.find(([path]) => String(path).includes("/open-url")) as
+      [string, { json: Record<string, unknown> }] | undefined;
+    expect(call?.[1].json).not.toHaveProperty("allow_private_network");
+    expect(Object.keys(call?.[1].json ?? {}).sort()).toEqual(["request_id", "url"]);
+  });
 });

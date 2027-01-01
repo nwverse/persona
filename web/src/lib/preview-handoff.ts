@@ -96,6 +96,21 @@ export function parsePageHandoffMessage(raw: unknown): PageHandoff | null {
   return { reason, url, host };
 }
 
+/** Stable identity for a handoff banner so repeated page events for the same URL/host do not resurrect a dismissal. */
+export function handoffIdentityKey(handoff: { reason: PreviewHandoffReason; url: string; host?: string }): string {
+  let normalizedURL = handoff.url;
+  let urlHost = "";
+  try {
+    const parsed = new URL(handoff.url);
+    normalizedURL = parsed.href;
+    urlHost = normalizeHost(parsed.hostname);
+  } catch {
+    // Keep the raw URL as a stable key; invalid URLs never produce a handoff banner.
+  }
+  const host = normalizeHost(handoff.host ?? "") || urlHost;
+  return `${handoff.reason}|${host}|${normalizedURL}`;
+}
+
 /**
  * Whether the target machine supports POST /open-url. Machine JSON carries the node's capability list in newer
  * envelopes; older hubs only project `preview_url` (preview_url_v1), which ships with the same node generation as
@@ -118,16 +133,18 @@ export function newHandoffRequestID(): string {
 
 /**
  * Opens a validated http(s) handoff URL in the target computer's real browser with a fresh request_id per call.
- * Never sends a custom or dangerous scheme: an invalid URL fails before any request is made.
+ * Never sends a custom or dangerous scheme: an invalid URL fails before any request is made. Only an already
+ * authorized private-network preview (`allowPrivate === true`) forwards `allow_private_network: true`; otherwise
+ * the field is omitted and the hub stays fail-closed.
  */
-export async function openHandoffInBrowser(machineId: string, rawURL: string): Promise<HandoffOpenResult> {
+export async function openHandoffInBrowser(machineId: string, rawURL: string, allowPrivate = false): Promise<HandoffOpenResult> {
   const url = safeHandoffHTTPURL(rawURL);
   if (!url || !machineId) return { ok: false, code: "invalid_url", error: "handoff URL must be http(s)" };
   const request_id = newHandoffRequestID();
   try {
     const reply = await api<{ opened?: boolean }>(`/machines/${enc(machineId)}/open-url`, {
       method: "POST",
-      json: { url, request_id },
+      json: { url, request_id, ...(allowPrivate === true ? { allow_private_network: true } : {}) },
     });
     if (reply?.opened === false) return { ok: false, code: "open_failed", error: "open-url was not accepted" };
     return { ok: true };

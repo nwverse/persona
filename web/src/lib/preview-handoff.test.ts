@@ -11,6 +11,7 @@ vi.mock("./api", async (original) => {
 
 import { ApiError } from "./api";
 import {
+  handoffIdentityKey,
   machineSupportsOpenURL,
   MAX_HANDOFF_URL_LENGTH,
   newHandoffRequestID,
@@ -124,6 +125,26 @@ describe("preview handoff shared fixture", () => {
 });
 
 describe("preview handoff client rules", () => {
+  it("builds a stable identity from reason, normalized host and normalized URL", () => {
+    const base = handoffIdentityKey({
+      reason: "app_link",
+      url: "https://applink.larkoffice.com/client/moments/detail?postId=1",
+      host: "AppLink.LarkOffice.com.",
+    });
+    expect(base).toBe(
+      handoffIdentityKey({ reason: "app_link", url: "https://applink.larkoffice.com/client/moments/detail?postId=1" }),
+    );
+    expect(base).not.toBe(
+      handoffIdentityKey({ reason: "app_link", url: "https://applink.larkoffice.com/client/moments/detail?postId=2" }),
+    );
+    expect(base).not.toBe(
+      handoffIdentityKey({ reason: "sso_device_binding", url: "https://applink.larkoffice.com/client/moments/detail?postId=1" }),
+    );
+    expect(base).not.toBe(
+      handoffIdentityKey({ reason: "app_link", url: "https://applink.feishu.cn/client/moments/detail?postId=1" }),
+    );
+  });
+
   it("validates strict http(s) URLs and length bounds", () => {
     expect(safeHandoffHTTPURL("https://applink.larkoffice.com/client/open?postId=1#top"))
       .toBe("https://applink.larkoffice.com/client/open?postId=1#top");
@@ -174,6 +195,22 @@ describe("openHandoffInBrowser", () => {
     expect(firstOpts.json.request_id).toMatch(/^handoff_[0-9a-f]{24}$/);
     expect(secondOpts.json.request_id).not.toBe(firstOpts.json.request_id);
     expect(Object.keys(firstOpts.json).sort()).toEqual(["request_id", "url"]);
+  });
+
+  it("forwards allow_private_network only for an already authorized private preview", async () => {
+    apiMock.api.mockResolvedValue({ opened: true });
+    await openHandoffInBrowser("m1", "http://10.0.0.5/admin", true);
+    await openHandoffInBrowser("m1", "http://10.0.0.5/admin", false);
+    await openHandoffInBrowser("m1", "http://10.0.0.5/admin");
+    const calls = apiMock.api.mock.calls as [string, { json: Record<string, unknown> }][];
+    expect(calls).toHaveLength(3);
+    expect(calls[0][1].json.allow_private_network).toBe(true);
+    expect(calls[0][1].json.url).toBe("http://10.0.0.5/admin");
+    // Fail closed: false and default both omit the flag entirely.
+    expect(calls[1][1].json).not.toHaveProperty("allow_private_network");
+    expect(calls[2][1].json).not.toHaveProperty("allow_private_network");
+    expect(Object.keys(calls[0][1].json).sort()).toEqual(["allow_private_network", "request_id", "url"]);
+    expect(Object.keys(calls[1][1].json).sort()).toEqual(["request_id", "url"]);
   });
 
   it.each([

@@ -7,14 +7,19 @@ import { t } from "../../i18n";
 import { openHandoffInBrowser, safeHandoffHTTPURL } from "../../lib/preview-handoff";
 
 /** One-click handoff to the target computer's real browser with in-flight/opened/error states. */
-export function PreviewHandoffControl({ mid, url, supportsOpenURL }: { mid: string; url: string; supportsOpenURL: boolean }) {
+export function PreviewHandoffControl({ mid, url, supportsOpenURL, allowPrivate }: {
+  mid: string;
+  url: string;
+  supportsOpenURL: boolean;
+  allowPrivate: boolean;
+}) {
   const [state, setState] = useState<{ status: "idle" | "sending" | "opened" | "error"; error?: string }>({ status: "idle" });
   const safe = safeHandoffHTTPURL(url);
   if (!safe || !supportsOpenURL) return null;
   const onConfirm = async () => {
     if (state.status === "sending") return;
     setState({ status: "sending" });
-    const result = await openHandoffInBrowser(mid, safe);
+    const result = await openHandoffInBrowser(mid, safe, allowPrivate === true);
     if (result.ok) setState({ status: "opened" });
     else setState({ status: "error", error: result.error || result.code || "" });
   };

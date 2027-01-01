@@ -40,7 +40,7 @@ import {
   type RTCFallbackReason, type RTCSignal, type RTCState,
 } from "../../lib/preview-rtc";
 import {
-  machineSupportsOpenURL, parseBlockedHandoffMessage, parsePageHandoffMessage,
+  handoffIdentityKey, machineSupportsOpenURL, parseBlockedHandoffMessage, parsePageHandoffMessage,
   safeHandoffHTTPURL, type PreviewHandoffReason,
 } from "../../lib/preview-handoff";
 import { PreviewHandoffControl } from "./PreviewHandoffControl";
@@ -744,6 +744,10 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   const [picking, setPicking] = useState(false);
   const [picked, setPicked] = useState<PickedElement | null>(null);
   const [bar, setBar] = useState<Bar | null>(() => (initialNotice ? { kind: "mode_notice", code: initialNotice } : null));
+  const dismissedHandoffRef = useRef<string | null>(null);
+  useEffect(() => {
+    dismissedHandoffRef.current = null;
+  }, [mid, sid, remoteURL]);
   const [area, setArea] = useState<{ w: number; h: number } | null>(null);
   const [drawn, setDrawn] = useState(false);
   const [selectOpen, setSelectOpen] = useState<PreviewSelectState | null>(null);
@@ -1273,8 +1277,18 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         }
         const handoff = remote ? parsePageHandoffMessage(m) : null;
         if (handoff) {
-          setBar((b) => (b?.kind === "dialog" ? b : { kind: "handoff", reason: handoff.reason, url: handoff.url, host: handoff.host }));
+          const identity = handoffIdentityKey(handoff);
+          if (dismissedHandoffRef.current === identity) {
+            // Keep a dismissed banner suppressed for repeated page events of the same handoff.
+            setBar((b) => (b?.kind === "failed" || b?.kind === "crashed" || b?.kind === "blocked" || b?.kind === "handoff" ? null : b));
+          } else {
+            // Navigation moved to a different handoff host or URL: the old dismissal no longer applies.
+            dismissedHandoffRef.current = null;
+            setBar((b) => (b?.kind === "dialog" ? b : { kind: "handoff", reason: handoff.reason, url: handoff.url, host: handoff.host }));
+          }
         } else {
+          // Left any handoff host: clear the dismissal memory so a later visit can show the banner again.
+          dismissedHandoffRef.current = null;
           setBar((b) => (b?.kind === "failed" || b?.kind === "crashed" || b?.kind === "blocked" || b?.kind === "handoff" ? null : b));
         }
         if (!m.loading && pendingActionRef.current?.kind === "shot") {
@@ -1287,6 +1301,8 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         setBar({ kind: "external", url: m.url });
         break;
       case "blocked":
+        // A fresh blocked event resets any dismissed handoff memory.
+        dismissedHandoffRef.current = null;
         if (remote && m.code === "link_private_network_blocked" && m.url) {
           // The panel owns the one explicit private-network confirmation; the blocked bar is for other codes.
           setBar(null);
@@ -1784,6 +1800,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
           send={send}
           mid={mid}
           supportsOpenURL={supportsOpenURL}
+          allowPrivate={allowPrivate}
         />
       )}
       {!direct && picking && (
@@ -1796,7 +1813,19 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
           </button>
         </div>
       )}
-      {bar && <PreviewBar bar={bar} onClose={() => setBar(null)} send={send} mid={mid} supportsOpenURL={supportsOpenURL} />}
+      {bar && (
+        <PreviewBar
+          bar={bar}
+          onClose={() => {
+            if (bar.kind === "handoff") dismissedHandoffRef.current = handoffIdentityKey(bar);
+            setBar(null);
+          }}
+          send={send}
+          mid={mid}
+          supportsOpenURL={supportsOpenURL}
+          allowPrivate={allowPrivate}
+        />
+      )}
       <div ref={box} className={cx("relative flex min-h-0 flex-1 overflow-hidden", phone ? "items-center justify-center bg-inset p-4" : "items-start justify-start bg-page")}>
         {direct ? (
           <>
@@ -2051,12 +2080,13 @@ function PreviewBrowserSignins({ projected, mid, profile, onClose }: {
 }
 
 /** A line over the page: a link it wanted to open elsewhere, a load that failed, a dialog it is waiting on. */
-function PreviewBar({ bar, onClose, send, mid, supportsOpenURL }: {
+function PreviewBar({ bar, onClose, send, mid, supportsOpenURL, allowPrivate }: {
   bar: Bar;
   onClose: () => void;
   send: (m: Record<string, unknown>) => void;
   mid: string;
   supportsOpenURL: boolean;
+  allowPrivate: boolean;
 }) {
   const [answer, setAnswer] = useState(bar.kind === "dialog" ? (bar.dialog.default ?? "") : "");
   const row = "flex shrink-0 items-center gap-2 border-b border-line bg-surface px-3 py-2 text-tree-row text-ink-2";
@@ -2089,7 +2119,9 @@ function PreviewBar({ bar, onClose, send, mid, supportsOpenURL }: {
           ? <Icon name="warning" size={13} className="shrink-0 text-orange" />
           : <Icon name="external" size={13} className="shrink-0 text-ink-3" />}
         <span className="line-clamp-2 min-w-0 flex-1 [overflow-wrap:anywhere]" title={bar.host || text}>{text}</span>
-        {handoffURL && <PreviewHandoffControl key={handoffURL} mid={mid} url={handoffURL} supportsOpenURL={supportsOpenURL} />}
+        {handoffURL && (
+          <PreviewHandoffControl key={handoffURL} mid={mid} url={handoffURL} supportsOpenURL={supportsOpenURL} allowPrivate={allowPrivate} />
+        )}
         <IconButton icon="x" label={t("preview.dismiss")} size={24} iconSize={13} onClick={onClose} />
       </div>
     );
