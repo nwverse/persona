@@ -5167,8 +5167,8 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // active again, keep the normal dock and live status.
   const taskOnlyWait = Boolean(session && isPureBackgroundWait(session) && !hasBlockingBackgroundCommand(session));
   const backgroundOnlyTaskWait = taskOnlyWait && backgroundEnded;
-  const wait = commandQueueHeld || (streaming && !outgoing && !awaiting) ? backgroundWaitLine(session) : backgroundState?.kind === "waiting" ? backgroundState.line : null;
-  const displayWait = taskOnlyWait ? null : wait;
+  const backgroundWait = commandQueueHeld || (streaming && !outgoing && !awaiting) ? backgroundWaitLine(session) : backgroundState?.kind === "waiting" ? backgroundState.line : null;
+  const wait = taskOnlyWait ? null : backgroundWait;
   const subtasks = streaming ? waitingOnSubagents(session, subagents) && !outgoing && !awaiting : backgroundState?.kind === "subtasks";
   const command = backgroundState?.kind === "command" ? backgroundState.line : null;
   // In a Persona conversation the message stream already carries the turn's state for its whole life — the sending /
@@ -5871,7 +5871,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         items={assistantSpeedShown ? tr.items : undefined}
         step={step}
         background={!backgroundState || backgroundState.kind === "workflow" ? background : null}
-        wait={displayWait} subtasks={subtasks} command={command}
+        wait={wait} subtasks={subtasks} command={command}
         hideForegroundVerb={assistantSpeedShown ? true : Boolean(dockTurnClock && clocks > 0)}
         backgroundRound={canStopBackgroundRound}
         onStop={canStopBackgroundRound ? interrupt : undefined}
@@ -7092,7 +7092,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         )}
         </div>
         {/* Host-protected Stop control for an active background round when the optional status bar is hidden or in WaitingView (#33413). */}
-        {canStopBackgroundRound && (!chromePlacements.showRunningStatusBar || Boolean(displayWait)) && (
+        {canStopBackgroundRound && (!chromePlacements.showRunningStatusBar || Boolean(wait)) && (
           <div data-background-stop-fallback className="flex shrink-0 items-center justify-end px-2">
             <StopButton stopping={stopping} onStop={interrupt} />
           </div>
