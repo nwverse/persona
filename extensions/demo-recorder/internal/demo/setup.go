@@ -88,7 +88,7 @@ func download(ctx context.Context, f fetcher, p pin, dir string) (string, error)
 			return "", ctx.Err()
 		}
 		if errors.Is(err, errNetwork) {
-			return "", fail(exitEnv, "offline", "下载失败，连不上官方下载站：%s", shortURL(p.url)).hint("看看这台电脑是不是断网了；要走代理就先设 HTTPS_PROXY")
+			return "", fail(exitEnv, "offline", "下载失败，连不上官方下载站：%s", showURL(p.url)).hint("看看这台电脑是不是断网了；要走代理就先设 HTTPS_PROXY")
 		}
 		return "", fail(exitEnv, "download_failed", "下载失败：%v", err)
 	}
@@ -186,16 +186,19 @@ func installBrowser(ctx context.Context, f fetcher, p pin, home string) (string,
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		return "", fail(exitEnv, "disk", "建不了文件夹：%v", err)
 	}
-	archive, err := download(ctx, f, p, home)
+	tmp, err := newWorkDir(home)
+	if err != nil {
+		return "", fail(exitEnv, "disk", "建不了文件夹：%v", err)
+	}
+	defer tmp.remove()
+	archive, err := download(ctx, f, p, tmp.path)
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(archive)
-	work, err := os.MkdirTemp(home, "unpack-")
-	if err != nil {
-		return "", err
+	work := filepath.Join(tmp.path, "unpacked")
+	if err := os.Mkdir(work, 0o755); err != nil {
+		return "", fail(exitEnv, "disk", "建不了文件夹：%v", err)
 	}
-	defer os.RemoveAll(work)
 	if err := unzip(archive, work, p.unpacked+1e6); err != nil {
 		return "", fail(exitEnv, "unpack_failed", "解开浏览器失败：%v", err)
 	}
@@ -218,9 +221,14 @@ func installFont(ctx context.Context, f fetcher, home string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fail(exitEnv, "disk", "建不了文件夹：%v", err)
 	}
-	tmp, err := download(ctx, f, fontPin, home)
+	tmp, err := newWorkDir(home)
+	if err != nil {
+		return "", fail(exitEnv, "disk", "建不了文件夹：%v", err)
+	}
+	defer tmp.remove()
+	file, err := download(ctx, f, fontPin, tmp.path)
 	if err != nil {
 		return "", err
 	}
-	return final, os.Rename(tmp, final)
+	return final, os.Rename(file, final)
 }

@@ -16,9 +16,23 @@ var encoderJS string
 
 const (
 	stripHeight = 96       // CSS pixels under the page, for the caption
+	stripPhone  = 112      // the same on a phone: three short lines and the step number
 	maxFile     = 10000000 // what GitHub takes from a free account
-	maxDrift    = 9.0      // mean difference per channel between a drawn frame and the decoded one
+	maxDrift    = 3.0      // mean difference per channel, of 255, between a drawn frame and the decoded one
 )
+
+func (s *Script) strip() int {
+	if s.Phone {
+		return stripPhone
+	}
+	return stripHeight
+}
+
+// videoSize is the page and the caption strip in video pixels. Encoders want even numbers, and phones may be 393 wide.
+func (s *Script) videoSize() (w, h int) {
+	even := func(f float64) int { return (int(f) + 1) / 2 * 2 }
+	return even(float64(s.Width) * s.Scale), even(float64(s.Height+s.strip()) * s.Scale)
+}
 
 type codecInfo struct {
 	Name  string `json:"name"`
@@ -41,7 +55,8 @@ func (r *recorder) setupEncoder(only string) (codecInfo, error) {
 	if err := r.encJS(nil, "() => { "+encoderJS+" }"); err != nil {
 		return codecInfo{}, err
 	}
-	conf := map[string]any{"width": r.s.Width, "height": r.s.Height, "scale": r.s.Scale, "strip": stripHeight,
+	w, h := r.s.videoSize()
+	conf := map[string]any{"width": r.s.Width, "height": r.s.Height, "scale": r.s.Scale, "strip": r.s.strip(), "outWidth": w, "outHeight": h, "phone": r.s.Phone,
 		"theme": r.s.Theme, "lang": r.s.Lang, "fps": fps, "total": len(r.s.Steps)}
 	if err := r.encJS(nil, "c => __enc.init(c)", conf); err != nil {
 		return codecInfo{}, err
@@ -62,7 +77,7 @@ func (r *recorder) setupEncoder(only string) (codecInfo, error) {
 			return *c, err
 		}
 		if !fits {
-			return *c, atScriptStep(fail(exitScript, "caption_too_long", "字幕太长，两行放不下：%s", clip(st.Caption, 30)).hint("拆成两步，每步一句"), i+1)
+			return *c, atScriptStep(fail(exitScript, "caption_too_long", "字幕太长，%d 行放不下：%s", map[bool]int{false: 2, true: 3}[r.s.Phone], quote(st.Caption, 30)).hint("拆成两步，每步一句"), i+1)
 		}
 	}
 	return *c, nil
@@ -101,12 +116,13 @@ func (r *recorder) checkPageGlyphs() error {
 }
 
 type verdict struct {
-	Width    int     `json:"width"`
-	Height   int     `json:"height"`
-	Duration float64 `json:"duration"`
-	Worst    float64 `json:"worst"`
-	WorstAt  int     `json:"worstAt"`
-	Sheet    string  `json:"sheet"`
+	Width    int       `json:"width"`
+	Height   int       `json:"height"`
+	Duration float64   `json:"duration"`
+	Worst    float64   `json:"worst"`
+	WorstAt  int       `json:"worstAt"`
+	Drift    []float64 `json:"drift"`
+	Sheet    string    `json:"sheet"`
 }
 
 type video struct {
@@ -116,6 +132,7 @@ type video struct {
 	width    int
 	height   int
 	duration float64
+	drift    []float64
 }
 
 // marks picks the frame that stands for each step: just before it ends, when its action is done.
@@ -167,7 +184,8 @@ func settles(frames []frameRef, i int) bool {
 }
 
 func (r *recorder) encodeOnce(codec codecInfo, bitrate float64, total int, marks []int) (track, error) {
-	t := track{width: int(float64(r.s.Width) * r.s.Scale), height: int(float64(r.s.Height+stripHeight) * r.s.Scale), fps: fps, codec: codec.Codec}
+	w, h := r.s.videoSize()
+	t := track{width: w, height: h, fps: fps, codec: codec.Codec}
 	if err := r.encJS(nil, "b => __enc.start(b)", math.Round(bitrate)); err != nil {
 		return t, err
 	}
@@ -253,7 +271,7 @@ func (r *recorder) check(data []byte, mime string, t track, marks []int, labels 
 		return nil, err
 	}
 	sheet, err := base64.StdEncoding.DecodeString(v.Sheet)
-	return &video{data, sheet, len(t.samples), v.Width, v.Height, v.Duration}, err
+	return &video{data, sheet, len(t.samples), v.Width, v.Height, v.Duration, v.Drift}, err
 }
 
 // judge compares the decoded file with what was meant to be in it.

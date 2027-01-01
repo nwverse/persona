@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -156,6 +157,13 @@ var mimeTypes = map[string]string{".html": "text/html; charset=utf-8", ".htm": "
 
 // serveDir gives a directory a loopback address of its own. Hidden files stay out, and so do links that leave it.
 func serveDir(dir string) (string, func(), error) {
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	if dir, err = filepath.Abs(dir); err != nil {
+		return "", nil, err
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return "", nil, err
@@ -175,14 +183,14 @@ func serveDir(dir string) (string, func(), error) {
 			go func() {
 				defer conn.Close()
 				conn.SetDeadline(time.Now().Add(time.Minute))
-				answer(conn, root.FS(), host)
+				answer(conn, root.FS(), dir, host)
 			}()
 		}
 	}()
 	return "http://" + host, func() { l.Close(); root.Close() }, nil
 }
 
-func answer(conn net.Conn, files fs.FS, host string) {
+func answer(conn net.Conn, files fs.FS, dir, host string) {
 	line, head, err := readLines(bufio.NewReader(conn))
 	if err != nil {
 		return
@@ -214,6 +222,13 @@ func answer(conn net.Conn, files fs.FS, host string) {
 			return
 		}
 		name = path.Join(name, "index.html")
+	}
+	// A link inside the folder must not lead to a hidden file either.
+	if real, err := filepath.EvalSymlinks(filepath.Join(dir, name)); err == nil {
+		if rel, err := filepath.Rel(dir, real); err != nil || hiddenRE.MatchString(filepath.ToSlash(rel)) {
+			send("404 Not Found", "text/plain", []byte("404"))
+			return
+		}
 	}
 	body, err := fs.ReadFile(files, name)
 	if err != nil {

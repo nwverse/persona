@@ -62,7 +62,7 @@ func TestScriptRefusesMistakes(t *testing.T) {
 		"no action":        {`{"steps":[` + open + `,{"say":"x"}]}`, 2, "一件事"},
 		"no steps":         {`{"steps":[]}`, 0, "steps"},
 		"first not open":   {`{"steps":[{"click":"#a"}]}`, 0, "open"},
-		"small window":     {`{"size":"800x600","steps":[` + open + `]}`, 0, "1280x800"},
+		"small window":     {`{"size":"800x600","steps":[` + open + `]}`, 0, "1280 到 1920"},
 		"file address":     {`{"steps":[{"open":"file:///etc/passwd"}]}`, 1, "http"},
 		"password in url":  {`{"steps":[{"open":"https://u:p@example.com/"}]}`, 1, "密码"},
 		"path no serve":    {`{"steps":[{"open":"/index.html"}]}`, 1, "serve"},
@@ -111,7 +111,6 @@ func TestAddressPolicy(t *testing.T) {
 	}
 	p := newPolicy(s)
 	for raw, want := range map[string]bool{
-		"http://localhost:3000/": true, "http://127.0.0.1/": true, "http://127.8.8.8:1/": true, "http://[::1]:8080/": true, "http://app.localhost/": true,
 		"https://www.example.com/other": true, "https://WWW.EXAMPLE.COM./": true, "http://dev.test:3000/a": true, "https://a.b.example.org/": true,
 		"https://api.test:8443/": true, "about:blank": true, "blob:http://localhost/1": true,
 		"https://example.com/": false, "https://www.example.com.evil.test/": false, "https://evil.test/?www.example.com": false,
@@ -121,6 +120,17 @@ func TestAddressPolicy(t *testing.T) {
 	} {
 		if got := p.allowed(raw); got != want {
 			t.Errorf("%s: allowed %v, want %v", raw, got, want)
+		}
+	}
+	// A script about this computer only may show every address of it.
+	if s, err = ParseScript([]byte(`{"steps":[{"open":"http://localhost:3000/"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	p = newPolicy(s)
+	for raw, want := range map[string]bool{"http://localhost:3001/": true, "http://127.0.0.1/": true, "http://127.8.8.8:1/": true,
+		"http://[::1]:8080/": true, "http://app.localhost/": true, "http://192.168.1.1/": false, "https://example.com/": false} {
+		if got := p.allowed(raw); got != want {
+			t.Errorf("local script, %s: allowed %v, want %v", raw, got, want)
 		}
 	}
 }
@@ -365,7 +375,7 @@ func TestServedFolder(t *testing.T) {
 }
 
 func TestMessagesLeaveTokensOut(t *testing.T) {
-	if got := shortURL("https://u:p@example.com/cb?code=SECRET#t"); got != "https://example.com/cb" {
+	if got := showURL("https://u:p@example.com/cb?code=SECRET#t"); got != "https://example.com/cb" {
 		t.Fatal(got)
 	}
 }
@@ -376,13 +386,15 @@ func TestSampleScriptIsGood(t *testing.T) {
 	if code := run(context.Background(), []string{"sample", dir}, &out, &errs); code != 0 {
 		t.Fatal(errs.String())
 	}
-	out.Reset()
-	if code := run(context.Background(), []string{"check", "--json", filepath.Join(dir, "demo.json")}, &out, &errs); code != 0 {
-		t.Fatal(errs.String())
-	}
-	var r struct{ Seconds float64 }
-	if err := json.Unmarshal(out.Bytes(), &r); err != nil || r.Seconds < 60 || r.Seconds > 90 {
-		t.Fatalf("%v %v", r, err)
+	for name, limits := range map[string][2]float64{"demo.json": {60, 90}, "phone.json": {30, 60}} {
+		out.Reset()
+		if code := run(context.Background(), []string{"check", "--json", filepath.Join(dir, name)}, &out, &errs); code != 0 {
+			t.Fatal(errs.String())
+		}
+		var r struct{ Seconds float64 }
+		if err := json.Unmarshal(out.Bytes(), &r); err != nil || r.Seconds < limits[0] || r.Seconds > limits[1] {
+			t.Fatalf("%s: %v %v", name, r, err)
+		}
 	}
 	if run(context.Background(), []string{"sample", dir}, &out, &errs) == 0 {
 		t.Fatal("wrote over an existing folder")

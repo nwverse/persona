@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
 
-Records a scripted web page walkthrough as a captioned video of 60 to 120 seconds. The `demo-recorder` skill and its program go to the assistant and to the Agents Persona starts on every computer.
+Records a scripted web page walkthrough, at desktop or phone width, as a captioned video of up to three minutes. The `demo-recorder` skill and its program go to the assistant and to the Agents Persona starts on every computer.
 
 | Extension point | Contribution | Behavior |
 | --- | --- | --- |
@@ -18,11 +18,11 @@ Records a scripted web page walkthrough as a captioned video of 60 to 120 second
 
 | Command | What it does |
 | --- | --- |
-| `demo-recorder record <script.json> [-o out.mp4] [--force] [--json]` | Record; also writes `.sheet.jpg` and `.report.json` |
+| `demo-recorder record <script.json> [-o out.mp4] [--force] [--json]` | Record; also writes `.sheet.jpg` and `.report.json`. `--force` deletes the old files of that name before it starts |
 | `demo-recorder check <script.json>` | Check the script and estimate the length |
 | `demo-recorder doctor` | Check the browser, the encoder, the fonts and the disk |
 | `demo-recorder setup [--font] [--yes]` | Download the pinned browser, or a Chinese font on Linux |
-| `demo-recorder sample <dir>` | Write a sample script and page |
+| `demo-recorder sample <dir>` | Write two sample scripts, desktop and phone, and their pages |
 
 The script format is in [SKILL.md](skills/demo-recorder/SKILL.md). Messages are in Chinese; `--json` adds stable error codes. Exit codes: 2 script, 3 computer, 4 a step, 5 the finished video, 130 interrupted.
 
@@ -32,11 +32,19 @@ The script format is in [SKILL.md](skills/demo-recorder/SKILL.md). Messages are 
 2. It then draws the frames, captions, cursor and keys on a canvas in the same browser, encodes them with WebCodecs (H.264, or VP9 when that is missing) and writes the MP4 or WebM file itself.
 3. It plays the file back and compares one frame per step with what was drawn. Only a file that passes, of 10 MB or less, is kept.
 
+## Phone width
+
+`"size": "phone"` (390×844), or 360 to 480 by 640 to 932, lays the page out as Chrome on an Android phone does: touch input, `pointer: coarse`, two or three device pixels per CSS pixel. Taps and swipes are drawn as a dot. It is not Safari, nor a real device.
+
+## Sandbox on Ubuntu
+
+Ubuntu 23.10 and later keep programs without an AppArmor profile from using what the browser sandbox needs, so the downloaded browser does not start. Either add `--no-sandbox` for pages you wrote yourself, or have an administrator add a profile as the [Chromium documentation](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md) describes. We have not tried the profile.
+
 ## Privacy
 
-- Documents load only from loopback addresses, the sites in `open` and those in `allow`. Anything else stops the recording before the request is sent. Images, scripts and other resources of an allowed page are not restricted.
-- The text on screen is checked for email addresses, tokens, phone numbers, ID numbers and internal addresses. Matches are listed masked. Text inside images, canvases and videos is not read: look at the contact sheet.
-- Nothing is uploaded. The profile and the frames are deleted at the end, also after a failure or Ctrl-C.
+- Documents load only from the addresses in `open` and `allow`. A script that names no outside site may also use every loopback address; one that does must name local addresses too, so that an outside page cannot show a local service. Anything else stops the recording before the request is sent. Images, scripts and other resources of an allowed page are not restricted.
+- The text on screen is checked for email addresses, tokens, phone numbers, ID numbers and internal addresses. Matches are listed masked, and addresses in reports and messages leave out the query. Text inside images, background images, canvases and videos is not read: look at the contact sheet.
+- Nothing is uploaded. The profile and the frames are deleted at the end, also after a failure or Ctrl-C. What a killed run leaves is deleted at the next start.
 
 ## Development
 

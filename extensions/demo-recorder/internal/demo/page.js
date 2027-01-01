@@ -1,9 +1,11 @@
 // Runs in an isolated world of every frame: the page cannot see it or change it.
 (() => {
   const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+  const closed = new Set(); // shadow roots the page keeps to itself, handed in by the recorder
   const roots = () => {
-    const out = [document];
-    for (let i = 0; i < out.length; i++) for (const e of out[i].querySelectorAll('*')) if (e.shadowRoot) out.push(e.shadowRoot);
+    for (const r of closed) if (!r.host || !r.host.isConnected) closed.delete(r);
+    const out = [document, ...closed];
+    for (let i = 0; i < out.length; i++) for (const e of out[i].querySelectorAll('*')) if (e.shadowRoot && !closed.has(e.shadowRoot)) out.push(e.shadowRoot);
     return out;
   };
   const visible = e => {
@@ -22,17 +24,26 @@
     return hits.filter(e => !hits.some(o => o !== e && e.contains(o)));
   };
   const all = sel => sel.startsWith('text=') ? byText(norm(sel.slice(5))) : roots().flatMap(r => [...r.querySelectorAll(sel)]);
+  const shadow = e => e.shadowRoot || [...closed].find(r => r.host === e);
   const hitAt = (x, y) => {
     let e = document.elementFromPoint(x, y);
-    while (e && e.shadowRoot) {
-      const inner = e.shadowRoot.elementFromPoint(x, y);
+    while (e && shadow(e)) {
+      const inner = shadow(e).elementFromPoint(x, y);
       if (!inner || inner === e) break;
       e = inner;
     }
     return e;
   };
+  // What the person watching sees. On a phone a page can be wider than the screen and is then shown smaller.
+  const view = () => { const v = visualViewport; return {l: v.offsetLeft, t: v.offsetTop, r: v.offsetLeft + v.width, b: v.offsetTop + v.height, k: v.scale}; };
   const inside = (outer, e) => {
     for (; e; e = e.parentNode || e.host) if (e === outer) return true;
+    return false;
+  };
+  // A bar that stays put while the page scrolls: scrolling brings the element out from under it.
+  const bar = (c, e) => {
+    for (; c && c !== document.body && !inside(c, e); c = c.parentElement || c.getRootNode().host)
+      if (/^(fixed|sticky)$/.test(getComputedStyle(c).position)) return true;
     return false;
   };
   const name = e => e ? e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') : '别的内容';
@@ -51,14 +62,19 @@
       let p;
       try { p = pick(sel, nth); } catch (err) { return {state: 'bad', by: String(err.message)}; }
       if (p.state !== 'ok') return p;
-      const e = p.e, r = e.getBoundingClientRect();
-      const l = Math.max(0, r.left), t = Math.max(0, r.top), rt = Math.min(innerWidth, r.right), b = Math.min(innerHeight, r.bottom);
+      const e = p.e, r = e.getBoundingClientRect(), v = view();
+      const l = Math.max(v.l, r.left), t = Math.max(v.t, r.top), rt = Math.min(v.r, r.right), b = Math.min(v.b, r.bottom);
       const whole = r.width * r.height, seen = Math.max(0, rt - l) * Math.max(0, b - t);
-      const out = {state: 'ok', left: r.left, top: r.top, x: (l + rt) / 2, y: (t + b) / 2, off: seen < Math.min(whole, innerWidth * innerHeight) * .5};
+      const cx = (l + rt) / 2, cy = (t + b) / 2;
+      const out = {state: 'ok', left: r.left, top: r.top, x: cx, y: cy, seenX: (cx - v.l) * v.k, seenY: (cy - v.t) * v.k, off: seen < Math.min(whole, (v.r - v.l) * (v.b - v.t)) * .5};
       if (e.matches(':disabled') || e.closest('[aria-disabled=true]')) out.disabled = true;
       if (!out.off) {
-        const hit = hitAt(out.x, out.y), label = hit && hit.closest && hit.closest('label');
-        if (!inside(e, hit) && !(label && label.control === e)) out.by = name(hit);
+        const hit = hitAt(cx, cy), label = hit && hit.closest && hit.closest('label');
+        if (!inside(e, hit) && !(label && label.control === e)) {
+          out.by = name(hit);
+          out.under = bar(hit, e);
+        }
+        out.partly = [t + (b - t) * .1, b - (b - t) * .1].some(y => { const h = hitAt(cx, y); return !inside(e, h) && bar(h, e); });
       }
       return out;
     },
@@ -73,16 +89,28 @@
     },
     select(sel, nth) { const e = pick(sel, nth).e; if (e.select) e.select(); else getSelection().selectAllChildren(e); },
     value(sel, nth) { const e = pick(sel, nth).e; return e ? (e.value ?? e.innerText) : null; },
-    password(sel, nth) { return pick(sel, nth).e?.type === 'password'; },
+    adopt(root) { closed.add(root); },
     scrolls() { return scrolls; },
+    zoom() { return visualViewport.scale; },
     ready() { return document.readyState === 'complete' && document.fonts.status === 'loaded'; },
-    // The text inside the window, one line per block, so a word split over several elements stays whole.
-    text() {
+    // The text inside the window, one line per block, so a word split over several elements stays whole. full also
+    // reads what style sheets add, which is too slow to do all the time.
+    text(full) {
       const lines = [];
       let line = '', block = null, opaque = 0;
-      const on = r => r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight;
+      const v = view();
+      const on = r => r.width > 0 && r.height > 0 && r.right > v.l && r.bottom > v.t && r.left < v.r && r.top < v.b;
       const blockOf = e => { while (e && e.parentElement && getComputedStyle(e).display.startsWith('inline')) e = e.parentElement; return e; };
       const put = (b, s) => { if (b !== block) { lines.push(line); line = ''; block = b; } line += s; };
+      const generated = (e, which) => {
+        const s = getComputedStyle(e, which);
+        if (which && (s.content === 'none' || s.content === 'normal')) return;
+        if (/url\(|image-set\(/.test(s.backgroundImage + s.borderImageSource + (which ? s.content : ''))) opaque++;
+        if (!which || s.visibility !== 'visible' || s.display === 'none') return;
+        const said = (s.content.match(/"(?:[^"\\]|\\.)*"|attr\([^)]*\)/g) || []).map(c =>
+          c[0] === '"' ? c.slice(1, -1).replace(/\\(.)/g, '$1') : e.getAttribute(c.slice(5, -1).trim().split(/[\s,]/)[0]) || '').join('');
+        if (said.trim()) lines.push(said.replace(/\s+/g, ' '));
+      };
       for (const root of roots()) {
         const w = document.createTreeWalker(root === document ? document.documentElement : root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
         for (let n = w.nextNode(); n; n = w.nextNode()) {
@@ -93,7 +121,16 @@
             const range = document.createRange();
             range.selectNodeContents(n);
             if ([...range.getClientRects()].some(on)) put(blockOf(p), n.data.replace(/\s+/g, ' '));
-          } else if (/^(INPUT|TEXTAREA|SELECT)$/.test(n.tagName)) {
+            continue;
+          }
+          if (full) {
+            const r = n.getBoundingClientRect();
+            if (on(r) && visible(n)) {
+              if (r.width * r.height > 4000) generated(n, null);
+              generated(n, '::before'); generated(n, '::after');
+            }
+          }
+          if (/^(INPUT|TEXTAREA|SELECT)$/.test(n.tagName)) {
             if (n.type !== 'password' && n.type !== 'hidden' && visible(n) && on(n.getBoundingClientRect()))
               put(n, n.tagName === 'SELECT' ? (n.selectedOptions[0]?.text || '') : (n.value || n.placeholder || ''));
           } else if (/^(IMG|CANVAS|VIDEO|EMBED|OBJECT)$/.test(n.tagName)) {

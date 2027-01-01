@@ -8,19 +8,20 @@
   };
   const b64 = u8 => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode(...u8.subarray(i, i + 0x8000)); return btoa(s); };
   const un64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
-  let C, canvas, g, encoder, lastKey, chunks, config, failure, image, thumbs, small;
+  let C, canvas, g, encoder, lastKey, chunks, config, failure, image, thumbs;
 
   const font = (px, weight = 500) => `${weight} ${px * C.scale}px ${FONT[C.lang]}`;
-  // Two lines at most. Latin words stay whole; closing punctuation does not start a line.
+  const textPx = () => C.phone ? 17 : 26, lineMax = () => C.phone ? 3 : 2;
+  // Two lines at most, three on a phone. Latin words stay whole; closing punctuation does not start a line.
   const wrap = text => {
-    g.font = font(26);
-    const units = text.match(/[\x21-\x7e\u00c0-\u024f]+\s*|./gu) || [], lines = [''], max = (C.width - 200) * C.scale;
+    g.font = font(textPx());
+    const units = text.match(/[\x21-\x7e\u00c0-\u024f]+\s*|./gu) || [], lines = [''], max = (C.width - (C.phone ? 40 : 200)) * C.scale;
     for (const u of units) {
       const last = lines.length - 1;
       if (lines[last] && g.measureText((lines[last] + u).trimEnd()).width > max && !/^[，。、！？；：」』）》…,.!?;:)]/.test(u)) lines.push(u.trimStart());
       else lines[last] += u;
     }
-    const fits = lines.length <= 2 && lines.every(l => g.measureText(l.trimEnd()).width <= max + 40 * C.scale);
+    const fits = lines.length <= lineMax() && lines.every(l => g.measureText(l.trimEnd()).width <= max + (C.phone ? 20 : 40) * C.scale);
     return {lines, fits};
   };
   const pill = (text, x, y, px) => {
@@ -44,7 +45,7 @@
   };
   const draw = t => {
     const s = C.scale, W = canvas.width, P = C.height * s, H = canvas.height, dark = C.theme === 'dark';
-    g.drawImage(image, 0, 0, W, P);
+    g.drawImage(image, 0, 0, C.width * s, P);
     for (const c of C.clicks) {
       const p = (t - c.t) / .6;
       if (p < 0 || p > 1) continue;
@@ -52,14 +53,28 @@
       g.fillStyle = `rgba(37,99,235,${.28 * (1 - p)})`; g.fill();
       g.strokeStyle = `rgba(37,99,235,${1 - p})`; g.lineWidth = 3 * s; g.stroke();
     }
+    if (C.phone) for (const c of C.clicks) { // a fingertip: it lands, moves when it drags, and lifts
+      const held = c.d || .12, p = Math.min(1, Math.max(0, (t - c.t) / held));
+      const a = t < c.t ? 1 - (c.t - t) / .25 : 1 - (t - c.t - held) / .3;
+      if (a <= 0) continue;
+      g.beginPath(); g.arc(c.x * s, (c.y + (c.dy || 0) * p) * s, 15 * s, 0, 7);
+      g.fillStyle = `rgba(71,85,105,${.45 * Math.min(1, a)})`; g.fill();
+      g.strokeStyle = `rgba(255,255,255,${.9 * Math.min(1, a)})`; g.lineWidth = 2 * s; g.stroke();
+    }
     const [x, y] = cursorAt(t);
+    if (!C.phone) {
     g.save(); g.translate(x * s, y * s); g.scale(s * 1.25, s * 1.25);
     g.beginPath();
     [[0, 0], [0, 17], [4, 13.2], [6.7, 19.4], [9.4, 18.2], [6.8, 12.2], [12.2, 12.2]].forEach(([a, b], i) => i ? g.lineTo(a, b) : g.moveTo(a, b));
     g.closePath(); g.lineJoin = 'round'; g.strokeStyle = '#fff'; g.lineWidth = 2.6; g.stroke(); g.fillStyle = '#111827'; g.fill();
     g.restore();
+    }
     const k = C.keys.find(k => t >= k.t && t < k.t + k.d);
-    if (k) {
+    if (k && C.phone) { // one under the other: a narrow screen has no room for a row
+      const px = 16, h = px * 1.9 * s, gap = 6 * s;
+      g.font = font(px, 600);
+      k.labels.forEach((l, i) => pill(l, (W - g.measureText(l).width - 2 * px * .8 * s) / 2, P - 12 * s - (k.labels.length - i) * (h + gap), px));
+    } else if (k) {
       g.font = font(20, 600);
       const gap = 8 * s, w = k.labels.reduce((a, l) => a + g.measureText(l).width + 32 * s, 0) + gap * (k.labels.length - 1);
       let at = (W - w) / 2;
@@ -69,20 +84,31 @@
     g.fillStyle = dark ? '#334155' : '#cbd5e1'; g.fillRect(0, P, W, s);
     let cur = C.captions[0];
     for (const c of C.captions) if (t >= c.t) cur = c;
-    g.fillStyle = dark ? '#94a3b8' : '#64748b'; g.font = font(15); g.textAlign = 'right'; g.textBaseline = 'middle';
-    g.fillText(`${cur.n} / ${C.total}`, W - 24 * s, P + (H - P) / 2);
+    // The step number: at the side, or under the text when that needs the whole width.
+    const body = C.phone ? H - P - 20 * s : H - P;
+    g.fillStyle = dark ? '#94a3b8' : '#64748b'; g.font = font(C.phone ? 11 : 15); g.textAlign = 'right'; g.textBaseline = 'middle';
+    g.fillText(`${cur.n} / ${C.total}`, W - (C.phone ? 14 : 24) * s, C.phone ? H - 13 * s : P + (H - P) / 2);
     const {lines} = wrap(cur.text);
-    g.fillStyle = dark ? '#f8fafc' : '#0f172a'; g.font = font(26); g.textAlign = 'center';
-    lines.forEach((l, i) => g.fillText(l.trim(), W / 2, P + (H - P) / 2 + (i - (lines.length - 1) / 2) * 36 * s));
+    g.fillStyle = dark ? '#f8fafc' : '#0f172a'; g.font = font(textPx()); g.textAlign = 'center';
+    lines.forEach((l, i) => g.fillText(l.trim(), W / 2, P + (C.phone ? 5 * s : 0) + body / 2 + (i - (lines.length - 1) / 2) * (C.phone ? 25 : 36) * s));
   };
-  const thumb = src => { small.drawImage(src, 0, 0, 48, 32); return small.getImageData(0, 0, 48, 32).data; };
+  // Mean colour of each cell of a 48 by 32 grid. Scaling down in one step would sample single pixels instead, and
+  // differently for a video than for a canvas.
+  const thumb = () => {
+    const {data, width: w, height: h} = g.getImageData(0, 0, canvas.width, canvas.height);
+    const sum = new Float64Array(48 * 32 * 3), count = new Float64Array(48 * 32);
+    for (let y = 0; y < h; y += 2) for (let x = 0, row = Math.floor(y * 32 / h) * 48; x < w; x += 2) {
+      const c = row + Math.floor(x * 48 / w), i = (y * w + x) * 4;
+      sum[c * 3] += data[i]; sum[c * 3 + 1] += data[i + 1]; sum[c * 3 + 2] += data[i + 2]; count[c]++;
+    }
+    return sum.map((v, i) => v / count[Math.floor(i / 3)]);
+  };
 
   globalThis.__enc = {
     init(c) {
       C = c;
-      canvas = new OffscreenCanvas(C.width * C.scale, (C.height + C.strip) * C.scale);
+      canvas = new OffscreenCanvas(C.outWidth, C.outHeight);
       g = canvas.getContext('2d', {alpha: false, willReadFrequently: true});
-      small = new OffscreenCanvas(48, 32).getContext('2d', {willReadFrequently: true});
     },
     // Characters without a glyph all draw the same box; so does a code point that no font has.
     missing(text) {
@@ -129,7 +155,7 @@
       for (let n = from; n < to; n++) {
         if (failure) throw new Error(failure);
         draw(n / C.fps);
-        if (marks.includes(n)) thumbs.set(n, thumb(canvas).slice());
+        if (marks.includes(n)) thumbs.set(n, thumb());
         const f = new VideoFrame(canvas, {timestamp: Math.round(n * 1e6 / C.fps), duration: Math.round(1e6 / C.fps)});
         const keyFrame = n - lastKey >= 2 * C.fps || (refresh && n === from);
         if (keyFrame) lastKey = n;
@@ -156,7 +182,7 @@
       const loaded = once('loadeddata', 20000);
       v.src = URL.createObjectURL(new Blob([un64(file)], {type: mime}));
       await loaded;
-      const tw = 640, th = Math.round(tw * v.videoHeight / v.videoWidth), cols = 3, pad = 12, bar = 30, head = 56;
+      const tw = C.phone ? 360 : 640, th = Math.round(tw * v.videoHeight / v.videoWidth), cols = 3, pad = 12, bar = 30, head = 56;
       const rows = Math.ceil(marks.length / cols);
       const sheet = new OffscreenCanvas(cols * (tw + pad) + pad, head + rows * (th + bar + pad));
       const x = sheet.getContext('2d', {alpha: false});
@@ -164,21 +190,24 @@
       x.fillStyle = '#0f172a'; x.font = `600 24px ${FONT[C.lang]}`; x.textBaseline = 'middle'; x.fillText(title, pad, head / 2);
       x.imageSmoothingQuality = 'high';
       let worst = 0, worstAt = 0;
+      const drift = [];
       for (let i = 0; i < marks.length; i++) {
         const seeked = once('seeked', 20000);
         v.currentTime = (marks[i] + .5) / C.fps;
         await seeked;
-        const a = thumb(v), b = thumbs.get(marks[i]);
+        g.drawImage(v, 0, 0, canvas.width, canvas.height);
+        const a = thumb(), b = thumbs.get(marks[i]);
         let d = 0;
         for (let j = 0; j < a.length; j++) d += Math.abs(a[j] - b[j]);
-        d /= a.length * .75;
+        d /= a.length;
+        drift.push(Math.round(d * 100) / 100);
         if (d > worst) { worst = d; worstAt = i; }
         const px = pad + (i % cols) * (tw + pad), py = head + Math.floor(i / cols) * (th + bar + pad);
         x.fillStyle = '#0f172a'; x.font = `500 18px ${FONT[C.lang]}`; x.fillText(labels[i], px, py + bar / 2);
         x.drawImage(v, px, py + bar, tw, th);
       }
       const jpg = new Uint8Array(await (await sheet.convertToBlob({type: 'image/jpeg', quality: .85})).arrayBuffer());
-      const out = {width: v.videoWidth, height: v.videoHeight, duration: v.duration, worst, worstAt, sheet: b64(jpg)};
+      const out = {width: v.videoWidth, height: v.videoHeight, duration: v.duration, worst, worstAt, drift, sheet: b64(jpg)};
       URL.revokeObjectURL(v.src);
       return out;
     },

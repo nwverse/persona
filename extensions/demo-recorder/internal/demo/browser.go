@@ -129,6 +129,7 @@ type browser struct {
 	path    browserPath
 	version string
 	dir     string // temporary: profile and frames
+	work    *workDir
 	cmd     *exec.Cmd
 	exited  chan struct{}
 	stderr  *tail
@@ -166,11 +167,12 @@ func launch(ctx context.Context, o launchOptions, onEvent func(event)) (*browser
 	if err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp("", "demo-recorder-")
+	work, err := newWorkDir("")
 	if err != nil {
 		return nil, fail(exitEnv, "disk", "建不了临时目录：%v", err)
 	}
-	b := &browser{path: bp, dir: dir, exited: make(chan struct{}), stderr: &tail{}}
+	dir := work.path
+	b := &browser{path: bp, dir: dir, work: work, exited: make(chan struct{}), stderr: &tail{}}
 	ok := false
 	defer func() {
 		if !ok {
@@ -267,14 +269,21 @@ func xmlEscape(s string) string {
 
 var libRE = regexp.MustCompile(`error while loading shared libraries: ([^:\s]+)`)
 
+const sandboxDoc = "https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md"
+
 func launchFailure(bp browserPath, stderr string) error {
 	if m := libRE.FindStringSubmatch(stderr); m != nil {
 		return fail(exitEnv, "browser_libraries", "浏览器 %s 缺系统库 %s，启动不了", bp.Path, m[1]).
 			hint("Debian 13 / Ubuntu 24.04 起：sudo apt-get install -y %s（更老的系统把 libasound2t64 换成 libasound2）", debianPackages)
 	}
 	if strings.Contains(stderr, "sandbox") || strings.Contains(stderr, "user namespace") {
-		return fail(exitEnv, "browser_sandbox", "这台电脑不让浏览器启用安全沙箱（常见于 root 用户、容器和新版 Ubuntu）").
-			hint("只录自己信任的网页时，可以加 --no-sandbox 再试")
+		const trusted = "只录自己信任的网页时，可以加 --no-sandbox 再试"
+		if raw, _ := os.ReadFile("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"); strings.TrimSpace(string(raw)) == "1" && os.Getuid() != 0 {
+			return fail(exitEnv, "browser_sandbox", "这台电脑不让浏览器启用安全沙箱：Ubuntu 23.10 起，系统默认不让没有登记过的程序使用沙箱要的功能").
+				hint("%s。要保留沙箱，请管理员照 Chromium 的说明为 %s 加一条 AppArmor 规则（我们没有实测过）：%s", trusted, bp.Path, sandboxDoc)
+		}
+		return fail(exitEnv, "browser_sandbox", "这台电脑不让浏览器启用安全沙箱（常见于 root 用户和容器）").
+			hint("先换成普通用户。%s", trusted)
 	}
 	lines := strings.Split(strings.TrimSpace(stderr), "\n")
 	return fail(exitEnv, "browser_failed", "浏览器启动不了：%s\n%s", bp.Path, strings.Join(lines[max(0, len(lines)-3):], "\n"))
@@ -296,7 +305,7 @@ func (b *browser) close() {
 			<-b.exited
 		}
 		for range 20 {
-			if os.RemoveAll(b.dir) == nil {
+			if b.work.remove() == nil {
 				return
 			}
 			time.Sleep(100 * time.Millisecond)

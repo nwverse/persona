@@ -58,7 +58,7 @@ func looksRandom(s string) bool {
 func mask(kind, s string) string {
 	r := []rune(s)
 	keep := func(head, tail int) string {
-		if len(r) <= head+tail+2 {
+		if len(r) <= 12 { // most of a short secret would show
 			return string(r[:1]) + "***"
 		}
 		return string(r[:head]) + "***" + string(r[len(r)-tail:])

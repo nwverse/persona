@@ -35,8 +35,9 @@ type Script struct {
 	Allow []string `json:"allow"`
 	Steps []Step   `json:"steps"`
 
-	Width  int `json:"-"`
-	Height int `json:"-"`
+	Width  int  `json:"-"`
+	Height int  `json:"-"`
+	Phone  bool `json:"-"` // laid out and touched like a phone
 }
 
 // Step does exactly one thing: open, click, type, press, scroll, wait or pause.
@@ -140,23 +141,32 @@ func (s *Script) normalize() error {
 	if s.Size == "" {
 		s.Size = "1280x800"
 	}
+	if s.Size == "phone" {
+		s.Size = "390x844"
+	}
 	m := sizeRE.FindStringSubmatch(s.Size)
 	if m == nil {
-		return bad("size 要写成 1280x800 这样")
+		return bad("size 要写成 1280x800 这样，或者写 phone")
 	}
 	s.Width, _ = strconv.Atoi(m[1])
 	s.Height, _ = strconv.Atoi(m[2])
-	if s.Width < 1280 || s.Height < 800 || s.Width > 1920 || s.Height > 1200 || s.Width%2 != 0 || s.Height%2 != 0 {
-		return bad("size 要在 1280x800 和 1920x1200 之间，并且宽高都是双数")
+	s.Phone = s.Width >= 360 && s.Width <= 480 && s.Height >= 640 && s.Height <= 932
+	if !s.Phone && (s.Width < 1280 || s.Height < 800 || s.Width > 1920 || s.Height > 1200 || s.Width%2 != 0 || s.Height%2 != 0) {
+		return bad("size 有两档：手机宽 360 到 480、高 640 到 932；桌面宽 1280 到 1920、高 800 到 1200，桌面的宽高要是双数。现在写的是 %s", s.Size)
 	}
 	if s.Scale == 0 {
 		s.Scale = 1
-		if s.Width <= 1440 && s.Height <= 900 {
+		if s.Phone {
+			s.Scale = 2
+		} else if s.Width <= 1440 && s.Height <= 900 {
 			s.Scale = 1.5
 		}
 	}
-	if s.Scale != 1 && s.Scale != 1.5 && s.Scale != 2 {
-		return bad("scale 只能是 1、1.5 或 2")
+	if s.Phone && s.Scale != 2 && s.Scale != 3 {
+		return bad("手机宽的 scale 只能是 2 或 3")
+	}
+	if !s.Phone && s.Scale != 1 && s.Scale != 1.5 && s.Scale != 2 {
+		return bad("桌面宽的 scale 只能是 1、1.5 或 2")
 	}
 	if float64(s.Width)*s.Scale > 2560 {
 		return bad("size 乘以 scale 之后太大，宽度最多 2560")
@@ -344,18 +354,23 @@ func (s *Script) Planned() float64 {
 	return t
 }
 
-// Describe names a step in messages and in the report.
+func stepNote(i int, text string) string { return fmt.Sprintf("第 %d 步：%s", i+1, text) }
+
+// Describe names a step in messages and in the report. Nothing that looks private is spelled out.
 func (st *Step) Describe() string {
+	target := redact(st.Target)
 	switch st.Kind {
+	case "open":
+		target = showURL(st.Target)
 	case "type":
-		return "在 " + st.Into + " 输入文字"
+		return "在 " + redact(st.Into) + " 输入文字"
 	case "scroll":
 		if st.Target == "" {
 			return fmt.Sprintf("滚动 %.0f 像素", st.ScrollBy)
 		}
-		return "滚动到 " + st.Target
+		return "滚动到 " + target
 	case "pause":
 		return fmt.Sprintf("停 %g 秒", *st.Pause)
 	}
-	return map[string]string{"open": "打开 ", "click": "点 ", "press": "按 ", "wait": "等 "}[st.Kind] + st.Target
+	return map[string]string{"open": "打开 ", "click": "点 ", "press": "按 ", "wait": "等 "}[st.Kind] + target
 }

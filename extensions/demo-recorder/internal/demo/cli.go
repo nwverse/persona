@@ -23,7 +23,7 @@ var sampleFS embed.FS
 
 const usage = `demo-recorder：把网页操作录成带字幕的视频
 
-  demo-recorder record <脚本.json> [-o 视频.mp4] [--force] [--json]   录一段
+  demo-recorder record <脚本.json> [-o 视频.mp4] [--force] [--json]   录一段。--force 开录前就删掉同名的旧视频
   demo-recorder check  <脚本.json> [--json]                          只检查脚本，估计时长，不录
   demo-recorder doctor [--json]                                      看这台电脑能不能录
   demo-recorder setup  [--font] [--yes]                              下载浏览器（或中文字体）；不加 --yes 只说明要占多少空间
@@ -41,8 +41,10 @@ type cli struct {
 
 // Main runs one command and returns the exit code.
 func Main(args []string, stdout, stderr io.Writer) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer stop()
+	// "| head" closes the pipe while the recording goes on. Caught, the signal only makes that write fail.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	return run(ctx, args, stdout, stderr)
 }
 
@@ -78,7 +80,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	var words []string
 	for rest := args[1:]; ; {
-		if err := fl.Parse(rest); err != nil {
+		if err := fl.Parse(rest); errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, usage)
+			return 0
+		} else if err != nil {
 			return c.fail(fail(exitScript, "usage", "参数不对：%v", err).hint("运行 demo-recorder help 看用法"), "")
 		}
 		if fl.NArg() == 0 {
@@ -90,6 +95,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	want := map[string]int{"record": 1, "check": 1, "sample": 1}[args[0]]
 	if len(words) != want {
 		return c.fail(fail(exitScript, "usage", "%s 后面要写 %d 个路径，现在是 %d 个", args[0], want, len(words)), "")
+	}
+	if args[0] != "check" && args[0] != "sample" {
+		clearLeftovers(os.TempDir(), os.Getuid())
+		clearLeftovers(dataDir(), os.Getuid())
 	}
 	switch args[0] {
 	case "record":
@@ -117,7 +126,17 @@ func (c *cli) emit(v any, text string) {
 
 func (c *cli) progress(s string) { fmt.Fprintln(c.err, s) }
 
-func (c *cli) fail(err error, lastFrame string) int {
+// picture is the last frame kept from a recording that failed.
+type picture struct {
+	path     string
+	findings []Finding
+	scanned  bool
+}
+
+func (c *cli) fail(err error, lastFrame string) int { return c.failWith(err, picture{path: lastFrame}) }
+
+func (c *cli) failWith(err error, last picture) int {
+	lastFrame := last.path
 	if errors.Is(err, context.Canceled) {
 		err = &Failure{Code: "interrupted", Msg: "被中断了，没有留下视频", Exit: 130}
 	}
@@ -128,7 +147,7 @@ func (c *cli) fail(err error, lastFrame string) int {
 	if c.json {
 		v := map[string]any{"ok": false, "error": f}
 		if lastFrame != "" {
-			v["last_frame"] = lastFrame
+			v["last_frame"], v["last_frame_sensitive"], v["last_frame_scanned"] = lastFrame, last.findings, last.scanned
 		}
 		c.emit(v, "")
 		return f.Exit
@@ -139,8 +158,33 @@ func (c *cli) fail(err error, lastFrame string) int {
 	fmt.Fprintln(c.err, f.Error())
 	if lastFrame != "" {
 		fmt.Fprintln(c.err, "停下时的画面："+lastFrame)
+		fmt.Fprint(c.err, pictureText(last))
 	}
 	return f.Exit
+}
+
+const cleanScan = "能读到的文字里没有扫到敏感内容。图片、背景图和画布里的字读不到，要看拼图。\n"
+
+func findingsText(list []Finding) string {
+	text := "画面里有疑似敏感的文字，先看过再发出去：\n"
+	for _, f := range list {
+		text += fmt.Sprintf("  第 %d 步  %s  %s\n", f.Step, f.Kind, f.Text)
+	}
+	return text
+}
+
+func pictureText(p picture) string {
+	text := ""
+	if len(p.findings) > 0 {
+		text = findingsText(p.findings)
+	}
+	switch {
+	case !p.scanned:
+		text += "网页已经没有回应，这张画面没法扫描，发出去之前请自己看一遍。\n"
+	case text == "":
+		text = "这张画面能读到的文字里没有扫到敏感内容，图片里的字要自己看。\n"
+	}
+	return text
 }
 
 func lengthNote(s float64) string {
@@ -165,11 +209,14 @@ func (c *cli) check(path string) int {
 	text := ""
 	for i := range s.Steps {
 		st := &s.Steps[i]
-		lines = append(lines, line{i + 1, st.Describe(), st.Caption, st.Planned()})
-		text += fmt.Sprintf("%2d. %4.1f 秒  %s  %s\n", i+1, st.Planned(), st.Describe(), st.Caption)
+		lines = append(lines, line{i + 1, st.Describe(), redact(st.Caption), st.Planned()})
+		text += fmt.Sprintf("%2d. %4.1f 秒  %s  %s\n", i+1, st.Planned(), st.Describe(), redact(st.Caption))
 	}
 	text += fmt.Sprintf("脚本没问题，共 %d 步，预计 %.0f 秒%s\n", len(s.Steps), s.Planned(), lengthNote(s.Planned()))
-	c.emit(map[string]any{"ok": true, "seconds": round2(s.Planned()), "steps": lines}, text)
+	for _, w := range s.Warnings() {
+		text += "注意：" + w + "\n"
+	}
+	c.emit(map[string]any{"ok": true, "seconds": round2(s.Planned()), "steps": lines, "warnings": s.Warnings()}, text)
 	return 0
 }
 
@@ -193,6 +240,7 @@ type Report struct {
 	Bytes     int          `json:"bytes"`
 	Codec     string       `json:"codec"`
 	Browser   string       `json:"browser"`
+	Drift     []float64    `json:"drift"` // per step, how far the played-back picture is from the drawn one, of 255
 	Steps     []StepResult `json:"steps"`
 	Sensitive []Finding    `json:"sensitive"`
 	Notes     []string     `json:"notes"`
@@ -217,10 +265,22 @@ func (c *cli) record(ctx context.Context, path string, o recordOptions) int {
 	if err != nil {
 		return c.fail(err, "")
 	}
-	// An older video left in place could be taken for the result of a run that failed.
-	for _, e := range []string{".mp4", ".webm", ".sheet.jpg", ".report.json", ".failed.jpg"} {
-		if _, err := os.Lstat(out + e); err != nil {
+	// A name ending in .webm asks for VP9. An .mp4 becomes a .webm only when the browser cannot encode H.264.
+	if ext == ".webm" && o.codec == "" {
+		o.codec = "vp9"
+	}
+	if o.codec == "vp9" {
+		ext = ".webm"
+	}
+	// An older video left in place could be taken for the result of a run that failed. Only this run's own names are
+	// touched: movie.webm next to movie.mp4 is another video.
+	for _, e := range []string{ext, ".sheet.jpg", ".report.json", ".failed.jpg"} {
+		st, err := os.Lstat(out + e)
+		if err != nil {
 			continue
+		}
+		if st.IsDir() {
+			return c.fail(fail(exitScript, "exists", "这个名字是一个文件夹：%s", out+e).hint("换个名字"), "")
 		}
 		if !o.force && e != ".failed.jpg" {
 			return c.fail(fail(exitScript, "exists", "文件已经在了：%s", out+e).hint("换个名字，或者加 --force 覆盖"), "")
@@ -228,6 +288,9 @@ func (c *cli) record(ctx context.Context, path string, o recordOptions) int {
 		if err := os.Remove(out + e); err != nil {
 			return c.fail(fail(exitEnv, "disk", "删不掉旧文件：%v", err), "")
 		}
+	}
+	for _, w := range s.Warnings() {
+		c.progress("注意：" + w)
 	}
 	if err := needSpace(os.TempDir(), 600e6, "录制时临时存画面"); err != nil {
 		return c.fail(err, "")
@@ -237,21 +300,18 @@ func (c *cli) record(ctx context.Context, path string, o recordOptions) int {
 	}
 	rep, last, err := c.recordTo(ctx, s, out, o)
 	if err != nil {
-		saved := ""
-		if len(last) > 0 && ctx.Err() == nil && os.WriteFile(out+".failed.jpg", last, 0o644) == nil {
-			saved = out + ".failed.jpg"
+		kept := picture{}
+		if last != nil && len(last.jpeg) > 0 && ctx.Err() == nil && os.WriteFile(out+".failed.jpg", last.jpeg, 0o644) == nil {
+			kept = picture{out + ".failed.jpg", last.findings, last.scanned}
 		}
-		return c.fail(err, saved)
+		return c.failWith(err, kept)
 	}
 	text := fmt.Sprintf("录好了：%s\n%.1f 秒，%d×%d，每秒 %d 帧，%.1f MB，共 %d 步\n拼图：%s\n报告：%s\n",
 		rep.Video, rep.Seconds, rep.Width, rep.Height, rep.FPS, float64(rep.Bytes)/1e6, len(rep.Steps), rep.Sheet, rep.Report)
 	if len(rep.Sensitive) == 0 {
-		text += "没有扫到疑似敏感的文字。\n"
+		text += cleanScan
 	} else {
-		text += "\n画面里有疑似敏感的文字，先看过再发出去：\n"
-		for _, f := range rep.Sensitive {
-			text += fmt.Sprintf("  第 %d 步  %s  %s\n", f.Step, f.Kind, f.Text)
-		}
+		text += "\n" + findingsText(rep.Sensitive)
 	}
 	for _, n := range rep.Notes {
 		text += "注意：" + n + "\n"
@@ -260,8 +320,15 @@ func (c *cli) record(ctx context.Context, path string, o recordOptions) int {
 	return 0
 }
 
+// lastFrame is the picture a failed recording leaves behind.
+type lastFrame struct {
+	jpeg     []byte
+	findings []Finding
+	scanned  bool
+}
+
 // recordTo makes the video and its companions. The files appear only when the video passed its check.
-func (c *cli) recordTo(ctx context.Context, s *Script, out string, o recordOptions) (_ *Report, last []byte, err error) {
+func (c *cli) recordTo(ctx context.Context, s *Script, out string, o recordOptions) (_ *Report, last *lastFrame, err error) {
 	r := newRecorder(ctx, s)
 	if s.Serve != "" {
 		base, stop, err := serveDir(s.Serve)
@@ -270,6 +337,7 @@ func (c *cli) recordTo(ctx context.Context, s *Script, out string, o recordOptio
 		}
 		defer stop()
 		r.base = base
+		r.pol.add(strings.TrimPrefix(base, "http://"))
 	}
 	ready := make(chan struct{})
 	r.b, err = launch(ctx, launchOptions{o.browser, o.noSandbox, s.Scale, s.Width, s.Height,
@@ -290,6 +358,13 @@ func (c *cli) recordTo(ctx context.Context, s *Script, out string, o recordOptio
 	if err != nil {
 		return nil, nil, err
 	}
+	ext := ".mp4"
+	if codec.Name == "vp9" {
+		ext = ".webm"
+	}
+	if _, err := os.Lstat(out + ext); err == nil {
+		return nil, nil, fail(exitScript, "exists", "这个浏览器只能录成 %s，而这个文件已经在了：%s", ext, out+ext).hint("用 -o 换个名字")
+	}
 	if err := r.preparePage(); err != nil {
 		return nil, nil, err
 	}
@@ -297,12 +372,14 @@ func (c *cli) recordTo(ctx context.Context, s *Script, out string, o recordOptio
 	runErr := r.run()
 	r.mu.Lock()
 	r.recording, r.armed = false, false
-	last = r.latest
 	r.mu.Unlock()
+	if runErr != nil && ctx.Err() != nil {
+		return nil, nil, runErr
+	}
+	// Read while the page is still there: making the video can fail too.
+	jpeg, found, scanned := r.lastPicture()
+	last = &lastFrame{jpeg, found, scanned}
 	if runErr != nil {
-		if last == nil && ctx.Err() == nil {
-			last = r.screenshot()
-		}
 		return nil, last, runErr
 	}
 	// The page is done; closing it leaves the memory to the encoder.
@@ -314,19 +391,15 @@ func (c *cli) recordTo(ctx context.Context, s *Script, out string, o recordOptio
 	if err != nil {
 		return nil, last, err
 	}
-	ext := ".mp4"
-	if codec.Name == "vp9" {
-		ext = ".webm"
-	}
 	for _, cap := range r.captions {
 		r.text.add(cap.Text, cap.N)
 	}
 	r.text.add(s.Title, 1)
-	rep := &Report{OK: true, Video: out + ext, Sheet: out + ".sheet.jpg", Report: out + ".report.json", Title: s.Title,
+	rep := &Report{OK: true, Video: out + ext, Sheet: out + ".sheet.jpg", Report: out + ".report.json", Title: redact(s.Title),
 		Seconds: round2(float64(v.frames) / fps), Frames: v.frames, FPS: fps, Width: v.width, Height: v.height, Bytes: len(v.data),
-		Codec: codec.Name, Browser: r.b.version, Steps: r.results, Sensitive: r.text.findings(), Notes: []string{}}
+		Codec: codec.Name, Browser: r.b.version, Steps: r.results, Drift: v.drift, Sensitive: r.text.findings(), Notes: s.Warnings()}
 	if r.opaque {
-		rep.Notes = append(rep.Notes, "画面里有图片、画布或视频，里面的字扫不到，请看拼图")
+		rep.Notes = append(rep.Notes, "画面里有图片、背景图、画布或视频，里面的字扫不到，请看拼图")
 	}
 	if n := lengthNote(rep.Seconds); n != "" {
 		rep.Notes = append(rep.Notes, fmt.Sprintf("视频长 %.0f 秒%s", rep.Seconds, n))
@@ -335,14 +408,14 @@ func (c *cli) recordTo(ctx context.Context, s *Script, out string, o recordOptio
 	if err != nil {
 		return nil, last, err
 	}
-	// The video goes last: when it is there, everything is.
+	// The report says the video is there, so it goes last.
 	for _, f := range []struct {
 		path string
 		data []byte
-	}{{rep.Sheet, v.sheet}, {rep.Report, append(raw, '\n')}, {rep.Video, v.data}} {
+	}{{rep.Sheet, v.sheet}, {rep.Video, v.data}, {rep.Report, append(raw, '\n')}} {
 		if err := writeFile(f.path, f.data); err != nil {
 			os.Remove(rep.Sheet)
-			os.Remove(rep.Report)
+			os.Remove(rep.Video)
 			return nil, last, fail(exitEnv, "disk", "存不了 %s：%v", f.path, err)
 		}
 	}

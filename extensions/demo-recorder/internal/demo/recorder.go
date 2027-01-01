@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,9 +38,11 @@ type move struct {
 }
 
 type click struct {
-	T float64 `json:"t"`
-	X float64 `json:"x"`
-	Y float64 `json:"y"`
+	T  float64 `json:"t"`
+	X  float64 `json:"x"`
+	Y  float64 `json:"y"`
+	D  float64 `json:"d,omitempty"`  // a drag: how long
+	DY float64 `json:"dy,omitempty"` // and how far down
 }
 
 type keyHint struct {
@@ -97,6 +101,7 @@ type recorder struct {
 	step      int
 	text      screenText
 	opaque    bool
+	recent    string // the text read last, for a picture kept after a failure
 
 	x, y     float64
 	moves    []move
@@ -211,14 +216,14 @@ func (r *recorder) onEvent(e event) {
 	case "Page.frameNavigated":
 		switch {
 		case p.Frame.Unreachable != "" && p.Frame.Parent == "":
-			r.setFault(fail(exitStep, "page_unreachable", "网页打不开：%s", shortURL(p.Frame.Unreachable)))
+			r.setFault(fail(exitStep, "page_unreachable", "网页打不开：%s", showURL(p.Frame.Unreachable)))
 		case p.Frame.Unreachable == "" && !r.pol.allowed(p.Frame.URL):
 			r.setFault(blocked(p.Frame.URL))
 		}
 	case "Page.javascriptDialogOpening":
 		r.b.post(r.page, "Page.handleJavaScriptDialog", map[string]any{"accept": p.Type == "beforeunload"})
 		if p.Type != "beforeunload" {
-			r.setFault(fail(exitStep, "dialog", "网页弹出了系统对话框，录不进画面：%s", clip(p.Message, 60)))
+			r.setFault(fail(exitStep, "dialog", "网页弹出了系统对话框，录不进画面：%s", quote(p.Message, 60)))
 		}
 	case "Network.requestWillBeSent":
 		if p.Type == "Document" && p.FrameID == r.mainFrame {
@@ -228,7 +233,7 @@ func (r *recorder) onEvent(e event) {
 		}
 	case "Network.responseReceived":
 		if p.Type == "Document" && p.FrameID == r.mainFrame && p.Response.Status >= 400 {
-			r.setFault(fail(exitStep, "http_status", "网页返回错误 %d：%s", p.Response.Status, shortURL(p.Response.URL)))
+			r.setFault(fail(exitStep, "http_status", "网页返回错误 %d：%s", p.Response.Status, showURL(p.Response.URL)))
 		}
 	case "Network.loadingFailed":
 		r.mu.Lock()
@@ -266,7 +271,7 @@ func (r *recorder) onAttached(e event) {
 		r.b.post("", "Target.closeTarget", map[string]any{"targetId": p.Info.ID})
 		return
 	case armed && p.Info.Type == "iframe":
-		r.setFault(fail(exitStep, "frame_unchecked", "网页里有一块没法检查的内嵌页：%s", shortURL(p.Info.URL)))
+		r.setFault(fail(exitStep, "frame_unchecked", "网页里有一块没法检查的内嵌页：%s", showURL(p.Info.URL)))
 		return
 	}
 	r.b.post(p.Session, "Runtime.runIfWaitingForDebugger", nil)
@@ -301,22 +306,12 @@ func (r *recorder) onRequest(e event) {
 }
 
 func blocked(url string) error {
-	return fail(exitStep, "site_not_allowed", "网页要跳到脚本里没写明的网站：%s", shortURL(url)).
-		hint("确实要录它，就把域名加进脚本的 allow")
-}
-
-// shortURL leaves out the query and the user info: they may carry a token, and messages get pasted around.
-func shortURL(raw string) string {
-	raw, _, _ = strings.Cut(raw, "?")
-	raw, _, _ = strings.Cut(raw, "#")
-	if scheme, rest, ok := strings.Cut(raw, "://"); ok {
-		host, path, _ := strings.Cut(rest, "/")
-		if i := strings.LastIndexByte(host, '@'); i >= 0 {
-			host = host[i+1:]
-		}
-		raw = scheme + "://" + host + "/" + path
+	if u, err := neturl.Parse(url); err == nil && isLoopback(u.Hostname()) {
+		return fail(exitStep, "local_not_allowed", "网页要打开这台电脑上的地址，脚本里没有写明：%s", showURL(url)).
+			hint("脚本里有外部网站时，本机地址也要写明。确实要录它，就把 %s 加进 allow", u.Host)
 	}
-	return clip(raw, 100)
+	return fail(exitStep, "site_not_allowed", "网页要跳到脚本里没写明的网站：%s", showURL(url)).
+		hint("确实要录它，就把域名加进脚本的 allow")
 }
 
 func clip(s string, n int) string {
@@ -330,7 +325,7 @@ func netFailure(text, url string) error {
 	name := strings.TrimPrefix(text, "net::")
 	where := ""
 	if url != "" {
-		where = "：" + shortURL(url)
+		where = "：" + showURL(url)
 	}
 	switch name {
 	case "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED", "ERR_NETWORK_CHANGED", "ERR_ADDRESS_UNREACHABLE",
@@ -433,22 +428,36 @@ func (r *recorder) preparePage() error {
 		return err
 	}
 	r.mainFrame = tree.FrameTree.Frame.ID
-	for _, c := range []struct {
+	type command struct {
 		method string
 		params any
-	}{
+	}
+	commands := []command{
 		{"Fetch.enable", map[string]any{"patterns": []any{map[string]string{"resourceType": "Document"}}}},
 		{"Network.enable", nil},
 		{"Page.enable", nil},
 		{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": pageJS, "worldName": world}},
 		{"Runtime.enable", nil},
-		{"Emulation.setDeviceMetricsOverride", map[string]any{"width": r.s.Width, "height": r.s.Height, "deviceScaleFactor": 0, "mobile": false}},
+		{"Emulation.setDeviceMetricsOverride", map[string]any{"width": r.s.Width, "height": r.s.Height, "deviceScaleFactor": 0, "mobile": r.s.Phone}},
 		{"Emulation.setEmulatedMedia", map[string]any{"features": []any{map[string]string{"name": "prefers-color-scheme", "value": r.s.Theme}}}},
 		{"Emulation.setLocaleOverride", map[string]any{"locale": locale}},
 		{"Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true}},
 		{"Network.setExtraHTTPHeaders", map[string]any{"headers": map[string]string{"Accept-Language": locale}}},
 		{"Page.startScreencast", map[string]any{"format": "jpeg", "quality": 92, "maxWidth": 4096, "maxHeight": 4096, "everyNthFrame": 1}},
-	} {
+	}
+	if r.s.Phone {
+		// The user agent names the browser that is really running, as it would on an Android phone.
+		major, _, _ := strings.Cut(strings.TrimLeft(r.b.version, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ/"), ".")
+		brands := []map[string]string{{"brand": "Chromium", "version": major}}
+		commands = append([]command{
+			{"Emulation.setTouchEmulationEnabled", map[string]any{"enabled": true, "maxTouchPoints": 5}},
+			{"Emulation.setUserAgentOverride", map[string]any{
+				"userAgent":      "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + major + ".0.0.0 Mobile Safari/537.36",
+				"acceptLanguage": locale, "platform": "Linux armv8l",
+				"userAgentMetadata": map[string]any{"brands": brands, "platform": "Android", "platformVersion": "10", "architecture": "", "model": "K", "mobile": true}}},
+		}, commands...)
+	}
+	for _, c := range commands {
 		if err := r.b.call(r.ctx, page, c.method, c.params, nil); err != nil {
 			return err
 		}
@@ -493,8 +502,9 @@ func (r *recorder) sleep(t float64) error {
 
 func (r *recorder) pause(d float64) error { return r.sleep(r.now() + d) }
 
-// sample reads the text on screen in every frame of the page.
-func (r *recorder) sample() error {
+// sample reads the text on screen in every frame of the page. A full one also reads text from style sheets and from
+// closed components.
+func (r *recorder) sample(ctx context.Context, full bool) error {
 	r.mu.Lock()
 	step := r.step
 	ids := map[string]int{}
@@ -505,12 +515,18 @@ func (r *recorder) sample() error {
 	if ids[r.mainFrame] == 0 {
 		return errNoWorld
 	}
+	if full {
+		if err := r.adoptClosed(ctx, ids); err != nil {
+			return err
+		}
+	}
+	all := ""
 	for f, id := range ids {
 		var t struct {
 			Text   string `json:"text"`
 			Opaque int    `json:"opaque"`
 		}
-		if err := r.b.eval(r.ctx, r.page, id, &t, "() => __dr.text()"); err != nil {
+		if err := r.b.eval(ctx, r.page, id, &t, "f => __dr.text(f)", full); err != nil {
 			if f == r.mainFrame {
 				return err
 			}
@@ -520,8 +536,87 @@ func (r *recorder) sample() error {
 		r.text.add(t.Text, step)
 		r.opaque = r.opaque || t.Opaque > 0
 		r.mu.Unlock()
+		all += t.Text + "\n"
 	}
+	r.mu.Lock()
+	r.recent = all
+	r.mu.Unlock()
 	return nil
+}
+
+type domNode struct {
+	Backend  int       `json:"backendNodeId"`
+	FrameID  string    `json:"frameId"`
+	Kind     string    `json:"shadowRootType"`
+	Children []domNode `json:"children"`
+	Shadows  []domNode `json:"shadowRoots"`
+	Document *domNode  `json:"contentDocument"`
+}
+
+// adoptClosed hands closed shadow roots to the page script, which cannot find them by itself: their text is as visible
+// as any other.
+func (r *recorder) adoptClosed(ctx context.Context, worlds map[string]int) error {
+	var doc struct {
+		Root domNode `json:"root"`
+	}
+	if err := r.b.call(ctx, r.page, "DOM.getDocument", map[string]any{"depth": -1, "pierce": true}, &doc); err != nil {
+		return err
+	}
+	var walk func(n *domNode, frame string) error
+	walk = func(n *domNode, frame string) error {
+		if n.Kind == "closed" && worlds[frame] != 0 {
+			var o struct {
+				Object struct {
+					ID string `json:"objectId"`
+				} `json:"object"`
+			}
+			if err := r.b.call(ctx, r.page, "DOM.resolveNode", map[string]any{"backendNodeId": n.Backend, "executionContextId": worlds[frame]}, &o); err != nil {
+				return err
+			}
+			if err := r.b.call(ctx, r.page, "Runtime.callFunctionOn", map[string]any{"objectId": o.Object.ID,
+				"functionDeclaration": "function () { __dr.adopt(this); }"}, nil); err != nil {
+				return err
+			}
+		}
+		if n.Document != nil {
+			if err := walk(n.Document, n.FrameID); err != nil {
+				return err
+			}
+		}
+		for _, list := range [][]domNode{n.Shadows, n.Children} {
+			for i := range list {
+				if err := walk(&list[i], frame); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return walk(&doc.Root, r.mainFrame)
+}
+
+// lastPicture is what a failed recording shows, with what the scan says about it. scanned is false when the page no
+// longer answers, so that silence is not taken for a clean picture.
+func (r *recorder) lastPicture() (jpeg []byte, findings []Finding, scanned bool) {
+	r.mu.Lock()
+	jpeg, step := r.latest, r.step
+	before := r.recent
+	r.mu.Unlock()
+	if jpeg == nil {
+		jpeg = r.screenshot()
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, 3*time.Second)
+	defer cancel()
+	err := r.sample(ctx, true)
+	// The picture may be older than the page is now, so both texts count.
+	var text screenText
+	text.add(before, step)
+	if err == nil {
+		r.mu.Lock()
+		text.add(r.recent, step)
+		r.mu.Unlock()
+	}
+	return jpeg, text.findings(), err == nil
 }
 
 func (r *recorder) isLoading() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.loading }
@@ -538,7 +633,7 @@ func (r *recorder) run() error {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				r.sample()
+				r.sample(ctx, false)
 			}
 		}
 	}()
@@ -606,7 +701,7 @@ func (r *recorder) runStep(i int, st *Step) error {
 		end = now
 	}
 	r.end = end
-	r.results = append(r.results, StepResult{i + 1, st.Kind, st.Describe(), st.Caption, round2(start), round2(end)})
+	r.results = append(r.results, StepResult{i + 1, st.Kind, st.Describe(), redact(st.Caption), round2(start), round2(end)})
 	return r.faultErr()
 }
 
@@ -627,7 +722,7 @@ func (r *recorder) screenshot() []byte {
 func (r *recorder) readScreen() error {
 	var err error
 	for range 10 {
-		if err = r.sample(); err == nil {
+		if err = r.sample(r.ctx, true); err == nil {
 			return nil
 		}
 		if err := r.pause(.2); err != nil {
@@ -670,7 +765,7 @@ func (r *recorder) open(st *Step) error {
 	}
 	if err := r.b.call(ctx, r.page, "Page.navigate", map[string]any{"url": url}, &nav); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return fail(exitStep, "timeout", "等了 %g 秒，网页还没有响应：%s", st.Timeout, shortURL(url))
+			return fail(exitStep, "timeout", "等了 %g 秒，网页还没有响应：%s", st.Timeout, showURL(url))
 		}
 		return err
 	}
@@ -713,10 +808,14 @@ type found struct {
 	By       string  `json:"by"`
 	Left     float64 `json:"left"`
 	Top      float64 `json:"top"`
-	X        float64 `json:"x"`
+	X        float64 `json:"x"` // where input goes
 	Y        float64 `json:"y"`
+	SeenX    float64 `json:"seenX"` // where that is in the picture: a phone may show a wide page smaller
+	SeenY    float64 `json:"seenY"`
 	Off      bool    `json:"off"`
 	Disabled bool    `json:"disabled"`
+	Under    bool    `json:"under"`  // covered by a bar that does not scroll with the page
+	Partly   bool    `json:"partly"` // the same for its upper or lower edge
 }
 
 // locate waits for exactly one visible element that stands still inside the window; to be clicked it must also be
@@ -730,11 +829,17 @@ func (r *recorder) locate(st *Step, sel string, clickable bool) (found, error) {
 		if err := r.js(&f, "(s, n) => __dr.find(s, n)", sel, st.Nth); err != nil {
 			f = found{State: "loading"}
 		}
-		good := f.State == "ok" && !f.Off && (!clickable || !f.Disabled && f.By == "")
+		// A click needs the middle of the element; something to be looked at should be free of bars altogether, but is
+		// fine where it is when scrolling cannot bring it out.
+		f.Under = f.Under || !clickable && f.Partly
+		if !clickable && f.Under && r.now()-shown < 1.5 && r.now()-shown > 1 {
+			f.Under = false
+		}
+		good := f.State == "ok" && !f.Off && !f.Under && (!clickable || !f.Disabled && f.By == "")
 		switch {
 		case f.State == "bad":
-			return f, fail(exitStep, "bad_selector", "选择器写错了：%s", sel)
-		case f.State == "ok" && f.Off && r.now()-shown > 1.5:
+			return f, fail(exitStep, "bad_selector", "选择器写错了：%s", quote(sel, 100))
+		case f.State == "ok" && (f.Off || f.Under) && r.now()-shown > 1.5:
 			shown = r.now()
 			r.js(nil, "(s, n) => __dr.show(s, n)", sel, st.Nth)
 		case good && prev.State == "ok" && prev.Left == f.Left && prev.Top == f.Top:
@@ -746,7 +851,7 @@ func (r *recorder) locate(st *Step, sel string, clickable bool) (found, error) {
 		}
 		prev = f
 		if r.now() > deadline {
-			return f, notFound(sel, f, st)
+			return f, r.notFound(sel, f, st)
 		}
 		if err := r.pause(.05); err != nil {
 			return f, err
@@ -754,7 +859,12 @@ func (r *recorder) locate(st *Step, sel string, clickable bool) (found, error) {
 	}
 }
 
-func notFound(sel string, f found, st *Step) error {
+func (r *recorder) notFound(sel string, f found, st *Step) error {
+	sel, raw := quote(sel, 100), sel
+	if (f.State == "none" || f.State == "hidden") && r.inInnerFrame(raw) {
+		return fail(exitStep, "in_frame", "元素 %s 在内嵌页（iframe）里，现在还不支持操作内嵌页", sel).
+			hint("脚本里直接 open 那个内嵌页的地址来录")
+	}
 	wait := fmt.Sprintf("等了 %g 秒，", st.Timeout)
 	switch {
 	case f.State == "none":
@@ -777,6 +887,25 @@ func notFound(sel string, f found, st *Step) error {
 	return fail(exitStep, "unstable", "%s元素 %s 一直在动", wait, sel)
 }
 
+// inInnerFrame looks for the element in the frames inside the page, where steps do not reach.
+func (r *recorder) inInnerFrame(sel string) bool {
+	r.mu.Lock()
+	ids := []int{}
+	for f, id := range r.worlds {
+		if f != r.mainFrame {
+			ids = append(ids, id)
+		}
+	}
+	r.mu.Unlock()
+	for _, id := range ids {
+		var f found
+		if r.b.eval(r.ctx, r.page, id, &f, "s => __dr.has(s)", sel) == nil && f.State == "ok" {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *recorder) mouse(kind string, x, y float64, extra map[string]any) error {
 	p := map[string]any{"type": kind, "x": x, "y": y}
 	for k, v := range extra {
@@ -786,6 +915,10 @@ func (r *recorder) mouse(kind string, x, y float64, extra map[string]any) error 
 }
 
 func (r *recorder) moveTo(x, y float64) error {
+	if r.s.Phone { // a finger leaves no trace on its way
+		r.x, r.y = x, y
+		return r.pause(moveTime)
+	}
 	m := move{r.now(), moveTime, r.x, r.y, x, y}
 	r.moves = append(r.moves, m)
 	for {
@@ -823,15 +956,72 @@ func (r *recorder) click(st *Step, sel string) error {
 			if try < 3 {
 				continue
 			}
-			return fail(exitStep, "unstable", "元素 %s 在鼠标移过去之后变了位置或被挡住，点不准", sel)
+			return fail(exitStep, "unstable", "元素 %s 在鼠标移过去之后变了位置或被挡住，点不准", quote(sel, 100))
 		}
-		r.clicks = append(r.clicks, click{r.now(), f.X, f.Y})
+		r.clicks = append(r.clicks, click{T: r.now(), X: f.SeenX, Y: f.SeenY})
+		if r.s.Phone {
+			return r.tap(f.X, f.Y)
+		}
 		button := map[string]any{"button": "left", "clickCount": 1}
 		if err := r.mouse("mousePressed", f.X, f.Y, button); err != nil {
 			return err
 		}
 		return r.mouse("mouseReleased", f.X, f.Y, button)
 	}
+}
+
+func (r *recorder) touch(kind string, x, y float64) error {
+	points := []map[string]float64{}
+	if kind != "touchEnd" {
+		points = append(points, map[string]float64{"x": x, "y": y})
+	}
+	return r.b.call(r.ctx, r.page, "Input.dispatchTouchEvent", map[string]any{"type": kind, "touchPoints": points}, nil)
+}
+
+func (r *recorder) tap(x, y float64) error {
+	if err := r.touch("touchStart", x, y); err != nil {
+		return err
+	}
+	if err := r.pause(.06); err != nil {
+		return err
+	}
+	return r.touch("touchEnd", 0, 0)
+}
+
+// swipe drags the page with a finger around the middle of the screen, as far as one stroke reaches at a time. The
+// moves are sent one by one: the protocol's own scroll gesture does nothing in Chromium on Linux.
+func (r *recorder) swipe(by float64) error {
+	zoom := 1.0
+	if err := r.js(&zoom, "() => __dr.zoom()"); err != nil {
+		return err
+	}
+	w, h := float64(r.s.Width)/zoom, float64(r.s.Height)/zoom
+	strokes := math.Ceil(math.Abs(by) / (h * .5))
+	d, each := by/strokes, max(.3, .8/strokes)
+	for range int(strokes) {
+		x, y, start := w*.6, h/2+d/2, r.now()
+		r.clicks = append(r.clicks, click{start, x * zoom, y * zoom, each, -d * zoom})
+		if err := r.touch("touchStart", x, y); err != nil {
+			return err
+		}
+		for p := 0.0; p < 1; {
+			if err := r.pause(.016); err != nil {
+				return err
+			}
+			p = min(1, (r.now()-start)/each)
+			if err := r.touch("touchMove", x, y-d*p); err != nil {
+				return err
+			}
+		}
+		// Resting before it lifts keeps the page from gliding on.
+		if err := r.pause(.1); err != nil {
+			return err
+		}
+		if err := r.touch("touchEnd", 0, 0); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *recorder) keyEvent(kind string, k key, modifiers int) error {
@@ -859,7 +1049,7 @@ func (r *recorder) typeText(st *Step) error {
 		}
 	}
 	if !focused {
-		return fail(exitStep, "not_editable", "%s 不能输入文字", st.Into)
+		return fail(exitStep, "not_editable", "%s 不能输入文字", quote(st.Into, 100))
 	}
 	if st.Clear {
 		if err := r.js(nil, "(s, n) => __dr.select(s, n)", st.Into, st.Nth); err != nil {
@@ -897,7 +1087,7 @@ func (r *recorder) typeText(st *Step) error {
 		return nil // typing itself moved the page on
 	}
 	if !strings.Contains(lettersOnly(*got), lettersOnly(st.Target)) {
-		return fail(exitStep, "not_typed", "输入之后，%s 里不是要输入的内容", st.Into)
+		return fail(exitStep, "not_typed", "输入之后，%s 里不是要输入的内容", quote(st.Into, 100))
 	}
 	return nil
 }
@@ -949,9 +1139,15 @@ func (r *recorder) scroll(st *Step) error {
 		_, err := r.locate(st, st.Target, false)
 		return err
 	}
-	var before, after int
+	var before int
 	if err := r.js(&before, "() => __dr.scrolls()"); err != nil {
 		return err
+	}
+	if r.s.Phone {
+		if err := r.swipe(st.ScrollBy); err != nil {
+			return err
+		}
+		return r.scrolled(before)
 	}
 	const slices = 40
 	start := r.now()
@@ -963,7 +1159,12 @@ func (r *recorder) scroll(st *Step) error {
 			return err
 		}
 	}
+	return r.scrolled(before)
+}
+
+func (r *recorder) scrolled(before int) error {
 	for range 10 {
+		var after int
 		if err := r.js(&after, "() => __dr.scrolls()"); err == nil && after != before {
 			return nil
 		}
@@ -982,12 +1183,19 @@ func (r *recorder) waitFor(st *Step) error {
 		}
 		switch f.State {
 		case "ok":
-			return nil
+			// The caption is about to talk about it, so bring it on screen.
+			at := *st
+			at.Nth, at.Timeout = max(1, st.Nth), max(1, deadline-r.now())
+			if f = (found{}); r.js(&f, "(s, n) => __dr.find(s, n)", st.Target, at.Nth) == nil && (f.State == "ok" && !f.Off && !f.Under && !f.Partly) {
+				return nil
+			}
+			_, err := r.locate(&at, st.Target, false)
+			return err
 		case "bad":
-			return fail(exitStep, "bad_selector", "选择器写错了：%s", st.Target)
+			return fail(exitStep, "bad_selector", "选择器写错了：%s", quote(st.Target, 100))
 		}
 		if r.now() > deadline {
-			return notFound(st.Target, f, st)
+			return r.notFound(st.Target, f, st)
 		}
 		if err := r.pause(.05); err != nil {
 			return err

@@ -19,6 +19,9 @@ import (
 
 // These tests drive a real browser. DEMO_RECORDER_REQUIRE_BROWSER=1 makes a missing one an error instead of a skip.
 func TestMain(m *testing.M) {
+	if os.Getenv("DEMO_RECORDER_CHILD") != "" {
+		os.Exit(m.Run())
+	}
 	tmp, err := os.MkdirTemp("", "drtest-")
 	if err != nil {
 		panic(err)
@@ -196,7 +199,7 @@ func TestRecordsAcrossPagesAndScansThem(t *testing.T) {
 	for _, f := range r.Sensitive {
 		got[f.Kind+" "+f.Text] = f.Step
 	}
-	for want, step := range map[string]int{"邮箱 l***@example.com": 1, "内网地址 10.20.*.*": 1, "邮箱 w***@example.com": 2, "手机号 138***00": 4, "内网地址 f***.internal": 4} {
+	for want, step := range map[string]int{"邮箱 l***@example.com": 1, "内网地址 10.20.*.*": 1, "邮箱 w***@example.com": 2, "手机号 1***": 4, "内网地址 f***.internal": 4} {
 		if s, ok := got[want]; !ok || s < step || s > step+1 {
 			t.Errorf("%s: step %d, want %d; all: %v", want, s, step, got)
 		}

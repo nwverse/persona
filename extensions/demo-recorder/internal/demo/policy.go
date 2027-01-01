@@ -4,11 +4,16 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
-// policy decides which pages may be shown: this computer's own addresses and what the script names.
-type policy struct{ allow []string }
+// policy decides which pages may be shown: what the script names and, when it names no outside site, every address of
+// this computer. An outside page could otherwise embed a local service and have it recorded.
+type policy struct {
+	allow   []string
+	outside bool
+}
 
 var hostRE = regexp.MustCompile(`^(\*\.)?[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$`)
 
@@ -23,11 +28,16 @@ func checkAllowEntry(a string) error {
 func checkOpenURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return fail(exitScript, "script_invalid", "open 的地址要以 http:// 或 https:// 开头：%s", raw).
+		return fail(exitScript, "script_invalid", "open 的地址要以 http:// 或 https:// 开头：%s", showURL(raw)).
 			hint("本机的网页文件请用 serve 写文件夹，再 open \"/index.html\"")
 	}
 	if u.User != nil {
 		return fail(exitScript, "script_invalid", "open 的地址里不要写用户名和密码")
+	}
+	for _, r := range u.Hostname() {
+		if r > 127 {
+			return fail(exitScript, "script_invalid", "open 里的域名请写成 xn-- 开头的形式（浏览器地址栏复制出来就是）")
+		}
 	}
 	return nil
 }
@@ -35,21 +45,58 @@ func checkOpenURL(raw string) error {
 func newPolicy(s *Script) *policy {
 	p := &policy{}
 	for _, a := range s.Allow {
-		p.allow = append(p.allow, strings.ToLower(a))
+		p.add(a)
 	}
 	for _, st := range s.Steps {
 		if st.Kind != "open" {
 			continue
 		}
 		if u, err := url.Parse(st.Target); err == nil && u.Host != "" {
-			p.allow = append(p.allow, strings.ToLower(u.Host))
+			p.add(u.Host)
 		}
 	}
 	return p
 }
 
+func (p *policy) add(entry string) {
+	host, port := entry, ""
+	if h, pt, err := net.SplitHostPort(entry); err == nil {
+		host, port = h, pt
+	}
+	host = plainHost(host)
+	p.outside = p.outside || !isLoopback(host)
+	if port != "" {
+		host = net.JoinHostPort(host, port)
+	}
+	p.allow = append(p.allow, host)
+}
+
+// plainHost writes a host the way the browser reports it: lower case, no final dot, and 2130706433 or 0x7f.1 as
+// 127.0.0.1. Without this a script's own address would be refused as one it does not name.
+func plainHost(host string) string {
+	host = strings.Trim(strings.TrimSuffix(strings.ToLower(host), "."), "[]")
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return host
+	}
+	var ip uint64
+	for i, part := range parts {
+		n, err := strconv.ParseUint(part, 0, 64) // 0x is hexadecimal and a leading 0 octal, as in browsers
+		last := i == len(parts)-1
+		if err != nil || strings.ContainsAny(part, "_ob") && !strings.HasPrefix(part, "0x") || !last && n > 255 || last && n >= 1<<(8*(4-i)) {
+			return host
+		}
+		if last {
+			ip |= n
+		} else {
+			ip |= n << (8 * (3 - i))
+		}
+	}
+	return net.IPv4(byte(ip>>24), byte(ip>>16), byte(ip>>8), byte(ip)).String()
+}
+
 func isLoopback(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	host = plainHost(host)
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
@@ -71,8 +118,9 @@ func (p *policy) allowed(raw string) bool {
 	default:
 		return false
 	}
-	host, port := strings.TrimSuffix(strings.ToLower(u.Hostname()), "."), u.Port()
-	if isLoopback(host) {
+	host, port := plainHost(u.Hostname()), u.Port()
+	local := isLoopback(host)
+	if local && !p.outside {
 		return true
 	}
 	if port == "" {
@@ -83,7 +131,7 @@ func (p *policy) allowed(raw string) bool {
 		if h, pt, err := net.SplitHostPort(a); err == nil {
 			name, want = h, pt
 		}
-		if want == "" && port != "80" && port != "443" || want != "" && want != port {
+		if want == "" && !local && port != "80" && port != "443" || want != "" && want != port {
 			continue
 		}
 		if suffix, ok := strings.CutPrefix(name, "*"); ok {

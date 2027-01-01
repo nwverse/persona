@@ -48,7 +48,7 @@ func parseKeys(s string) ([]key, error) {
 		if i < len(parts)-1 {
 			k, ok := modifierKeys[name]
 			if !ok {
-				return nil, fail(exitScript, "script_invalid", "press 里不认识的组合键：%s", p)
+				return nil, fail(exitScript, "script_invalid", "press 里不认识的组合键：%s", quote(p, 40))
 			}
 			out = append(out, k)
 			continue
@@ -59,7 +59,7 @@ func parseKeys(s string) ([]key, error) {
 		}
 		r, n := utf8.DecodeRuneInString(name)
 		if n == 0 || n != len(name) || r > unicode.MaxASCII || !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '/') {
-			return nil, fail(exitScript, "script_invalid", "press 里不认识的键：%s", p)
+			return nil, fail(exitScript, "script_invalid", "press 里不认识的键：%s", quote(p, 40))
 		}
 		up := strings.ToUpper(name)
 		k := key{Label: up, Key: name, Code: "Key" + up, VK: int(up[0]), Text: name}
