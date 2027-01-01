@@ -3,6 +3,7 @@
 package node
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -31,7 +34,7 @@ func TestTaskInstructionsCodexStartAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(ran, codexTaskConfig(rules)) {
+	if !slices.Contains(ran, codexterminal.TaskConfig(rules)) {
 		t.Fatalf("argv=%q", ran)
 	}
 	s := decodeSessions(t, []any{res["session"]})[0]
@@ -43,7 +46,7 @@ func TestTaskInstructionsCodexStartAndRestore(t *testing.T) {
 	if !ok || !strings.Contains(strings.Join(argv, " "), "developer_instructions=") {
 		t.Fatalf("restore=%q %v", argv, ok)
 	}
-	raw, err := os.ReadFile(n.codexPath(s.SessionID))
+	raw, err := os.ReadFile(n.identityReader().Path(s.SessionID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +191,8 @@ func TestTaskInstructionsClaudeFileRestoreAndHook(t *testing.T) {
 	if !ok || !strings.Contains(strings.Join(argv, " "), "--append-system-prompt-file") || strings.Contains(strings.Join(argv, " "), rules) {
 		t.Fatalf("restore=%q %v", argv, ok)
 	}
-	if out := n.closeoutStart(t.Context(), sockRequest{Kind: "hook", Pane: "w1:p1"}, startHook(startID)); out != nil || asked.Load() != 0 {
+	rawStart, _ := json.Marshal(startHook(startID))
+	if out, err := n.hookRequest(t.Context(), sockRequest{Kind: "hook", Pane: "w1:p1", Input: rawStart}, nil, nil); err != nil || out != nil || asked.Load() != 0 {
 		t.Fatalf("duplicate guidance=%v asks=%d", out, asked.Load())
 	}
 }

@@ -6,16 +6,17 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func (n *Node) RefreshPaneAfterExit(pane string, herdrOnly bool) {
-	ended, changed := scan.New(n.hosts, &n.panes).Evict(pane, herdrOnly, n.paneGrants())
+	ended, changed := scan.New(n.hosts, &n.panes).Evict(pane, herdrOnly, readonlyreport.NewPaneGrants(&n.reportGrants))
 	if !changed {
 		return
 	}
-	n.codexWaitEnded(ended)
+	n.waitDriver().Ended(ended)
 	n.events.PanesChanged(&n.panes)
 	n.notifySessionsSoon()
 	if n.events != nil {

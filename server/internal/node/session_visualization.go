@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
@@ -38,7 +40,7 @@ func (n *Node) visualizationHTML(ctx context.Context, sessionID, itemID string) 
 	}
 	home, ownerID := n.codexHome(), cmp.Or(src.Thread(), sessionID)
 	if n.sessionScope == nil {
-		home = cmp.Or(src.Home(), n.legacyCodexHome())
+		home = cmp.Or(src.Home(), n.identityReader().LegacyHome())
 	}
-	return secgate.ReadCodex(home, ownerID, mainThread(home, ownerID), it.Visualization.Path, validID)
+	return secgate.ReadCodex(home, ownerID, codexhistory.MainThread(home, ownerID), it.Visualization.Path, validID)
 }

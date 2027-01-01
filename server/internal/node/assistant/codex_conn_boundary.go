@@ -4,12 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"path/filepath"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
-	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -58,34 +56,6 @@ func (c *CodexConn) TrustGateHook(ctx context.Context, want, cwd string, config 
 	}
 	config["hooks.state"] = codexhooks.BoundaryTrustConfig(hook)
 	return true
-}
-
-// HandlePreToolHook validates a native pre-tool hook payload against c's live
-// thread, turn, and process identity before invoking decide.
-func (c *CodexConn) HandlePreToolHook(raw json.RawMessage, decide func(id, launchDir, cwd, tool, toolUse, turn, command string, input json.RawMessage, launched proto.AssistantWriteBoundary, isMain bool) nodeclient.CodexBoundaryReply) nodeclient.CodexBoundaryReply {
-	reject := func() nodeclient.CodexBoundaryReply {
-		return nodeclient.NewCodexBoundaryReply(false, nodeclient.CodexBoundaryUnavailable)
-	}
-	if c == nil || c.p == nil {
-		return reject()
-	}
-	id, launchDir, model, origin := c.p.StartedAs()
-	started := c.p.StartedWith()
-	thread, activeTurn, open := c.Usable()
-	var in struct {
-		Session, Cwd, Tool, ToolUse, Turn string
-		Input                             json.RawMessage
-	}
-	if !open || json.Unmarshal(raw, &in) != nil || thread == "" || in.Session != thread ||
-		!filepath.IsAbs(in.Cwd) || in.ToolUse == "" || in.Turn == "" || (activeTurn != "" && in.Turn != activeTurn) ||
-		started.Visitor || started.Guest || model.IsRouter() || origin == modelswitch.OriginInbox {
-		return reject()
-	}
-	var cmd struct{ Command string }
-	if json.Unmarshal(in.Input, &cmd) != nil {
-		return reject()
-	}
-	return decide(id, launchDir, in.Cwd, in.Tool, in.ToolUse, in.Turn, cmd.Command, in.Input, started.WritePolicy, model.IsMain)
 }
 
 func (c *CodexConn) AttestBoundaryHook(ctx context.Context, want, thread string) error {

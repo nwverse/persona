@@ -1,8 +1,6 @@
 package assistant
 
 import (
-	"context"
-	"encoding/json"
 	"sync"
 	"testing"
 
@@ -12,7 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,7 +32,7 @@ func TestCodexBoundaryApprovalStaysWithItsPolicyGeneration(t *testing.T) {
 	}
 }
 
-func TestOwnerNativeCodexGateAndPreToolHook(t *testing.T) {
+func TestOwnerNativeCodexGate(t *testing.T) {
 	var owner Owner
 	cwd := t.TempDir()
 	nativeProc := NewProcess(agentexec.ProcessStart{Agent: "codex", Cwd: cwd}, agentexec.ProcessRun{}, modelswitch.Execution{}, nil)
@@ -85,43 +82,10 @@ func TestOwnerNativeCodexGateAndPreToolHook(t *testing.T) {
 		t.Fatal("router unexpectedly admitted by NativeCodexGate")
 	}
 
-	// HandlePreToolHook admits non-main native Codex sessions and rejects visitors/guests/routers/inbox/wrong-thread.
-	rawPayload := func(thread, dir, tool, cmd string) json.RawMessage {
-		in, _ := json.Marshal(map[string]string{"command": cmd})
-		b, _ := json.Marshal(map[string]any{
-			"Session": thread, "Cwd": dir, "Tool": tool, "ToolUse": "call-1", "Turn": "turn-1", "Input": json.RawMessage(in),
-		})
-		return b
-	}
-	var seenCmd string
-	var seenMain bool
-	reply := nativeConn.HandlePreToolHook(rawPayload("thr-1", cwd, "Bash", "ex POST /videos --upload /tmp/a.mp4"),
-		func(id, launchDir, hookCwd, tool, toolUse, turn, command string, _ json.RawMessage, _ proto.AssistantWriteBoundary, isMain bool) nodeclient.CodexBoundaryReply {
-			seenCmd, seenMain = command, isMain
-			return nodeclient.NewCodexBoundaryReply(true, "")
-		})
-	if !reply.Allowed() || seenCmd != "ex POST /videos --upload /tmp/a.mp4" || seenMain {
-		t.Fatalf("HandlePreToolHook non-main = (%+v, %q, isMain=%v)", reply, seenCmd, seenMain)
-	}
-	if bad := nativeConn.HandlePreToolHook(rawPayload("wrong-thread", cwd, "Bash", "ls"), func(string, string, string, string, string, string, string, json.RawMessage, proto.AssistantWriteBoundary, bool) nodeclient.CodexBoundaryReply {
-		t.Fatal("wrong thread reached decide")
-		return nodeclient.NewCodexBoundaryReply(true, "")
-	}); bad.Allowed() {
-		t.Fatal("wrong thread was allowed")
-	}
-	routerConn := routerProc.NativeCodex()
-	routerConn.Opened("s-router", codex.ThreadPermissions{}, nodekit.CodexPolicy{}, "", "", "", false)
-	if bad := routerConn.HandlePreToolHook(rawPayload("s-router", cwd, "Bash", "ls"), func(string, string, string, string, string, string, string, json.RawMessage, proto.AssistantWriteBoundary, bool) nodeclient.CodexBoundaryReply {
-		t.Fatal("router reached decide")
-		return nodeclient.NewCodexBoundaryReply(true, "")
-	}); bad.Allowed() {
-		t.Fatal("router was allowed")
-	}
 	// Ensure GateMatcher matches the Bash-only hook contract.
 	if codexhooks.GateMatcher != "^Bash$" {
 		t.Fatalf("GateMatcher = %q", codexhooks.GateMatcher)
 	}
-	_ = context.Background()
 }
 
 func TestOwnerNativeCodexGateConcurrentTakenFor(t *testing.T) {

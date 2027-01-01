@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
@@ -79,7 +81,7 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 	}
 	defer os.RemoveAll(dir)
 	file := filepath.Join(dir, "start.json")
-	b, _ := json.Marshal(codexStartFile{Argv: nodekit.VisitorArgv(n.bin, id, argv, n.sessionFlags().Visitor)})
+	b, _ := json.Marshal(codexstart.StartFile{Argv: nodekit.VisitorArgv(n.bin, id, argv, n.sessionFlags().Visitor)})
 	if err := os.WriteFile(file, b, 0o600); err != nil {
 		return nil, err
 	}
@@ -115,7 +117,7 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 		termflow.CloseNewTab(ctx, adoptedPane(ctx) != nil, launch, created, ws)
 		return nil, fmt.Errorf("run %s: %w", argv[0], err)
 	}
-	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane is this session's before herdr or the extension says so
+	n.BindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane is this session's before herdr or the extension says so
 	owner, err := light.WaitForExtension(ctx, piResumeWait, func() (*runtimeowner.Conn, bool) {
 		r, owner, ok := n.runtimes.RowOf(id)
 		return owner, ok && isNewOwner(owner) && r.Status != proto.StatusOffline

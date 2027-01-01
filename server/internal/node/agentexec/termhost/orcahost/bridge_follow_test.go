@@ -22,13 +22,12 @@ const openedID = "persona_open"
 
 // watchLocal is the node of a bridge whose hub has every chat open, until it is gone.
 type watchLocal struct {
-	BridgeLocal
+	ChatBook
+	BridgeRuntime
 	gone atomic.Bool
 }
 
-func (l *watchLocal) Watched(string) bool                  { return !l.gone.Load() }
-func (*watchLocal) StartPrefix() string                    { return "persona-" }
-func (*watchLocal) Images([]proto.Image) ([]string, error) { return nil, nil }
+func (l *watchLocal) Watched(string) bool { return !l.gone.Load() }
 
 // toNode is the bridge's connection as far as its pushes go.
 type toNode struct {
@@ -85,7 +84,7 @@ type openedChat struct {
 // watchedChat is a paged chat the bridge lists, with the node it pushes to.
 func watchedChat(t *testing.T) *openedChat {
 	c := &openedChat{pagedChat: newPagedChat(t), node: &toNode{came: make(chan struct{}, 1)}, local: &watchLocal{}, now: time.Unix(1_800_000_000, 0)}
-	c.b.local, c.b.peer, c.b.now = c.local, rpc.New("o", c.node), func() time.Time { return c.now }
+	c.b.book, c.b.runtime, c.b.peer, c.b.now = c.local, c.local, rpc.New("o", c.node), func() time.Time { return c.now }
 	c.b.orcaOf = map[string]string{openedID: pagedID}
 	return c
 }

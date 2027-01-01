@@ -15,7 +15,6 @@ internal/db/workspace
 internal/devicewire
 internal/extension
 internal/extwire
-internal/kbwire
 internal/larkmeetingwire
 internal/larksyncwire
 internal/lazyre
