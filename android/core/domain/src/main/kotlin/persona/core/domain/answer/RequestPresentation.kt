@@ -22,15 +22,16 @@ fun Interaction.requestSourceLabel(): CoreText? = listOfNotNull(
 ).takeIf { it.isNotEmpty() }?.let { CoreText.joined("\n", it) }
 
 /**
- * "Always allow" for this card: never offered when the card carries selectable outbound senders ([hasSenderOptions])
- * or blocking voice-lint findings ([hasVoiceLintHardBlocks]); else as the manager says where it does
+ * "Always allow" for this card: never offered when the card carries selectable outbound senders ([hasSenderOptions]),
+ * blocking voice-lint findings ([hasVoiceLintHardBlocks]) or a declared non-message outbound review state
+ * ([blocksAlwaysForOutboundReviewState]: only a one-shot full-card Allow); else as the manager says where it does
  * ([Interaction.alwaysHonored], #3590); else Claude's offers it ("Always allow this session"), and another agent's
  * card (Codex, a compatible CLI, a runtime's) only when its TUI names what it would allow ([Interaction.alwaysLabel]),
  * as on iOS and the web.
  */
 val Interaction.offersAlways: Boolean
     get() = when {
-        isTerminalOnly || hasSenderOptions || hasVoiceLintHardBlocks -> false
+        isTerminalOnly || hasSenderOptions || hasVoiceLintHardBlocks || blocksAlwaysForOutboundReviewState -> false
         isSecretHandoff -> !alwaysLabel.isNullOrBlank() && secretHandoff?.variables?.isNotEmpty() == true
         else -> alwaysHonored ?: (!fromOtherAgent || !alwaysLabel.isNullOrBlank())
     }

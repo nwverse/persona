@@ -108,6 +108,9 @@ internal object KotlinAnswerBuilder {
         // legacy card without `outbound_review_state` keeps the existing outward-card body floor.
         if (interaction.blocksFullCardOutboundApproval &&
             action in listOf(AnswerAction.Allow, AnswerAction.Always, AnswerAction.OwnerReply)) return blocked()
+        // A declared non-message outbound review state never grants a persistent session Always; only a one-shot
+        // full-card Allow is allowed (defense in depth behind offersAlways).
+        if (action == AnswerAction.Always && interaction.blocksAlwaysForOutboundReviewState) return blocked()
         if (interaction.isSecretHandoff) {
             when (action) {
                 AnswerAction.Allow, AnswerAction.Always -> {

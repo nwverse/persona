@@ -38,6 +38,7 @@ import persona.core.domain.answer.AnswerAction
 import persona.core.domain.answer.AnswerBuilder
 import persona.core.domain.answer.AnswerDraft
 import persona.core.domain.answer.OutboundChannels
+import persona.core.domain.answer.blocksAlwaysForOutboundReviewState
 import persona.core.domain.answer.offersAlways
 import persona.core.domain.answer.outboundPreviewSummary
 import persona.spacepro.state.SpatialAppearance
@@ -446,6 +447,32 @@ class SpaceProOutboundPreviewTest {
 
         val resolved = mutableListOf<AnswerAction>()
         setApproval(externalCompleteCard, resolved)
+        rule.waitForIdle()
+        rule.onNodeWithTag("spacepro-permission-allow").assertIsEnabled()
+        rule.onAllNodesWithTag("spacepro-permission-always").assertCountEquals(0)
+        rule.onNodeWithTag("spacepro-permission-allow").performClick()
+        rule.waitForIdle()
+        assertEquals(listOf(AnswerAction.Allow), resolved)
+    }
+
+    @Test
+    fun externalOperationCompleteNeverOffersPersistentAlwaysInSpacePro() {
+        val card = externalCompleteCard.copy(
+            id = "spatial-external-complete-always",
+            sessionId = "s1",
+            alwaysHonored = true,
+            alwaysLabel = "Always allow",
+        )
+        assertTrue(card.blocksAlwaysForOutboundReviewState)
+        assertFalse(card.offersAlways)
+        assertTrue(spatialOutboundAllowGate(card, previewExpanded = false))
+        assertFalse(isResidentPopupApprovable(card))
+        assertTrue(isL2Interaction(card))
+        assertFalse(AnswerBuilder.build(card, AnswerAction.Always, AnswerDraft()).allowed)
+        assertTrue(AnswerBuilder.build(card, AnswerAction.Allow, AnswerDraft()).allowed)
+
+        val resolved = mutableListOf<AnswerAction>()
+        setApproval(card, resolved)
         rule.waitForIdle()
         rule.onNodeWithTag("spacepro-permission-allow").assertIsEnabled()
         rule.onAllNodesWithTag("spacepro-permission-always").assertCountEquals(0)

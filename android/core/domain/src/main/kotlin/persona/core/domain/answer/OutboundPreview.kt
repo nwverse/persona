@@ -153,6 +153,16 @@ val Interaction.blocksFullCardOutboundApproval: Boolean
         else -> isOutboundCard && !hasCanonicalOutboundBody
     }
 
+/**
+ * Declared non-message outbound review states (`external_operation_complete`, `external_operation_incomplete`,
+ * `opaque_agent_proxy`, `unknown`) never offer or resolve a persistent session `Always`; they approve only a
+ * one-shot full-card Allow. Based on the raw declared [Interaction.outboundReviewState] so a contradictory message
+ * indicator cannot relax it; `null` keeps the legacy U1-V7 behavior and [OutboundReviewState.Message] keeps the
+ * existing complete-preview message card behavior.
+ */
+val Interaction.blocksAlwaysForOutboundReviewState: Boolean
+    get() = outboundReviewState != null && outboundReviewState != OutboundReviewState.Message
+
 /** Any outward card, truncation, review floor or declared outbound review state that must be reviewed on the full card before Allow. */
 val Interaction.requiresFullPreviewReview: Boolean
     get() = isOutboundCard || requiresReview || outboundPreviewState == OutboundPreviewState.Truncated ||

@@ -8,6 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.GatedCommandSummary
 import persona.core.contracts.Interaction
+import persona.core.contracts.JsonCodec
 import persona.core.contracts.MessagePreview
 import persona.core.contracts.OutboundReviewState
 import persona.core.contracts.SenderOption
@@ -429,5 +430,114 @@ class OutboundReviewStateTest {
         assertTrue(degradedEditable.hasCanonicalOutboundBody)
         assertNotNull(degradedEditable.outboundPreviewSummary().body)
         assertTrue(AnswerBuilder.build(degradedEditable, AnswerAction.Allow, AnswerDraft(), AnswerContext()).allowed)
+    }
+
+    // ---- Declared non-message review states never offer or resolve a persistent session Always ----
+
+    @Test
+    fun declaredExternalOperationCompleteNeverOffersOrResolvesAlways() {
+        val complete = Interaction(
+            id = "ix-always-complete", machineId = "m1", sessionId = "s1", kind = "permission",
+            toolName = "calendar_create", summary = "Create the release review event",
+            requiresReview = false, alwaysHonored = true, alwaysLabel = "Always allow",
+            outboundReviewState = OutboundReviewState.ExternalOperationComplete,
+        )
+        assertTrue(complete.blocksAlwaysForOutboundReviewState)
+        assertFalse(complete.offersAlways)
+        val blockedAlways = AnswerBuilder.build(complete, AnswerAction.Always, AnswerDraft(), AnswerContext())
+        assertFalse(blockedAlways.allowed)
+        assertNull(blockedAlways.resolution)
+        val allow = AnswerBuilder.build(complete, AnswerAction.Allow, AnswerDraft(), AnswerContext())
+        assertTrue(allow.allowed)
+        assertEquals(true, allow.resolution?.allow)
+        assertNull(allow.resolution?.always)
+
+        // always_honored absent on Claude's own card and labelled other-agent cards are blocked as well.
+        val absentHonored = complete.copy(id = "ix-always-complete-default", alwaysHonored = null, alwaysLabel = null)
+        assertFalse(absentHonored.offersAlways)
+        assertFalse(AnswerBuilder.build(absentHonored, AnswerAction.Always, AnswerDraft(), AnswerContext()).allowed)
+        val labelledOtherAgent = complete.copy(
+            id = "ix-always-complete-codex", agent = "codex", alwaysHonored = null, alwaysLabel = "Always allow",
+        )
+        assertFalse(labelledOtherAgent.offersAlways)
+        assertFalse(AnswerBuilder.build(labelledOtherAgent, AnswerAction.Always, AnswerDraft(), AnswerContext()).allowed)
+        assertTrue(AnswerBuilder.build(labelledOtherAgent, AnswerAction.Allow, AnswerDraft(), AnswerContext()).allowed)
+    }
+
+    @Test
+    fun otherDeclaredNonMessageStatesAndExplicitJsonNullNeverOfferAlways() {
+        val states = listOf(
+            OutboundReviewState.ExternalOperationIncomplete,
+            OutboundReviewState.OpaqueAgentProxy,
+            OutboundReviewState.Unknown,
+        )
+        for (state in states) {
+            val card = Interaction(
+                id = "ix-always-${state.wire}", machineId = "m1", sessionId = "s1", kind = "permission",
+                toolName = "calendar_create", summary = "Create the release review event",
+                requiresReview = false, alwaysHonored = true, alwaysLabel = "Always allow",
+                outboundReviewState = state,
+            )
+            assertTrue("${state.wire} blocks persistent Always", card.blocksAlwaysForOutboundReviewState)
+            assertFalse("${state.wire} offersAlways", card.offersAlways)
+            assertFalse(
+                "${state.wire} Always must fail shut",
+                AnswerBuilder.build(card, AnswerAction.Always, AnswerDraft(), AnswerContext()).allowed,
+            )
+        }
+        val explicitNull = JsonCodec.decodeFromString<Interaction>(
+            """{"id":"ix-always-json-null","machine_id":"m1","session_id":"s1","kind":"permission",
+               "tool_name":"calendar_create","summary":"Create the release review event",
+               "requires_review":false,"always_honored":true,"always_label":"Always allow",
+               "outbound_review_state":null}""",
+        )
+        assertEquals(OutboundReviewState.Unknown, explicitNull.outboundReviewState)
+        assertTrue(explicitNull.blocksAlwaysForOutboundReviewState)
+        assertFalse(explicitNull.offersAlways)
+        assertFalse(AnswerBuilder.build(explicitNull, AnswerAction.Always, AnswerDraft(), AnswerContext()).allowed)
+    }
+
+    @Test
+    fun contradictoryCompleteStateWithMessagePreviewStillBlocksAlwaysButAllowsOneShotAllow() {
+        val contradictory = Interaction(
+            id = "ix-always-contradictory", machineId = "m1", sessionId = "s1", kind = "permission",
+            toolName = "custom_tool", summary = "Send the release note",
+            messagePreview = MessagePreview(targetName = "Ops room", body = "Canonical body"),
+            alwaysHonored = true, alwaysLabel = "Always allow",
+            outboundReviewState = OutboundReviewState.ExternalOperationComplete,
+        )
+        assertTrue(contradictory.blocksAlwaysForOutboundReviewState)
+        assertFalse(contradictory.offersAlways)
+        assertFalse(contradictory.blocksFullCardOutboundApproval)
+        assertFalse(AnswerBuilder.build(contradictory, AnswerAction.Always, AnswerDraft(), AnswerContext()).allowed)
+        val allow = AnswerBuilder.build(contradictory, AnswerAction.Allow, AnswerDraft(), AnswerContext())
+        assertTrue(allow.allowed)
+        assertEquals(true, allow.resolution?.allow)
+        assertNull(allow.resolution?.always)
+    }
+
+    @Test
+    fun messageStateAndLegacyAbsentStateKeepExistingAlwaysBehavior() {
+        val message = Interaction(
+            id = "ix-always-message", machineId = "m1", sessionId = "s1", kind = "permission",
+            toolName = "custom_tool", summary = "Send the release note",
+            messagePreview = MessagePreview(targetName = "Ops room", body = "Canonical body"),
+            alwaysHonored = true, alwaysLabel = "Always allow",
+            outboundReviewState = OutboundReviewState.Message,
+        )
+        assertFalse(message.blocksAlwaysForOutboundReviewState)
+        assertTrue(message.offersAlways)
+        val always = AnswerBuilder.build(message, AnswerAction.Always, AnswerDraft(), AnswerContext())
+        assertTrue(always.allowed)
+        assertEquals(true, always.resolution?.always)
+
+        val legacy = Interaction(
+            id = "ix-always-legacy", machineId = "m1", sessionId = "s1", kind = "permission",
+            toolName = "Bash", summary = "Run tests", alwaysHonored = true,
+        )
+        assertNull(legacy.outboundReviewState)
+        assertFalse(legacy.blocksAlwaysForOutboundReviewState)
+        assertTrue(legacy.offersAlways)
+        assertTrue(AnswerBuilder.build(legacy, AnswerAction.Always, AnswerDraft(), AnswerContext()).allowed)
     }
 }
