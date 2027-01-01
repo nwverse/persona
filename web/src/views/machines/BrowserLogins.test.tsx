@@ -642,6 +642,119 @@ describe("BrowserLogins remote browser profiles", () => {
     expect(listed()).toEqual(["private-only.example"]);
   });
 
+  it("keeps a manually selected remote profile, search query and open import dialog when assistant availability changes", async () => {
+    const seen: Seen[] = [];
+    const privateSites = ["private-a", "private-b", "private-c", "private-d"].map((w) => ({ domain: `${w}.example`, count: 1 }));
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://hub");
+      seen.push({ method: "GET", path: url.pathname, search: url.search });
+      return Promise.resolve(json({ sites: url.pathname.includes("/profiles/remote_private_allowed/") ? privateSites : [] }));
+    }));
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies assistantAvailable={false} />));
+    await flush();
+    expect(host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")?.value).toBe("remote_strict");
+    act(() => selectProfile("remote_private_allowed"));
+    await flush();
+    act(() => summary()!.click());
+    await flush();
+    const search = host.querySelector<HTMLInputElement>("[data-browser-logins] input:not([type])")!;
+    act(() => typeIn(search, "private-a"));
+    await settle();
+    expect(listed()).toEqual(["private-a.example"]);
+    const fileInput = host.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const cookieJson = JSON.stringify([{ name: "sid", value: "v1", domain: "imported.example", path: "/" }]);
+    const file = new File([cookieJson], "cookies.json", { type: "application/json" });
+    Object.defineProperty(file, "text", { value: async () => cookieJson });
+    Object.defineProperty(fileInput, "files", { configurable: true, value: [file] });
+    act(() => { fileInput.dispatchEvent(new Event("change", { bubbles: true })); });
+    await flush();
+    expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain("cookies.json");
+    const callsBefore = seen.length;
+
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies assistantAvailable />));
+    await flush();
+    expect(host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")?.value).toBe("remote_private_allowed");
+    expect(host.querySelector<HTMLInputElement>("[data-browser-logins] input:not([type])")?.value).toBe("private-a");
+    expect(listed()).toEqual(["private-a.example"]);
+    expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain("cookies.json");
+    expect(seen).toHaveLength(callsBefore);
+  });
+
+  it("keeps a manually chosen remote_strict profile across assistant availability changes", async () => {
+    const seen: Seen[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://hub");
+      seen.push({ method: "GET", path: url.pathname, search: url.search });
+      return Promise.resolve(json({ sites: [] }));
+    }));
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies />));
+    await flush();
+    expect(host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")?.value).toBe("");
+    act(() => selectProfile("remote_strict"));
+    await flush();
+    expect(host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")?.value).toBe("remote_strict");
+    const callsBefore = seen.length;
+
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies assistantAvailable={false} />));
+    await flush();
+    expect(host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")?.value).toBe("remote_strict");
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies assistantAvailable />));
+    await flush();
+    expect(host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")?.value).toBe("remote_strict");
+    expect(seen).toHaveLength(callsBefore);
+  });
+
+  it("falls back from the default assistant profile to remote_strict when the assistant becomes unavailable", async () => {
+    const seen: Seen[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://hub");
+      seen.push({ method: "GET", path: url.pathname, search: url.search });
+      return Promise.resolve(json({ sites: [] }));
+    }));
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies />));
+    await flush();
+    expect(host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")?.value).toBe("");
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies assistantAvailable={false} />));
+    await flush();
+    expect(host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")?.value).toBe("remote_strict");
+    expect(seen.at(-1)?.path).toBe("/api/v1/machines/mac/browser/profiles/remote_strict/cookies");
+  });
+
+  it("applies a requested remote profile when the capability arrives before a manual switch and keeps later picks", async () => {
+    const seen: Seen[] = [];
+    const privatePath = "/api/v1/machines/mac/browser/profiles/remote_private_allowed/cookies";
+    const strictPath = "/api/v1/machines/mac/browser/profiles/remote_strict/cookies";
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://hub");
+      seen.push({ method: "GET", path: url.pathname, search: url.search });
+      return Promise.resolve(json({ sites: url.pathname === privatePath ? [{ domain: "private-only.example", count: 1 }] : [] }));
+    }));
+    act(() => root.render(<BrowserLogins mid="mac" online initialProfile="remote_private_allowed" />));
+    await flush();
+    expect(host.querySelector("select[data-browser-logins-profile-select]")).toBeNull();
+    expect(seen.at(-1)?.path).toBe(legacyPath);
+
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies initialProfile="remote_private_allowed" />));
+    await flush();
+    expect(host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")?.value).toBe("remote_private_allowed");
+    expect(seen.at(-1)?.path).toBe(privatePath);
+    expect(listed()).toEqual(["private-only.example"]);
+
+    act(() => selectProfile("remote_strict"));
+    await flush();
+    expect(host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")?.value).toBe("remote_strict");
+    expect(seen.at(-1)?.path).toBe(strictPath);
+    const callsBefore = seen.length;
+
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies assistantAvailable={false} initialProfile="remote_private_allowed" />));
+    await flush();
+    expect(host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")?.value).toBe("remote_strict");
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies initialProfile="remote_private_allowed" />));
+    await flush();
+    expect(host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")?.value).toBe("remote_strict");
+    expect(seen).toHaveLength(callsBefore);
+  });
+
   it("renders and requests the profile selector without feature modules (core-only compatible)", async () => {
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://hub");

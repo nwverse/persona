@@ -84,6 +84,8 @@ export function BrowserLogins({ mid, online, remoteBrowserCookies = false, assis
   const input = useRef<HTMLInputElement>(null);
   const orderAt = useRef<HTMLSpanElement>(null);
   const mountedRef = useRef(true);
+  const scopeRef = useRef({ mid, initialProfile });
+  const userPickedRef = useRef(false);
   const scopeEpochRef = useRef(0);
   const dataEpochRef = useRef(0);
   const busyRef = useRef(false);
@@ -110,7 +112,18 @@ export function BrowserLogins({ mid, online, remoteBrowserCookies = false, assis
   }, []);
 
   useEffect(() => {
-    setProfile(initialProfileFor(remoteBrowserCookies, assistantAvailable, initialProfile));
+    const prevScope = scopeRef.current;
+    if (prevScope.mid !== mid || prevScope.initialProfile !== initialProfile) {
+      scopeRef.current = { mid, initialProfile };
+      userPickedRef.current = false;
+      setProfile(initialProfileFor(remoteBrowserCookies, assistantAvailable, initialProfile));
+      return;
+    }
+    if (!userPickedRef.current && isRemoteBrowserCookieProfile(initialProfile) && remoteBrowserCookies) {
+      setProfile(initialProfile);
+      return;
+    }
+    setProfile((prev) => activeProfileFor(prev, remoteBrowserCookies, assistantAvailable));
   }, [mid, remoteBrowserCookies, assistantAvailable, initialProfile]);
 
   useEffect(() => {
@@ -320,7 +333,10 @@ export function BrowserLogins({ mid, online, remoteBrowserCookies = false, assis
               data-browser-logins-profile-select=""
               value={activeProfile}
               disabled={busy}
-              onChange={(e) => setProfile(isRemoteBrowserCookieProfile(e.target.value) ? e.target.value : "")}
+              onChange={(e) => {
+                userPickedRef.current = true;
+                setProfile(isRemoteBrowserCookieProfile(e.target.value) ? e.target.value : "");
+              }}
               className="h-8 min-w-0 flex-1 rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:ring-2 focus:ring-accent disabled:opacity-60"
             >
               {profiles.map((p) => (
