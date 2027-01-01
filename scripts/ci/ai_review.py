@@ -740,16 +740,62 @@ def select_agent(pr_number: int, agent_byok: str, agent_deepseek: str) -> tuple[
     raise ReviewError("Neither MA_REVIEW_AGENT_BYOK nor MA_REVIEW_AGENT_DEEPSEEK is configured")
 
 
+_GIT_C_UNESCAPE = {
+    "a": b"\a",
+    "b": b"\b",
+    "f": b"\f",
+    "n": b"\n",
+    "r": b"\r",
+    "t": b"\t",
+    "v": b"\v",
+    "\\": b"\\",
+    '"': b'"',
+}
+
+
+def _decode_git_c_quoted(quoted: str) -> str:
+    """Decode Git's C-style quoted path (including 3-digit octal UTF-8 byte escapes like \\346)."""
+    inner = quoted[1:-1]
+    out = bytearray()
+    idx = 0
+    length = len(inner)
+    while idx < length:
+        ch = inner[idx]
+        if ch != "\\":
+            out.extend(ch.encode("utf-8"))
+            idx += 1
+            continue
+        idx += 1
+        if idx >= length:
+            out.extend(b"\\")
+            break
+        esc = inner[idx]
+        if esc in "01234567":
+            oct_digits = esc
+            idx += 1
+            for _ in range(2):
+                if idx < length and inner[idx] in "01234567":
+                    oct_digits += inner[idx]
+                    idx += 1
+                else:
+                    break
+            out.append(int(oct_digits, 8) & 0xFF)
+        elif esc in _GIT_C_UNESCAPE:
+            out.extend(_GIT_C_UNESCAPE[esc])
+            idx += 1
+        else:
+            out.extend(esc.encode("utf-8"))
+            idx += 1
+    return out.decode("utf-8", errors="surrogateescape")
+
+
 def _decode_git_diff_path(raw_target: str) -> str | None:
     target = raw_target.strip()
     if not target or target == "/dev/null":
         return None
-    # Decode Git C-style quoting BEFORE stripping the `b/` prefix (e.g. `"b/foo\tbar.py"`).
-    if target.startswith('"') and target.endswith('"'):
-        try:
-            target = json.loads(target)
-        except json.JSONDecodeError:
-            target = target[1:-1]
+    # Decode Git C-style quoting (including octal escapes) BEFORE stripping `b/`.
+    if target.startswith('"') and target.endswith('"') and len(target) >= 2:
+        target = _decode_git_c_quoted(target)
     if target.startswith("b/"):
         target = target[2:]
     return target
@@ -775,7 +821,7 @@ def parse_unified_diff_lines(diff_text: str) -> tuple[dict[str, set[int]], dict[
             right_line = None
             in_hunk = False
             continue
-        if raw.startswith("+++ "):
+        if raw.startswith("+++ ") and not in_hunk:
             decoded = _decode_git_diff_path(raw[4:])
             current_path = decoded
             if current_path is not None:
@@ -1349,9 +1395,17 @@ def build_private_repo_bundle(
     head_sha: str,
     token: str,
     *,
+    remote_url: str | None = None,
     max_bytes: int = DEFAULT_BUNDLE_MAX_BYTES,
 ) -> bytes:
-    """Create a read-only shallow git bundle containing base_sha and head_sha on the trusted runner.
+    """Create a self-contained read-only git bundle holding base and head snapshots on the trusted runner.
+
+    `git bundle create` cannot preserve shallow boundaries (`--depth=N`), so fetching a shallow
+    history directly into a bundle fails with `did not send all necessary objects` when unpacked
+    into an empty repository. Instead, we fetch only the exact `base_sha` and `head_sha` trees
+    (`--depth=1`), synthesize a clean self-contained two-commit history (`refs/review/base` as a
+    root commit with `base_sha`'s exact tree, and `refs/review/head` as its child commit with
+    `head_sha`'s exact tree), and verify the resulting bundle before returning it.
 
     Uses HTTP Basic auth passed via `git -c http.extraheader=...` (never stored in git config or
     remote URLs) and never checks out or executes any file from the PR.
@@ -1360,17 +1414,26 @@ def build_private_repo_bundle(
         raise ReviewError("Base and head SHAs must be full 40-char hex commit IDs")
     basic = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
     auth_header = f"AUTHORIZATION: basic {basic}"
-    remote_url = f"https://github.com/{repo}.git"
+    source_url = remote_url or f"https://github.com/{repo}.git"
 
     with tempfile.TemporaryDirectory(prefix="ai-review-bundle-") as tmp:
         repo_dir = Path(tmp) / "bare.git"
         bundle_path = Path(tmp) / "pr.bundle"
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GIT_AUTHOR_NAME"] = "personaside-bot"
+        env["GIT_AUTHOR_EMAIL"] = "personaside-bot@example.invalid"
+        env["GIT_COMMITTER_NAME"] = "personaside-bot"
+        env["GIT_COMMITTER_EMAIL"] = "personaside-bot@example.invalid"
 
-        def run_git(*args: str) -> None:
+        def run_git(*args: str, stdin_text: str | None = None) -> str:
+            cmd = ["git", "-c", "core.hooksPath=/dev/null"]
+            if remote_url is None:
+                cmd.extend(["-c", f"http.extraheader={auth_header}"])
+            cmd.extend(args)
             proc = subprocess.run(
-                ["git", "-c", "core.hooksPath=/dev/null", "-c", f"http.extraheader={auth_header}", *args],
+                cmd,
+                input=stdin_text,
                 env=env,
                 capture_output=True,
                 text=True,
@@ -1379,19 +1442,39 @@ def build_private_repo_bundle(
             if proc.returncode != 0:
                 err = redact_secrets(proc.stderr[:400], (token, basic))
                 raise ReviewError(f"git {args[0]} failed while building bundle: {err}")
+            return proc.stdout.strip()
 
         run_git("init", "--bare", "-q", str(repo_dir))
-        # Fetch base and head with bounded history depth so merge-base and diff work offline.
         run_git(
             "-C",
             str(repo_dir),
             "fetch",
             "--no-tags",
-            "--depth=50",
-            remote_url,
-            f"{base_sha}:refs/review/base",
-            f"{head_sha}:refs/review/head",
+            "--depth=1",
+            source_url,
+            f"{base_sha}:refs/fetched/base",
+            f"{head_sha}:refs/fetched/head",
         )
+        base_tree = run_git("-C", str(repo_dir), "rev-parse", "refs/fetched/base^{tree}")
+        head_tree = run_git("-C", str(repo_dir), "rev-parse", "refs/fetched/head^{tree}")
+        synth_base = run_git(
+            "-C",
+            str(repo_dir),
+            "commit-tree",
+            base_tree,
+            stdin_text=f"PR review base snapshot ({base_sha})\n",
+        )
+        synth_head = run_git(
+            "-C",
+            str(repo_dir),
+            "commit-tree",
+            head_tree,
+            "-p",
+            synth_base,
+            stdin_text=f"PR review head snapshot ({head_sha})\n",
+        )
+        run_git("-C", str(repo_dir), "update-ref", "refs/review/base", synth_base)
+        run_git("-C", str(repo_dir), "update-ref", "refs/review/head", synth_head)
         run_git(
             "-C",
             str(repo_dir),

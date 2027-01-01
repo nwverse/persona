@@ -252,10 +252,21 @@ class DiffParsingAndAnchoringTests(unittest.TestCase):
             "@@ -1,1 +1,2 @@\n"
             " keep\n"
             "+added\n"
+            'diff --git "a/docs/\\344\\270\\255\\346\\226\\207.md" "b/docs/\\344\\270\\255\\346\\226\\207.md"\n'
+            '--- "a/docs/\\344\\270\\255\\346\\226\\207.md"\n'
+            '+++ "b/docs/\\344\\270\\255\\346\\226\\207.md"\n'
+            "@@ -1,1 +1,3 @@\n"
+            " intro\n"
+            "+++ b/not_a_header\n"
+            "+after_plus_plus\n"
         )
         q_added, q_hunk = ai_review.parse_unified_diff_lines(quoted_diff)
-        self.assertEqual(q_added, {"dir/foo\tbar.py": {2}})
-        self.assertEqual(q_hunk, {"dir/foo\tbar.py": {1, 2}})
+        self.assertEqual(q_added["dir/foo\tbar.py"], {2})
+        self.assertEqual(q_hunk["dir/foo\tbar.py"], {1, 2})
+        # Non-ASCII octal-escaped filename decoded cleanly and added `++ ...` line does NOT reset current_path.
+        self.assertEqual(q_added["docs/中文.md"], {2, 3})
+        self.assertEqual(q_hunk["docs/中文.md"], {1, 2, 3})
+        self.assertNotIn("not_a_header", q_added)
 
     def test_anchor_finding_requires_changed_line_and_supports_context_endpoints(self):
         added_lines = {"server/app.py": {12, 13, 14, 15}}
@@ -932,6 +943,70 @@ class GitHubAppJwtAndSecurityTests(unittest.TestCase):
         self.assertEqual(checkout_with["ref"], "${{ github.event.repository.default_branch }}")
         self.assertEqual(checkout_with["persist-credentials"], "false")
         self.assertIn("scripts/ci/ai_review.py", checkout_with["sparse-checkout"])
+
+    def test_private_repo_bundle_is_self_contained_for_deep_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin = root / "origin"
+            consumer = root / "consumer"
+            bundle_file = root / "pr.bundle"
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(
+                GIT_AUTHOR_NAME="tester",
+                GIT_AUTHOR_EMAIL="tester@example.invalid",
+                GIT_COMMITTER_NAME="tester",
+                GIT_COMMITTER_EMAIL="tester@example.invalid",
+            )
+
+            def run_git(cwd: Path, *args: str) -> str:
+                return subprocess.run(
+                    ["git", *args],
+                    cwd=cwd,
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            origin.mkdir()
+            run_git(origin, "init", "-q", "-b", "main")
+            # Build >55 commits to simulate a deep private repository history.
+            for idx in range(56):
+                (origin / "app.txt").write_text(f"v{idx}\n", encoding="utf-8")
+                run_git(origin, "add", "app.txt")
+                run_git(origin, "commit", "-q", "-m", f"commit {idx}")
+            base_sha = run_git(origin, "rev-parse", "HEAD")
+
+            (origin / "app.txt").write_text("v55\nadded-in-pr\n", encoding="utf-8")
+            run_git(origin, "add", "app.txt")
+            run_git(origin, "commit", "-q", "-m", "pr change")
+            head_sha = run_git(origin, "rev-parse", "HEAD")
+
+            bundle_bytes = ai_review.build_private_repo_bundle(
+                "example/private-repo",
+                base_sha,
+                head_sha,
+                "ghs_unused",
+                remote_url=origin.as_uri(),
+            )
+            bundle_file.write_bytes(bundle_bytes)
+
+            # Unpack into a brand-new empty repo using the exact commands given to the MA sandbox.
+            consumer.mkdir()
+            run_git(consumer, "init", "-q")
+            run_git(
+                consumer,
+                "fetch",
+                "-q",
+                str(bundle_file),
+                "refs/review/base:refs/review/base",
+                "refs/review/head:refs/review/head",
+            )
+            run_git(consumer, "checkout", "-q", "--detach", "refs/review/head")
+            diff_out = run_git(consumer, "diff", "refs/review/base...refs/review/head")
+            self.assertIn("+added-in-pr", diff_out)
+            base_content = run_git(consumer, "show", "refs/review/base:app.txt")
+            self.assertEqual(base_content, "v55")
 
 
 if __name__ == "__main__":
