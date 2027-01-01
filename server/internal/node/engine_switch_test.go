@@ -126,14 +126,9 @@ func TestEngineSwitchRefusals(t *testing.T) {
 		}, map[string]any{"launcher": "cx"}, proto.CodeSwitchUnsupported},
 		{"a runtime's session", func(t *testing.T, n *Node, f *fakeHerdr, cwd string) {
 			if n.runtimes == nil {
-				n.runtimes = newRuntimeRegistry()
+				n.runtimes = newRuntimeDir()
 			}
-			n.runtimes.mu.Lock()
-			if n.runtimes.known == nil {
-				n.runtimes.known = map[string]knownSession{}
-			}
-			n.runtimes.known[sidA] = knownSession{runtime: "rt", label: "Runtime", at: time.Now()}
-			n.runtimes.mu.Unlock()
+			rememberRuntimeSession(t, n.runtimes, "rt", "Runtime", sidA)
 			// A runtime's session keeps its launcher: session.modes refuses any other, the other engine's too (#21852).
 		}, map[string]any{"launcher": "cx"}, proto.CodeLauncherIncompatible},
 		{"a session Persona cannot tell the launcher of", func(t *testing.T, n *Node, f *fakeHerdr, cwd string) {

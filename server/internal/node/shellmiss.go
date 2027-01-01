@@ -147,7 +147,7 @@ func (n *Node) launcherListed(ctx context.Context, name string) bool {
 	if _, ok := n.managed.Launcher(name); ok {
 		return true
 	}
-	if n.runtimes.launcherRuntime(name) != nil {
+	if n.runtimes.LauncherRuntime(name) != nil {
 		return true
 	}
 	list, err := n.launchers(ctx)

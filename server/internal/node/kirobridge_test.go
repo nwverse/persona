@@ -190,7 +190,7 @@ func TestKiroBridgeSupervisesAndYieldsToExternal(t *testing.T) {
 			return false
 		}
 	})
-	if active, ok := n.runtimeHost.reg.activeInstance(kiroRuntimeID); !ok || active != "external-1" {
+	if active, ok := n.runtimeHost.reg.ActiveInstance(kiroRuntimeID); !ok || active != "external-1" {
 		t.Fatalf("active Kiro instance %q, want the external one", active)
 	}
 	before := probes.Load()

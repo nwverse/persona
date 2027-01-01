@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -407,8 +408,8 @@ func TestAgyCatalogForNamedLauncherRuntime(t *testing.T) {
 			},
 		},
 	})
-	waitFor(t, "agy-work runtime registered", func() bool { return n.runtimes.launcherRuntime("agy-work") != nil })
-	waitFor(t, "other-cli runtime registered", func() bool { return n.runtimes.launcherRuntime("other-cli") != nil })
+	waitFor(t, "agy-work runtime registered", func() bool { return n.runtimes.LauncherRuntime("agy-work") != nil })
+	waitFor(t, "other-cli runtime registered", func() bool { return n.runtimes.LauncherRuntime("other-cli") != nil })
 
 	// Seed shared global CLI catalog with different efforts for shared-model.
 	withAgyCatalog(t, []proto.AgentModel{
@@ -505,15 +506,11 @@ func TestAgyPaneUnsuffixedModelEffortSwitchAndRetention(t *testing.T) {
 		n.noteWorkAgent(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost), agyTestPane, agyTestRow, home, agyAgent, agyAgent, "gemini-4-neon-high", "high", agyStartMode(""))
 
 		// Seed a runtime-backed conversation row so agyTranscriptModel, listSessions, and agyPaneSessionInfo observe live model transitions.
-		n.runtimes = newRuntimeRegistry()
-		h := n.runtimes.add(nil)
-		h.mu.Lock()
-		h.acceptHello(runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent})
-		h.ready = true
-		h.mu.Unlock()
+		n.runtimes = newRuntimeDir()
+		h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent})
 		setTranscriptModel := func(model string) {
 			t.Helper()
-			n.runtimes.setSessions(h, normalizeRuntimeSessions(h, []proto.Session{{SessionID: agyAgent + "-" + agyTestID, Cwd: home, Model: model, Status: proto.StatusIdle}}))
+			n.runtimes.SetSessions(h, normalizeRuntimeSessions(h, []proto.Session{{SessionID: agyAgent + "-" + agyTestID, Cwd: home, Model: model, Status: proto.StatusIdle}}))
 		}
 		setTranscriptModel("gemini-4-neon-high")
 

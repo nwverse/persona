@@ -83,7 +83,7 @@ func TestResumeOnlyRuntimeSessionAwayBeforeInitialSessionsList(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "runtime listed session", func() bool {
-		_, _, ok := n.runtimes.rowOf(sid)
+		_, _, ok := n.runtimes.RowOf(sid)
 		return ok
 	})
 
@@ -120,8 +120,8 @@ func TestResumeOnlyRuntimeSessionProbesReadyRuntimeOutsideRecentList(t *testing.
 			t.Fatal(err)
 		}
 		waitFor(t, "initial empty runtime list", func() bool {
-			for _, h := range n.runtimes.ready() {
-				if h.listedSessions() {
+			for _, h := range n.runtimes.Ready() {
+				if h.ListedSessions() {
 					return true
 				}
 			}
@@ -155,8 +155,8 @@ func TestResumeOnlyRuntimeSessionProbesReadyRuntimeOutsideRecentList(t *testing.
 			t.Fatal(err)
 		}
 		waitFor(t, "initial empty runtime list", func() bool {
-			for _, h := range n.runtimes.ready() {
-				if h.listedSessions() {
+			for _, h := range n.runtimes.Ready() {
+				if h.ListedSessions() {
 					return true
 				}
 			}
@@ -188,8 +188,8 @@ func TestResumeOnlyRuntimeSessionProbesReadyRuntimeOutsideRecentList(t *testing.
 			t.Fatal(err)
 		}
 		waitFor(t, "initial empty runtime list", func() bool {
-			for _, h := range n.runtimes.ready() {
-				if h.listedSessions() {
+			for _, h := range n.runtimes.Ready() {
+				if h.ListedSessions() {
 					return true
 				}
 			}

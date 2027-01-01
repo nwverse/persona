@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -180,22 +181,18 @@ func writeInboxKey(t *testing.T, home string, pid int, socket, token string) {
 	}
 }
 
-func dialBuiltinAgyForInbox(t *testing.T, n *Node, instance string, capOverrides map[string]any) (*fakeRuntime, *runtimeConn) {
+func dialBuiltinAgyForInbox(t *testing.T, n *Node, instance string, capOverrides map[string]any) (*fakeRuntime, *runtimeowner.Conn) {
 	t.Helper()
 	n.runtimeHost.agy().mu.Lock()
 	n.runtimeHost.agy().instance = instance
 	n.runtimeHost.agy().mu.Unlock()
-	fr := dialRuntime(t, n, builtinAgyInboxHello(instance, capOverrides))
-	var conn *runtimeConn
+	// Use serveStream with the test runner's PID so spawnTestWorkerChild(t) is verified as a strict descendant.
+	fr := dialRuntimeAs(t, n, "", os.Getpid(), true, builtinAgyInboxHello(instance, capOverrides))
+	var conn *runtimeowner.Conn
 	waitFor(t, "built-in agy registered", func() bool {
 		conn = n.runtimeOf(agyAgent)
-		return conn != nil && conn.ready
+		return conn != nil && conn.Facts().Ready()
 	})
-	// dialRuntime dials from the test process itself, so serveConn zeros h.pid as a same-process relay; assign the
-	// test runner's PID as the companion PID so spawnTestWorkerChild(t) is verified as a real strict descendant.
-	conn.mu.Lock()
-	conn.pid = os.Getpid()
-	conn.mu.Unlock()
 	return fr, conn
 }
 

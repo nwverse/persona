@@ -30,9 +30,7 @@ func TestRuntimeWatchCarriesHistoryAcrossReconnect(t *testing.T) {
 	check(first)
 	_ = first.conn.Close()
 	waitFor(t, "runtime gone", func() bool {
-		n.runtimes.mu.Lock()
-		defer n.runtimes.mu.Unlock()
-		return n.runtimes.owner["watch-history"] == nil
+		return n.runtimes.OwnerOf("watch-history") == nil
 	})
 	next, _ := listedRuntime(t, n, "watch-history")
 	check(next)

@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
@@ -42,24 +43,7 @@ func (n *Node) RuntimeThread(id string) string {
 	if n.runtimes == nil || id == "" {
 		return ""
 	}
-	n.runtimes.mu.Lock()
-	conns := make([]*runtimeConn, 0, len(n.runtimes.conns))
-	for _, h := range n.runtimes.conns {
-		if h.superseded {
-			continue
-		}
-		conns = append(conns, h)
-	}
-	n.runtimes.mu.Unlock()
-	for _, h := range conns {
-		h.mu.Lock()
-		thread := h.codexThreads[id]
-		h.mu.Unlock()
-		if thread != "" {
-			return thread
-		}
-	}
-	return ""
+	return n.runtimes.CodexThreadOf(id)
 }
 
 // The pane on a dialog answer is a constraint, never authority to type. A host
@@ -101,42 +85,16 @@ func (n *Node) codexTerminalControlRoute(method, id string) proto.SessionRouteRe
 }
 
 // runtimeForRoute finds the specific connected runtime matching a manager-leased runtime route (#12604).
-func (n *Node) runtimeForRoute(route proto.SessionRouteRef) (*runtimeConn, string, bool) {
+func (n *Node) runtimeForRoute(route proto.SessionRouteRef) (*runtimeowner.Conn, string, bool) {
 	h, sid, _, ok := n.runtimeForRouteGen(route)
 	return h, sid, ok
 }
 
-func (n *Node) runtimeForRouteGen(route proto.SessionRouteRef) (*runtimeConn, string, uint64, bool) {
+func (n *Node) runtimeForRouteGen(route proto.SessionRouteRef) (*runtimeowner.Conn, string, uint64, bool) {
 	if n.runtimes == nil || route.Kind != proto.SessionRouteRuntime {
 		return nil, "", 0, false
 	}
-	n.runtimes.mu.Lock()
-	defer n.runtimes.mu.Unlock()
-	var best *runtimeConn
-	var bestSID string
-	var bestGen uint64
-	for _, h := range n.runtimes.conns {
-		if h.superseded {
-			continue
-		}
-		h.mu.Lock()
-		if !h.ready {
-			h.mu.Unlock()
-			continue
-		}
-		rtID, gen := h.hello.Runtime, h.profileGen
-		for i := range h.sessions {
-			s := &h.sessions[i]
-			if s.SessionID != "" && runtimeRouteID(rtID, s.SessionID) == route.ID && s.Status != proto.StatusOffline {
-				if best == nil || h.serial > best.serial {
-					best, bestSID, bestGen = h, s.SessionID, gen
-				}
-				break
-			}
-		}
-		h.mu.Unlock()
-	}
-	return best, bestSID, bestGen, best != nil
+	return n.runtimes.Routed(route.ID)
 }
 
 // paneForRoute resolves the exact live terminal pane named by a manager-leased terminal route (#12604).
@@ -173,7 +131,7 @@ func (n *Node) codexServes(id string, route proto.SessionRouteRef, hasRoute bool
 	if hasRoute {
 		return route.Kind == proto.SessionRouteAppServer
 	}
-	h, _, _ := n.runtimes.belongs(id)
+	h, _, _ := n.runtimes.Belongs(id)
 	return h == nil && n.externalCodex(id)
 }
 
@@ -238,28 +196,26 @@ func (n *Node) turnOwner(ctx context.Context, id string, route proto.SessionRout
 // runtimeTurn interrupts a session of the plugin connected as h, unless h is no longer what the lookup found.
 type runtimeTurn struct {
 	n           *Node
-	h           *runtimeConn
+	h           *runtimeowner.Conn
 	gen, memRev uint64
 	leased      bool
 }
 
 func (o runtimeTurn) Interrupt(ctx context.Context, b agentexec.Binding, req agentexec.InterruptRequest) (agentexec.InterruptOutcome, error) {
 	id := string(b.SessionID)
-	desktop := isAgyDesktopSessionID(id)
+	desktop := runtimeowner.IsAgyDesktopSessionID(id)
 	ctx = runtimeextras.WithRuntimeDispatchCtx(ctx, o.gen, o.leased)
 	if desktop {
 		ctx = runtimeextras.WithRuntimeDesktopDispatchCtx(ctx, o.gen, o.leased, o.memRev)
 	}
 	dispatch := runtimeextras.RuntimeDispatchFrom(ctx)
-	gen, err := o.n.runtimes.checkDispatchCtx(o.h, id, desktop, dispatch)
+	gen, err := o.n.runtimes.CheckDispatchCtx(o.h, id, desktop, dispatch)
 	if err != nil {
 		return 0, err
 	}
-	o.h.mu.Lock()
-	can := o.h.hello.Caps.Interrupt
-	o.h.mu.Unlock()
+	can := o.h.Facts().Hello().Caps.Interrupt
 	if !can {
-		return 0, errRuntimeUnsupported(o.h.label(), "中断")
+		return 0, errRuntimeUnsupported(o.h.Label(), "中断")
 	}
 	return o.n.interruptRuntimeTurn(runtimeextras.PreserveRuntimeDispatchCtx(ctx, dispatch, gen), o.h, id, req.Interactive, req.Source, req.Reason)
 }

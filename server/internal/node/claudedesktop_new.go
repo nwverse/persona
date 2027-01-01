@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
@@ -89,7 +90,7 @@ func (n *Node) withDesktopLauncher(list []proto.Launcher) (out []proto.Launcher,
 // isDesktopLauncher: name is the desktop app's launcher, not a login shell's of that name. The classification core
 // lives in the desktop package; the node supplies its live shell-launcher set.
 func isDesktopLauncher(name string) bool {
-	return desktop.IsLauncher(name, shellLauncherNames())
+	return desktop.IsLauncher(name, runtimeowner.ShellLauncherNames())
 }
 
 // errDesktopLauncherInTerminal refuses the desktop app's launcher where a terminal would run it; errCodexAppLauncherInTerminal
@@ -104,7 +105,7 @@ var (
 // nothing says the launcher of) runs plain claude or codex; a new start with one is refused (session.start sends it to
 // its app before this; Run Agent Here and a work session would type it into a shell).
 func terminalLauncher(launcher, resume string) (string, error) {
-	if command, refuseNew, handled := desktop.TerminalLauncher(launcher, resume, shellLauncherNames()); handled {
+	if command, refuseNew, handled := desktop.TerminalLauncher(launcher, resume, runtimeowner.ShellLauncherNames()); handled {
 		if refuseNew {
 			return "", errDesktopLauncherInTerminal
 		}

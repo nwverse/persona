@@ -148,7 +148,7 @@ func TestRuntimeStaysAcrossHubConnections(t *testing.T) {
 		t.Fatalf("features %s", f)
 	}
 	_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "session-1", "status": "done"}}})
-	waitFor(t, "the list kept without a hub", func() bool { return len(rh.reg.appendSessions(nil)) == 1 })
+	waitFor(t, "the list kept without a hub", func() bool { return len(rh.reg.AppendSessions(nil)) == 1 })
 
 	a, _ := runtimeNodeOn(t, rh)
 	if _, ok := listed(t, a)["session-1"]; !ok {
@@ -173,7 +173,7 @@ func TestRuntimeStaysAcrossHubConnections(t *testing.T) {
 	if _, ok := listed(t, b)["session-1"]; !ok {
 		t.Fatal("the next connection does not list the runtime's session")
 	}
-	if _, watched := rh.reg.watches.Load().Watched("session-1"); watched {
+	if _, watched := rh.reg.Book().Watched("session-1"); watched {
 		t.Fatal("the last connection's watches carried over (the hub watches afresh)")
 	}
 	if _, err := nodeCall(t, b, "session.send", map[string]any{"session_id": "session-1", "text": "back", "client_msg_id": "m-1"}); err != nil {
@@ -196,9 +196,9 @@ func TestRuntimeStaysAcrossHubConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = nodeCall(t, a, "session.unwatch", map[string]any{"session_id": "session-1"})
-	h := rh.reg.ownerOf("session-1")
+	h := rh.reg.OwnerOf("session-1")
 	a.runtimeEvent(h, "session.items", json.RawMessage(`{"session_id":"session-1","to_seq":99,"items":[]}`))
-	if book := rh.reg.watches.Load(); err == nil || !book.On(h.serial, "session-1") || book.Cursor("session-1") != 5 || len(rt.got("session.unwatch")) != 0 {
+	if book := rh.reg.Book(); err == nil || !book.On(h.Serial(), "session-1") || book.Cursor("session-1") != 5 || len(rt.got("session.unwatch")) != 0 {
 		t.Fatalf("the replaced hub connection changed its successor's watch: cursor %d, unwatch: %v", book.Cursor("session-1"), err)
 	}
 }

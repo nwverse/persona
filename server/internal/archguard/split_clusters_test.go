@@ -49,6 +49,13 @@ var movedClusters = []struct {
 	// runner_handover.go owns the concrete RecordStore singleton, assistant.go uses Owner, and
 	// resident_reload.go plus resident_transport{,_unix,_other}.go stay root.
 	{"node", "node/resident", nil, nil},
+	// Runtime connection identity, cross-connection session ownership, read-only start windows, worker attestation,
+	// and per-runtime presence/claims state (#33387). The root package talks to Directory and Conn solely through
+	// exported methods and value snapshots; the old unexported registry/conn types and runtimes_registry.go stay out.
+	{"node", "node/resident/runtimeowner", []string{"runtimes_registry"}, []string{
+		"Directory", "Conn", "runtimeConn", "runtimeRegistry",
+		"runtimeHello", "runtimeLauncher", "runtimeWorkspace", "runtimeTraits",
+	}},
 	// The unified Agent execution contracts (Wave 1 Track D1, #33403): the purpose-aware launcher resolver, the typed
 	// Registry and the orthogonal capability interfaces (ModelInvoker, Starter, Sender, Discoverer, HistoryReader,
 	// UsageReader, HookInstaller, Checkpointer, Restorer, …). node root consumes them through eleven files (modelrun.go

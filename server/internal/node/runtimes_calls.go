@@ -22,6 +22,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -65,34 +66,34 @@ var runtimeClaimTimeout = 5 * time.Second
 // paseo-<agent id>), is refused with that runtime's not-found when it says it does not have it (an agent of another
 // provider archived or deleted in Paseo, opened from an old link): the node has nothing of it either, and answered with
 // its own transcript lookup's failure, a 502 the apps showed as the computer failing (#8131).
-func (n *Node) runtimeFor(ctx context.Context, method, id string) (*runtimeConn, error) {
+func (n *Node) runtimeFor(ctx context.Context, method, id string) (*runtimeowner.Conn, error) {
 	h, _, _, err := n.runtimeForGen(ctx, method, id)
 	return h, err
 }
 
-func (n *Node) runtimeForGen(ctx context.Context, method, id string) (*runtimeConn, uint64, uint64, error) {
+func (n *Node) runtimeForGen(ctx context.Context, method, id string) (*runtimeowner.Conn, uint64, uint64, error) {
 	if id == "" || !strings.HasPrefix(method, "session.") || method == "session.start" {
 		return nil, 0, 0, nil
 	}
-	isDesktop := isAgyDesktopSessionID(id)
+	isDesktop := runtimeowner.IsAgyDesktopSessionID(id)
 	isDesktopDestructive := isDesktop && (method == "session.archive" || method == "session.archive_guarded" || method == "session.unarchive" || method == "session.close" || method == "session.rename")
 	isDesktopWrite := isDesktop && runtimeextras.IsDesktopWriteMethod(method)
-	h, expectGen, label, known := n.runtimes.belongsGen(id)
+	h, expectGen, label, known := n.runtimes.BelongsGen(id)
 	if h != nil {
 		var memRev uint64
 		if isDesktop {
-			if len(n.runtimes.desktopOwnersOf(id)) > 1 {
+			if len(n.runtimes.DesktopOwnersOf(id)) > 1 {
 				return nil, 0, 0, sessionexec.Refusal("runtime_ambiguous", "multiple Antigravity Desktop companions match session "+id, nil)
 			}
-			peers, snapRev, awayLabel, snapOK := n.runtimes.desktopProbeSnapshot(id)
+			peers, snapRev, awayLabel, snapOK := n.runtimes.DesktopProbeSnapshot(id)
 			if !snapOK {
 				return nil, 0, 0, n.runtimeAway(ctx, awayLabel)
 			}
 			memRev = snapRev
 			_, starting := n.companionStarting(id)
-			closedInfo := method == "session.info" && !starting && len(peers) == 1 && peers[0].c == h && peers[0].gen == expectGen && h.closedOnGen(id, expectGen)
-			if isDesktopWrite || (n.runtimes.ownerOf(id) == nil && !closedInfo) {
-				if n.runtimes.ownerOf(id) == nil || len(peers) > 1 || starting {
+			closedInfo := method == "session.info" && !starting && len(peers) == 1 && peers[0].Conn() == h && peers[0].Gen() == expectGen && h.ClosedOnGen(id, expectGen)
+			if isDesktopWrite || (n.runtimes.OwnerOf(id) == nil && !closedInfo) {
+				if n.runtimes.OwnerOf(id) == nil || len(peers) > 1 || starting {
 					if resolved, gen, rev, handled, err := n.resolveUnlistedDesktop(ctx, id, !isDesktopDestructive, h, expectGen); handled {
 						return resolved, gen, rev, err
 					}
@@ -102,9 +103,9 @@ func (n *Node) runtimeForGen(ctx context.Context, method, id string) (*runtimeCo
 		var gen uint64
 		var err error
 		if isDesktop {
-			gen, err = n.runtimes.checkDispatchCtx(h, id, true, runtimeextras.RuntimeDispatchFrom(runtimeextras.WithRuntimeDesktopDispatchCtx(ctx, expectGen, false, memRev)))
+			gen, err = n.runtimes.CheckDispatchCtx(h, id, true, runtimeextras.RuntimeDispatchFrom(runtimeextras.WithRuntimeDesktopDispatchCtx(ctx, expectGen, false, memRev)))
 		} else {
-			gen, err = n.runtimes.checkDispatch(h, id, false, expectGen, false, false)
+			gen, err = n.runtimes.CheckDispatch(h, id, false, expectGen, false, false)
 		}
 		if err != nil {
 			return nil, 0, 0, err
@@ -124,7 +125,7 @@ func (n *Node) runtimeForGen(ctx context.Context, method, id string) (*runtimeCo
 		return nil, 0, 0, nil
 	}
 	if isDesktop && !n.hasOwnSession(id) {
-		hasPreHello, unlistedSingle, multiDesktop, unlistedLabel := n.runtimes.desktopPeerSummary(id)
+		hasPreHello, unlistedSingle, multiDesktop, unlistedLabel := n.runtimes.DesktopPeerSummary(id)
 		if hasPreHello {
 			return nil, 0, 0, n.runtimeAway(ctx, agyDesktopRuntimeID)
 		}
@@ -143,12 +144,12 @@ func (n *Node) runtimeForGen(ctx context.Context, method, id string) (*runtimeCo
 	if !claimMethods[method] {
 		return nil, 0, 0, nil
 	}
-	if !runtimeIDRe.MatchString(id) {
+	if !runtimeowner.ValidID(id) {
 		return nil, 0, 0, nil
 	}
-	peers := n.runtimes.askablePeers(id)
+	peers := n.runtimes.AskablePeers(id)
 	if len(peers) == 0 {
-		if gone := n.runtimes.goneOf(id); gone != nil && !n.hasOwnSession(id) {
+		if gone := n.runtimes.GoneOf(id); gone != nil && !n.hasOwnSession(id) {
 			return nil, 0, 0, n.runtimeGoneErr(id, gone)
 		}
 		if rt, starting := n.companionStarting(id); starting {
@@ -161,28 +162,28 @@ func (n *Node) runtimeForGen(ctx context.Context, method, id string) (*runtimeCo
 	}
 	var gone error
 	var skippedQuarantined bool
-	var quarantinedOwner *runtimeConn
+	var quarantinedOwner *runtimeowner.Conn
 	drifted := false
 	driftedLabel := ""
-	var queriedPeers []runtimePeerGen
+	var queriedPeers []runtimeowner.PeerGen
 	for _, p := range peers {
-		if isDesktop && !p.c.isAgyDesktopRuntime() {
+		if isDesktop && !p.Conn().IsAgyDesktopRuntime() {
 			continue
 		}
-		if p.c.quarantined() {
+		if p.Conn().Quarantined() {
 			skippedQuarantined = true
-			if quarantinedOwner == nil && p.c.ownsSessionPrefix(id) {
-				quarantinedOwner = p.c
+			if quarantinedOwner == nil && p.Conn().OwnsSessionPrefix(id) {
+				quarantinedOwner = p.Conn()
 			}
 			continue
 		}
-		if _, gerr := n.runtimes.checkPeerGen(p.c, isDesktop, p.gen, true); gerr != nil {
+		if _, gerr := n.runtimes.CheckPeerGen(p.Conn(), isDesktop, p.Gen(), true); gerr != nil {
 			drifted = true
 			if driftedLabel == "" {
-				driftedLabel = p.c.label()
+				driftedLabel = p.Conn().Label()
 			}
 			if isDesktop {
-				return nil, 0, 0, n.runtimeAway(ctx, p.c.label())
+				return nil, 0, 0, n.runtimeAway(ctx, p.Conn().Label())
 			}
 			continue
 		}
@@ -191,26 +192,26 @@ func (n *Node) runtimeForGen(ctx context.Context, method, id string) (*runtimeCo
 		var page struct {
 			Items []json.RawMessage `json:"items"`
 		}
-		err := p.c.peer.Call(cctx, "session.items", map[string]any{"session_id": id, "limit": 1}, &page)
+		err := p.Conn().Peer().Call(cctx, "session.items", map[string]any{"session_id": id, "limit": 1}, &page)
 		cancel()
 		if hasSession(err) {
-			memRev, cerr := n.runtimes.claimAtGen(p.c, id, isDesktop, p.gen)
+			memRev, cerr := n.runtimes.ClaimAtGen(p.Conn(), id, isDesktop, p.Gen())
 			if cerr != nil {
 				return nil, 0, 0, cerr
 			}
-			return p.c, p.gen, memRev, nil
+			return p.Conn(), p.Gen(), memRev, nil
 		}
-		if _, gerr := n.runtimes.checkPeerGen(p.c, isDesktop, p.gen, true); gerr != nil {
+		if _, gerr := n.runtimes.CheckPeerGen(p.Conn(), isDesktop, p.Gen(), true); gerr != nil {
 			drifted = true
 			if driftedLabel == "" {
-				driftedLabel = p.c.label()
+				driftedLabel = p.Conn().Label()
 			}
 			if isDesktop {
-				return nil, 0, 0, n.runtimeAway(ctx, p.c.label())
+				return nil, 0, 0, n.runtimeAway(ctx, p.Conn().Label())
 			}
 			continue
 		}
-		if runtimeextras.RPCCode(err) == codeNotFound && p.c.ownsSessionPrefix(id) {
+		if runtimeextras.RPCCode(err) == codeNotFound && p.Conn().OwnsSessionPrefix(id) {
 			gone = err
 		}
 	}
@@ -219,7 +220,7 @@ func (n *Node) runtimeForGen(ctx context.Context, method, id string) (*runtimeCo
 	}
 	if gone == nil {
 		if quarantinedOwner != nil {
-			return nil, 0, 0, runtimeextras.ErrRuntimeQuarantined(quarantinedOwner.label())
+			return nil, 0, 0, runtimeextras.ErrRuntimeQuarantined(quarantinedOwner.Label())
 		}
 		if rt, starting := n.companionStarting(id); starting {
 			return nil, 0, 0, n.runtimeAway(ctx, rt)
@@ -228,55 +229,55 @@ func (n *Node) runtimeForGen(ctx context.Context, method, id string) (*runtimeCo
 			return nil, 0, 0, nil
 		}
 	}
-	if !n.runtimes.unclaimAtGen(id, gone, queriedPeers, isDesktop) {
+	if !n.runtimes.UnclaimAtGen(id, gone, queriedPeers, isDesktop) {
 		awayLabel := driftedLabel
 		if awayLabel == "" && len(queriedPeers) > 0 {
-			awayLabel = queriedPeers[0].c.label()
+			awayLabel = queriedPeers[0].Conn().Label()
 		}
 		return nil, 0, 0, n.runtimeAway(ctx, awayLabel)
 	}
 	return nil, 0, 0, n.runtimeGoneErr(id, gone)
 }
 
-func (n *Node) validateDesktopOwner(ctx context.Context, method, id string, h *runtimeConn, expectGen uint64, leased bool) (uint64, uint64, error) {
-	return n.validateDesktopTarget(ctx, id, h, expectGen, isAgyDesktopSessionID(id) || expectGen > 0, leased, runtimeextras.IsDesktopWriteMethod(method), false)
+func (n *Node) validateDesktopOwner(ctx context.Context, method, id string, h *runtimeowner.Conn, expectGen uint64, leased bool) (uint64, uint64, error) {
+	return n.validateDesktopTarget(ctx, id, h, expectGen, runtimeowner.IsAgyDesktopSessionID(id) || expectGen > 0, leased, runtimeextras.IsDesktopWriteMethod(method), false)
 }
 
-func (n *Node) validateDesktopTarget(ctx context.Context, id string, h *runtimeConn, expectGen uint64, checkGen, leased, write, requireOwned bool) (uint64, uint64, error) {
-	isDesktop := isAgyDesktopSessionID(id)
+func (n *Node) validateDesktopTarget(ctx context.Context, id string, h *runtimeowner.Conn, expectGen uint64, checkGen, leased, write, requireOwned bool) (uint64, uint64, error) {
+	isDesktop := runtimeowner.IsAgyDesktopSessionID(id)
 	if n.runtimes == nil {
 		return expectGen, 0, nil
 	}
 	if !isDesktop {
 		if h != nil {
-			gen, err := n.runtimes.checkDispatch(h, id, false, expectGen, checkGen, leased)
+			gen, err := n.runtimes.CheckDispatch(h, id, false, expectGen, checkGen, leased)
 			return gen, 0, err
 		}
 		return expectGen, 0, nil
 	}
 	if write {
-		if n.runtimes.hasPreHelloConn() {
+		if n.runtimes.HasPreHelloConn() {
 			return 0, 0, n.runtimeAway(ctx, agyDesktopRuntimeID)
 		}
 		if rt, ok := n.companionStarting(id); ok {
 			return 0, 0, n.runtimeAway(ctx, rt)
 		}
-		if rt, _, ok := n.runtimes.unlistedDesktopByPrefix(id); ok {
+		if rt, _, ok := n.runtimes.UnlistedDesktopByPrefix(id); ok {
 			return 0, 0, n.runtimeAway(ctx, rt)
 		}
 	}
 	if h != nil {
 		var err error
-		if expectGen, err = n.runtimes.checkDispatch(h, id, true, expectGen, checkGen, leased); err != nil {
+		if expectGen, err = n.runtimes.CheckDispatch(h, id, true, expectGen, checkGen, leased); err != nil {
 			return 0, 0, err
 		}
 	}
-	if owners := n.runtimes.desktopOwnersOf(id); len(owners) > 1 || (h != nil && len(owners) == 1 && owners[0] != h) {
+	if owners := n.runtimes.DesktopOwnersOf(id); len(owners) > 1 || (h != nil && len(owners) == 1 && owners[0] != h) {
 		return 0, 0, sessionexec.Refusal("runtime_ambiguous", "multiple Antigravity Desktop companions match session "+id, nil)
 	} else if requireOwned && len(owners) == 0 {
 		return 0, 0, sessionexec.Refusal(termflow.NotRetirable, "this runtime session is not uniquely owned", nil)
 	}
-	peers, memRev, awayLabel, snapOK := n.runtimes.desktopProbeSnapshot(id)
+	peers, memRev, awayLabel, snapOK := n.runtimes.DesktopProbeSnapshot(id)
 	if !snapOK {
 		return 0, 0, n.runtimeAway(ctx, awayLabel)
 	}
@@ -290,30 +291,30 @@ func (n *Node) validateDesktopTarget(ctx context.Context, id string, h *runtimeC
 		}
 		if handled && h != nil && (resolved != h || resGen != expectGen) {
 			if resolved == nil || resolved == h {
-				return 0, 0, n.runtimeAway(ctx, h.label())
+				return 0, 0, n.runtimeAway(ctx, h.Label())
 			}
 			return 0, 0, sessionexec.Refusal("runtime_ambiguous", "multiple Antigravity Desktop companions match session "+id, nil)
 		}
 		memRev = rev
 	}
 	if h != nil {
-		if _, err := n.runtimes.checkDispatchCtx(h, id, true, runtimeextras.RuntimeDispatchFrom(runtimeextras.WithRuntimeDesktopDispatchCtx(ctx, expectGen, leased, memRev))); err != nil {
+		if _, err := n.runtimes.CheckDispatchCtx(h, id, true, runtimeextras.RuntimeDispatchFrom(runtimeextras.WithRuntimeDesktopDispatchCtx(ctx, expectGen, leased, memRev))); err != nil {
 			return 0, 0, err
 		}
 	}
 	return expectGen, memRev, nil
 }
 
-func (n *Node) resolveUnlistedDesktop(ctx context.Context, id string, multiOnly bool, selected *runtimeConn, expectGen uint64) (*runtimeConn, uint64, uint64, bool, error) {
+func (n *Node) resolveUnlistedDesktop(ctx context.Context, id string, multiOnly bool, selected *runtimeowner.Conn, expectGen uint64) (*runtimeowner.Conn, uint64, uint64, bool, error) {
 	if rt, ok := n.companionStarting(id); ok {
 		return nil, 0, 0, true, n.runtimeAway(ctx, rt)
 	}
-	peers, _, awayLabel, ok := n.runtimes.desktopProbeSnapshot(id)
+	peers, _, awayLabel, ok := n.runtimes.DesktopProbeSnapshot(id)
 	if !ok {
 		return nil, 0, 0, true, n.runtimeAway(ctx, awayLabel)
 	}
-	if rt, ok := n.runtimes.unlistedRuntimeByPrefix(id); ok {
-		if !multiOnly || len(peers) > 0 || len(n.runtimes.askablePeers(id)) > 1 {
+	if rt, ok := n.runtimes.UnlistedRuntimeByPrefix(id); ok {
+		if !multiOnly || len(peers) > 0 || len(n.runtimes.AskablePeers(id)) > 1 {
 			return nil, 0, 0, true, n.runtimeAway(ctx, rt)
 		}
 		return nil, 0, 0, false, nil
@@ -321,66 +322,66 @@ func (n *Node) resolveUnlistedDesktop(ctx context.Context, id string, multiOnly 
 	if selected != nil {
 		matchedSel := false
 		for _, p := range peers {
-			if p.c == selected {
-				if p.gen != expectGen {
-					return nil, 0, 0, true, n.runtimeAway(ctx, selected.label())
+			if p.Conn() == selected {
+				if p.Gen() != expectGen {
+					return nil, 0, 0, true, n.runtimeAway(ctx, selected.Label())
 				}
 				matchedSel = true
 				break
 			}
 		}
 		if !matchedSel {
-			return nil, 0, 0, true, n.runtimeAway(ctx, selected.label())
+			return nil, 0, 0, true, n.runtimeAway(ctx, selected.Label())
 		}
 	}
 	if len(peers) == 0 {
 		return nil, 0, 0, false, nil
 	}
 	if len(peers) == 1 {
-		if peers[0].c.quarantined() {
-			return nil, 0, 0, true, runtimeextras.ErrRuntimeQuarantined(peers[0].c.label())
+		if peers[0].Conn().Quarantined() {
+			return nil, 0, 0, true, runtimeextras.ErrRuntimeQuarantined(peers[0].Conn().Label())
 		}
-		if !multiOnly || (selected == nil && !peers[0].c.supportsProbeOwner()) {
-			memRev, err := n.runtimes.validateDesktopProbeSet(id, peers, peers[0].c, peers[0].gen, false, false)
+		if !multiOnly || (selected == nil && !peers[0].Conn().SupportsProbeOwner()) {
+			memRev, err := n.runtimes.ValidateDesktopProbeSet(id, peers, peers[0].Conn(), peers[0].Gen(), false, false)
 			if err != nil {
 				return nil, 0, 0, true, err
 			}
-			return peers[0].c, peers[0].gen, memRev, true, nil
+			return peers[0].Conn(), peers[0].Gen(), memRev, true, nil
 		}
-		if selected != nil && n.runtimes.ownerOf(id) == selected {
+		if selected != nil && n.runtimes.OwnerOf(id) == selected {
 			return nil, 0, 0, false, nil
 		}
 	}
-	var verified []runtimePeerGen
+	var verified []runtimeowner.PeerGen
 	unverified := 0
 	for _, p := range peers {
-		if p.c.quarantined() {
-			return nil, 0, 0, true, runtimeextras.ErrRuntimeQuarantined(p.c.label())
+		if p.Conn().Quarantined() {
+			return nil, 0, 0, true, runtimeextras.ErrRuntimeQuarantined(p.Conn().Label())
 		}
-		if !p.c.supportsProbeOwner() {
+		if !p.Conn().SupportsProbeOwner() {
 			unverified++
 			continue
 		}
-		if _, gerr := n.runtimes.checkPeerGen(p.c, true, p.gen, true); gerr != nil {
-			return nil, 0, 0, true, n.runtimeAway(ctx, p.c.label())
+		if _, gerr := n.runtimes.CheckPeerGen(p.Conn(), true, p.Gen(), true); gerr != nil {
+			return nil, 0, 0, true, n.runtimeAway(ctx, p.Conn().Label())
 		}
 		vctx, cancel := context.WithTimeout(ctx, runtimeClaimTimeout)
 		var out struct {
 			Active, Exists, Verified bool
 			SessionID                string `json:"session_id"`
 		}
-		err := p.c.peer.Call(vctx, "session.verify", map[string]any{"session_id": id, "probe_owner": true}, &out)
+		err := p.Conn().Peer().Call(vctx, "session.verify", map[string]any{"session_id": id, "probe_owner": true}, &out)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, 0, 0, true, ctx.Err()
 			}
-			if _, gerr := n.runtimes.checkPeerGen(p.c, true, p.gen, true); gerr != nil {
-				return nil, 0, 0, true, n.runtimeAway(ctx, p.c.label())
+			if _, gerr := n.runtimes.CheckPeerGen(p.Conn(), true, p.Gen(), true); gerr != nil {
+				return nil, 0, 0, true, n.runtimeAway(ctx, p.Conn().Label())
 			}
 			unverified++
-		} else if _, cerr := n.runtimes.checkPeerGen(p.c, true, p.gen, true); cerr != nil {
-			return nil, 0, 0, true, n.runtimeAway(ctx, p.c.label())
+		} else if _, cerr := n.runtimes.CheckPeerGen(p.Conn(), true, p.Gen(), true); cerr != nil {
+			return nil, 0, 0, true, n.runtimeAway(ctx, p.Conn().Label())
 		} else if !out.Verified {
 			unverified++
 		} else if out.Active || out.Exists {
@@ -394,18 +395,18 @@ func (n *Node) resolveUnlistedDesktop(ctx context.Context, id string, multiOnly 
 	if rt, ok := n.companionStarting(id); ok {
 		return nil, 0, 0, true, n.runtimeAway(ctx, rt)
 	}
-	var winner *runtimeConn
+	var winner *runtimeowner.Conn
 	var winnerGen uint64
 	if len(verified) == 1 && unverified == 0 {
-		winner, winnerGen = verified[0].c, verified[0].gen
+		winner, winnerGen = verified[0].Conn(), verified[0].Gen()
 	}
-	memRev, err := n.runtimes.validateDesktopProbeSet(id, peers, winner, winnerGen, len(verified) == 0 && unverified == 0, winner != nil)
+	memRev, err := n.runtimes.ValidateDesktopProbeSet(id, peers, winner, winnerGen, len(verified) == 0 && unverified == 0, winner != nil)
 	if err != nil {
 		return nil, 0, 0, true, err
 	}
 	if winner != nil {
 		if selected != nil && winner == selected && winnerGen != expectGen {
-			return nil, 0, 0, true, n.runtimeAway(ctx, selected.label())
+			return nil, 0, 0, true, n.runtimeAway(ctx, selected.Label())
 		}
 		return winner, winnerGen, memRev, true, nil
 	}
@@ -424,7 +425,7 @@ func (n *Node) companionStarting(id string) (string, bool) {
 	if !ok || n.hasOwnSession(id) {
 		return "", false
 	}
-	if rt != agyDesktopRuntimeID && n.runtimes.connected(rt) {
+	if rt != agyDesktopRuntimeID && n.runtimes.Connected(rt) {
 		return "", false
 	}
 	return rt, true
@@ -524,7 +525,7 @@ func (n *Node) hasOwnSession(id string) bool {
 // runtimeAway: a session of a runtime that is not connected (its app is closed, the plugin is off, or it is restarting
 // and coming back: runtimeextras.Rejoins), worded in ctx's language (runtimeextras.Away). Nothing was sent.
 func (n *Node) runtimeAway(ctx context.Context, label string) error {
-	coming := n.runtimes != nil && n.runtimes.rejoins.Coming(label, time.Now())
+	coming := n.runtimes.IsComingBack(label)
 	return runtimeextras.Away(i18n.From(ctx), label, coming)
 }
 
@@ -534,14 +535,14 @@ func errRuntimeUnsupported(label, what string) error {
 func runtimeModesUnsupported(ctx context.Context) error {
 	return sessionexec.Refusal(proto.CodeModesUnsupported, i18n.T(i18n.From(ctx), "rpc-errors.session_modes_unavailable"), map[string]any{"delivered": "none", "reason": "session_modes_unavailable"})
 }
-func (n *Node) enforceRuntimeDispatchReadonly(h *runtimeConn, ids ...string) bool {
+func (n *Node) enforceRuntimeDispatchReadonly(h *runtimeowner.Conn, ids ...string) bool {
 	if h == nil || len(ids) == 0 {
 		return false
 	}
 	enforcedRuntime, _, dispatch, _, conflict := n.readonlyBindingForSessionIDs(ids...)
-	return conflict || runtimeextras.EnforceRuntimeDispatchReadonly(enforcedRuntime, dispatch, h.enforcesReadonly())
+	return conflict || runtimeextras.EnforceRuntimeDispatchReadonly(enforcedRuntime, dispatch, h.EnforcesReadonly())
 }
-func (n *Node) verifyRuntimeEnforcedReadonlyCall(h *runtimeConn, ids []string, st record.View, expectGen, expectCapGen uint64) error {
+func (n *Node) verifyRuntimeEnforcedReadonlyCall(h *runtimeowner.Conn, ids []string, st record.View, expectGen, expectCapGen uint64) error {
 	if h == nil || n.runtimes == nil {
 		return nil
 	}
@@ -549,17 +550,17 @@ func (n *Node) verifyRuntimeEnforcedReadonlyCall(h *runtimeConn, ids []string, s
 	if conflict {
 		return termflow.ReadonlyStartUnsupported()
 	}
-	generationStale := (expectGen != 0 && h.currentProfileGen() != expectGen) || (expectCapGen != 0 && h.currentCapGen() != expectCapGen)
+	generationStale := (expectGen != 0 && h.CurrentProfileGen() != expectGen) || (expectCapGen != 0 && h.CurrentCapGen() != expectCapGen)
 	launcher := cmp.Or(st.Launcher(), n.readonlyLauncherForIDs(ids))
-	if !runtimeextras.VerifyReadonlyCallDecision(n.runtimes.isPendingReadonly(ids...), generationStale, enforcedRuntime != "", enforcedRuntime == h.id(), persistedSandbox, h.traits().readonlySandbox, h.agySandboxSentLocked(), n.runtimeSupportsEnforcedReadonlyForLauncher(h, launcher)) {
+	if !runtimeextras.VerifyReadonlyCallDecision(n.runtimes.IsPendingReadonly(ids...), generationStale, enforcedRuntime != "", enforcedRuntime == h.ID(), persistedSandbox, h.Traits().ReadonlySandbox, h.AgySandboxSent(), n.runtimeSupportsEnforcedReadonlyForLauncher(h, launcher)) {
 		return termflow.ReadonlyStartUnsupported()
 	}
 	return nil
 }
-func (n *Node) readonlyCallGate(ctx context.Context, h *runtimeConn, id string, st record.View, expectGen, expectCapGen uint64, prevEnforce bool, mode string, late, modesCall bool) (roIDs []string, enforce bool, state record.View, err error) {
+func (n *Node) readonlyCallGate(ctx context.Context, h *runtimeowner.Conn, id string, st record.View, expectGen, expectCapGen uint64, prevEnforce bool, mode string, late, modesCall bool) (roIDs []string, enforce bool, state record.View, err error) {
 	roIDs, state = n.readonlySessionIDs(h, id), st
-	pending, enforcedRT, _, boundDispatch, _, conflict := n.runtimes.readonlySnapshot(roIDs, n.readonlyBindingForSessionIDs)
-	enforce = conflict || runtimeextras.EnforceRuntimeDispatchReadonly(enforcedRT, boundDispatch, h.enforcesReadonly())
+	pending, enforcedRT, _, boundDispatch, _, conflict := n.runtimes.ReadonlySnapshot(roIDs, n.state)
+	enforce = conflict || runtimeextras.EnforceRuntimeDispatchReadonly(enforcedRT, boundDispatch, h.EnforcesReadonly())
 	if runtimeextras.ReadonlyGateBlocked(late, prevEnforce, enforce, pending, conflict) {
 		return roIDs, enforce, state, termflow.ReadonlyStartUnsupported()
 	}
@@ -568,7 +569,7 @@ func (n *Node) readonlyCallGate(ctx context.Context, h *runtimeConn, id string, 
 	}
 	if enforce {
 		err = n.verifyRuntimeEnforcedReadonlyCall(h, roIDs, state, expectGen, expectCapGen)
-		if err == nil && mode != "" && !modelpool.ReadonlyModeAllowed(mode, h.enforcedReadonlyMode(state.Launcher()), modesCall) {
+		if err == nil && mode != "" && !modelpool.ReadonlyModeAllowed(mode, h.EnforcedReadonlyMode(state.Launcher()), modesCall) {
 			err = modelpool.ReadonlyModesRefused(ctx)
 		}
 	} else if modesCall && runtimeextras.DirectModesReadonlyPrecheckBlocked(n.usesGuestModesPolicy(h, id), boundDispatch, mode) {
@@ -576,7 +577,7 @@ func (n *Node) readonlyCallGate(ctx context.Context, h *runtimeConn, id string, 
 	}
 	return roIDs, enforce, state, err
 }
-func (n *Node) usesGuestModesPolicy(h *runtimeConn, id string) bool {
+func (n *Node) usesGuestModesPolicy(h *runtimeowner.Conn, id string) bool {
 	isGuest, _, _, _, _ := n.guests(nil).Resolve(id, "")
 	return isGuest || (n.sessionFlags().Visitor(id) && n.runtimeSupportsGuest(h))
 }
@@ -622,19 +623,19 @@ type runtimeCallParams struct {
 	Reason            string                    `json:"reason"`
 }
 
-func (n *Node) runtimeTrackKey(h *runtimeConn, gen uint64, sid string) string {
-	if h == nil || h.serial <= 0 || sid == "" || n.runtimeTranscript(sid) != "" {
+func (n *Node) runtimeTrackKey(h *runtimeowner.Conn, gen uint64, sid string) string {
+	if h == nil || h.Serial() <= 0 || sid == "" || n.runtimeTranscript(sid) != "" {
 		return sid
 	}
-	if !h.isAgyDesktopRuntime() && !isAgyDesktopSessionID(sid) && gen == 0 {
+	if !h.IsAgyDesktopRuntime() && !runtimeowner.IsAgyDesktopSessionID(sid) && gen == 0 {
 		return sid
 	}
-	return runtimeextras.TrackerScopeKey(sid, h.serial, gen)
+	return runtimeextras.TrackerScopeKey(sid, h.Serial(), gen)
 }
 
 type toolViewOwner struct {
 	sid, key string
-	h        *runtimeConn
+	h        *runtimeowner.Conn
 	gen      uint64
 	dropOnly bool
 }
@@ -643,16 +644,16 @@ func (n *Node) captureToolViewOwner(sid string) toolViewOwner {
 	if sid == "" || n.runtimes == nil || n.runtimeTranscript(sid) != "" {
 		return toolViewOwner{sid: sid, key: sid}
 	}
-	if h, gen, ok := n.runtimes.ownerConnGen(sid); ok {
+	if h, gen, ok := n.runtimes.OwnerConnGen(sid); ok {
 		return toolViewOwner{sid: sid, key: n.runtimeTrackKey(h, gen, sid), h: h, gen: gen}
 	}
-	if h, gen, _, known := n.runtimes.belongsGen(sid); known {
+	if h, gen, _, known := n.runtimes.BelongsGen(sid); known {
 		if h != nil {
 			return toolViewOwner{sid: sid, key: n.runtimeTrackKey(h, gen, sid), h: h, gen: gen}
 		}
 		return toolViewOwner{sid: sid, dropOnly: true}
 	}
-	if isAgyDesktopSessionID(sid) {
+	if runtimeowner.IsAgyDesktopSessionID(sid) {
 		return toolViewOwner{sid: sid, dropOnly: true}
 	}
 	return toolViewOwner{sid: sid, key: sid}
@@ -669,35 +670,33 @@ func (n *Node) stripToolViewsForOwner(o toolViewOwner, toolName string, res *pro
 		n.toolViews.stripResult(o.key, toolName, res)
 		return
 	}
-	n.toolViews.stripResultOwned(o.key, o.h.serial, o.gen, toolName, res, func() bool {
-		return n.runtimes != nil && n.runtimes.ownsAtGen(o.h, o.sid, o.gen)
+	n.toolViews.stripResultOwned(o.key, o.h.Serial(), o.gen, toolName, res, func() bool {
+		return n.runtimes != nil && n.runtimes.OwnsAtGen(o.h, o.sid, o.gen)
 	})
 }
 
 // runtimeHandle serves a hub call for a session a runtime lists; handled is false for methods that are not about one
 // session (the node answers those itself).
-func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string, params json.RawMessage) (res any, err error, handled bool) {
+func (n *Node) runtimeHandle(ctx context.Context, h *runtimeowner.Conn, method string, params json.RawMessage) (res any, err error, handled bool) {
 	var p runtimeCallParams
 	_ = json.Unmarshal(params, &p)
-	isDesktop := isAgyDesktopSessionID(p.SessionID)
+	isDesktop := runtimeowner.IsAgyDesktopSessionID(p.SessionID)
 	dctx := runtimeextras.RuntimeDispatchFrom(ctx)
-	expectGen, err := n.runtimes.checkDispatchCtx(h, p.SessionID, isDesktop, dctx)
+	expectGen, err := n.runtimes.CheckDispatchCtx(h, p.SessionID, isDesktop, dctx)
 	if err != nil {
 		return nil, err, true
 	}
-	expectCapGen := h.currentCapGen()
+	expectCapGen := h.CurrentCapGen()
 	ctx = runtimeextras.PreserveRuntimeDispatchCtx(ctx, dctx, expectGen)
 	curDctx := runtimeextras.RuntimeDispatchFrom(ctx)
 	scopeKey := n.runtimeTrackKey(h, expectGen, p.SessionID)
-	label := h.label()
-	h.mu.Lock()
-	caps := h.hello.Caps
-	h.mu.Unlock()
+	label := h.Label()
+	caps := h.Facts().Hello().Caps
 	checkLive := func() error {
-		if h.quarantined() {
+		if h.Quarantined() {
 			return runtimeextras.ErrRuntimeQuarantined(label)
 		}
-		_, err := n.runtimes.checkDispatchCtx(h, p.SessionID, isDesktop, curDctx)
+		_, err := n.runtimes.CheckDispatchCtx(h, p.SessionID, isDesktop, curDctx)
 		return err
 	}
 	reach := func(timeout time.Duration, ask func(context.Context) error) error {
@@ -717,7 +716,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if m == "session.modes" {
 			timeout = runtimeSendCallTimeout(h)
 		}
-		err = reach(timeout, func(ctx context.Context) error { return h.peer.Call(ctx, m, arg, &out) })
+		err = reach(timeout, func(ctx context.Context) error { return h.Peer().Call(ctx, m, arg, &out) })
 		return out, err
 	}
 	// A session whose conversation is a Claude transcript here (runtimetranscript.go): its content is the node's.
@@ -745,7 +744,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 	switch method {
 	case proto.MethodSessionInputPreviews, proto.MethodSessionItemsWindow:
 		defer n.enterRuntimeForeground(h)()
-		res, err := serveSessionNavigation(ctx, runtimeNavigation{node: n, read: readItems, serial: h.serial, gen: expectGen, scopeKey: scopeKey, validate: checkLive}, method, params)
+		res, err := serveSessionNavigation(ctx, runtimeNavigation{node: n, read: readItems, serial: h.Serial(), gen: expectGen, scopeKey: scopeKey, validate: checkLive}, method, params)
 		if verr := checkLive(); verr != nil {
 			return nil, verr, true
 		}
@@ -768,7 +767,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			return nil, verr, true
 		}
 		if method == "session.item" && err == nil {
-			out = n.toolViews.attachItemRawOwnedChecked(scopeKey, h.serial, expectGen, out, func() bool { return checkLive() == nil })
+			out = n.toolViews.attachItemRawOwnedChecked(scopeKey, h.Serial(), expectGen, out, func() bool { return checkLive() == nil })
 			if verr := checkLive(); verr != nil {
 				return nil, verr, true
 			}
@@ -776,7 +775,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		return out, err, true
 	case "session.watch":
 		defer n.enterRuntimeForeground(h)()
-		attempt, ok := n.hubWatches().Watch(h.serial, p.SessionID, p.SinceSeq, p.History, rpc.ConnContext(ctx))
+		attempt, ok := n.hubWatches().Watch(h.Serial(), p.SessionID, p.SinceSeq, p.History, rpc.ConnContext(ctx))
 		if !ok {
 			return nil, sessionexec.ErrStaleGeneration, true
 		}
@@ -826,7 +825,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			return nil, errRuntimeUnsupported(label, "从手机发消息"), true
 		}
 		// A session that ran in the terminal engine and has stopped: resumed there, then sent to (pi.go).
-		if argv := h.resumeArgv(p.SessionID); len(argv) > 0 && n.runtimeStatus(h, p.SessionID) == proto.StatusOffline {
+		if argv := h.ResumeArgv(p.SessionID); len(argv) > 0 && n.runtimeStatus(h, p.SessionID) == proto.StatusOffline {
 			_, _, _, offlineDispatch, offlineConflict, _ := n.readonlyCallBinding(h, p.SessionID)
 			if offlineConflict || offlineDispatch || n.enforceRuntimeDispatchReadonly(h, roIDs...) {
 				return nil, termflow.ReadonlyStartUnsupported(), true
@@ -838,10 +837,10 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		var retry *transcriptindex.EchoRecord
 		var previous *sessionexec.Receipt
 		if method == proto.MethodSessionSendUnseen {
-			if r, ok := n.echoes.RecordOwned(scopeKey, h.serial, expectGen, string(opts.ClientMsgID)); ok && r.Line != "" && time.Since(r.SentAt) <= transcriptindex.EchoKeep {
+			if r, ok := n.echoes.RecordOwned(scopeKey, h.Serial(), expectGen, string(opts.ClientMsgID)); ok && r.Line != "" && time.Since(r.SentAt) <= transcriptindex.EchoKeep {
 				return map[string]any{"ok": true}, nil, true
 			}
-			check := n.checkEchoOwned(ctx, p.SessionID, string(opts.ClientMsgID), scopeKey, h.serial, expectGen)
+			check := n.checkEchoOwned(ctx, p.SessionID, string(opts.ClientMsgID), scopeKey, h.Serial(), expectGen)
 			switch check.state {
 			case proto.EchoSeen:
 				return map[string]any{"ok": true}, nil, true
@@ -851,11 +850,11 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				return nil, echoUnconfirmed(), true
 			}
 		}
-		explicit := opts.CompactIfFull && opts.RequireIdleCompact && h.traits().idleCompacts && !n.runtimeAssistant(p.SessionID)
+		explicit := opts.CompactIfFull && opts.RequireIdleCompact && h.Traits().IdleCompacts && !n.runtimeAssistant(p.SessionID)
 		var compactGeneration string
 		var said agentexec.SendAnswer // what the runtime answered: it may say the message only queued behind the turn
 		syntheticSegment := nodeassistant.IsSyntheticSegmentMsgID(string(opts.ClientMsgID))
-		sendCloseGen := h.closeGenOf(p.SessionID)
+		sendCloseGen := h.CloseGenOf(p.SessionID)
 		err := n.execution().Deliveries().OnceReplacing(string(opts.ClientMsgID), previous, func() error {
 			release, err := n.execution().InputTurn(ctx, p.SessionID, &n.starts, n.books().Switches())
 			if err != nil {
@@ -871,14 +870,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				if gateErr != nil {
 					return gateErr
 				}
-				if h.closeGenOf(p.SessionID) != sendCloseGen {
+				if h.CloseGenOf(p.SessionID) != sendCloseGen {
 					if explicit {
 						return agyCompactFailed(ctx, "the session closed before delivery")
 					}
 					return sessionexec.Refusal("cancelled", "session was closed before send", nil)
 				}
 				if orch != nil {
-					if !h.traits().orchestrator {
+					if !h.Traits().Orchestrator {
 						return sessionexec.Refusal("unsupported", errRuntimeUnsupported(label, "Orchestrator").Error(), nil)
 					}
 					if err := runtimeextras.ValidateRuntimeOrchestratorModel(p.Model, orch); err != nil {
@@ -897,14 +896,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 					if err != nil {
 						return err
 					}
-				} else if h.traits().idleCompacts {
+				} else if h.Traits().IdleCompacts {
 					if err := n.agyIdleCompactBeforeInput(ctx, h, p.SessionID, p.Text, p.Images, false, true); err != nil {
 						return err
 					}
 				}
 				enforcedMode := ""
 				if enforceRO {
-					enforcedMode = h.enforcedReadonlyMode(roState.Launcher())
+					enforcedMode = h.EnforcedReadonlyMode(roState.Launcher())
 				}
 				wireText := n.attachOriginalImageNotes(p.Text, p.Images)
 				input, err := runtimeextras.RuntimeSendBase(wireText, p.PermissionMode, p.Images, string(opts.ClientMsgID), syntheticSegment, enforcedMode, func() error { return modelpool.ReadonlyModesRefused(ctx) })
@@ -915,19 +914,19 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				if !caps.Model {
 					model = ""
 				}
-				h.runs().compose(n, h, p.SessionID, model, &input)
+				agentBehind(h).compose(n, h, p.SessionID, model, &input)
 				input.Unseen, input.Orchestrator, input.WakeOnSend = method == proto.MethodSessionSendUnseen, orch, p.A2AWakeOnSend
 				launcher, stCwd, stRuntimeAsst := roState.Launcher(), roState.Cwd(), roState.RuntimeAssistant()
 				visitorSession := n.sessionFlags().Visitor(p.SessionID)
 				visitorIsolated := visitorSession && n.runtimeSupportsGuest(h)
-				if visitorSession && h.traits().isolatesVisitors && !visitorIsolated {
+				if visitorSession && h.Traits().IsolatesVisitors && !visitorIsolated {
 					return nodekit.ErrVisitorMismatch
 				}
 				if visitorIsolated {
 					input.Orchestrator, input.Assistant, input.Env = nil, true, n.guestEnvForRuntime(h)
 					input.Mode, input.PermissionMode = proto.ModeDefault, proto.ModeDefault
 				}
-				if err := h.runs().limitTurn(runtimeextras.WithAgyMigrateAuthMode(ctx, params), n, h, p.SessionID, launcher, &input, enforceRO, !n.runtimeAssistant(p.SessionID)); err != nil {
+				if err := agentBehind(h).limitTurn(runtimeextras.WithAgyMigrateAuthMode(ctx, params), n, h, p.SessionID, launcher, &input, enforceRO, !n.runtimeAssistant(p.SessionID)); err != nil {
 					return err
 				}
 				if opts.Steer && !visitorSession {
@@ -942,13 +941,13 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				if gateErr != nil {
 					return gateErr
 				}
-				if h.traits().mcpAhead && p.SessionID != "" && !n.isAssistantSession(p.SessionID) && !visitorSession {
+				if h.Traits().MCPAhead && p.SessionID != "" && !n.isAssistantSession(p.SessionID) && !visitorSession {
 					n.catalog().Prewarm(p.SessionID, false)
 				}
 				if err := sessionexec.AdmissionFrom(ctx).Check(); err != nil {
 					return err
 				}
-				if h.closeGenOf(p.SessionID) != sendCloseGen {
+				if h.CloseGenOf(p.SessionID) != sendCloseGen {
 					if explicit {
 						return agyCompactFailed(ctx, "the session closed before delivery")
 					}
@@ -960,7 +959,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 					}
 					input.RequireIdle, input.RequireCompaction = true, compactGeneration
 				}
-				var sendPendingGuest *runtimereg.PendingToken[*runtimeConn]
+				var sendPendingGuest *runtimereg.PendingToken[*runtimeowner.Conn]
 				if visitorIsolated {
 					tools := assistantguest.VisitorRuntimeTools(n.catalog().Discover, ctx, p.SessionID, stRuntimeAsst)
 					roomMarker := ""
@@ -970,22 +969,22 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 					sendPendingGuest, input.Guest = n.beginGuestIsolation(h, sessionassistant.GuestVisitor, tools, cmp.Or(launcher, agyAgent), stCwd, roomMarker, p.SessionID)
 					defer func() {
 						if sendPendingGuest != nil {
-							n.runtimes.abortGuestStart(sendPendingGuest)
+							n.runtimes.AbortGuestStart(sendPendingGuest)
 						}
 					}()
 				}
 				sentAt := time.Now()
-				n.ttft.armOwned(scopeKey, h.serial, expectGen, sentAt, "")
-				finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
+				n.ttft.armOwned(scopeKey, h.Serial(), expectGen, sentAt, "")
+				finishAgy := n.runtimes.AgyWorkBegin(h, method, p.SessionID)
 				err = reach(runtimeSendCallTimeout(h), func(ctx context.Context) error {
 					return telemetry.NodeSendOf(ctx).Runtime(func() (map[string]float64, error) {
 						var serr error
-						said, serr = h.sender().Send(ctx, agentexec.SessionBinding(p.SessionID), input)
+						said, serr = h.Sender().Send(ctx, agentexec.SessionBinding(p.SessionID), input)
 						return said.Timing, serr
 					})
 				})
 				if sendPendingGuest != nil {
-					n.runtimes.releaseGuestStartRecForCall(sendPendingGuest, err == nil && said.Queued(), err)
+					n.runtimes.ReleaseGuestStartRecForCall(sendPendingGuest, err == nil && said.Queued(), err)
 					sendPendingGuest = nil
 				}
 				if err == nil && visitorIsolated {
@@ -995,17 +994,17 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 					}
 				}
 				finishAgy(err, false)
-				if err = h.runs().callError(err, runtimeextras.PickLauncher(n.ownLauncher(p.SessionID))); err != nil {
+				if err = agentBehind(h).callError(err, runtimeextras.PickLauncher(n.ownLauncher(p.SessionID))); err != nil {
 					n.logRuntimeSendErr(h, method, p.SessionID, err)
 				}
 				if err == nil && sessionexec.AdmissionFrom(ctx).Check() == nil {
-					if n.runtimes.clearCloseStateAtGen(h, p.SessionID, expectGen, true, sendCloseGen) &&
-						h.traits().stopMarks && n.clearAgyStopped(p.SessionID, sentAt) {
+					if n.runtimes.ClearCloseStateAtGen(h, p.SessionID, expectGen, true, sendCloseGen) &&
+						h.Traits().StopMarks && n.clearAgyStopped(p.SessionID, sentAt) {
 						n.publishSessionsSoon()
 					}
 				}
 				if (err != nil && !sessionexec.MaybeDelivered(err)) || (err == nil && said.Queued()) {
-					n.ttft.disarmOwned(scopeKey, h.serial, expectGen, sentAt)
+					n.ttft.disarmOwned(scopeKey, h.Serial(), expectGen, sentAt)
 				}
 				return err
 			}
@@ -1025,7 +1024,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			}
 			if retry != nil {
 				// The turn may have changed while waiting for prior input.
-				check := n.readEchoOwned(ctx, p.SessionID, string(opts.ClientMsgID), scopeKey, h.serial, expectGen)
+				check := n.readEchoOwned(ctx, p.SessionID, string(opts.ClientMsgID), scopeKey, h.Serial(), expectGen)
 				if check.state == proto.EchoSeen {
 					return nil
 				}
@@ -1034,7 +1033,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				}
 				retry, after = &check.record, check.after
 			}
-			return n.sendWithEchoKeyOwned(scopeKey, h.serial, expectGen, p.SessionID, string(opts.ClientMsgID), p.Text, len(p.Images), after, p.MessageSource, retry, sendFn)
+			return n.sendWithEchoKeyOwned(scopeKey, h.Serial(), expectGen, p.SessionID, string(opts.ClientMsgID), p.Text, len(p.Images), after, p.MessageSource, retry, sendFn)
 		})
 		if runtimeextras.RPCCode(err) == runtimeHandover && ctx.Value(handingOver{}) == nil {
 			if explicit {
@@ -1058,24 +1057,24 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		}
 		allowIdleRetire := ctx.Value(runtimeRetireCloseKey{}) != nil
 		closeSource, closeReason := runtimeextras.CloseCancelMeta(p.Force, p.IdleRetire, allowIdleRetire, p.Source, p.Reason)
-		n.logf("runtime %s session.close (session=%s, source=%s, reason=%s)", h.id(), p.SessionID, closeSource, closeReason)
+		n.logf("runtime %s session.close (session=%s, source=%s, reason=%s)", h.ID(), p.SessionID, closeSource, closeReason)
 		closeReq := agentexec.CloseRequest{Force: p.Force, Idle: p.IdleRetire && allowIdleRetire, ExpectedRev: p.ExpectedRev, ExpectedUpdatedAt: p.ExpectedUpdatedAt, InteractionID: p.InteractionID, InteractionIDs: p.InteractionIDs, Source: closeSource, Reason: closeReason}
-		finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
+		finishAgy := n.runtimes.AgyWorkBegin(h, method, p.SessionID)
 		var closeAnswer agentexec.CloseAnswer
 		err = reach(runtimeCallTimeout, func(ctx context.Context) error {
-			closeAnswer, err = h.closer().Close(ctx, agentexec.SessionBinding(p.SessionID), closeReq)
+			closeAnswer, err = h.Closer().Close(ctx, agentexec.SessionBinding(p.SessionID), closeReq)
 			return err
 		})
 		finishAgy(err, true)
 		if err == nil {
-			if !n.runtimes.markClosedAtGen(h, p.SessionID, expectGen, true) {
+			if !n.runtimes.MarkClosedAtGen(h, p.SessionID, expectGen, true) {
 				code := "runtime_away"
 				if ctx.Value(runtimeRetireCloseKey{}) != nil {
 					code = termflow.NotRetirable
 				}
 				return nil, failure(code, "runtime profile changed before close completed", nil), true
 			}
-			n.runtimes.clearAttestedWorker(h, p.SessionID)
+			n.runtimes.ClearAttestedWorker(h, p.SessionID)
 			n.gateOwner().Existing().ReleaseSession(p.SessionID)
 			if ctx.Value(runtimeRetireCloseKey{}) == nil {
 				_, _ = n.runtimeStopCause(ctx, h, p.SessionID, proto.StopUser, false)
@@ -1108,14 +1107,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			return nil, err, true
 		}
 		if method == "session.archive" || method == "session.archive_guarded" {
-			if n.runtimes.markArchivedAtGen(h, p.SessionID, expectGen, true) {
+			if n.runtimes.MarkArchivedAtGen(h, p.SessionID, expectGen, true) {
 				n.publishSessionsSoon()
 			}
 		}
 		return nativeArchiveResult{Native: nativeArchiveDone, Via: "runtime"}, nil, true
 	case "session.seen":
 		if caps.Seen && !strings.Contains(p.SessionID, subagentSep) {
-			err = runtimeextras.SendSeen(proto.NewRuntimeSeen(p.SessionID, p.RuntimeReadTurn), h.row, call)
+			err = runtimeextras.SendSeen(proto.NewRuntimeSeen(p.SessionID, p.RuntimeReadTurn), h.Row, call)
 		}
 		return runtimeextras.OKResult(err), err, true
 	case "session.rename":
@@ -1131,14 +1130,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		}
 		_, err := call("session.rename", map[string]any{"session_id": p.SessionID, "title": nextTitle})
 		if err == nil {
-			if n.runtimes.setSessionManualTitleAtGen(h, p.SessionID, expectGen, true, nextTitle) {
+			if n.runtimes.SetSessionManualTitleAtGen(h, p.SessionID, expectGen, true, nextTitle) {
 				n.publishSessionsSoon()
 			}
 		}
 		return runtimeextras.OKResult(err), err, true
 	case "session.screen":
 		status := proto.StatusUnknown
-		if row, ok := h.row(p.SessionID); ok {
+		if row, ok := h.Row(p.SessionID); ok {
 			status = n.agyRuntimeReadRow(h, row).Status
 		}
 		return map[string]any{"text": "", "status": status}, nil, true
@@ -1147,11 +1146,11 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		return res, err, true
 	case "session.info":
 		stopCause := n.effectiveStopCause(p.SessionID)
-		if cause, ok := h.stopCause(p.SessionID); ok {
+		if cause, ok := h.StopCause(p.SessionID); ok {
 			stopCause = cause
 		}
 		var row *proto.Session
-		for _, s := range h.sessionsCopy() {
+		for _, s := range h.SessionsCopy() {
 			if s.SessionID == p.SessionID {
 				s = n.agyRuntimeReadRow(h, s)
 				row = &s
@@ -1166,8 +1165,8 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			w, sum := n.agySwarmInfoFor(agyRoot, conv)
 			workers, hasWorkers, summary = w, len(w) > 0, sum
 		}
-		info := runtimeextras.BuildRuntimeSessionInfo(p.SessionID, h.agent(), stopCause, row, workers, hasWorkers, summary)
-		h.runs().describe(n, h, p.SessionID, row, agyConv, agyRoot, summary, info)
+		info := runtimeextras.BuildRuntimeSessionInfo(p.SessionID, h.Agent(), stopCause, row, workers, hasWorkers, summary)
+		agentBehind(h).describe(n, h, p.SessionID, row, agyConv, agyRoot, summary, info)
 		return info, nil, true
 	case "session.keys", "session.screen.before", "terminal.watch":
 		return nil, errRuntimeUnsupported(label, "终端"), true
@@ -1181,7 +1180,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if gateErr != nil {
 			return nil, gateErr, true
 		}
-		if err := runtimeextras.ValidateRuntimeModesCaps(caps.Modes, caps.Model, label, h.traits().orchestrator, subagentSep, p.SessionID, p.Model, p.PermissionMode, p.Effort, p.Orchestrator, validModes, func() error { return errRuntimeUnsupported(label, "这个操作") }, errRuntimeUnsupported, func() error { return runtimeModesUnsupported(ctx) }); err != nil {
+		if err := runtimeextras.ValidateRuntimeModesCaps(caps.Modes, caps.Model, label, h.Traits().Orchestrator, subagentSep, p.SessionID, p.Model, p.PermissionMode, p.Effort, p.Orchestrator, validModes, func() error { return errRuntimeUnsupported(label, "这个操作") }, errRuntimeUnsupported, func() error { return runtimeModesUnsupported(ctx) }); err != nil {
 			return nil, err, true
 		}
 		isGuest, isRoom, guestKind, guestTools, guestCwd := n.guests(nil).Resolve(p.SessionID, "")
@@ -1194,10 +1193,10 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if isGuest || isVisitor {
 			sendMode = proto.ModeDefault
 		}
-		sendModel, sendEffort := h.runs().modelEffort(n, st.Launcher(), p.Model, p.Effort)
+		sendModel, sendEffort := agentBehind(h).modelEffort(n, st.Launcher(), p.Model, p.Effort)
 		modeParams := runtimeextras.BuildSessionModesParams(p.SessionID, sendMode, sendModel, sendEffort, runtimeextras.CancelsQueuedModel(params), p.Orchestrator)
 		visitorIsolated := isVisitor && n.runtimeSupportsGuest(h)
-		if isVisitor && h.traits().isolatesVisitors && !visitorIsolated {
+		if isVisitor && h.Traits().IsolatesVisitors && !visitorIsolated {
 			return nil, nodekit.ErrVisitorMismatch, true
 		}
 		useGuestPolicy := isGuest || visitorIsolated
@@ -1220,7 +1219,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if err := n.limitTurnParams(ctx, h, p.SessionID, st.Launcher(), modeParams, enforceRO, true); err != nil {
 			return nil, err, true
 		}
-		if h.traits().writeProfile && st.IsMain() && st.RuntimeAssistant() && !isInbox && !useGuestPolicy && !n.sessionFlags().Visitor(p.SessionID) {
+		if h.Traits().WriteProfile && st.IsMain() && st.RuntimeAssistant() && !isInbox && !useGuestPolicy && !n.sessionFlags().Visitor(p.SessionID) {
 			if err := n.applyRuntimeWriteProfile(ctx, h, p.SessionID, "", st, modeParams); err != nil {
 				return nil, err, true
 			}
@@ -1228,14 +1227,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if isInbox {
 			cwd := n.runtimeAssistantCwd(p.SessionID, "", st)
 			modeToken := randHex(16)
-			pendingOrigin := n.runtimes.beginOriginStart(h, modeToken, originInbox, st.Launcher(), cwd, p.SessionID)
-			defer n.runtimes.abortOriginStart(pendingOrigin)
+			pendingOrigin := n.runtimes.BeginOriginStart(h, modeToken, originInbox, st.Launcher(), cwd, p.SessionID)
+			defer n.runtimes.AbortOriginStart(pendingOrigin)
 			modeParams["assistant"] = true
 			modeParams["origin"] = originInbox
 			modeParams["origin_token"] = modeToken
 			modeParams["inbox_policy"] = n.inboxRuntimePolicy(cwd)
 		}
-		var pendingGuest *runtimereg.PendingToken[*runtimeConn]
+		var pendingGuest *runtimereg.PendingToken[*runtimeowner.Conn]
 		if useGuestPolicy {
 			modeRoomID := ""
 			if isGuest {
@@ -1244,7 +1243,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				modeRoomID = assistantguest.VisitorAgentRoom
 			}
 			pendingGuest = n.beginRuntimeGuestPolicy(h, modeParams, guestKind, guestTools, st.Launcher(), guestCwd, modeRoomID, p.SessionID, false)
-			defer n.runtimes.abortGuestStart(pendingGuest)
+			defer n.runtimes.AbortGuestStart(pendingGuest)
 			modeParams["assistant"] = true
 			if env := n.guestEnvForRuntime(h); env != nil {
 				modeParams["env"] = env
@@ -1254,13 +1253,13 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if gateErr != nil {
 			return nil, gateErr, true
 		}
-		enforcedMode := h.enforcedReadonlyMode(st.Launcher())
+		enforcedMode := h.EnforcedReadonlyMode(st.Launcher())
 		out, err := call("session.modes", modeParams)
 		if useGuestPolicy && err != nil {
 			assistantguest.Abort(n.guests(nil), n.runtimes, ctx, h, pendingGuest, "", n.closeUnattestedRuntimeSession)
 		}
 		resMode, resModel, resEffort := runtimeextras.DecodeRuntimeModesResponse(out, err)
-		if err != nil && !isInbox && !useGuestPolicy && !n.sessionFlags().Visitor(p.SessionID) && p.PermissionMode == "auto" && h.runs().refusedAuto(err) {
+		if err != nil && !isInbox && !useGuestPolicy && !n.sessionFlags().Visitor(p.SessionID) && p.PermissionMode == "auto" && agentBehind(h).refusedAuto(err) {
 			if _, _, _, retryErr := n.readonlyCallGate(ctx, h, p.SessionID, st, expectGen, expectCapGen, enforceRO, proto.ModeBypass, true, true); retryErr != nil {
 				return nil, retryErr, true
 			}
@@ -1283,7 +1282,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if err == nil && !enforceRO && p.PermissionMode != "" {
 			_, lateRO, _, lateErr := n.readonlyCallGate(ctx, h, p.SessionID, st, expectGen, expectCapGen, false, p.PermissionMode, true, true)
 			if lateErr != nil || lateRO {
-				h.clearPendingPlanMode(p.SessionID)
+				h.ClearPendingPlanMode(p.SessionID)
 				n.setRuntimeModeAck(p.SessionID, h, "")
 				return nil, cmp.Or(lateErr, termflow.ReadonlyStartUnsupported()), true
 			}
@@ -1291,7 +1290,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if err == nil && !useGuestPolicy {
 			refuseRO, clearRO := runtimeextras.DirectModesReadonlyReplyAction(enforceRO, n.isReadonlyProtected(h, p.SessionID), p.PermissionMode, resMode, enforcedMode)
 			if clearRO {
-				h.clearPendingPlanMode(p.SessionID)
+				h.ClearPendingPlanMode(p.SessionID)
 				n.setRuntimeModeAck(p.SessionID, h, "")
 				effectiveMode = ""
 			}
@@ -1299,8 +1298,8 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				return nil, modelpool.ReadonlyModesRefused(ctx), true
 			}
 		}
-		if err == nil && h.traits().confirmsModes && p.PermissionMode != "" {
-			h.clearPendingPlanMode(p.SessionID)
+		if err == nil && h.Traits().ConfirmsModes && p.PermissionMode != "" {
+			h.ClearPendingPlanMode(p.SessionID)
 			var degraded bool
 			effectiveMode, degraded = runtimeextras.RuntimeEffectiveMode(p.PermissionMode, resMode, isInbox, isGuest, proto.PermissionModes)
 			n.setAutoDegraded(p.SessionID, degraded)
@@ -1309,7 +1308,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			}
 		}
 		if err == nil && (p.Model != "" || p.Effort != "") && n.state != nil && checkLive() == nil { // a replaced connection's late answer keeps nothing
-			n.state.RecordRuntimeModelEffort(p.SessionID, modelswitch.RuntimeModelChange(h.agent(), sendModel, sendEffort, resModel, resEffort))
+			n.state.RecordRuntimeModelEffort(p.SessionID, modelswitch.RuntimeModelChange(h.Agent(), sendModel, sendEffort, resModel, resEffort))
 		}
 		if err != nil {
 			return nil, err, true
@@ -1331,7 +1330,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		}
 		n.invalidateRuntimeReadFlights(p.SessionID)
 		defer n.invalidateRuntimeReadFlights(p.SessionID)
-		listGen := h.sessionsGen.Load()
+		listGen := h.ListGen()
 		out, err := call(method, editParams)
 		n.reconcileNothingQueued(h, p.SessionID, listGen, err)
 		return out, err, true
@@ -1345,15 +1344,15 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		n.invalidateRuntimeReadFlights(p.SessionID)
 		defer n.invalidateRuntimeReadFlights(p.SessionID)
 		sendNowParams, sendSource, sendReason := runtimeextras.RuntimeSendNowParams(p.SessionID, p.StopBackground, p.Source, p.Reason)
-		n.logf("runtime %s session.queue.send_now (session=%s, stop_background=%v, source=%s, reason=%s)", h.id(), p.SessionID, p.StopBackground, sendSource, sendReason)
+		n.logf("runtime %s session.queue.send_now (session=%s, stop_background=%v, source=%s, reason=%s)", h.ID(), p.SessionID, p.StopBackground, sendSource, sendReason)
 		queueRO, gateErr := n.readonlyActionGate(ctx, h, p.SessionID, expectGen, expectCapGen, false, false, nil, "", false)
 		if gateErr != nil {
 			return nil, gateErr, true
 		}
-		if queueRO && !h.traits().readonlySandbox {
+		if queueRO && !h.Traits().ReadonlySandbox {
 			sendNowParams["enforce_readonly"] = true
 		}
-		if h.traits().writeProfile && n.state != nil {
+		if h.Traits().WriteProfile && n.state != nil {
 			if st, ok := n.state.Get(p.SessionID); ok && st.IsMain() && st.RuntimeAssistant() && st.Origin() != originInbox && st.Guest() == nil {
 				if err := n.applyRuntimeWriteProfile(ctx, h, p.SessionID, "", st, sendNowParams); err != nil {
 					return nil, err, true
@@ -1364,15 +1363,15 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			return nil, lateErr, true
 		}
 		sentAt := time.Now()
-		listGen := h.sessionsGen.Load()
-		finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
+		listGen := h.ListGen()
+		finishAgy := n.runtimes.AgyWorkBegin(h, method, p.SessionID)
 		_, err := call(method, sendNowParams)
 		finishAgy(err, false)
 		if err != nil {
 			n.reconcileNothingQueued(h, p.SessionID, listGen, err)
 			return nil, n.runtimeBackgroundRefusal(ctx, p.SessionID, err), true
 		}
-		if h.traits().sendNowUnmarks && n.clearAgyStopped(p.SessionID, sentAt) {
+		if h.Traits().SendNowUnmarks && n.clearAgyStopped(p.SessionID, sentAt) {
 			n.publishSessionsSoon()
 		}
 		return map[string]any{"sent": true}, nil, true
@@ -1390,25 +1389,25 @@ func (n *Node) agyRuntimeMode(id string) string {
 	return ""
 }
 
-func (n *Node) reconcileNothingQueued(h *runtimeConn, id string, listGen uint64, err error) {
+func (n *Node) reconcileNothingQueued(h *runtimeowner.Conn, id string, listGen uint64, err error) {
 	if err == nil || runtimeextras.RPCCode(err) != "nothing_queued" {
 		return
 	}
 	if h != nil && id != "" {
-		h.clearSessionQueueIfUnchanged(id, listGen)
+		h.ClearSessionQueueIfUnchanged(id, listGen)
 	}
 	n.publishSessionsSoon()
 }
 
-func (n *Node) runtimePermissionMode(h *runtimeConn, id string) string {
+func (n *Node) runtimePermissionMode(h *runtimeowner.Conn, id string) string {
 	if h == nil {
 		return ""
 	}
-	return runtimeextras.SessionPermissionMode(h.sessionsCopy(), id)
+	return runtimeextras.SessionPermissionMode(h.SessionsCopy(), id)
 }
 
-func (n *Node) runtimeStatus(h *runtimeConn, id string) string {
-	return runtimeextras.SessionStatus(h.sessionsCopy(), id)
+func (n *Node) runtimeStatus(h *runtimeowner.Conn, id string) string {
+	return runtimeextras.SessionStatus(h.SessionsCopy(), id)
 }
 
 // runtimeHandover is the code of a send a runtime hands over instead of taking (it lists the session from disk, and
@@ -1416,7 +1415,6 @@ func (n *Node) runtimeStatus(h *runtimeConn, id string) string {
 const runtimeHandover = "handover"
 
 // runtimeHandoverWait bounds the wait for the runtime that takes a handed-over session.
-const runtimeHandoverWait = 45 * time.Second
 
 // handingOver marks the context of a send handOver forwards: the runtime it reaches cannot hand it over again.
 type handingOver struct{}
@@ -1425,14 +1423,14 @@ type handingOver struct{}
 // running once one does (prefer_running), or to the first other runtime that answers for it (an older session it
 // does not list; the claim path of runtimeFor), whichever comes first within runtimeHandoverWait. Nothing is sent
 // when none does.
-func (n *Node) handOver(ctx context.Context, from *runtimeConn, id string, params json.RawMessage) (any, error) {
+func (n *Node) handOver(ctx context.Context, from *runtimeowner.Conn, id string, params json.RawMessage) (any, error) {
 	ctx = context.WithValue(ctx, handingOver{}, true)
-	isDesktop := isAgyDesktopSessionID(id)
-	wait := cmp.Or(n.runtimes.handoverWait, runtimeHandoverWait)
+	isDesktop := runtimeowner.IsAgyDesktopSessionID(id)
+	wait := n.runtimes.HandoverPatience()
 	deadline := time.Now().Add(wait)
 	var asked time.Time
 	for {
-		if r, owner, toGen, ok := n.runtimes.rowOfGen(id); ok && owner != from && runtimereg.LiveSessionRow(r) && !owner.closedOnGen(id, toGen) {
+		if r, owner, toGen, ok := n.runtimes.RowOfGen(id); ok && owner != from && runtimereg.LiveSessionRow(r) && !owner.ClosedOnGen(id, toGen) {
 			hctx := runtimeextras.WithRuntimeLiveHandoverCtx(ctx, toGen)
 			if isDesktop {
 				validGen, memRev, err := n.validateDesktopTarget(ctx, id, owner, toGen, true, false, true, true)
@@ -1446,20 +1444,21 @@ func (n *Node) handOver(ctx context.Context, from *runtimeConn, id string, param
 		}
 		if time.Since(asked) > 2*time.Second {
 			asked = time.Now()
-			for _, p := range n.runtimes.readyPeers() {
-				if p.c == from || p.c.quarantined() || (isDesktop && !p.c.isAgyDesktopRuntime()) || p.c.hasRowOrClosed(id) {
+			for _, p := range n.runtimes.ReadyPeers() {
+				conn, gen := p.Conn(), p.Gen()
+				if conn == from || conn.Quarantined() || (isDesktop && !conn.IsAgyDesktopRuntime()) || conn.HasRowOrClosed(id) {
 					continue
 				}
 				cctx, cancel := context.WithTimeout(ctx, runtimeClaimTimeout)
-				err := p.c.peer.Call(cctx, "session.items", map[string]any{"session_id": id, "limit": 1}, nil)
+				err := conn.Peer().Call(cctx, "session.items", map[string]any{"session_id": id, "limit": 1}, nil)
 				cancel()
 				if hasSession(err) {
-					if memRev, cerr := n.runtimes.claimHandoverAtGen(p.c, from, id, isDesktop, p.gen); cerr == nil {
-						hctx := runtimeextras.WithRuntimeHistoricalHandoverCtx(ctx, p.gen, from)
+					if memRev, cerr := n.runtimes.ClaimHandoverAtGen(conn, from, id, isDesktop, gen); cerr == nil {
+						hctx := runtimeextras.WithRuntimeHistoricalHandoverCtx(ctx, gen, from)
 						if isDesktop {
-							hctx = runtimeextras.WithRuntimeDesktopHistoricalHandoverCtx(ctx, p.gen, from, memRev)
+							hctx = runtimeextras.WithRuntimeDesktopHistoricalHandoverCtx(ctx, gen, from, memRev)
 						}
-						res, err, _ := n.runtimeHandle(hctx, p.c, "session.send", params)
+						res, err, _ := n.runtimeHandle(hctx, conn, "session.send", params)
 						return res, err
 					}
 				}
@@ -1467,7 +1466,7 @@ func (n *Node) handOver(ctx context.Context, from *runtimeConn, id string, param
 		}
 		if time.Now().After(deadline) {
 			return nil, sessionexec.Refusal("not_running", fmt.Sprintf("%s 把这个会话交给运行它的程序，%d 秒内没等到它接手，这次没有发送。",
-				from.label(), int(wait.Seconds())), nil)
+				from.Label(), int(wait.Seconds())), nil)
 		}
 		select {
 		case <-ctx.Done():
@@ -1477,14 +1476,14 @@ func (n *Node) handOver(ctx context.Context, from *runtimeConn, id string, param
 	}
 }
 
-func (n *Node) logRuntimeSendErr(h *runtimeConn, method, sessionID string, err error) {
+func (n *Node) logRuntimeSendErr(h *runtimeowner.Conn, method, sessionID string, err error) {
 	if h != nil {
-		runtimeextras.LogRuntimeSendErr(n.logf, h.id(), method, sessionID, err, secretref.MaskFreeText)
+		runtimeextras.LogRuntimeSendErr(n.logf, h.ID(), method, sessionID, err, secretref.MaskFreeText)
 	}
 }
 
 type runtimeItemsFlightKey struct {
-	conn       *runtimeConn
+	conn       *runtimeowner.Conn
 	profileGen uint64
 	leased     bool
 	sessionID  string
@@ -1495,7 +1494,7 @@ type runtimeItemsFlightGroup struct {
 	fg transcriptindex.FlightGroup[runtimeItemsFlightKey, json.RawMessage]
 }
 
-func normalizeSessionItemsKey(conn *runtimeConn, sessionID string, params json.RawMessage) (runtimeItemsFlightKey, bool) {
+func normalizeSessionItemsKey(conn *runtimeowner.Conn, sessionID string, params json.RawMessage) (runtimeItemsFlightKey, bool) {
 	if conn == nil || sessionID == "" {
 		return runtimeItemsFlightKey{}, false
 	}
@@ -1514,22 +1513,22 @@ func (n *Node) invalidateRuntimeReadFlights(sessionID string) {
 	n.runtimeUserInputsFlights.invalidate(sessionID)
 }
 
-func (n *Node) invalidateRuntimeConnFlights(conn *runtimeConn) {
+func (n *Node) invalidateRuntimeConnFlights(conn *runtimeowner.Conn) {
 	if n == nil || conn == nil {
 		return
 	}
 	n.runtimeItemsFlights.invalidateConn(conn)
 	n.runtimeUserInputsFlights.invalidateConn(conn)
-	n.purgeRuntimeTrackers(conn, conn.currentProfileGen())
+	n.purgeRuntimeTrackers(conn, conn.CurrentProfileGen())
 }
 
-func (n *Node) purgeRuntimeTrackers(conn *runtimeConn, minGen uint64) {
-	if n == nil || conn == nil || conn.serial <= 0 {
+func (n *Node) purgeRuntimeTrackers(conn *runtimeowner.Conn, minGen uint64) {
+	if n == nil || conn == nil || conn.Serial() <= 0 {
 		return
 	}
-	n.echoes.PurgeConn(conn.serial, minGen)
-	n.toolViews.purgeConn(conn.serial, minGen)
-	n.ttft.purgeConn(conn.serial, minGen)
+	n.echoes.PurgeConn(conn.Serial(), minGen)
+	n.toolViews.purgeConn(conn.Serial(), minGen)
+	n.ttft.purgeConn(conn.Serial(), minGen)
 }
 
 func (g *runtimeItemsFlightGroup) invalidate(sessionID string) {
@@ -1538,7 +1537,7 @@ func (g *runtimeItemsFlightGroup) invalidate(sessionID string) {
 	}
 }
 
-func (g *runtimeItemsFlightGroup) invalidateConn(conn *runtimeConn) {
+func (g *runtimeItemsFlightGroup) invalidateConn(conn *runtimeowner.Conn) {
 	if g != nil && conn != nil {
 		g.fg.InvalidateCancel(func(k runtimeItemsFlightKey) bool { return k.conn == conn })
 	}
@@ -1548,13 +1547,13 @@ func (g *runtimeItemsFlightGroup) do(ctx context.Context, key runtimeItemsFlight
 	return g.fg.Do(ctx, key, runtimeCallTimeout, func(b json.RawMessage) json.RawMessage { return bytes.Clone(b) }, fn)
 }
 
-func (n *Node) callRuntimeSessionItems(ctx context.Context, h *runtimeConn, label string, p runtimeCallParams, params json.RawMessage) (json.RawMessage, error) {
-	if h.quarantined() {
+func (n *Node) callRuntimeSessionItems(ctx context.Context, h *runtimeowner.Conn, label string, p runtimeCallParams, params json.RawMessage) (json.RawMessage, error) {
+	if h.Quarantined() {
 		return nil, runtimeextras.ErrRuntimeQuarantined(label)
 	}
-	isDesktop := isAgyDesktopSessionID(p.SessionID)
+	isDesktop := runtimeowner.IsAgyDesktopSessionID(p.SessionID)
 	dctx := runtimeextras.RuntimeDispatchFrom(ctx)
-	expectGen, err := n.runtimes.checkDispatchCtx(h, p.SessionID, isDesktop, dctx)
+	expectGen, err := n.runtimes.CheckDispatchCtx(h, p.SessionID, isDesktop, dctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1568,10 +1567,10 @@ func (n *Node) callRuntimeSessionItems(ctx context.Context, h *runtimeConn, labe
 		if err := c.Err(); err != nil {
 			return err
 		}
-		if h.quarantined() {
+		if h.Quarantined() {
 			return runtimeextras.ErrRuntimeQuarantined(label)
 		}
-		_, err := n.runtimes.checkDispatchCtx(h, p.SessionID, isDesktop, curDctx)
+		_, err := n.runtimes.CheckDispatchCtx(h, p.SessionID, isDesktop, curDctx)
 		return err
 	}
 	run := func(callCtx context.Context) (json.RawMessage, error) {
@@ -1586,7 +1585,7 @@ func (n *Node) callRuntimeSessionItems(ctx context.Context, h *runtimeConn, labe
 			return nil, err
 		}
 		var out json.RawMessage
-		err := h.peer.Call(callCtx, "session.items", params, &out)
+		err := h.Peer().Call(callCtx, "session.items", params, &out)
 		if err != nil {
 			if !runtimeextras.IsRPCError(err) {
 				err = fmt.Errorf("%s: %w", label, err)
@@ -1596,7 +1595,7 @@ func (n *Node) callRuntimeSessionItems(ctx context.Context, h *runtimeConn, labe
 		if err := stillValid(callCtx); err != nil {
 			return nil, err
 		}
-		processed := n.processRuntimeItemsPayloadOwned(h.serial, expectGen, scopeKey, out, p, func() bool { return stillValid(callCtx) == nil })
+		processed := n.processRuntimeItemsPayloadOwned(h.Serial(), expectGen, scopeKey, out, p, func() bool { return stillValid(callCtx) == nil })
 		if err := stillValid(callCtx); err != nil {
 			return nil, err
 		}

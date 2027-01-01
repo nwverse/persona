@@ -1172,6 +1172,8 @@ go server/internal/node/preview/previewhost core
 go server/internal/node/resident core
 go server/internal/node/resident/listpush core
 go server/internal/node/resident/ownerlines core
+go server/internal/node/resident/runtimeowner core
+go server/internal/node/resident/runtimewire core
 go server/internal/node/resident/sessionlist core
 go server/internal/node/resident/update core
 go server/internal/node/resumesignintest core

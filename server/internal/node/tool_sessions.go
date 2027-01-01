@@ -4,36 +4,9 @@ import (
 	"context"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 )
-
-// The registry provides observations. It does not choose a caller or resolve
-// competing claims to a session.
-func (b *runtimeRegistry) LocalProcess(line, desktopPIDs []int) (*runtimeConn, int, string, toolgate.RuntimeKind) {
-	var h *runtimeConn
-	var at int
-	if len(desktopPIDs) == 0 {
-		h, at = b.localIn(line)
-	} else {
-		h, at = b.localAgyDesktopIn(line, desktopPIDs)
-	}
-	if h == nil || at <= 0 {
-		return nil, at, "", toolgate.RuntimeKind{}
-	}
-	pinned := b.sessionForPID(h, line[at])
-	h.mu.Lock()
-	kind := toolgate.NewRuntimeKind(h.hello.Runtime, h.hello.Agent, h.daemon != "")
-	h.mu.Unlock()
-	return h, at, pinned, kind
-}
-
-func (b *runtimeRegistry) LiveOwner(h *runtimeConn, id string) bool { return b.ownsLive(h, id) }
-func (b *runtimeRegistry) SessionWithSuffix(h *runtimeConn, suffix string, live bool) string {
-	if live {
-		return b.uniqueLiveSessionWithSuffix(h, suffix)
-	}
-	return b.uniqueSessionWithSuffix(h, suffix)
-}
 
 type codexThreads struct{ pool *codexdaemon.Registry }
 
@@ -122,7 +95,7 @@ func (s streamSite) ShellLineage(lookup context.Context, pane string, line, ance
 	return classic.MatchesShellLineage(lookup, ref.ID, line, ancestors, agentPrograms.OnDisk("codex"), processExecPath)
 }
 
-func (n *Node) agentCallers() toolgate.Agents[runtimeConn] {
+func (n *Node) agentCallers() toolgate.Agents[runtimeowner.Conn] {
 	sources := portSources{n: n}
 	terminals := toolgate.NewTerminals(&n.panes, sources, streamSite{n: n}, n.hosts != nil, n.claudeDirsOwner(), nodeLineage)
 	return toolgate.NewAgents(n.assistantCallers(), terminals, codexThreads{n.codexPool}, sources, n.runtimes, assistantRuntimeDriver{n}, paneEnvOfPID)

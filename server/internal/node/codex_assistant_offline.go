@@ -193,7 +193,7 @@ func (n *Node) codexAssistantOwnedElsewhere(id string, src codexdaemon.Source) b
 		isClaudeTranscript(cachedPath, id) || n.processes.RoundParent(n.state, id) != "" {
 		return true
 	}
-	if _, _, known := n.runtimes.belongs(id); known || n.runtimes.codexThreads()[src.Thread()].session != "" {
+	if _, _, known := n.runtimes.Belongs(id); known || n.runtimes.CodexThreads()[src.Thread()].Session != "" {
 		return true
 	}
 	held := n.codexPool.LiveRollout(id) != ""

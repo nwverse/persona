@@ -51,25 +51,23 @@ type rewindPlanner interface{ plansRewind() }
 func (claudeCLI) plansRewind() {}
 
 func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
-	s, h, ok := n.runtimes.rowOf(id)
+	s, h, ok := n.runtimes.RowOf(id)
 	if !ok {
 		var label string
-		h, label, _ = n.runtimes.belongs(id)
+		h, label, _ = n.runtimes.Belongs(id)
 		if h == nil {
 			return nil, n.runtimeAway(ctx, label)
 		}
 	}
-	h.mu.Lock()
-	supported := h.hello.Caps.Rewind
-	h.mu.Unlock()
-	if err := o.request().CheckRuntime(s, true, supported, strings.Contains(id, subagentSep), n.runtimes.activeCompaction(id) != nil); err != nil {
+	supported := h.Facts().Hello().Caps.Rewind
+	if err := o.request().CheckRuntime(s, true, supported, strings.Contains(id, subagentSep), n.runtimes.Compacting(id)); err != nil {
 		return nil, err
 	}
 	var st record.View
 	if n.state != nil {
 		st, _ = n.state.Get(id)
 	}
-	roGen, roCapGen := h.currentProfileGen(), h.currentCapGen()
+	roGen, roCapGen := h.CurrentProfileGen(), h.CurrentCapGen()
 	rewindRO, roErr := n.readonlyActionGate(ctx, h, id, roGen, roCapGen, false, false, nil, st.Launcher(), false)
 	if roErr != nil {
 		return nil, roErr
@@ -89,7 +87,7 @@ func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOp
 	} else if err := n.limitTurnParams(cctx, h, id, st.Launcher(), params, false, true); err != nil {
 		return nil, err
 	}
-	if h.writeSupport().Confines() && st.IsMain() && st.RuntimeAssistant() && st.Origin() != originInbox && st.Guest() == nil {
+	if h.WriteSupport().Confines() && st.IsMain() && st.RuntimeAssistant() && st.Origin() != originInbox && st.Guest() == nil {
 		if err := n.applyRuntimeWriteProfile(cctx, h, id, cwd, st, params); err != nil {
 			return nil, err
 		}

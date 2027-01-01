@@ -60,7 +60,7 @@ func (n *Node) claudeTakeoverSource(id string) (claudeTakeoverSource, error) {
 	if _, live := n.agent(id); live {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
-	if _, _, runtime := n.runtimes.belongs(id); runtime || n.runtimes.unlistedTranscripts()[id] {
+	if _, _, runtime := n.runtimes.Belongs(id); runtime || n.runtimes.UnlistedTranscripts()[id] {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
 	st, _ := n.state.Get(id)
