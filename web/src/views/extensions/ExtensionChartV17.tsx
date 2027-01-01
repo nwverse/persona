@@ -7,7 +7,7 @@ import {
 } from "../../lib/extension-chart-v17";
 import { barPath, dotsFit, glide, readoutOrder, tipTransform, tipWidth } from "../../lib/extension-chart-shape";
 import {
-  chartLabels, chartToneColor, compactNumber, edgeLabels, labelWidth, linear, pointText, seriesColors, thinLabels,
+  chartLabels, chartToneColor, compactNumber, edgeLabels, formatAxisTicks, labelWidth, linear, pointText, seriesColors, thinLabels,
 } from "../../lib/extension-ui-presentation";
 import type { UIItem } from "../../lib/extension-ui";
 import { t } from "../../i18n";
@@ -81,11 +81,13 @@ export function ExtensionChartV17({ item, compact }: { item: UIItem; compact?: b
   const leftContent = hasAxisContent(item, "left");
   const leftAxis = useMemo(() => axisModel(item, "left", compact ? 2 : 4), [item, compact]);
   const rightAxis = useMemo(() => axisModel(item, "right", compact ? 2 : 4), [item, compact]);
+  const leftTickLabels = useMemo(() => formatAxisTicks(leftAxis.ticks), [leftAxis.ticks]);
+  const rightTickLabels = useMemo(() => formatAxisTicks(rightAxis.ticks), [rightAxis.ticks]);
   const full = plotHeight(compact);
   const H = full;
-  const axisWidth = (ticks: number[]) => compact ? 0 : Math.max(28, ...ticks.map((v) => labelWidth(compactNumber(v), font) + 8));
-  const leftW = right && leftContent ? axisWidth(leftAxis.ticks) : 0;
-  const rightW = axisWidth((right ? rightAxis : leftAxis).ticks);
+  const axisWidth = (tickTexts: readonly string[]) => compact ? 0 : Math.max(28, ...tickTexts.map((text) => labelWidth(text, font) + 8));
+  const leftW = right && leftContent ? axisWidth(leftTickLabels) : 0;
+  const rightW = axisWidth(right ? rightTickLabels : leftTickLabels);
   const plotX = leftW;
   const plotW = Math.max(0, width - leftW - rightW);
   const plotRight = plotX + plotW;
@@ -220,15 +222,16 @@ export function ExtensionChartV17({ item, compact }: { item: UIItem; compact?: b
                 return <rect key={i} data-reference-band data-axis={side} x={plotX} y={top} width={plotW} height={height} fill={chartToneColor(band.tone)} fillOpacity={0.07} pointerEvents="none" />;
               })}
             </g>
-            {!compact && gridAxis.ticks.map((v) => (
+            {!compact && gridAxis.ticks.map((v, i) => (
               <g key={`grid-${v}`} data-left-axis={right && leftContent ? "" : undefined}>
                 <line x1={plotX} x2={plotRight} y1={gridY(v)} y2={gridY(v)} stroke={v === 0 ? "var(--line-strong)" : "var(--line)"} strokeWidth={1} shapeRendering="crispEdges" />
-                {right && leftContent && <text x={plotX - 6} y={gridY(v)} dy="0.35em" textAnchor="end" style={{ fontSize: scaledPx(FONT) }} fill="var(--ink-3)" className="tabular-nums">{compactNumber(v)}</text>}
+                {right && leftContent && <text x={plotX - 6} y={gridY(v)} dy="0.35em" textAnchor="end" style={{ fontSize: scaledPx(FONT) }} fill="var(--ink-3)" className="tabular-nums">{leftTickLabels[i]}</text>}
               </g>
             ))}
-            {!compact && (right ? rightAxis : leftAxis).ticks.map((v) => {
+            {!compact && (right ? rightAxis : leftAxis).ticks.map((v, i) => {
               const y = right ? yRight : yLeft;
-              return <text key={`right-${v}`} data-right-axis x={plotRight + 6} y={y(v)} dy="0.35em" style={{ fontSize: scaledPx(FONT) }} fill="var(--ink-3)" className="tabular-nums">{compactNumber(v)}</text>;
+              const text = (right ? rightTickLabels : leftTickLabels)[i];
+              return <text key={`right-${v}`} data-right-axis x={plotRight + 6} y={y(v)} dy="0.35em" style={{ fontSize: scaledPx(FONT) }} fill="var(--ink-3)" className="tabular-nums">{text}</text>;
             })}
             {compact && ([...(leftContent ? ["left"] : []), ...(right ? ["right"] : [])] as ChartAxis[]).map((side) => {
               const axis = side === "right" ? rightAxis : leftAxis;
