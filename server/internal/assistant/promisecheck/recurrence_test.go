@@ -2,7 +2,9 @@ package promisecheck
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -20,7 +22,15 @@ func TestRecurringPromises(t *testing.T) {
 	}{
 		{"我会每天 18:00 核查进度。", "schedule_followup", `{"cron":"0 9 * * *"}`, 1},
 		{"I will review hourly.", "schedule_followup", `{"every":"24h"}`, 1},
+		{"I will review hourly.", "schedule_followup", `{"cron":"0 9-18 * * 1-5","prompt":"Review"}`, 1},
+		{"I will review hourly.", "schedule_followup", `{"cron":"0 * * 1-6 *","prompt":"Review"}`, 1},
+		{"I will review hourly.", "schedule_followup", `{"cron":"0 * * * *","prompt":"Review"}`, 0},
+		{"I will review hourly.", "schedule_followup", `{"cron":"@hourly","prompt":"Review"}`, 0},
 		{"I will review monthly.", "schedule_followup", `{"cron":"0 9 1 * *"}`, 0},
+		{"I will review monthly.", "schedule_followup", `{"cron":"0 9 31 * *"}`, 0},
+		{"I will review monthly.", "schedule_followup", `{"cron":"0 9 1 1-11 *"}`, 1},
+		{"I will check every day.", "schedule_followup", `{"cron":"0 9 * 1-11 *"}`, 1},
+		{"I will follow up every week.", "schedule_followup", `{"cron":"0 9 * 1-5 1"}`, 1},
 		{"I'll handle these:\n- Review status\n- Send update\nI'll check daily.", "task_plan", `{"tasks":[{},{}]}`, 1},
 		{"我会每天核查进度。", "schedule_followup", `{"at":"1d"}`, 1},
 		{"我会每日跟进。", "schedule_followup", `{"every":"7d"}`, 1},
@@ -287,4 +297,164 @@ func TestMatchesCadenceWeekdaysRapid(t *testing.T) {
 			t.Fatalf("weekdays=%v want=%q: got=%v expect=%v", days, want, got, expect)
 		}
 	})
+}
+
+func TestMatchesCadenceCron(t *testing.T) {
+	for _, tc := range []struct {
+		name, cron, want, promise string
+		ok                        bool
+	}{
+		// Hourly coverage and false-positive regressions
+		{"hourly plain", "0 * * * *", "hourly", "", true},
+		{"hourly alias", "@hourly", "hourly", "", true},
+		{"hourly non-zero minute", "30 * * * *", "hourly", "", true},
+		{"hourly business hours rejected", "0 9-18 * * 1-5", "hourly", "", false},
+		{"hourly daytime only rejected", "0 9-18 * * *", "hourly", "", false},
+		{"hourly first ten hours rejected", "0 0-9 * * *", "hourly", "", false},
+		{"hourly partial months rejected", "0 * * 1-6 *", "hourly", "", false},
+		{"hourly weekdays only rejected", "0 * * * 1-5", "hourly", "", false},
+		{"hourly partial dom rejected", "0 * 25-31 * *", "hourly", "", false},
+		{"hourly Vixie OR all dom", "0 * 1-31 * 1", "hourly", "", true},
+		{"hourly Vixie OR all dow", "0 * 15 * 0-6", "hourly", "", true},
+		{"hourly Vixie OR misses Sun 31st", "0 * 1-30 * 1-6", "hourly", "", false},
+		{"hourly explicit clock matches minute", "30 * * * *", "hourly", "我会每小时 09:30 核查。", true},
+		{"hourly explicit clock wrong minute", "0 * * * *", "hourly", "我会每小时 09:30 核查。", false},
+		// Daily coverage
+		{"daily plain", "0 9 * * *", "daily check", "", true},
+		{"daily alias", "@daily", "daily check", "", true},
+		{"daily midnight alias", "@midnight", "daily check", "", true},
+		{"daily weekdays rejected", "0 9 * * 1-5", "daily check", "", false},
+		{"daily partial year rejected", "0 9 * 1-11 *", "daily check", "", false},
+		{"daily Vixie OR all dom", "0 9 1-31 * 1", "daily check", "", true},
+		{"daily Vixie OR all dow", "0 9 15 * 0-6", "daily check", "", true},
+		{"daily twice a day rejected", "0 9,18 * * *", "daily check", "我会每天 18:00 核查进度。", false},
+		// Weekly coverage
+		{"weekly plain", "0 9 * * 2", "weekly check", "", true},
+		{"weekly sunday 7", "0 9 * * 7", "weekly check", "", true},
+		{"weekly alias", "@weekly", "weekly check", "", true},
+		{"weekly partial year rejected", "0 9 * 1-5 1", "weekly check", "", false},
+		{"weekly Vixie AND odd Mondays rejected", "0 9 */2 * 1", "weekly check", "", false},
+		{"weekly Vixie OR 13th or Friday rejected", "0 9 13 * 5", "weekly check", "", false},
+		{"weekly star step 1 allowed", "0 9 */1 * 2", "weekly check", "", true},
+		// Monthly coverage (preserving day 29–31 short-month skipping)
+		{"monthly 1st", "0 9 1 * *", "monthly", "", true},
+		{"monthly alias", "@monthly", "monthly", "", true},
+		{"monthly 29th", "0 9 29 * *", "monthly", "", true},
+		{"monthly 29th missing feb rejected", "0 9 29 1,3-12 *", "monthly", "", false},
+		{"monthly 30th", "0 9 30 * *", "monthly", "", true},
+		{"monthly 31st", "0 9 31 * *", "monthly", "", true},
+		{"monthly 31st explicit 31-day months", "0 9 31 1,3,5,7,8,10,12 *", "monthly", "", true},
+		{"monthly 31st missing dec rejected", "0 9 31 1,3,5,7,8,10 *", "monthly", "", false},
+		{"monthly 1st missing dec rejected", "0 9 1 1-11 *", "monthly", "", false},
+		{"monthly yearly alias rejected", "@yearly", "monthly", "", false},
+		// Recurring check & explicit clock
+		{"recurring business hours", "0 9-18 * * 1-5", "recurring check", "", true},
+		{"recurring multi-hour clock match", "0 9,18 * * 1,3,5", "recurring check", "我会定期在 18:00 核查。", true},
+		{"recurring multi-hour clock mismatch", "0 9,18 * * 1,3,5", "recurring check", "我会定期在 12:00 核查。", false},
+		// Empty want fails closed
+		{"empty want rejected", "0 9 * * *", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{"cron": tc.cron})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := matchesCadence("schedule_followup", raw, tc.want, tc.promise); got != tc.ok {
+				t.Fatalf("matchesCadence(cron=%q, want=%q, promise=%q) = %v, want %v", tc.cron, tc.want, tc.promise, got, tc.ok)
+			}
+		})
+	}
+	if matchesCadence("schedule_followup", []byte(`{"every":"24h"}`), "", "") {
+		t.Fatal("empty want matched every=24h")
+	}
+}
+
+func TestMatchesCadenceCronRapid(t *testing.T) {
+	allHours := make([]int, 24)
+	for h := range 24 {
+		allHours[h] = h
+	}
+	type cronCase struct {
+		expr    string
+		want    string // exact unbroken cadence ("hourly", "daily check", "weekly check", "monthly"), or "" if custom
+		hours   []int
+		minutes []int
+	}
+	cases := []cronCase{
+		{"@hourly", "hourly", allHours, []int{0}},
+		{"@daily", "daily check", []int{0}, []int{0}},
+		{"@midnight", "daily check", []int{0}, []int{0}},
+		{"@weekly", "weekly check", []int{0}, []int{0}},
+		{"@monthly", "monthly", []int{0}, []int{0}},
+		{"@yearly", "", []int{0}, []int{0}},
+		{"0 * * * *", "hourly", allHours, []int{0}},
+		{"30 * * * *", "hourly", allHours, []int{30}},
+		{"0 9-18 * * 1-5", "", []int{9, 10, 11, 12, 13, 14, 15, 16, 17, 18}, []int{0}},
+		{"0 * * 1-6 *", "", allHours, []int{0}},
+		{"0 * * * 1-5", "", allHours, []int{0}},
+		{"0 9 * * *", "daily check", []int{9}, []int{0}},
+		{"0 9 * 1-11 *", "", []int{9}, []int{0}},
+		{"0 9 * * 1-5", "", []int{9}, []int{0}},
+		{"0 9 1-31 * 1", "daily check", []int{9}, []int{0}},
+		{"0 9 15 * 0-6", "daily check", []int{9}, []int{0}},
+		{"0 9 1-30 * 1-6", "", []int{9}, []int{0}},
+		{"0 9 * * 2", "weekly check", []int{9}, []int{0}},
+		{"0 9 * * 7", "weekly check", []int{9}, []int{0}},
+		{"0 9 * 1-5 1", "", []int{9}, []int{0}},
+		{"0 9 */2 * 1", "", []int{9}, []int{0}},
+		{"0 9 13 * 5", "", []int{9}, []int{0}},
+		{"0 9 */1 * 2", "weekly check", []int{9}, []int{0}},
+		{"0 9 1 * *", "monthly", []int{9}, []int{0}},
+		{"0 9 29 * *", "monthly", []int{9}, []int{0}},
+		{"0 9 29 1,3-12 *", "", []int{9}, []int{0}},
+		{"0 9 30 * *", "monthly", []int{9}, []int{0}},
+		{"0 9 31 * *", "monthly", []int{9}, []int{0}},
+		{"0 9 31 1,3,5,7,8,10 *", "", []int{9}, []int{0}},
+		{"0 9,18 * * 1,3,5", "", []int{9, 18}, []int{0}},
+		{"0,30 * * * *", "", allHours, []int{0, 30}},
+		{"0 9 29 2 *", "", []int{9}, []int{0}},
+	}
+	wants := []string{"hourly", "daily check", "weekly check", "monthly", "recurring check", ""}
+	var matched, rejected int
+	rapid.Check(t, func(t *rapid.T) {
+		tc := rapid.SampledFrom(cases).Draw(t, "cron")
+		want := rapid.SampledFrom(wants).Draw(t, "want")
+		withClock := rapid.Bool().Draw(t, "with_clock")
+		conflict := rapid.SampledFrom([]string{"", "", "", "at", "every", "disabled"}).Draw(t, "conflict")
+		promise := ""
+		var clockH, clockM int
+		if withClock {
+			clockH = rapid.SampledFrom([]int{0, 9, 12, 18, 23}).Draw(t, "hour")
+			clockM = rapid.SampledFrom([]int{0, 15, 30}).Draw(t, "minute")
+			promise = fmt.Sprintf("I will check at %02d:%02d.", clockH, clockM)
+		}
+		payload := map[string]any{"cron": tc.expr}
+		switch conflict {
+		case "at":
+			payload["at"] = "1d"
+		case "every":
+			payload["every"] = "24h"
+		case "disabled":
+			payload["enabled"] = false
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clockOK := !withClock || (slices.Contains(tc.hours, clockH) && slices.Contains(tc.minutes, clockM))
+		cadenceOK := want == "recurring check" || (want != "" && tc.want == want)
+		expect := conflict == "" && clockOK && cadenceOK
+		if got := matchesCadence("schedule_followup", raw, want, promise); got != expect {
+			t.Fatalf("cron=%q want=%q promise=%q conflict=%q: got=%v expect=%v",
+				tc.expr, want, promise, conflict, got, expect)
+		}
+		if expect {
+			matched++
+		} else {
+			rejected++
+		}
+	})
+	if matched == 0 || rejected == 0 {
+		t.Fatalf("rapid coverage imbalanced: matched=%d rejected=%d", matched, rejected)
+	}
 }
