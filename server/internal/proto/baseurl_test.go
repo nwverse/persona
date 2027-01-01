@@ -18,6 +18,11 @@ func TestCanonicalProtocolURL(t *testing.T) {
 		{"responses root", "responses", "https://gateway.example", "https://gateway.example/v1"},
 		{"responses root slash", "responses", "https://gateway.example/", "https://gateway.example/v1"},
 		{"responses root many slashes", "responses", "https://gateway.example///", "https://gateway.example/v1"},
+		{"responses trailing space before slash", "responses", "https://gateway.example/ /", "https://gateway.example/v1"},
+		{"responses v1 trailing space before slash", "responses", "https://gateway.example/v1/ /", "https://gateway.example/v1"},
+		{"responses custom prefix trailing space slash", "responses", "https://gateway.example/api/v1/ /", "https://gateway.example/api/v1"},
+		{"responses pasted endpoint space slash", "responses", "https://gateway.example/v1/responses /", "https://gateway.example/v1"},
+		{"responses trailing whitespace", "responses", "https://gateway.example/v1/ \t", "https://gateway.example/v1"},
 		{"responses port", "responses", "https://gateway.example:8443", "https://gateway.example:8443/v1"},
 		{"responses ipv6", "responses", "http://[::1]:8080", "http://[::1]:8080/v1"},
 		{"responses host named v1", "responses", "https://v1", "https://v1/v1"},
@@ -95,6 +100,7 @@ func TestCanonicalProtocolGatewayURL(t *testing.T) {
 		{"responses existing v1", "responses", "https://gateway.example/v1/", "https://gateway.example/v1"},
 		{"responses custom prefix", "responses", "https://gateway.example/api/v1/", "https://gateway.example/api/v1"},
 		{"responses endpoint stays distinct", "responses", "https://gateway.example/v1/responses", "https://gateway.example/v1/responses"},
+		{"responses trailing space before slash", "responses", "https://gateway.example/ /", "https://gateway.example/v1"},
 		{"responses endpoint trailing slash", "responses", "https://gateway.example/v1/responses/", "https://gateway.example/v1/responses"},
 		{"responses double v1 stays distinct", "responses", "https://gateway.example/v1/v1", "https://gateway.example/v1/v1"},
 		{"responses query preserved", "responses", "https://gateway.example?v=1", "https://gateway.example/v1?v=1"},
@@ -124,6 +130,18 @@ func TestCanonicalProtocolURLRapidIdempotent(t *testing.T) {
 			got := CanonicalProtocolURL(raw, "responses")
 			if again := CanonicalProtocolURL(got, "responses"); again != got {
 				rt.Fatalf("not idempotent for %q: %q -> %q -> %q", "responses", raw, got, again)
+			}
+		})
+	})
+	t.Run("responses whitespace around slashes", func(t *testing.T) {
+		paths := []string{"", "/", "//", "/v1", "/v1/", "/v1/responses", "/api/v1", "/a /", "/ /", " "}
+		gaps := []string{"", " ", " /", "/ ", " / "}
+		rapid.Check(t, func(rt *rapid.T) {
+			raw := "https://" + rapid.SampledFrom([]string{"gateway.example", "Gateway.Example:8443"}).Draw(rt, "host") +
+				rapid.SampledFrom(paths).Draw(rt, "path") + rapid.SampledFrom(gaps).Draw(rt, "gap")
+			got := CanonicalProtocolURL(raw, "responses")
+			if again := CanonicalProtocolURL(got, "responses"); again != got {
+				rt.Fatalf("not idempotent: %q -> %q -> %q", raw, got, again)
 			}
 		})
 	})

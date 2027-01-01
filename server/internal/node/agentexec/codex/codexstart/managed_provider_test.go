@@ -70,6 +70,7 @@ func TestProviderArgsCanonicalResponsesBaseURL(t *testing.T) {
 	}{
 		{"bare origin", "https://gateway.example", "https://gateway.example/v1"},
 		{"bare origin slash", "https://gateway.example/", "https://gateway.example/v1"},
+		{"bare origin trailing space before slash", "https://gateway.example/ /", "https://gateway.example/v1"},
 		{"existing v1", "https://gateway.example/v1", "https://gateway.example/v1"},
 		{"existing v1 slash", "https://gateway.example/v1/", "https://gateway.example/v1"},
 		{"custom api v1", "https://gateway.example/api/v1", "https://gateway.example/api/v1"},

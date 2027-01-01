@@ -3,6 +3,7 @@ package proto
 import (
 	"net/url"
 	"strings"
+	"unicode"
 )
 
 // CanonicalProtocolURL returns base in the canonical form its protocol's agent expects. It is the single
@@ -72,11 +73,12 @@ func canonicalResponsesBaseURLFor(base string, stripEndpoint bool) string {
 	if i := strings.IndexAny(s, "?#"); i >= 0 {
 		main, suffix = s[:i], s[i:]
 	}
+	main = trimTrailingPathSpaceAndSlash(main)
 	if stripEndpoint {
 		// Strip only a pasted versioned endpoint; a bare /responses deployment prefix is preserved.
 		main = trimVersionedEndpointSuffix(main, "/responses")
+		main = trimTrailingPathSpaceAndSlash(main)
 	}
-	main = strings.TrimRight(main, "/")
 	scheme := strings.Index(main, "://")
 	if scheme < 0 {
 		return main + suffix
@@ -87,4 +89,11 @@ func canonicalResponsesBaseURLFor(base string, stripEndpoint bool) string {
 		return main + "/v1" + suffix
 	}
 	return main + suffix
+}
+
+// trimTrailingPathSpaceAndSlash removes trailing slashes and whitespace from a URL without a query or
+// fragment so a second canonicalization pass sees the same path: splitBaseURLPath otherwise trims a slash
+// and exposes a space only on the next call.
+func trimTrailingPathSpaceAndSlash(s string) string {
+	return strings.TrimRightFunc(s, func(r rune) bool { return r == '/' || unicode.IsSpace(r) })
 }
