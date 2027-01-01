@@ -510,12 +510,25 @@ type ManagedLauncher struct {
 	RelayViaHub bool `json:"relay_via_hub,omitempty"`
 }
 
-// The values of HubRelay policy for StoredLauncher / StoredChannel / ChannelConfig.
+// HubRelayMode controls opt-in hub-relayed model gateway routing for remote computers.
+type HubRelayMode string
+
+// The values of HubRelayMode for StoredLauncher / StoredChannel / ChannelConfig.
 const (
-	HubRelayOff      = "off"
-	HubRelayAll      = "all"
-	HubRelaySelected = "selected"
+	HubRelayOff      HubRelayMode = "off"
+	HubRelayAll      HubRelayMode = "all"
+	HubRelaySelected HubRelayMode = "selected"
 )
+
+// Valid reports whether m is a recognized HubRelayMode (empty means default/off).
+func (m HubRelayMode) Valid() bool {
+	switch m {
+	case "", HubRelayOff, HubRelayAll, HubRelaySelected:
+		return true
+	default:
+		return false
+	}
+}
 
 // The values of ManagedLauncher.Delivery and OwnService.
 const (

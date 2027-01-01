@@ -141,6 +141,15 @@ func TestManagedLaunchersModelRelayMergesEnvNoProxy(t *testing.T) {
 			Env:         "NO_PROXY=only.example.com",
 			RelayViaHub: true,
 		},
+		{
+			Name:        "relayed_export_whitespace",
+			Agent:       "claude",
+			BaseURL:     "http://127.0.0.1:8088",
+			APIKey:      "sk-claude-export",
+			Model:       "m1",
+			Env:         "export\tANTHROPIC_BASE_URL=http://127.0.0.1:9999\nexport   NO_PROXY=tab.example.com\n\uFEFFexport\tno_proxy='quoted.example.com'",
+			RelayViaHub: true,
+		},
 	})
 
 	cl, ok := m.Launcher("relayed_env_noproxy")
@@ -172,5 +181,22 @@ func TestManagedLaunchersModelRelayMergesEnvNoProxy(t *testing.T) {
 		if !strings.Contains(got, "127.0.0.1") || !strings.Contains(got, "only.example.com") {
 			t.Fatalf("codex %s = %q, want both loopback and only.example.com", key, got)
 		}
+	}
+
+	// Regression test for export\t / export   / BOM spellings accepted by modelswitch.EnvLine.
+	ex, ok := m.Launcher("relayed_export_whitespace")
+	if !ok {
+		t.Fatal("missing relayed_export_whitespace")
+	}
+	wantExURL := proxy.RouteURL("relayed_export_whitespace")
+	exEnv := ManagedEnv(ex)
+	if got := codexstart.EnvValue(exEnv, "ANTHROPIC_BASE_URL"); got != wantExURL {
+		t.Fatalf("export\\t ANTHROPIC_BASE_URL = %q, want %q", got, wantExURL)
+	}
+	if got := codexstart.EnvValue(exEnv, "NO_PROXY"); !strings.Contains(got, "127.0.0.1") || !strings.Contains(got, "tab.example.com") {
+		t.Fatalf("export   NO_PROXY = %q, want loopback + tab.example.com", got)
+	}
+	if got := codexstart.EnvValue(exEnv, "no_proxy"); !strings.Contains(got, "127.0.0.1") || !strings.Contains(got, "quoted.example.com") {
+		t.Fatalf("BOM export\\t no_proxy = %q, want loopback + quoted.example.com", got)
 	}
 }

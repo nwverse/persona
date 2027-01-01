@@ -409,6 +409,10 @@ func TestModelRelaySecurityBoundaries(t *testing.T) {
 	if !errors.As(err, &re) || re.Code != "forbidden" {
 		t.Fatalf("Devices.Call(model.relay.dial) = %v, want forbidden rpc.Error", err)
 	}
+	_, err = d.CallNode(context.Background(), "remote-1", nodeproto.MethodModelRelayDial, json.RawMessage(`{}`))
+	if !errors.As(err, &re) || re.Code != "forbidden" {
+		t.Fatalf("Devices.CallNode(model.relay.dial) = %v, want forbidden rpc.Error", err)
+	}
 
 	// 2. Cross-origin redirect and path traversal are blocked.
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

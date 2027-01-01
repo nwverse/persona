@@ -538,8 +538,8 @@ type scopeInput struct {
 	RemoteBaseURL   *string            `json:"remote_base_url"`
 	MachineBaseURLs map[string]*string `json:"machine_base_urls"`
 	// HubRelay and HubRelayMachines configure opt-in hub-relayed model gateway routing ("off", "all", "selected").
-	HubRelay         *string   `json:"hub_relay"`
-	HubRelayMachines *[]string `json:"hub_relay_machines"`
+	HubRelay         *proto.HubRelayMode `json:"hub_relay"`
+	HubRelayMachines *[]string           `json:"hub_relay_machines"`
 }
 
 var (
@@ -559,8 +559,8 @@ func (c *Component) checkScope(ctx context.Context, in scopeInput) error {
 		return i18n.Err("assistant-models_launchers.err_own_service_value")
 	}
 	if in.HubRelay != nil {
-		mode := strings.TrimSpace(*in.HubRelay)
-		if mode != "" && !slices.Contains([]string{proto.HubRelayOff, proto.HubRelayAll, proto.HubRelaySelected}, mode) {
+		mode := proto.HubRelayMode(strings.TrimSpace(string(*in.HubRelay)))
+		if !mode.Valid() {
 			return i18n.Err("assistant-models_launchers.err_hub_relay")
 		}
 	}
@@ -666,9 +666,9 @@ func (in scopeInput) applyScope(l *StoredLauncher, isNew, assigned bool) error {
 }
 
 // hubRelayPolicy patches HubRelay and HubRelayMachines when named by a launcher or channel save.
-func (in scopeInput) hubRelayPolicy(mode string, machines []string) (string, []string, error) {
+func (in scopeInput) hubRelayPolicy(mode proto.HubRelayMode, machines []string) (proto.HubRelayMode, []string, error) {
 	if in.HubRelay != nil {
-		switch strings.TrimSpace(*in.HubRelay) {
+		switch proto.HubRelayMode(strings.TrimSpace(string(*in.HubRelay))) {
 		case "", proto.HubRelayOff:
 			mode = ""
 			machines = nil

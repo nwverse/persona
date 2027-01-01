@@ -35,7 +35,7 @@ type deliveredBase struct {
 }
 
 // hubRelay returns l's normalized hub relay mode: "" when off, "all", or "selected".
-func (l StoredLauncher) hubRelay() string {
+func (l StoredLauncher) hubRelay() proto.HubRelayMode {
 	switch l.HubRelay {
 	case proto.HubRelayAll, proto.HubRelaySelected:
 		return l.HubRelay
@@ -264,10 +264,15 @@ func (c *Component) hubMachine(ctx context.Context) string {
 
 // directBase chooses the gateway for a stored API call or probe. Only an explicit
 // via sends credentials to a node. HTTP clients never apply the CLI environment.
+// Direct model.http calls via a remote node do not pass through the node's local
+// model-relay loopback proxy, so hub_relay is disabled for direct via_machine checks:
+// a loopback hub URL without a reachable remote/machine override still fails closed
+// with err_scope_loopback instead of asking the remote node to dial its own loopback.
 func (c *Component) directBase(ctx context.Context, l StoredLauncher, via string) (string, error) {
 	l.EnvSealed = ""
 	machine := strings.TrimSpace(via)
 	if machine != "" {
+		l.HubRelay, l.HubRelayMachines = "", nil
 		if reason := c.ScopeReason(l, machine); reason != "" {
 			return "", c.scopeRefusal(ctx, c.host.Lang(ctx), reason, l, machine)
 		}

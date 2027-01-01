@@ -1458,6 +1458,9 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	if strings.HasPrefix(method, "net.") {
 		return nil, errReservedNetMethod
 	}
+	if strings.HasPrefix(method, nodeproto.ModelRelayMethodPrefix) {
+		return nil, errReservedModelRelayMethod
+	}
 	if method == proto.MethodDebugTraceQuery {
 		return nil, errReservedDebugTraceQuery
 	}

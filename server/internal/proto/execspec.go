@@ -557,8 +557,8 @@ type ChannelConfig struct {
 	MachineBaseURLs map[string]*string `json:"machine_base_urls,omitempty"`
 	// HubRelay controls opt-in hub-relayed model gateway routing for remote computers: "off" (default/empty), "all",
 	// or "selected" (with HubRelayMachines). Omit on update to keep the stored policy; send "" or "off" to turn off.
-	HubRelay         *string   `json:"hub_relay,omitempty"`
-	HubRelayMachines *[]string `json:"hub_relay_machines,omitempty"`
+	HubRelay         *HubRelayMode `json:"hub_relay,omitempty"`
+	HubRelayMachines *[]string     `json:"hub_relay_machines,omitempty"`
 	// Env is write-only launcher environment, one NAME=value per line. Omit to keep it, send "" to clear.
 	Env    *string `json:"env,omitempty"`
 	HasEnv bool    `json:"has_env,omitempty"`

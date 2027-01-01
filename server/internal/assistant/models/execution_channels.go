@@ -182,8 +182,8 @@ type StoredChannel struct {
 	RemoteBaseURL   string            `json:"remote_base_url,omitempty"`
 	MachineBaseURLs map[string]string `json:"machine_base_urls,omitempty"`
 	// HubRelay and HubRelayMachines control opt-in hub-relayed model gateway routing for remote computers.
-	HubRelay         string   `json:"hub_relay,omitempty"`
-	HubRelayMachines []string `json:"hub_relay_machines,omitempty"`
+	HubRelay         proto.HubRelayMode `json:"hub_relay,omitempty"`
+	HubRelayMachines []string           `json:"hub_relay_machines,omitempty"`
 	EnvSealed        string   `json:"env_sealed,omitempty"`
 	// KeySealed is the key, sealed: the value itself, which every use opens (execution_channel_credentials.go).
 	KeySealed string `json:"key_sealed,omitempty"`

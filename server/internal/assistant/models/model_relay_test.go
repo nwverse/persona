@@ -300,7 +300,9 @@ func TestHubRelayExcludesUnsupportedDirectAPIs(t *testing.T) {
 		}
 	}
 
-	// Direct Messages API remains supported for hub relay.
+	// Direct Messages API remains supported for hub relay on managed launcher delivery,
+	// while direct model.http calls via_machine (which do not traverse the node's loopback relay)
+	// keep failing closed for loopback hub URLs instead of asking the remote node to dial its own loopback.
 	msgAPI := StoredLauncher{
 		ManagedLauncher: proto.ManagedLauncher{
 			Kind:    "api",
@@ -309,12 +311,20 @@ func TestHubRelayExcludesUnsupportedDirectAPIs(t *testing.T) {
 			BaseURL: "http://127.0.0.1:8088",
 			Model:   "m1",
 		},
-		HubRelay: proto.HubRelayAll,
+		HubRelay:   proto.HubRelayAll,
+		ViaMachine: "mac",
 	}
 	if !s.hubRelayEnabledFor(msgAPI, "mac") {
 		t.Fatal("kind=api api=messages must remain hub-relay eligible")
 	}
 	if reason := s.ScopeReason(msgAPI, "mac"); reason != "" {
 		t.Fatalf("kind=api api=messages ScopeReason(mac) = %q, want empty", reason)
+	}
+	if _, err := s.directBase(ctx, msgAPI, "mac"); err == nil {
+		t.Fatal("kind=api api=messages directBase(mac) unexpectedly bypassed fail-closed loopback refusal")
+	}
+	// Manager-local directBase (empty via) still resolves the hub's own loopback BaseURL.
+	if got, err := s.directBase(ctx, msgAPI, ""); err != nil || got != "http://127.0.0.1:8088" {
+		t.Fatalf("kind=api api=messages directBase('') = %q err=%v, want http://127.0.0.1:8088", got, err)
 	}
 }

@@ -81,8 +81,8 @@ type StoredLauncher struct {
 	MachineBaseURLs map[string]string `json:"machine_base_urls,omitempty"`
 	// HubRelay and HubRelayMachines control opt-in hub-relayed model gateway routing for remote computers:
 	// "" / "off" (default, fail-closed), "all" (every remote computer in scope), or "selected" (only HubRelayMachines).
-	HubRelay         string   `json:"hub_relay,omitempty"`
-	HubRelayMachines []string `json:"hub_relay_machines,omitempty"`
+	HubRelay         proto.HubRelayMode `json:"hub_relay,omitempty"`
+	HubRelayMachines []string           `json:"hub_relay_machines,omitempty"`
 	// ViaMachine (kind api): the computer whose node sends this connection's requests (models_via.go); "" the manager.
 	ViaMachine string    `json:"via_machine,omitempty"`
 	Created    time.Time `json:"created"`
@@ -168,8 +168,8 @@ type LauncherView struct {
 	RemoteBaseURL   string            `json:"remote_base_url,omitempty"`
 	MachineBaseURLs map[string]string `json:"machine_base_urls,omitempty"`
 	// HubRelay and HubRelayMachines (managed): opt-in hub-relayed model gateway routing ("off", "all", "selected").
-	HubRelay         string   `json:"hub_relay,omitempty"`
-	HubRelayMachines []string `json:"hub_relay_machines,omitempty"`
+	HubRelay         proto.HubRelayMode `json:"hub_relay,omitempty"`
+	HubRelayMachines []string           `json:"hub_relay_machines,omitempty"`
 	Delivery         string   `json:"delivery,omitempty"`
 	OwnService       string   `json:"own_service,omitempty"`
 	KeyMachines      []string `json:"key_machines,omitempty"`

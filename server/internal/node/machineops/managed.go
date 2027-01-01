@@ -77,43 +77,17 @@ var relayBaseEnvKeys = []string{"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "GOOGLE
 func rewriteRelayEnv(raw, relayURL string) string {
 	lines := strings.Split(raw, "\n")
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		k, v, ok := modelswitch.EnvLine(line)
+		if !ok || k == "" {
 			continue
 		}
-		rest := strings.TrimPrefix(trimmed, "export ")
-		k, v, ok := strings.Cut(rest, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
 		if slices.Contains(relayBaseEnvKeys, k) {
 			lines[i] = k + "=" + relayURL
 		} else if k == "NO_PROXY" || k == "no_proxy" {
-			lines[i] = k + "=" + mergeRelayLoopbackNoProxy(parseRelayEnvValue(v))
+			lines[i] = k + "=" + mergeRelayLoopbackNoProxy(v)
 		}
 	}
 	return strings.Join(lines, "\n")
-}
-
-// parseRelayEnvValue extracts the unquoted assignment value from one provider env line, matching modelswitch.envLine.
-func parseRelayEnvValue(v string) string {
-	rest := strings.TrimLeft(v, " \t")
-	if rest != v && strings.HasPrefix(rest, "#") {
-		return ""
-	}
-	v = rest
-	if v != "" && (v[0] == '"' || v[0] == '\'') {
-		if end := strings.IndexByte(v[1:], v[0]); end >= 0 {
-			return v[1 : end+1]
-		}
-	}
-	for _, sep := range []string{" #", "\t#"} {
-		if i := strings.Index(v, sep); i >= 0 {
-			v = v[:i]
-		}
-	}
-	return strings.TrimSpace(v)
 }
 
 // NewManagedLaunchers builds an empty owner.
