@@ -256,7 +256,8 @@ export async function keepCompleteShell(
         keep = new Set([...extractAssets(text), ...extractKept(text)]);
       }
     } catch {
-      // trim without protection if the kept shell cannot be read
+      // A failed read leaves the previous shell's required assets unknown.
+      return false;
     }
   }
   await trimAssetCache(assetCache, limit, keep);
