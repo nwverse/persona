@@ -5,7 +5,6 @@ package node
 import (
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -310,7 +310,7 @@ func TestSessionClearRollback(t *testing.T) {
 		n, f, _, cwd := clearCodexNode(t)
 		waiting := agentOf("codex", "", proto.StatusIdle, clearPaneID, "w1:t1", "w1", cwd, "")
 		f.reply("session.snapshot", snapshot(nil, nil, []any{waiting}, nil))
-		n.forgetPane(clearPaneID)
+		n.bindings().Forget(clearPaneID)
 		id := n.openCodexWait(t.Context(), clearPaneID, cwd, "codex", "", modelExecution{}, time.Now(), "").SessionID
 		old := n.panes.View().WaitByID(id)
 		secondStart(f, waiting)

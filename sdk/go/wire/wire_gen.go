@@ -7298,6 +7298,9 @@ type ConnectorAction struct {
 	Format string `json:"format,omitempty"`
 	// Optional canonical outbound message preview for the approval card.
 	Preview *ApprovalMessagePreview `json:"preview,omitempty"`
+	// Optional additive declaration of the write's outbound review state. The server authenticates the declaration and
+	// resolves the final state; absent or unrecognized values decode as unknown and fail closed.
+	OutboundReviewState OutboundReviewState `json:"outbound_review_state,omitempty"`
 }
 
 // ConnectorDescribeResult: actions.describe: the card's action and its full content. No network; an error refuses the
@@ -7310,6 +7313,37 @@ type ConnectorDescribeResult struct {
 	// Optional short-lived single-use credential returned only when approval_protocol was negotiated and the extension's
 	// own guard checks passed. Ignored unless the hub also authorizes guarded auto-confirm for this call.
 	AutoConfirm *ConnectorAutoConfirm `json:"auto_confirm,omitempty"`
+	// Optional additive declaration of the write's outbound review state. The server authenticates the declaration and
+	// resolves the final state; absent or unrecognized values decode as unknown and fail closed.
+	OutboundReviewState OutboundReviewState `json:"outbound_review_state,omitempty"`
+}
+
+// OutboundReviewState: the outbound review state of a connector write. message means the body must come from the
+// canonical message preview; external_operation_complete means a complete non-message operation whose untruncated
+// summary describes it; external_operation_incomplete means the summary omits or truncates approval-critical details;
+// opaque_agent_proxy wraps an opaque agent or proxy; unknown is any absent or unrecognized declaration. Every
+// non-message state fails closed.
+// A value this side does not know keeps its raw string and is not Valid.
+type OutboundReviewState string
+
+const (
+	OutboundReviewStateMessage                     OutboundReviewState = "message"
+	OutboundReviewStateExternalOperationComplete   OutboundReviewState = "external_operation_complete"
+	OutboundReviewStateExternalOperationIncomplete OutboundReviewState = "external_operation_incomplete"
+	OutboundReviewStateOpaqueAgentProxy            OutboundReviewState = "opaque_agent_proxy"
+	OutboundReviewStateUnknown                     OutboundReviewState = "unknown"
+)
+
+// OutboundReviewStates are the values of OutboundReviewState, in order.
+var OutboundReviewStates = []OutboundReviewState{OutboundReviewStateMessage, OutboundReviewStateExternalOperationComplete, OutboundReviewStateExternalOperationIncomplete, OutboundReviewStateOpaqueAgentProxy, OutboundReviewStateUnknown}
+
+// Valid reports whether v is one of OutboundReviewStates.
+func (v OutboundReviewState) Valid() bool {
+	switch v {
+	case OutboundReviewStateMessage, OutboundReviewStateExternalOperationComplete, OutboundReviewStateExternalOperationIncomplete, OutboundReviewStateOpaqueAgentProxy, OutboundReviewStateUnknown:
+		return true
+	}
+	return false
 }
 
 // ApprovalMessagePreview: canonical preview of the message an outward write sends; all fields are optional and an

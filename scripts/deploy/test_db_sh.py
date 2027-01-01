@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,13 @@ FAKE_PG_ISREADY = '#!/bin/sh\nprintf "host pg_isready %s\\n" "$*" >> "$TEST_LOG"
 LEGACY_URL = "postgres://jarvis:pw@127.0.0.1:18661/jarvis?sslmode=disable"
 NEW_URL = "postgres://persona:pw@127.0.0.1:18661/persona?sslmode=disable"
 
+# db.sh is a few dozen short-lived process starts (bash, python3, the fake docker). Its own readiness loop allows
+# 30s, but under the scripts shard's concurrent workers on a busy self-hosted runner a cold python3 start can stall
+# for many seconds: in the window of main CI run 53140520969 the same host stall made mock_hub.py start times out at
+# 5s across shard 7, and this file's fixed 30s budget expired before db.sh printed anything. Keep the bound generous
+# for process-start starvation, and attach db.sh's output and the docker log on timeout so the failure is diagnosable.
+RUN_TIMEOUT = 90
+
 
 class DbShTestCase(unittest.TestCase):
     """db.sh with an existing container, against the fake docker above (and a sleep that returns at once)."""
@@ -70,8 +78,27 @@ class DbShTestCase(unittest.TestCase):
         self.tools.mkdir()
         self.log = self.root / "docker.log"
         for name, text in (("docker", FAKE_DOCKER), ("sleep", "#!/bin/sh\n"), ("pg_isready", FAKE_PG_ISREADY)):
-            (self.tools / name).write_text(text)
+            (self.tools / name).write_text(text, encoding="utf-8")
             (self.tools / name).chmod(0o755)
+
+    def run_db_sh(self, env):
+        """Run db.sh in its own process group; on timeout kill the whole group and fail with its captured output."""
+        process = subprocess.Popen(
+            [host_bash.bash(), str(SCRIPTS / "db.sh")], env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+            start_new_session=os.name == "posix")
+        try:
+            stdout, stderr = process.communicate(timeout=RUN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            if os.name == "posix":
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            else:
+                process.kill()
+            stdout, stderr = process.communicate()
+            self.fail(
+                "db.sh did not finish within %ss\nstdout:\n%s\nstderr:\n%s\ndocker calls:\n%s"
+                % (RUN_TIMEOUT, stdout, stderr, self.calls()[-8000:]))
+        return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
     def run_db(self, network, listen_port, url_port):
         return self.run_with(
@@ -82,13 +109,13 @@ class DbShTestCase(unittest.TestCase):
                  extra_containers="", extra_env=""):
         """db.sh with hub.json holding config (None: no hub.json) and the containers / volumes given."""
         if config is not None:
-            (self.state / "hub.json").write_text(json.dumps(config))
+            (self.state / "hub.json").write_text(json.dumps(config), encoding="utf-8")
         env = {"PATH": str(self.tools) + os.pathsep + os.defpath, "HOME": str(self.root),
                "_PERSONA_STATE_DIR": str(self.state), "TEST_LOG": str(self.log),
                "TEST_NETWORK": network, "TEST_LISTEN_PORT": str(listen_port), "TEST_CONTAINERS": containers,
                "TEST_VOLUMES": volumes, "TEST_TEST_DB": test_db, "TEST_RUN_FAILS": run_fails,
                "TEST_EXTRA_CONTAINERS": str(extra_containers), "TEST_EXTRA_ENV": str(extra_env)}
-        return subprocess.run([host_bash.bash(), str(SCRIPTS / "db.sh")], env=env, capture_output=True, text=True, timeout=30)
+        return self.run_db_sh(env)
 
     def calls(self):
         return self.log.read_text() if self.log.exists() else ""
@@ -124,7 +151,7 @@ class DbShTestCase(unittest.TestCase):
 
     def test_a_hub_set_up_before_the_rename_keeps_its_jarvis_postgres(self):
         before = json.dumps({"database_url": LEGACY_URL, "token": "t"})
-        (self.state / "hub.json").write_text(before)
+        (self.state / "hub.json").write_text(before, encoding="utf-8")
         result = self.run_with(None, containers="jarvis-postgres=jarvis", volumes="jarvis-pgdata", test_db="")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("(jarvis-postgres)", result.stdout)
@@ -139,7 +166,7 @@ class DbShTestCase(unittest.TestCase):
     def test_with_both_containers_the_one_that_serves_database_url_is_used(self):
         # what a deploy of the renamed db.sh left on such a hub: an empty persona-postgres next to the real one
         before = json.dumps({"database_url": LEGACY_URL})
-        (self.state / "hub.json").write_text(before)
+        (self.state / "hub.json").write_text(before, encoding="utf-8")
         result = self.run_with(None, containers="persona-postgres=persona jarvis-postgres=jarvis",
                                volumes="persona-pgdata jarvis-pgdata")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -159,7 +186,7 @@ class DbShTestCase(unittest.TestCase):
         # can send SIGPIPE (141) to `docker ps` / `docker inspect` while later lines are still being written.
         # Padding output past the OS pipe buffer (~64 KiB) makes that SIGPIPE deterministic.
         before = json.dumps({"database_url": LEGACY_URL})
-        (self.state / "hub.json").write_text(before)
+        (self.state / "hub.json").write_text(before, encoding="utf-8")
         result = self.run_with(None, containers="persona-postgres=persona jarvis-postgres=jarvis",
                                volumes="persona-pgdata jarvis-pgdata",
                                extra_containers=3000, extra_env=3000)
@@ -176,7 +203,7 @@ class DbShTestCase(unittest.TestCase):
     def test_a_database_url_no_container_serves_is_used_as_it_is(self):
         # database_url's user is persona but only the old container is there: neither is touched nor anything made
         before = json.dumps({"database_url": NEW_URL})
-        (self.state / "hub.json").write_text(before)
+        (self.state / "hub.json").write_text(before, encoding="utf-8")
         result = self.run_with(None, containers="jarvis-postgres=jarvis", volumes="jarvis-pgdata")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("nothing made or changed", result.stdout)
@@ -188,7 +215,7 @@ class DbShTestCase(unittest.TestCase):
 
     def test_a_database_url_without_any_container_is_never_replaced(self):
         before = json.dumps({"database_url": "postgres://me:pw@db.example.com:5432/hub?sslmode=disable"})
-        (self.state / "hub.json").write_text(before)
+        (self.state / "hub.json").write_text(before, encoding="utf-8")
         result = self.run_with(None)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_nothing_made()
@@ -248,8 +275,8 @@ class DbShTestCase(unittest.TestCase):
             "mode = (os.stat(hub).st_mode & 0o777) if os.path.exists(hub) else None\n"
             f"with open({str(argv_log)!r}, 'a', encoding='utf-8') as log:\n"
             "    log.write(json.dumps({'argv': sys.argv[1:], 'hub_mode': mode}) + '\\n')\n"
-            f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n"
-        )
+            f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n",
+            encoding="utf-8")
         wrapper.chmod(0o755)
         return argv_log
 
@@ -270,7 +297,7 @@ class DbShTestCase(unittest.TestCase):
 
     def test_new_hub_replaces_existing_hub_json_atomically_and_preserves_existing_keys(self):
         hub = self.state / "hub.json"
-        hub.write_text(json.dumps({"token": "keep-token"}))
+        hub.write_text(json.dumps({"token": "keep-token"}), encoding="utf-8")
         hub.chmod(0o600)
         before_inode = hub.stat().st_ino
         result = self.run_with(None)
@@ -286,7 +313,7 @@ class DbShTestCase(unittest.TestCase):
     def test_failed_hub_json_dump_preserves_existing_hub_json_and_removes_temp_files(self):
         hub = self.state / "hub.json"
         original = json.dumps({"token": "must-survive"})
-        hub.write_text(original)
+        hub.write_text(original, encoding="utf-8")
         hub.chmod(0o600)
         inject_dir = self.root / "inject"
         inject_dir.mkdir()
@@ -297,8 +324,8 @@ class DbShTestCase(unittest.TestCase):
             "    fp.write('{\"partial\":')\n"
             "    fp.flush()\n"
             "    raise OSError('simulated disk full')\n"
-            "json.dump = _failing_dump\n"
-        )
+            "json.dump = _failing_dump\n",
+            encoding="utf-8")
         env = {
             "PATH": str(self.tools) + os.pathsep + os.defpath,
             "HOME": str(self.root),
@@ -314,7 +341,7 @@ class DbShTestCase(unittest.TestCase):
             "TEST_EXTRA_CONTAINERS": "",
             "TEST_EXTRA_ENV": "",
         }
-        result = subprocess.run([host_bash.bash(), str(SCRIPTS / "db.sh")], env=env, capture_output=True, text=True, timeout=30)
+        result = self.run_db_sh(env)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(hub.read_text(encoding="utf-8"), original,
                          "a failed write must not truncate or corrupt existing hub.json")

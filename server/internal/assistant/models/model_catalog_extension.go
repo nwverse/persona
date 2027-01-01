@@ -105,7 +105,7 @@ func extensionTierCandidateForCatalog(candidate TierCandidate) extensionModelTie
 // serveExtensionModelCatalog answers the dedicated redacted route without usage, other extensions' purposes, profile
 // prose or history. Full credentials receive the same harmless projection; the existing full configuration is unchanged.
 func (c *Component) serveExtensionModelCatalog(w http.ResponseWriter, r *http.Request) {
-	ctx := withLocalDefaultProbe(c.host.WithRequestDeviceMemo(r.Context()))
+	ctx := withLocalDefaultProbe(WithRequestDeviceMemo(r.Context()))
 	providers := c.ModelProviders(ctx)
 	out := extensionModelCatalogView{
 		Purposes: []extensionCatalogPurpose{}, Tiers: []extensionModelTier{},

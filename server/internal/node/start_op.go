@@ -957,10 +957,6 @@ type reviewSeat struct{ n *Node }
 
 func (s reviewSeat) connected() bool { return s.n != nil && s.n.peer != nil && s.n.peer.Err() == nil }
 
-func (s reviewSeat) ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
-	return s.n.askOnce(ctx, ix)
-}
-
 // takeStart has the start in pane go on under s, with session id when claimed says its old connection held it.
 func (s reviewSeat) takeStart(ref *startOwnerRef, pane, id string, claimed bool) (*Node, error) {
 	if claimed && !s.n.panes.Claim(pane, id) {
@@ -1002,10 +998,10 @@ func (n *Node) stopReviews() {
 }
 
 func (n *Node) askCodexReview(ctx context.Context, ix proto.Interaction) proto.Resolution {
-	res, ok, err := nodeassistant.AskResumableWith(ctx, ix, n.handsOn != nil, time.Until(ix.ExpiresAt), nodeclient.ResumeRetry, time.Now,
+	res, ok, err := nodeassistant.AskResumableWith(ctx, ix, n.processes.Resident() != nil, time.Until(ix.ExpiresAt), nodeclient.ResumeRetry, time.Now,
 		func(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
 			if seat := n.reviewSeat(); seat.connected() {
-				return seat.ask(ctx, ix)
+				return seat.n.askOnce(ctx, ix)
 			}
 			return proto.Resolution{}, false, hooks.ErrDisconnected
 		}, func(err error) bool { return errors.Is(err, hooks.ErrDisconnected) }, nil)

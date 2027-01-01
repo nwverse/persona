@@ -21,8 +21,6 @@ import (
 
 type testGateScriptDeps struct{}
 
-func (testGateScriptDeps) BaseEnv() []string { return os.Environ() }
-
 func (testGateScriptDeps) PrepareCommand(cmd *exec.Cmd) {
 	cmd.SysProcAttr = osproc.SessionGroupAttr()
 	cmd.Cancel = func() error {

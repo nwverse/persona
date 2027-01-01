@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 // A task's prepared cwd is consumed by the real node preparation and process-start environment. The fake Codex
@@ -36,8 +37,13 @@ func TestTaskHealthPreparationClassifiesOutboundGates(t *testing.T) {
 			cwd := result.(map[string]any)["cwd"].(string)
 			for _, file := range []string{"CLAUDE.md", "AGENTS.md"} {
 				data, err := os.ReadFile(filepath.Join(cwd, file))
-				if err != nil || string(data) != policy {
-					t.Fatalf("prepared %s: %q %v", file, data, err)
+				if err != nil || string(data) != nodeassistant.SharedAssistantStub {
+					t.Fatalf("shared %s: %q %v", file, data, err)
+				}
+			}
+			for _, nonClaude := range []bool{false, true} {
+				if got, ok := nodeassistant.ReadPreparedInstructions(cwd, nonClaude); !ok || got != policy {
+					t.Fatalf("prepared instructions (nonClaude=%v): %q %v", nonClaude, got, ok)
 				}
 			}
 			if err := r.n.checkTaskDirectory("", cwd, "codex"); err != nil {

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -510,8 +511,8 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 			map[int]bool{hostPID: true},
 		)
 		sf := n.claudeDirsOwner().SessionFile(hostPID)
-		if readClaudeSessionID(sf) != sidA {
-			t.Fatalf("claudeSessionFile(%d) = %q (sid=%q), want session %s from container pid file", hostPID, sf, readClaudeSessionID(sf), sidA)
+		if nodeclient.ReadClaudeSessionID(sf) != sidA {
+			t.Fatalf("claudeSessionFile(%d) = %q (sid=%q), want session %s from container pid file", hostPID, sf, nodeclient.ReadClaudeSessionID(sf), sidA)
 		}
 		// Hook peer PID translation maps container AgentPID to host PID.
 		translated, _ := translatePeerPID(hostPID, containerPID, "linux:123")

@@ -89,6 +89,32 @@ func TestCodexUserMessageTags(t *testing.T) {
 	}
 }
 
+func TestCodexImagePaths(t *testing.T) {
+	for _, test := range []struct{ path, want string }{
+		{"file:///tmp/%E6%B5%8B%E8%AF%95/a.jpg", "/tmp/测试/a.jpg"},
+		{"file:///tmp/my%20dir/a.jpg", "/tmp/my dir/a.jpg"},
+		{"file:///tmp/100%25/a.jpg", "/tmp/100%/a.jpg"},
+		{"file:///tmp/%2520/a.jpg", "/tmp/%20/a.jpg"},
+		{"file://localhost/tmp/%E6%B5%8B%E8%AF%95/a.jpg", "/tmp/测试/a.jpg"},
+		{"file://LOCALHOST/tmp/my%20dir/a.jpg", "/tmp/my dir/a.jpg"},
+		{"file:///tmp/100%/a.jpg", "/tmp/100%/a.jpg"},
+		{"/tmp/100%/a.jpg", "/tmp/100%/a.jpg"},
+		{"/tmp/100%25/a.jpg", "/tmp/100%25/a.jpg"},
+		{"/tmp/%E6%B5%8B%E8%AF%95/a.jpg", "/tmp/%E6%B5%8B%E8%AF%95/a.jpg"},
+	} {
+		items, _ := codexParseAll(t, []string{
+			codexTestItem(`{"type":"UserMessage","id":"user","content":[{"type":"local_image","path":"` + test.path + `"}]}`),
+			codexTestItem(`{"type":"ImageView","id":"view","path":"` + test.path + `"}`),
+		})
+		if got := items[0].Text; got != "<attached_images>\n"+test.want+"\n</attached_images>" {
+			t.Errorf("local_image %q: got %q, want path %q", test.path, got, test.want)
+		}
+		if got := string(items[1].ToolInput); got != `{"file_path":"`+test.want+`"}` {
+			t.Errorf("ImageView %q: got %s, want path %q", test.path, got, test.want)
+		}
+	}
+}
+
 func TestCodexQuotedAnswers(t *testing.T) {
 	replies := []CodexReply{{Question: "Which color?", Answer: "Red"}, {Question: "Why?", Answer: "Line one\nline two"}}
 	envelope := CodexReplyMessage(replies)

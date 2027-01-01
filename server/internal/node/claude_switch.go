@@ -459,14 +459,6 @@ func (n *Node) reportModeRestart(id, mode, outcome, reason string) {
 	_ = n.peer.Notify(proto.EventModeRestart, proto.ModeRestartEvent{SessionID: id, Mode: mode, Outcome: outcome, Reason: reason})
 }
 
-// errRestartProcessUnknown: Allow All by a restart is refused where Persona cannot tell which claude process the pick
-// is for, so it could not tell when that process is gone (#10296). Coded so the hub returns 409 instead of 502.
-var errRestartProcessUnknown = sessionexec.Refusal(
-	proto.CodeModesProcessUnknown,
-	"Persona cannot tell which Claude Code process runs this session, so it cannot restart it in Full access; check the terminal or stop and resume the session, then try again",
-	map[string]any{"delivered": "none", "retryable": true},
-)
-
 // needsModeRestart: mode can reach session id's running agent only by starting it again (Allow All for a claude whose
 // process has no bypass flag).
 func (n *Node) needsModeRestart(id, mode string) bool {

@@ -761,7 +761,7 @@ func TestReissueGrantDoesNotStealPaneOrRevokeNewGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if granted := n.reissueReadonlyGrant(lateA, pane, sidA, readonlyreport.ReissueGrace, time.Now); granted {
+	if granted := n.bindings().Reissue(lateA, pane, sidA, readonlyreport.ReissueGrace, time.Now); granted {
 		t.Fatal("the late reissue bound despite the pane being held by another session")
 	}
 	if got := boundTo(n, pane); got != sidB {
@@ -783,7 +783,7 @@ func TestReissueGrantDoesNotStealPaneOrRevokeNewGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if granted := n.reissueReadonlyGrant(tokC, empty, sidA, readonlyreport.ReissueGrace, time.Now); !granted {
+	if granted := n.bindings().Reissue(tokC, empty, sidA, readonlyreport.ReissueGrace, time.Now); !granted {
 		t.Fatal("reissue to an empty pane was refused")
 	}
 	if got := boundTo(n, empty); got != sidA {

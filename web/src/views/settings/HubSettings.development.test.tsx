@@ -318,6 +318,24 @@ it("uses the named node before the index and keeps telemetry for an unknown step
   expect(bar?.getAttribute("aria-valuenow")).toBe("0");
 });
 
+it("shows a completed snapshot on a fresh load during a second idle wait", async () => {
+  await mount("waiting_idle", { waiting_after_backup: true });
+  expect(pipelineNodes("Update stages")).toEqual([
+    ["building", "done"], ["waiting_idle", "active"], ["backing_up", "done"], ["restarting", "pending"],
+  ]);
+});
+
+it("distinguishes the previous receipt from this update's snapshot on a live wait", async () => {
+  await mount("waiting_idle");
+  expect(pipelineNodes("Update stages")).toContainEqual(["backing_up", "pending"]);
+  await pushUpdate({ state: "backing_up" });
+  readUpdate = () => Promise.reject(new Error("offline")); // Only the push can tell us the backup finished.
+  await pushRedactedUpdate({ ...status, state: "waiting_idle", waiting_after_backup: true });
+  expect(pipelineNodes("Update stages")).toEqual([
+    ["building", "done"], ["waiting_idle", "active"], ["backing_up", "done"], ["restarting", "pending"],
+  ]);
+});
+
 it("keeps the backup target and stages through preparation, idle wait and reconnect", async () => {
   await mount("applying_backup", { development_progress: { phase: "applying_backup", step: "prepare_artifacts",
     step_index: 2, step_total: 2, elapsed_seconds: 6, item_done: 0, item_total: 2, percent: 0 } });

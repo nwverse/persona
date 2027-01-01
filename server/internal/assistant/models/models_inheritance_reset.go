@@ -64,7 +64,7 @@ func (c *Component) validateClearedOverride(ctx context.Context, p ModelPurpose,
 	if effective.Provider == "" && (p.ID == PurposeReviewPlan || p.ID == PurposeReviewCode) {
 		return nil // the independent review settings can be disabled
 	}
-	ctx = c.withOverrideLauncherChecks(c.withInheritanceSnapshot(c.host.WithRequestDeviceMemo(ctx)))
+	ctx = c.withOverrideLauncherChecks(c.withInheritanceSnapshot(WithRequestDeviceMemo(ctx)))
 	p.Override, p.Effective = binding, effective
 	compatible, code := c.overrideCompatibility(ctx, &p, "", overrideProvider(effective.Provider, providers))
 	if !compatible.Or(false) {
@@ -139,7 +139,7 @@ func (c *Component) hasSavedAPIKey(ctx context.Context, p ModelProvider, via str
 	if err != nil {
 		return false, err
 	}
-	return launcherkey.Sealed("", name, via, keys[name], c.host.SameMachine) != "", nil
+	return launcherkey.Sealed("", name, via, keys[name], c.samePhysicalMachine) != "", nil
 }
 
 func (c *Component) resetLauncherCompatibility(ctx context.Context, p *ModelPurpose, stored []StoredLauncher) (assistantwire.ModelResetCompatibility, assistantwire.ModelResetReason) {

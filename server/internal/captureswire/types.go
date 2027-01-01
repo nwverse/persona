@@ -8,10 +8,10 @@
 // identifier across the boundary (the wire-types ratchet). Kind and Status reuse
 // the closed vocabularies already declared in assistantwire; Source uses
 // assistantwire.CaptureSource. The package carries only records and interfaces,
-// and imports the standard library plus assistantwire. The Postgres adapter lives
-// in internal/db and the behaviour in internal/assistant/captures; the seam is
-// what lets the capture-sort module move under internal/modules in a later change
-// without that module importing internal/db.
+// and imports the standard library plus assistantwire. The Postgres store lives
+// in internal/assistant/captures/capturestore (over db.Executor) and the read
+// behaviour in internal/assistant/captures; the seam lets the optional
+// internal/modules/captures module work without importing internal/db.
 //
 // # Design note on exported fields
 //
