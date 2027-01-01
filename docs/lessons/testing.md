@@ -826,6 +826,12 @@ than Web, and the client title tables cover different routes. Compare every shar
 result on the disagreement cases too. In particular, the node applies simple lowercase before IDNA. Using full
 lowercase for a dotted capital I can add a combining dot and change a metadata block to a public result.
 
+## Keep an ordinary message distinct from a failed native call (#52502)
+
+An unrecognized transcript line returns the four JSON bytes `null`. Compare the complete parsed value, but first
+assert that the C buffer or JNI string is present. In the ArkTS decoder, only `undefined` asks for a fallback.
+Replaying a known user line with a fallback that fails the test catches accidental `null` coalescing.
+
 ## Stream a large projection batch into Node (#52648)
 
 A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous
