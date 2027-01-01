@@ -638,9 +638,16 @@ struct ChatView: View {
         let phoneProcess = phoneProcessActive
         #if os(iOS)
         // All three presentations of Background activity can be outside the chat's environment.
-        // Use the active phone shell as well as the device opt-in, never the sheet's reading layout.
-        let phoneActivity = style == .assistant && shownKey == model.assistantMain && viewing == nil && !historyActive
-            && session?.inSpace != true && model.usesPhoneChats && (shell ?? (model.tabRouter as? ShellState))?.phoneChats == true
+        // Match `phoneProcess` whenever the phone opt-in is active (including iPhone Duo folded and unfolded).
+        let phoneActivity = ChatLines.usesPhoneActivity(
+            style: style,
+            isMain: shownKey == model.assistantMain,
+            viewingChild: viewing != nil,
+            history: historyActive,
+            inSpace: session?.inSpace == true,
+            usesPhoneChats: model.usesPhoneChats,
+            shellPhoneChats: (shell ?? (model.tabRouter as? ShellState))?.phoneChats == true
+        )
         #else
         let phoneActivity = false
         #endif

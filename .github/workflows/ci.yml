@@ -44,18 +44,47 @@ jobs:
       desktop: ${{ steps.paths.outputs.desktop }}
       scripts: ${{ steps.paths.outputs.scripts }}
     steps:
-      # Minimal treeless shallow sparse checkout: only /scripts/ci/ and /scripts/mock/mock_domains.py (~213 files)
-      # are checked out initially. paths.py --fetch-base fetches only the comparison base on demand, and lazily
-      # expands sparse-checkout to /web/ and /schema/ only when an auto-selected PR touches paths outside web/.
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-          filter: tree:0
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /scripts/ci/
-            /scripts/mock/mock_domains.py
-          persist-credentials: false
+      # Minimal shallow sparse checkout without actions/checkout's implicit --filter=blob:none on
+      # alternates-backed runners: actions/checkout@v4 auto-injects --filter=blob:none whenever
+      # sparse-checkout is set, which triggers Git 2.56 promisor local-link repacking against the
+      # runner's local alternates mirror (~22-36s on PR merge commits). Initializing via git init
+      # (inheriting GIT_TEMPLATE_DIR alternates on self-hosted runners) + core.sparseCheckout +
+      # filter-free `git fetch --depth=2` when alternates exist (falling back to --filter=blob:none
+      # on hosted runners without alternates) cuts checkout from 22-36s to ~1-2s while keeping full
+      # compatibility across pull_request (including external forks), push, and workflow_dispatch (#52459).
+      - id: checkout
+        name: Sparse shallow checkout for path selection
+        env:
+          CI_SERVER_URL: ${{ github.server_url }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_SHA: ${{ github.sha }}
+          CI_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git init -q .
+          git config --local gc.auto 0
+          git remote add origin "$CI_SERVER_URL/$CI_REPOSITORY"
+          mkdir -p .git/info
+          printf '%s\n' '/scripts/ci/' '/scripts/mock/mock_domains.py' > .git/info/sparse-checkout
+          git config --local core.sparseCheckout true
+          fetch_args=(-c protocol.version=2)
+          if [ -n "${CI_TOKEN:-}" ]; then
+            auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$CI_TOKEN" | base64 | tr -d '\n')"
+            # Ephemeral per-command auth only: never write credentials into .git/config.
+            fetch_args+=(-c "http.${CI_SERVER_URL}/.extraheader=${auth_header}")
+          fi
+          filter_args=()
+          if [ ! -s .git/objects/info/alternates ]; then
+            filter_args=(--filter=blob:none)
+          fi
+          git "${fetch_args[@]}" fetch --no-tags --prune --no-recurse-submodules \
+            "${filter_args[@]}" --depth=2 origin "$CI_SHA"
+          git checkout --force --quiet FETCH_HEAD
+          if [ "$(git rev-parse --verify HEAD)" != "$CI_SHA" ]; then
+            echo "Checkout HEAD mismatch: expected $CI_SHA" >&2
+            exit 1
+          fi
       - id: base
         name: Resolve comparison base
         env:
