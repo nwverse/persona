@@ -10,8 +10,6 @@ import (
 	"errors"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"io"
-	"net/url"
-	"path"
 	"reflect"
 	"strings"
 	"unicode/utf8"
@@ -81,40 +79,10 @@ type catalogSignature struct {
 	Sig   string `json:"sig"`
 }
 
-// IsOfficialMarket includes direct HTTPS catalog aliases, not just repository specs.
+// IsOfficialMarket includes direct HTTPS catalog aliases and retired LegacySpecs, not just repository specs.
 // The request location never determines which signing key to trust.
 func IsOfficialMarket(spec string) bool {
-	if Official.Is(spec) {
-		return true
-	}
-	want, err := ParseMarket(Official.Spec)
-	if err != nil || want.Kind != "github" {
-		return false
-	}
-	got, err := ParseMarket(spec)
-	if err != nil {
-		return false
-	}
-	if got.Kind != "https" {
-		return false
-	}
-	u, err := url.Parse(got.URL)
-	if err != nil || u.Scheme != "https" || u.Port() != "" && u.Port() != "443" {
-		return false
-	}
-	p := strings.Split(strings.Trim(path.Clean("/"+u.Path), "/"), "/")
-	ownerRepo := func(i int) bool {
-		return len(p) > i+1 && strings.EqualFold(p[i], want.Owner) && strings.EqualFold(p[i+1], want.Repo)
-	}
-	switch normalizeDNSName(u.Hostname()) {
-	case "raw.githubusercontent.com", "raw.github.com":
-		return len(p) >= 4 && ownerRepo(0) && p[len(p)-1] == IndexFile
-	case "api.github.com":
-		return len(p) == 5 && p[0] == "repos" && ownerRepo(1) && p[3] == "contents" && p[4] == IndexFile
-	case "github.com":
-		return len(p) >= 5 && ownerRepo(0) && (p[2] == "blob" || p[2] == "raw") && p[len(p)-1] == IndexFile
-	}
-	return false
+	return Official.matchesOfficialSpec(spec)
 }
 
 // strictJSON rejects ambiguous objects and invalid UTF-8 before encoding/json can

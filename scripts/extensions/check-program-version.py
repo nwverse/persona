@@ -185,7 +185,10 @@ def check_published(body, plan, platform):
         if release is None or (name not in changed and release is catalog.current_release(entry)):
             continue
         manifest = release["manifest"]
-        oci.verify_package(oci.Registry(oci.repository(name)), name, manifest["version"], package,
+        repo = oci.repository(name)
+        if isinstance(package.get("url"), str) and package["url"].startswith("oci:"):
+            repo, _ = oci.parse_url_with_repo(package["url"], name)
+        oci.verify_package(oci.Registry(repo), name, manifest["version"], package,
                            archive_validator=lambda data: check_handshake(data, manifest, platform, build))
 
 

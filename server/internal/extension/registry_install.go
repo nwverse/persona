@@ -106,7 +106,7 @@ func (r *Registry) yieldedSnapshot(id string) *Extension {
 // ErrNoRollback means there is no earlier package or built-in to restore.
 var ErrNoRollback = i18n.Err("extension-identity.no_rollback")
 
-// officialMarketID is the market id production records for the official market.
+// officialMarketID is the market id production records for the current official market.
 func officialMarketID() string {
 	spec, err := ParseMarket(Official.Spec)
 	if err != nil {
@@ -115,11 +115,26 @@ func officialMarketID() string {
 	return MarketID(spec)
 }
 
+// isOfficialMarketID reports whether id is the canonical market id of the current official market or any
+// retired official market listed in Official.LegacySpecs (installed hubs migrating in place keep their existing ID).
+func isOfficialMarketID(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, raw := range Official.allSpecs() {
+		spec, err := ParseMarket(raw)
+		if err == nil && MarketID(spec) == id {
+			return true
+		}
+	}
+	return false
+}
+
 // previousPackageOfficial reports whether the version a rollback would restore says it came from the official market,
 // with its key saved or not. It only asks for more: a missing fingerprint for one of these rows fails closed instead of
 // trusting an unverified directory. What an official package may do needs the key (Record.hasOfficialMarketKey).
 func previousPackageOfficial(row Record) bool {
-	if id := FromMarket(row.PreviousOrigin); id != "" && id == officialMarketID() {
+	if id := FromMarket(row.PreviousOrigin); isOfficialMarketID(id) {
 		return true
 	}
 	return officialKey(row.PreviousMarketKey)

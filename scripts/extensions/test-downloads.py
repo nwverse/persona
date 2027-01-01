@@ -285,8 +285,14 @@ class DownloadTests(unittest.TestCase):
     def test_package_url_uses_canonical_path_and_rejects_unsafe_ids(self):
         self.assertEqual(
             downloads.package_url("agent-bypass-allow"),
+            "https://github.com/nwverse/persona/pkgs/container/persona%2Fextensions%2Fagent-bypass-allow",
+        )
+        self.assertEqual(
+            downloads.package_url("agent-bypass-allow", repository="nwverse/persona-extensions/agent-bypass-allow"),
             "https://github.com/nwverse/persona-extensions/pkgs/container/persona-extensions%2Fagent-bypass-allow",
         )
+        with self.assertRaises(ValueError):
+            downloads.package_url("agent-bypass-allow", repository="nwverse/other/agent-bypass-allow")
         for bad in ("../other", "UPPER", "has space", "a_b"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 downloads.package_url(bad)

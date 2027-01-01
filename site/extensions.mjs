@@ -19,14 +19,17 @@
 // The page shows the public official market and nothing else: the catalog must say it was generated from the
 // monorepo (current) or the distribution repository (legacy), while source links point into the monorepo's
 // extensions/ directory.
-export const MARKET_REPO = "nwverse/persona-extensions";
 export const SOURCE_REPO = "nwverse/persona";
-export const CATALOG_URL = `https://raw.githubusercontent.com/${MARKET_REPO}/main/persona-extensions.json`;
-const OFFICIAL_REPOSITORIES = new Set([SOURCE_REPO, MARKET_REPO]);
-const MARKET_SOURCE_ROOT = `https://github.com/${MARKET_REPO}/`;
+export const CATALOG_BRANCH = "catalog";
+export const LEGACY_MARKET_REPO = "nwverse/persona-extensions";
+export const MARKET_REPO = SOURCE_REPO;
+export const CATALOG_URL = `https://raw.githubusercontent.com/${SOURCE_REPO}/${CATALOG_BRANCH}/persona-extensions.json`;
+export const LEGACY_CATALOG_URL = `https://raw.githubusercontent.com/${LEGACY_MARKET_REPO}/main/persona-extensions.json`;
+const OFFICIAL_REPOSITORIES = new Set([SOURCE_REPO, LEGACY_MARKET_REPO]);
+const LEGACY_SOURCE_ROOT = `https://github.com/${LEGACY_MARKET_REPO}/`;
 const SOURCE_ROOT = `https://github.com/${SOURCE_REPO}/`;
 // Bump when the slim shape or canonical source URLs change, so no edge keeps serving stale links.
-const CACHE_KEY = "https://extensions-catalog.invalid/v3";
+const CACHE_KEY = "https://extensions-catalog.invalid/v4";
 export const FRESH_MS = 10 * 60 * 1000;
 const KEEP_SECONDS = 30 * 24 * 3600;
 const FETCH_TIMEOUT_MS = 8000;
@@ -76,8 +79,8 @@ export function slim(index) {
       source: (() => {
         const hp = httpsURL(m.homepage);
         if (hp.startsWith(SOURCE_ROOT)) return hp;
-        if (hp.startsWith(MARKET_SOURCE_ROOT)) {
-          const rest = hp.slice(MARKET_SOURCE_ROOT.length);
+        if (hp.startsWith(LEGACY_SOURCE_ROOT)) {
+          const rest = hp.slice(LEGACY_SOURCE_ROOT.length);
           if (/^(?:tree|blob)\/main\/extensions\//.test(rest)) return SOURCE_ROOT + rest;
         }
         return `${SOURCE_ROOT}tree/main/extensions/${encodeURIComponent(id)}`;
@@ -117,16 +120,33 @@ async function cached(cache) {
   }
 }
 
-async function fetchFresh(env) {
-  const r = await fetch(env.EXTENSIONS_CATALOG_URL || CATALOG_URL, {
+async function fetchCatalogURL(url) {
+  const r = await fetch(url, {
     headers: { accept: "application/json", "user-agent": "persona-site" },
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (!r.ok) {
     await r.body?.cancel?.().catch(() => {});
-    throw new Error(`catalog: HTTP ${r.status}`);
+    const err = new Error(`catalog: HTTP ${r.status}`);
+    err.status = r.status;
+    throw err;
   }
   return { ...slim(await r.json()), fetched_at: new Date().toISOString() };
+}
+
+async function fetchFresh(env) {
+  if (env.EXTENSIONS_CATALOG_URL) {
+    return fetchCatalogURL(env.EXTENSIONS_CATALOG_URL);
+  }
+  try {
+    return await fetchCatalogURL(CATALOG_URL);
+  } catch (err) {
+    // Before nwverse/persona@catalog is initialized, fall back to the legacy distribution repo on 404.
+    if (err?.status === 404) {
+      return fetchCatalogURL(LEGACY_CATALOG_URL);
+    }
+    throw err;
+  }
 }
 
 // catalogData: the slim catalog, fresh or (when GitHub cannot be reached) stale; null when there is none at all.

@@ -170,12 +170,12 @@ func (h *Manager) marketsLoad(ctx context.Context) error {
 		}
 		ms.byID[r.ID] = state
 	}
-	id, err := h.seedOfficialMarket(ctx)
+	refreshIDs, err := h.seedOfficialMarket(ctx)
 	if err != nil {
 		return err
 	}
 	ms.loaded = true
-	if id != "" {
+	for _, id := range refreshIDs {
 		ms.readLater(h, id)
 	}
 	for id, state := range ms.byID {
@@ -193,21 +193,89 @@ const officialMarketKey = "extension_official_market"
 
 // seedOfficialMarket adds the official market to a hub that has not had it yet (a new one, or one upgraded from before
 // #2351), with its pinned key; a market of the same repository the owner already added counts as it (ms.mu held).
-// It is the id of the one it added ("" none).
-func (h *Manager) seedOfficialMarket(ctx context.Context) (string, error) {
+// Existing official market rows pointing at a retired Official.LegacySpecs repository are migrated in place to
+// Official.Spec while keeping their MarketRecord.ID, TokenSealed, AddedAt, and verified cached envelope so installed
+// extensions' Origin / PreviousOrigin / rollback provenance stay intact. If the owner previously removed the official
+// market (extension_official_market recorded a current or legacy official spec and no official market row remains),
+// their removal choice is respected and the market is not re-added.
+// It returns the ids of markets that should be refreshed in the background.
+func (h *Manager) seedOfficialMarket(ctx context.Context) ([]string, error) {
 	o := extension.Official
 	if o.Spec == "" {
-		return "", nil
+		return nil, nil
+	}
+	canonicalSpec, err := extension.ParseMarket(o.Spec)
+	if err != nil {
+		return nil, err
 	}
 	var done struct {
 		Spec string `json:"spec"`
 	}
 	found, err := h.store.Setting(ctx, officialMarketKey, &done)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	ms, st := h.marketsState(), h.marketStore()
-	rotated := ""
+	mark := func() error {
+		if found && done.Spec == o.Spec {
+			return nil
+		}
+		registered := done
+		registered.Spec = o.Spec
+		if err := h.store.PutSetting(ctx, officialMarketKey, registered); err != nil {
+			return err
+		}
+		done, found = registered, true
+		return nil
+	}
+	var refreshIDs []string
+	queueRefresh := func(id string) {
+		if id != "" && !slices.Contains(refreshIDs, id) {
+			refreshIDs = append(refreshIDs, id)
+		}
+	}
+	// 1. Migrate any existing legacy official market rows in place to Official.Spec (keeping ID, token, cache, AddedAt).
+	// If the hub already has a current official market row too (e.g., manual double entry), do not create a duplicate
+	// spec collision; only migrate when no distinct row already holds the current official repository.
+	hasCurrentOfficial := false
+	for _, s := range ms.byID {
+		if extension.IsOfficialMarket(s.rec.Spec) && !o.IsLegacy(s.rec.Spec) {
+			hasCurrentOfficial = true
+			break
+		}
+	}
+	if !hasCurrentOfficial {
+		// Sort IDs for deterministic migration order when more than one legacy alias somehow exists.
+		ids := make([]string, 0, len(ms.byID))
+		for id := range ms.byID {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		for _, id := range ids {
+			s := ms.byID[id]
+			if !o.IsLegacy(s.rec.Spec) {
+				continue
+			}
+			oldSpec, oldSpecErr := extension.ParseMarket(s.rec.Spec)
+			rec := s.rec
+			rec.Spec = canonicalSpec.String()
+			if err := st.PutExtensionMarket(ctx, rec); err != nil {
+				return nil, err
+			}
+			if oldSpecErr == nil && oldSpec.Kind == "git" {
+				(&extension.Market{Spec: oldSpec, Dir: h.marketsDir()}).RemoveCheckout()
+			}
+			s.rec = rec
+			queueRefresh(rec.ID)
+			if err := mark(); err != nil {
+				return nil, err
+			}
+			// Migrate at most one legacy official row to canonicalSpec to avoid duplicate specs.
+			break
+		}
+	}
+	// 2. Apply approved official signing-key rotation across all official aliases.
+	rotated := false
 	for _, s := range ms.byID {
 		if !extension.IsOfficialMarket(s.rec.Spec) || s.rec.SigningKey == "" || s.rec.SigningKey == o.SigningKey ||
 			!slices.Contains(o.PreviousSigningKeys, s.rec.SigningKey) {
@@ -215,52 +283,54 @@ func (h *Manager) seedOfficialMarket(ctx context.Context) (string, error) {
 		}
 		key, err := extension.ParseSigningKey(o.SigningKey)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		if !found || done.Spec != o.Spec {
-			registered := done
-			registered.Spec = o.Spec
-			if err := h.store.PutSetting(ctx, officialMarketKey, registered); err != nil {
-				return "", err
-			}
-			done, found = registered, true
+		if err := mark(); err != nil {
+			return nil, err
 		}
 		rec := s.rec
 		rec.SigningKey = o.SigningKey
 		rec.Signature = extension.MarketSignature{State: extension.SigKeyChanged, KeyID: extension.KeyID(key)}
 		rec.Error = i18n.T(h.contextLang(ctx), "hub-extension_market.pin_rotated_pending")
 		if err := st.PutExtensionMarket(ctx, rec); err != nil {
-			return "", err
+			return nil, err
 		}
 		s.rec, s.index = rec, nil
-		rotated = rec.ID
+		queueRefresh(rec.ID)
+		rotated = true
 	}
-	if rotated != "" {
-		return rotated, nil
+	if rotated {
+		return refreshIDs, nil
 	}
-	if found && done.Spec == o.Spec {
-		return "", nil
+	// 3. Respect an owner's previous removal of the official market (whether recorded under the current or legacy spec).
+	if found && (done.Spec == o.Spec || o.IsLegacy(done.Spec)) {
+		if done.Spec != o.Spec {
+			if err := mark(); err != nil {
+				return nil, err
+			}
+		}
+		return refreshIDs, nil
 	}
-	mark := func() error { done.Spec = o.Spec; return h.store.PutSetting(ctx, officialMarketKey, done) }
 	for _, s := range ms.byID {
 		if extension.IsOfficialMarket(s.rec.Spec) {
-			return "", mark()
+			if err := mark(); err != nil {
+				return nil, err
+			}
+			return refreshIDs, nil
 		}
 	}
-	spec, err := extension.ParseMarket(o.Spec)
-	if err != nil {
-		return "", err
-	}
-	rec := extension.MarketRecord{ID: extension.MarketID(spec), Spec: spec.String(), SigningKey: o.SigningKey, AddedAt: time.Now(), Warnings: []string{},
+	// 4. First-time seed for a fresh hub (or an upgrade from a build predating official marketplace seeding).
+	rec := extension.MarketRecord{ID: extension.MarketID(canonicalSpec), Spec: canonicalSpec.String(), SigningKey: o.SigningKey, AddedAt: time.Now(), Warnings: []string{},
 		Signature: extension.MarketSignature{State: extension.SigInvalid}, Error: i18n.T(i18n.Default, "extension-market_security.cache")}
 	if err := st.PutExtensionMarket(ctx, rec); err != nil {
-		return "", err
+		return nil, err
 	}
 	ms.byID[rec.ID] = &marketState{rec: rec}
 	if err := mark(); err != nil {
-		return "", err
+		return nil, err
 	}
-	return rec.ID, nil
+	queueRefresh(rec.ID)
+	return refreshIDs, nil
 }
 
 func (h *Manager) market(rec extension.MarketRecord) (*extension.Market, error) {

@@ -927,7 +927,7 @@ class DeferredFailureContinuityRegressions(CatalogFixture, unittest.TestCase):
         self.server.blobs[demo_blob_digest] = b"corrupted"
 
         def mixed_transport(method, url, headers=None, data=None, limit=oci.MAX_BLOB):
-            if "/nwverse/persona-extensions/other/" in url:
+            if "/" + oci.repository("other") + "/" in url:
                 return 403, {}, b""
             return self.server(method, url, headers, data, limit)
 
@@ -962,9 +962,9 @@ class DeferredFailureContinuityRegressions(CatalogFixture, unittest.TestCase):
         unchanged_args.plan, unchanged_args.refresh_metadata = str(unchanged_plan_path), False
 
         def both_private_transport(method, url, headers=None, data=None, limit=oci.MAX_BLOB):
-            if "/nwverse/persona-extensions/demo/" in url:
+            if "/" + oci.repository("demo") + "/" in url:
                 return 401, {}, b""
-            if "/nwverse/persona-extensions/other/" in url:
+            if "/" + oci.repository("other") + "/" in url:
                 return 403, {}, b""
             return self.server(method, url, headers, data, limit)
 
