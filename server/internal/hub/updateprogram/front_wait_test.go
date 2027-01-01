@@ -249,7 +249,7 @@ func TestDoctorSaysWhatTheFrontProcessWaitsFor(t *testing.T) {
 		want   []string
 	}{
 		"a computer": {200, wait(`"machine_id":"m1","machine":"Studio","reason":"native_idle_rpc_failed"`),
-			[]string{"Front process", "after waiting 2h 5m. It now waits for Studio", "Not responding to the idle check"}},
+			[]string{"Front process", "after waiting 2h 5m. Replacing it now could interrupt sessions on Studio", "Not responding to the idle check"}},
 		"no name":              {200, wait(`"machine_id":"m1","reason":"device_offline"`), []string{"m1", "Offline or reconnecting"}},
 		"work":                 {200, wait(`"machine_id":"m1","machine":"Studio","reason":"conversation_turn"`), []string{"Work in progress"}},
 		"an old Persona":       {200, wait(`"machine_id":"m1","machine":"Studio","reason":"native_idle_unsupported"`), []string{"Studio", "too old"}},
