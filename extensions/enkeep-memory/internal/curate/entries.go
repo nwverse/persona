@@ -2241,7 +2241,7 @@ func (c *Curator) Invalidate(oldID, newerID, day, run string) error {
 	if old == nil {
 		return fmt.Errorf("no entry %s", oldID)
 	}
-	if rightDay, evidenceDay := c.latestUserRightDay(old), latestEntryEvidenceDay(newer); rightDay != "" && evidenceDay != "" && rightDay >= evidenceDay {
+	if rightDay := c.latestUserRightDay(old); rightDay != "" && newer != nil && newer.Last != "" && rightDay >= newer.Last {
 		return nil // the person's later "right" decision wins; same day counts as theirs
 	}
 	if old.Pinned || old.User != nil {
@@ -2292,7 +2292,7 @@ func (c *Curator) latestUserRightDay(e *entry.Entry) string {
 			continue
 		}
 		if v.Mark != ActRight {
-			return "" // a later wrong/unsupported verdict withdraws the confirmation
+			return ""
 		}
 		if at, err := time.Parse(time.RFC3339, v.At); err == nil {
 			return at.In(c.loc()).Format(time.DateOnly)
@@ -2302,19 +2302,6 @@ func (c *Curator) latestUserRightDay(e *entry.Entry) string {
 		}
 	}
 	return ""
-}
-
-func latestEntryEvidenceDay(e *entry.Entry) string {
-	if e == nil {
-		return ""
-	}
-	day := e.Last
-	for _, ev := range e.Evidence {
-		if ev.Day > day {
-			day = ev.Day
-		}
-	}
-	return day
 }
 
 // create adds a class or abstract entry made by consolidation.

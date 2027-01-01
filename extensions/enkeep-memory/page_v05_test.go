@@ -323,9 +323,14 @@ func TestV05StartPortraitLedgerPeoplePagesBothLanguages(t *testing.T) {
 		t.Fatalf("health view failed CheckView: %v", err)
 	}
 	hb, _ := json.Marshal(hv)
-	for _, want := range []string{"待重读的更新录音：1 条", "S3 会话读取异常或空读：1 条", "ExitTrace"} {
+	for _, want := range []string{"整理记录", "自动整理与使用范围"} {
 		if !strings.Contains(string(hb), want) {
-			t.Errorf("health page missing %q", want)
+			t.Errorf("health page missing actionable link %q", want)
+		}
+	}
+	for _, gone := range []string{"待重读的更新录音", "S3 会话读取异常或空读", "ExitTrace", "VmRSS", "owner_aliases"} {
+		if strings.Contains(string(hb), gone) {
+			t.Errorf("health page still exposes diagnostic %q", gone)
 		}
 	}
 }

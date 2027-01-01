@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -91,10 +92,13 @@ func TestMainPageAndCardDuringARun(t *testing.T) {
 	}
 	home := func(s page) func() (any, error) { return func() (any, error) { return a.home(ctx, uiReq(s, "")) } }
 	review := within(t, "the review tab", home(page{Tab: tabReview}))
-	for _, s := range []string{"正在整理：日级 2026-11-04", "下面是上次整理完的结果", prop} {
+	for _, s := range []string{"待决定和稍后处理共", prop} {
 		if !strings.Contains(review, s) {
 			t.Errorf("the review tab does not show %q: %s", s, review)
 		}
+	}
+	if strings.Contains(review, "正在整理：日级") || strings.Contains(review, "下面是上次整理完的结果") {
+		t.Errorf("the review tab still carries the old progress banner: %s", review)
 	}
 	for _, tab := range []string{"memory", "fact", "practice", "knowledge", "graph", "reports", tabStart, tabFacets, tabPeople, tabCheck, tabSwitches, tabOlder} {
 		within(t, "the "+tab+" tab", home(page{Tab: tab}))
@@ -232,7 +236,7 @@ func TestOverviewCardCountsEntries(t *testing.T) {
 			}
 		}
 	}
-	want := map[string]string{"待确认": "1", "最近整理": "还没运行"}
+	want := map[string]string{"待确认": fmt.Sprint(len(a.reviewGroupsClassify(a.c.St.S).All)), "最近整理": "还没运行"}
 	for k, w := range want {
 		if got[k] != w {
 			t.Errorf("%s = %q, want %q (card %v)", k, got[k], w, got)

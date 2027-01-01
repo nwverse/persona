@@ -92,7 +92,7 @@ func TestHealthPageDuringARun(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := viewText(t, a)
-	for _, s := range []string{"分拣 2026-11-03", "模型拒答 2026-11-03", "Orchard 项目群", "3–7（5 行）", "跳过（这几行没读）"} {
+	for _, s := range []string{"模型拒答 2026-11-03", "Orchard 项目群", "3–7（5 行）", "跳过（这几行没读）"} {
 		if !strings.Contains(page, s) {
 			t.Errorf("after the run the page does not show %q: %s", s, page)
 		}
@@ -114,7 +114,7 @@ func TestHealthPageDuringARun(t *testing.T) {
 		t.Fatal("the run never reached a daily call")
 	}
 	page = viewText(t, a)
-	for _, s := range []string{"整理中", "正在整理：日级 2026-11-04 · 摘要 0/", "分拣 2026-11-03", "模型拒答 2026-11-03"} {
+	for _, s := range []string{"正在整理", "模型拒答 2026-11-03"} {
 		if !strings.Contains(page, s) {
 			t.Errorf("during the run the page does not show %q: %s", s, page)
 		}
@@ -137,7 +137,7 @@ func TestHealthPageDuringARun(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	page = viewText(t, a)
-	if !strings.Contains(page, "分拣 2026-11-04") || strings.Contains(page, "整理中") {
+	if !strings.Contains(page, "模型拒答 2026-11-04") || strings.Contains(page, "正在整理：日级") {
 		t.Errorf("after the second run the page is not the new snapshot: %s", page)
 	}
 }

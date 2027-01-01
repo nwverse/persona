@@ -112,6 +112,9 @@ func TestR5ConfirmedDeletedSessionDropsOnlyItsButton(t *testing.T) {
 			r3Evidence("agents/node-a/ses-missing", "ambiguous 404 quote"),
 		},
 	}
+	if a.c.St.S.SeenSessions == nil {
+		a.c.St.S.SeenSessions = map[string]*store.SeenSession{}
+	}
 	a.c.St.S.SeenSessions["node-a/ses-gone"] = &store.SeenSession{ReadErr: "HTTP 410 conversation_deleted"}
 	a.c.St.S.SeenSessions["node-a/ses-missing"] = &store.SeenSession{ReadErr: "hub 404 not_found"}
 	a.c.Publish()

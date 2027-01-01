@@ -154,8 +154,8 @@ func (a *app) facetPage(t tr, st *store.State, s page) ([]wire.Section, *wire.Fi
 		Action: &wire.Action{ID: "facet:state"},
 		Choices: []wire.Choice{
 			{Value: "all", Title: t.s("全部", "All")},
-			{Value: "invalid", Title: t.s("已失效", "No longer valid")},
-			{Value: "wrong", Title: t.s("标过不对", "Marked wrong")},
+			{Value: "invalid", Title: t.s("已失效", "Invalid")},
+			{Value: "wrong", Title: t.s("标过不对", "Wrong")},
 		},
 	}}
 	var typeRow *wire.Component
@@ -414,9 +414,9 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 	facts = append(facts, entryOwnerSummary(t, st, e, ev))
 	info = append(info, secondary(strings.Join(nonEmpty(facts...), " · ")))
 	if invalid {
-		why := t.s("这条已失效", "This is no longer valid")
+		why := t.s("这条已失效", "This entry is invalid")
 		if e.ValidTo != "" {
-			why = t.f("这条从 %s 起不再有效", "No longer valid from %s", e.ValidTo)
+			why = t.f("这条已失效，从 %s 起不再有效", "Invalid from %s", e.ValidTo)
 		}
 		if superseded != "" {
 			why += t.s("，已被另一条替代。", "; a newer entry replaced it.")

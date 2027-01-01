@@ -888,6 +888,9 @@ func (a *app) health(ctx context.Context, r *ext.UIRequest) (*wire.View, error) 
 		row(t.s("已删除的记忆", "Deleted memories"), t.s("搜索并恢复删掉的条目", "Find and restore deleted entries"), nil,
 			open("open:deleted", t.s("已删除的记忆", "Deleted memories"), page{Tab: tabFacets, Show: "deleted"})),
 	}})
+	if snap := c.Live.Snapshot(); snap != nil && snap.Daily != nil && len(snap.Daily.Refusals) > 0 {
+		v.Sections = append(v.Sections, refusalSections(snap.Daily)...)
+	}
 	return v, nil
 }
 
