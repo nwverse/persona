@@ -245,17 +245,60 @@ export function decodeCapabilityCatalogItem(raw: unknown, manager: string): Deco
   };
 }
 
+/**
+ * True when a built-in extension host's standalone provider is not installed. Current Hubs omit these placeholders
+ * from the catalog list and set the explicit `provider_missing` flag on direct detail responses; older Hubs omit the
+ * flag and stamp `unavailable/runtime_error` alongside `missing_dependency`/`install` on catalog-only placeholders.
+ */
+export function isExtensionProviderMissing(item: {
+  origin?: string;
+  availability?: { state?: string; reason?: string };
+  module_lifecycle?: unknown;
+  effective?: {
+    provider_missing?: boolean;
+    reason_code?: string;
+    next_action?: string;
+  };
+}): boolean {
+  const explicit = item.effective?.provider_missing;
+  if (typeof explicit === "boolean") return explicit;
+  return item.origin === "builtin_extension" &&
+    item.availability?.state === "unavailable" &&
+    item.availability?.reason === "runtime_error" &&
+    Boolean(item.module_lifecycle) &&
+    item.effective?.reason_code === "missing_dependency" &&
+    item.effective?.next_action === "install";
+}
+
 /** Decodes `GET /api/v1/assistant/capabilities` while enforcing exact manager ownership. */
 export function decodeCapabilitiesCatalog(raw: unknown, manager: string): DecodedCapabilityCatalog {
   const rec = asRecord(raw);
   if (!rec || !Array.isArray(rec.items)) throw new AssistantScopeUnverified();
   if (rec.categories !== undefined && !Array.isArray(rec.categories)) throw new AssistantScopeUnverified();
-  const items = rec.items.map((item) => decodeCapabilityCatalogItem(item, manager));
-  const categories = decodeCategoryMetas(rec.categories);
-  const total = typeof rec.total === "number" && Number.isSafeInteger(rec.total) && rec.total >= 0
+  const rawItems = rec.items.map((item) => decodeCapabilityCatalogItem(item, manager));
+  const rawCategories = decodeCategoryMetas(rec.categories);
+  const rawTotal = typeof rec.total === "number" && Number.isSafeInteger(rec.total) && rec.total >= 0
     ? rec.total
-    : items.length;
-  return { categories, items, total };
+    : rawItems.length;
+  // Rolling-upgrade compatibility: current Hubs already omit uninstalled retired placeholders server-side and keep
+  // server-owned category counts authoritative. Only when an older Hub still includes provider-missing placeholders in
+  // the list do we drop them and subtract their contribution from the Hub's category counts and total.
+  const removed = rawItems.filter(isExtensionProviderMissing);
+  if (removed.length === 0) {
+    return { categories: rawCategories, items: rawItems, total: rawTotal };
+  }
+  const items = rawItems.filter((item) => !isExtensionProviderMissing(item));
+  const removedByCategory = new Map<string, number>();
+  for (const item of removed) {
+    for (const catId of item.categories) {
+      removedByCategory.set(catId, (removedByCategory.get(catId) ?? 0) + 1);
+    }
+  }
+  const categories = rawCategories.map((cat) => {
+    const drop = removedByCategory.get(cat.id) ?? 0;
+    return drop > 0 ? { ...cat, count: Math.max(0, cat.count - drop) } : cat;
+  });
+  return { categories, items, total: Math.max(0, rawTotal - removed.length) };
 }
 
 /** Decodes `GET /api/v1/assistant/capabilities/{kind}/{id}` while verifying manager ownership and target identity. */

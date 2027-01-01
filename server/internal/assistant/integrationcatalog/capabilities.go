@@ -103,6 +103,7 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 		if provider.Provider.Official {
 			key := Resource(assistantwire.IntegrationKindExtension, provider.ID)
 			c.attachModule(key, ModuleState{manifest: modapi.Info{ID: id.String()}, enabled: !slices.Contains(off, id.String())}, provider.Provider, false)
+			c.recordRetiredConnectorAliases(key, id.String())
 		}
 	}
 	for key, item := range c.items {
@@ -281,12 +282,16 @@ func (c *Capabilities) recordResolutionAliases(key Key, m ModuleState) {
 		}
 	}
 	if host := m.manifest.HostTarget; host != nil && host.Kind == modapi.HostTargetExtension {
-		if contributions, ok := extension.RetiredModuleContributions(m.manifest.ID); ok {
-			for _, contribution := range contributions {
-				point, cid, found := strings.Cut(contribution, "/")
-				if found && (point == "connector" || point == "connectors") && cid != "" {
-					c.aliases[Resource(assistantwire.IntegrationKindConnector, assistantwire.IntegrationResourceID(cid))] = key
-				}
+		c.recordRetiredConnectorAliases(key, m.manifest.ID)
+	}
+}
+
+func (c *Capabilities) recordRetiredConnectorAliases(key Key, moduleID string) {
+	if contributions, ok := extension.RetiredModuleContributions(moduleID); ok {
+		for _, contribution := range contributions {
+			point, cid, found := strings.Cut(contribution, "/")
+			if found && (point == "connector" || point == "connectors") && cid != "" {
+				c.aliases[Resource(assistantwire.IntegrationKindConnector, assistantwire.IntegrationResourceID(cid))] = key
 			}
 		}
 	}

@@ -13,7 +13,6 @@ import { resetRoster, setRoster } from "../../../lib/managers";
 import { bindScopedAssistant, ownedAssistant } from "../../../lib/scoped-assistant-api";
 import {
   capabilityCatalogItem, isBuiltinExtensionLoadFailed, isExtensionProviderMissing, projectedCatalogItem,
-  visibleCapabilityCategories,
 } from "./projectedCatalog";
 import { groupIntegrationItems } from "./catalog";
 import { capabilityDetailModel, projectedDetailModel } from "./projectedDetail";
@@ -438,7 +437,7 @@ describe("retired extension provider-missing placeholders in the catalog list", 
     expect(isExtensionProviderMissing(liveChildDependencyMissing)).toBe(false);
   });
 
-  it("filters placeholders out of the list, attention grouping, and legacy-Hub category counts while real failures stay", () => {
+  it("keeps placeholders neutral and out of attention grouping while real failures stay", () => {
     const raw = [
       placeholder(),
       placeholder({ reason_code: "missing_dependency", next_action: "install" }),
@@ -446,15 +445,6 @@ describe("retired extension provider-missing placeholders in the catalog list", 
     ];
     const visible = raw.filter((item) => !isExtensionProviderMissing(item));
     expect(visible.map((item) => item.ref.id)).toEqual(["broken"]);
-
-    const legacyCategories = [
-      { id: integrationCategoryID("apps"), label: "Apps", count: 2 },
-      { id: integrationCategoryID("tools"), label: "Tools", count: 1 },
-    ];
-    const recomputed = visibleCapabilityCategories(legacyCategories, raw.length, visible);
-    expect(recomputed.map((c) => [c.id, c.count])).toEqual([["apps", 0], ["tools", 1]]);
-    // New Hubs omit placeholders server-side, so categories pass through unchanged.
-    expect(visibleCapabilityCategories(legacyCategories, visible.length, visible)).toBe(legacyCategories);
 
     const rows = visible.map((item) => capabilityCatalogItem(item as never));
     const grouped = groupIntegrationItems(rows);

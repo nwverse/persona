@@ -174,3 +174,66 @@ it("sends X-Persona-Manager and requested lang and isolates equal ids across man
     { url: "/api/v1/assistant/capabilities/builtin_module/briefing?lang=ja", manager: "work" },
   ]);
 });
+
+it("keeps current-Hub category counts authoritative and strips legacy provider-missing placeholders at decode time", () => {
+  // Current Hub omits uninstalled placeholders server-side; counts and total pass through verbatim.
+  const current = decodeCapabilitiesCatalog({
+    categories: [{ id: "apps", label: "Apps", order: 0, count: 5 }],
+    items: [{
+      ref: { manager: "assistant", kind: "extension", id: "live-ext" },
+      name: "Live",
+      origin: "installed_extension",
+      categories: ["apps"],
+      tier: "featured",
+      availability: { state: "available" },
+    }],
+    total: 5,
+  }, "assistant");
+  expect(current.items.map((item) => item.ref.id)).toEqual(["live-ext"]);
+  expect(current.categories[0]!.count).toBe(5);
+  expect(current.total).toBe(5);
+
+  // Older Hub includes uninstalled retired placeholders; decoder drops them and subtracts only their counts.
+  const legacy = decodeCapabilitiesCatalog({
+    categories: [
+      { id: "apps", label: "Apps", order: 0, count: 3 },
+      { id: "data", label: "Data", order: 1, count: 2 },
+    ],
+    items: [
+      {
+        ref: { manager: "assistant", kind: "extension", id: "health" },
+        name: "Health",
+        origin: "builtin_extension",
+        categories: ["apps"],
+        tier: "featured",
+        availability: { state: "unavailable", reason: "runtime_error" },
+        module_lifecycle: { module_id: "health", enabled: true, loaded: true, compiled: true, restart_required: false, hot_reload: true },
+        effective: { usable: false, state: "unavailable", reason_code: "missing_dependency", next_action: "install" },
+      },
+      {
+        ref: { manager: "assistant", kind: "extension", id: "github" },
+        name: "GitHub",
+        origin: "builtin_extension",
+        categories: ["data"],
+        tier: "featured",
+        availability: { state: "needs_setup" },
+        module_lifecycle: { module_id: "github", enabled: true, loaded: true, compiled: true, restart_required: false, hot_reload: true },
+        effective: { usable: false, state: "unavailable", reason_code: "missing_dependency", next_action: "install", provider_missing: true },
+      },
+      {
+        ref: { manager: "assistant", kind: "extension", id: "live-builtin" },
+        name: "Live Builtin",
+        origin: "builtin_extension",
+        categories: ["apps", "data"],
+        tier: "featured",
+        availability: { state: "available" },
+        module_lifecycle: { module_id: "live-builtin", enabled: true, loaded: true, compiled: true, restart_required: false, hot_reload: true },
+        effective: { usable: false, state: "unavailable", reason_code: "missing_dependency", next_action: "install" },
+      },
+    ],
+    total: 3,
+  }, "assistant");
+  expect(legacy.items.map((item) => item.ref.id)).toEqual(["live-builtin"]);
+  expect(legacy.categories.map((cat) => [cat.id, cat.count])).toEqual([["apps", 2], ["data", 1]]);
+  expect(legacy.total).toBe(1);
+});

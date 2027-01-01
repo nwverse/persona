@@ -1,7 +1,9 @@
 import { t } from "../../../i18n";
-import type {
-  DecodedCapabilityAvailability, DecodedCapabilityCatalogItem, DecodedCapabilityRef,
+import {
+  isExtensionProviderMissing,
+  type DecodedCapabilityAvailability, type DecodedCapabilityCatalogItem, type DecodedCapabilityRef,
 } from "../../../lib/capabilities-catalog";
+export { isExtensionProviderMissing };
 import type { IntegrationCategoryID } from "../../../lib/capabilities-catalog-wire";
 import type {
   IntegrationAvailability, IntegrationCatalogItem, IntegrationFilterCapability, IntegrationKind,
@@ -204,35 +206,6 @@ export function projectedCatalogItem(item: IntegrationCatalogItem): IntegrationI
 }
 
 /**
- * True when a built-in extension host's standalone provider is not installed. Current Hubs set the explicit
- * `provider_missing` flag (including on legacy `unavailable/runtime_error` payloads during rolling upgrade); older Hubs
- * omit it and only expose the missing-dependency reason/action on a catalog-only `builtin_extension` placeholder.
- * Such a row is a neutral "not installed" state and must never enter Needs attention.
- */
-export function isExtensionProviderMissing(item: {
-  origin?: string;
-  availability?: { state?: string; reason?: string };
-  module_lifecycle?: unknown;
-  effective?: {
-    provider_missing?: boolean;
-    reason_code?: string;
-    next_action?: string;
-  };
-}): boolean {
-  const explicit = item.effective?.provider_missing;
-  if (typeof explicit === "boolean") return explicit;
-  // Older Hubs that predate `provider_missing` always stamped uninstalled retired placeholders with
-  // `unavailable/runtime_error` alongside `missing_dependency`/`install`; requiring that exact availability
-  // avoids misclassifying a live `builtin_extension` whose child connector reports `missing_dependency`.
-  return item.origin === "builtin_extension" &&
-    item.availability?.state === "unavailable" &&
-    item.availability?.reason === "runtime_error" &&
-    Boolean(item.module_lifecycle) &&
-    item.effective?.reason_code === "missing_dependency" &&
-    item.effective?.next_action === "install";
-}
-
-/**
  * True when a catalog-only `builtin_extension` module was rejected at load time (no standalone extension exists
  * to inspect). Detail routing keeps this failure on `BuiltinModuleDetail` so the user sees the load-failure reason
  * and module recovery switch instead of hitting a missing `/extensions/<id>` record.
@@ -259,22 +232,6 @@ export function isBuiltinExtensionLoadFailed(item: {
     Boolean(lifecycle?.reason) &&
     item.effective?.reason_code === "module_load_failed" &&
     item.effective?.provider_missing !== true;
-}
-
-/**
- * Recomputes category counts when the client filters legacy provider-missing placeholders out of an
- * older Hub's catalog payload; passes through the Hub's category metadata unchanged when nothing was filtered.
- */
-export function visibleCapabilityCategories<C extends { id: string; count: number }>(
-  categories: readonly C[],
-  rawCount: number,
-  visibleItems: readonly { categories: readonly string[] }[],
-): readonly C[] {
-  if (visibleItems.length === rawCount) return categories;
-  return categories.map((cat) => ({
-    ...cat,
-    count: visibleItems.filter((item) => item.categories.includes(cat.id)).length,
-  }));
 }
 
 /** Translates a pure `/api/v1/assistant/capabilities` item into the unified Settings catalog row. */

@@ -966,4 +966,19 @@ func TestCapabilityCatalogHiddenPlaceholdersKeepModuleAndLegacyConnectorResoluti
 	if !ok || liveRoot != Resource(assistantwire.IntegrationKindExtension, "custom-gh") {
 		t.Fatalf("live connector/github hijacked: got (%+v, %v), want extension:custom-gh", liveRoot, ok)
 	}
+
+	// Trimmed/core-only builds omit compiled modules, so an official disabled/stopped provider enters the
+	// provider-only path without a live connector. Legacy connector/github must still resolve to extension:github.
+	providerOnlyInput := Input{
+		extensions: Read([]assistantwire.IntegrationExtensionRead{{
+			ID: "github", Name: "GitHub", Origin: assistantwire.IntegrationOriginInstalledExtension,
+			Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateDisabled},
+			Provider:     assistantwire.IntegrationModuleProvider{Module: "github", Official: true, Loaded: false},
+		}}, nil),
+	}
+	cProviderOnly := NewCapabilities("assistant", providerOnlyInput, nil, nil, i18n.En)
+	providerRoot, ok := cProviderOnly.Root(Resource(assistantwire.IntegrationKindConnector, "github"))
+	if !ok || providerRoot != Resource(assistantwire.IntegrationKindExtension, "github") {
+		t.Fatalf("provider-only Root(connector:github) = (%+v, %v), want extension:github", providerRoot, ok)
+	}
 }
