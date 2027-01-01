@@ -2018,11 +2018,23 @@ A malformed `where`/`who`/`when` block, an unknown `mode`/place kind/executor/ev
 - **Errors**: the base error codes, or `not_ready` (the entries are not loaded yet) and `failed` with a one-line
   message. A timeout, an answer that is too large, a page whose own fields (`entries` as an array, `tagged`, `has_more`,
   `after`, `standing_bytes`) do not hold to the schema, or a program that does not run fails that contribution.
-  The manager logs the failure and uses only providers that answered this read. It never substitutes an earlier batch.
+  The manager logs the failure and uses only providers that answered this read, except for the narrow standing-only
+  last-known-good reuse described below.
 - **Who calls**: the manager only, for the owner's personal assemblies; no other extension, device or token can.
 - **How often**: the manager reads standing entries on demand. An assembly may wait for the provider.
-  `memory.changed` is accepted for compatibility and does not cancel or schedule reads. An in-flight read
-  can return a snapshot taken before a concurrent withdrawal. The next read asks the provider again.
+  `memory.changed` does not cancel or schedule a provider call, but it immediately invalidates the previous snapshot
+  and prevents an in-flight read from publishing one. An in-flight read can still return a snapshot taken before a
+  concurrent withdrawal; the generation check makes the assistant discard a batch crossed by the notification. The
+  next read asks the provider again.
+  For the standing channel only, a complete healthy read with an active standing entry may be retained in process
+  memory for at most 15 minutes. A later deadline, temporary transport failure or local read backoff may reuse those
+  raw pages only with the same process generation, settings/grant epoch and purge epoch. Every reuse still runs the
+  conversation's current applicability, visibility and permission filtering. `memory.changed`, restart, disable or
+  settings/grant changes, purge, a confirmed empty read and TTL expiry discard the snapshot instead. Nothing is
+  persisted or shared across hub processes. During a context stand-in, the live resolver has its usual bounded pass;
+  a miss gets one cache-only render pass, and an unavailable or invalid snapshot leaves the old standing section
+  stripped. The logs report `standing_lkg_live`, `standing_lkg_served` and `standing_lkg_invalidated` with the
+  invalidation reason, latency, age and entry counts, never entry text.
   Several memory extensions are merged: an untagged
   one's entries are in no track (the strictest rule), a tagged one's keep theirs, and an id another one gave first is
   dropped.
