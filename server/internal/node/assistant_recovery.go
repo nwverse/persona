@@ -151,7 +151,7 @@ func (n *Node) reserveRecovery(p *nodeassistant.Process, expected *nodeassistant
 	unavailable := failed && assistantrecovery.ModelRouteUnavailable(result) && recoveries.Switched(p.ID(), nil)
 	asked, ran, _ := p.TurnAsked()
 	replyModel := asked.ReplyModel
-	v, stop, toolSearchRemembered := nodeassistant.W122FailureVerdict(w122RecoveryDeps{n}, p.ID(), p.StartedWith().Launcher, p.RunningModel(), p.StartedWith().Endpoint,
+	v, stop, toolSearchRemembered := nodeassistant.FailureVerdict(recoveryRulesDeps{n}, p.ID(), p.StartedWith().Launcher, p.RunningModel(), p.StartedWith().Endpoint,
 		result, failed, unavailable, nodeassistant.ProtectedExecution(ran), ran.Strict, p.StartedWith().ToolSearchOff, p.StartedWith().Agent, replyModel, asked.RepliedAt, kinds)
 	if toolSearchRemembered {
 		// The endpoint refused Claude Code's tool search (#10365): the rule remembered it for the launcher/model, so
@@ -343,7 +343,7 @@ func (n *Node) handleModelRouteFailureForced(p *nodeassistant.Process, result st
 	if model == "" {
 		return
 	}
-	if nodeassistant.W122HandleRouteFailure(w122RecoveryDeps{n}, n.state, p.ID(), launcher, model, persisted, fromRecovery, n.recoveryRecords().ModelSession(p.ID())) {
+	if nodeassistant.HandleRouteFailure(recoveryRulesDeps{n}, n.state, p.ID(), launcher, model, persisted, fromRecovery, n.recoveryRecords().ModelSession(p.ID())) {
 		n.processes.ClearMark(n.recoveryRecords(), p.ID())
 	}
 }
@@ -351,7 +351,7 @@ func (n *Node) handleModelRouteFailureForced(p *nodeassistant.Process, result st
 // sanitizePersistedModel resets a persisted record.View.Model to the launcher default when reuse would trap the
 // conversation on a stale/unavailable/recovery-selected model (#15622). Explicit per-turn choices never reach it.
 func (n *Node) sanitizePersistedModel(ctx context.Context, id, launcher string, st record.View, execution *modelExecution, crossEngine, followsSetting bool, callerEffort string) {
-	nodeassistant.W122SanitizePersistedModel(w122RecoveryDeps{n}, ctx, id, launcher,
+	nodeassistant.SanitizePersistedModel(recoveryRulesDeps{n}, ctx, id, launcher,
 		st.ModelFromRecovery(), st.ModelRecovery(), &execution.Execution, crossEngine, followsSetting, callerEffort)
 }
 
@@ -383,36 +383,36 @@ func (n *Node) cachedLauncherModels(name, agent string) (proto.LauncherModels, b
 	return proto.LauncherModels{}, false
 }
 
-// w122RecoveryDeps adapts Node state to the assistant package's recovery
-// rules ports. W122* methods only convert fields/root types; locking and the
+// recoveryRulesDeps adapts Node state to the assistant package's recovery
+// rules ports. Methods only convert fields/root types; locking and the
 // recovery registry stay on the Node side.
-type w122RecoveryDeps struct{ n *Node }
+type recoveryRulesDeps struct{ n *Node }
 
-func (d w122RecoveryDeps) W122Logf(format string, args ...any) {
+func (d recoveryRulesDeps) Logf(format string, args ...any) {
 	d.n.logger.Printf(format, args...)
 }
 
-func (d w122RecoveryDeps) W122ModelUnavailable(launcher, model string) bool {
+func (d recoveryRulesDeps) ModelUnavailable(launcher, model string) bool {
 	return d.n.processes.Unavailable(launcher, model, modelswitch.OneMillionSuffix)
 }
-func (d w122RecoveryDeps) W122ClaudeArg(launcher, model string) string {
+func (d recoveryRulesDeps) ClaudeArg(launcher, model string) string {
 	return d.n.launcherConfig().ClaudeModelArg(launcher, model)
 }
-func (d w122RecoveryDeps) W122AssistantAgent(ctx context.Context, launcher string) (string, error) {
+func (d recoveryRulesDeps) AssistantAgent(ctx context.Context, launcher string) (string, error) {
 	return d.n.assistantAgent(ctx, launcher)
 }
-func (d w122RecoveryDeps) W122ResolveClaudeArg(ctx context.Context, launcher, model string) (string, error) {
+func (d recoveryRulesDeps) ResolveClaudeArg(ctx context.Context, launcher, model string) (string, error) {
 	return d.n.launcherConfig().ResolveClaudeModelArg(ctx, launcher, model)
 }
-func (d w122RecoveryDeps) W122PersistedAvailable(ctx context.Context, launcher, model string, requireKnown bool) bool {
+func (d recoveryRulesDeps) PersistedAvailable(ctx context.Context, launcher, model string, requireKnown bool) bool {
 	return d.n.persistedModelAvailableOnLauncher(ctx, launcher, model, requireKnown)
 }
 
-func (d w122RecoveryDeps) W122RouteUnavailable(id, launcher, model, resolved string) {
+func (d recoveryRulesDeps) RouteUnavailable(id, launcher, model, resolved string) {
 	d.n.processes.RouteUnavailable(id, launcher, model, resolved, time.Now())
 }
 
-func (d w122RecoveryDeps) W122Protected(id string) bool { return d.n.recoveryRecords().Protected(id) }
-func (d w122RecoveryDeps) W122NoteToolSearchRefused(launcher, model, endpoint string) bool {
+func (d recoveryRulesDeps) Protected(id string) bool { return d.n.recoveryRecords().Protected(id) }
+func (d recoveryRulesDeps) NoteToolSearchRefused(launcher, model, endpoint string) bool {
 	return d.n.noteToolSearchRefused(launcher, model, endpoint)
 }

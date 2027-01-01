@@ -900,6 +900,10 @@ enum AgentsNeedsYou {
             session(ix.sessionKey)?.assistant != true && session(ix.sessionKey)?.hiddenByDirectory != true && (machine.isEmpty || ix.machineRef.path == machine)
                 && (hub.map { HubFilter.matches($0, ix.group) } ?? true)
         }
+        // U8-LISTED-NOT-COUNTED: an archived session or archived card home has no Needs You row.
+        .filter { ix in
+            session(ix.sessionKey)?.archived != true && session(ix.requestHomeKey)?.archived != true
+        }
         return BotHomeChats.visibleCards(matched, excluding: excluding)
     }
 }

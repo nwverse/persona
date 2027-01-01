@@ -67,7 +67,7 @@ func NewAgents[H any](assistants Assistants[H], terminals Terminals, codices Ses
 func (n Agents[H]) A2ACaller(ctx context.Context, c net.Conn, req nodeclient.Request, claimed string) (string, bool) {
 	if id, ok := n.workers.AssistantCaller(c); ok {
 		p := n.workers.processes.Session(id)
-		round := p != nil && p.StartedWith().ToolSet == nodeassistant.W123RoundToolSet
+		round := p != nil && p.StartedWith().ToolSet == nodeassistant.RoundToolSet
 		if round && req.Name != assistantwire.ExpandEventTool {
 			return "", false
 		}

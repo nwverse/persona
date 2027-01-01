@@ -29,8 +29,8 @@ import (
 // Both read the source with go/parser, every file whatever its build constraints. Which of these interfaces the root
 // implements takes the type checker on every platform to answer, since the adapters are often built in place, so every
 // interface the root could implement is held: a package's own small ports are in the baseline too, at the cost of a
-// longer file. Unexported names count, because an exported function that takes one lets the root implement it (the w122
-// ports do); an interface with an unexported method does not, because no other package can implement it.
+// longer file. Unexported names count, because an exported function that takes one lets the root implement it (the
+// recovery-rule ports do); an interface with an unexported method does not, because no other package can implement it.
 //
 // A width is the whole method set. The methods of an embedded interface that internal/node declares are folded in, so
 // embedding a new port in a known interface is growth; an interface from elsewhere counts as one.

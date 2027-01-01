@@ -57,7 +57,7 @@ nonisolated extension AgentsNeedsYou {
                 rows.append(Row(key: key, cards: [ix], since: ix.createdAt))
             }
         }
-        for s in waiting where at[s.key] == nil && !held.contains(s.key) {
+        for s in waiting where s.archived != true && at[s.key] == nil && !held.contains(s.key) {
             at[s.key] = rows.count
             rows.append(Row(key: s.key, cards: [], since: s.stateSince ?? s.updatedAt))
         }
@@ -73,13 +73,21 @@ nonisolated extension AgentsNeedsYou {
     /// The sessions that wait for the user whether or not a card was read, as the Needs You filter matches them;
     /// never the Persona tab's own conversations.
     static func waiting(_ sessions: [Session]) -> [Session] {
-        ChildSessions.fold(sessions.filter { $0.hiddenByDirectory != true }.filter { $0.hiddenInAgents != true }).filter { !$0.assistant && $0.countedState == .needsYou }
+        ChildSessions.fold(sessions.filter { $0.hiddenByDirectory != true }.filter { $0.archived != true }.filter { $0.hiddenInAgents != true }).filter { !$0.assistant && $0.countedState == .needsYou }
     }
 
     /// The Agents tab's badge: its rows less the ones that are not the tab's to announce (`counts`).
     static func badge(_ rows: [Row], session: (SessionKey) -> Session? = { _ in nil },
                       place: (SessionKey) -> TabBadges.Place) -> Int {
         rows.count { counts($0, session: session, place: place) }
+    }
+
+    /// How many rows the badge counts are waiting bot Home Chats (`Session.bot.home`): the counts view's `bot_homes`
+    /// tally. A bot Home Chat stays listed and counted once; this reports it without changing the count
+    /// (U8-LISTED-NOT-COUNTED).
+    static func botHomes(_ rows: [Row], session: (SessionKey) -> Session?,
+                         place: (SessionKey) -> TabBadges.Place) -> Int {
+        rows.count { counts($0, session: session, place: place) && session($0.key)?.bot?.home == true }
     }
 
     /// Whether a row counts in the Agents tab's Needs you: a session the hub sent a view for counts exactly when its view
