@@ -44,6 +44,25 @@ describe("what counts as a gap", () => {
 });
 
 describe("a write through a gap", () => {
+  it.each([200, 202, 500, 502, 503, 504])("keeps an unreadable %i message response without repeating the POST", async (status) => {
+    const res = new Response(null, { status, headers: { "X-Request-Id": "request-1" } });
+    vi.spyOn(res, "text").mockRejectedValue(new TypeError("connection lost"));
+    const fetcher = vi.fn().mockResolvedValueOnce(res).mockResolvedValue(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    const clock = fakeClock();
+    const path = "/sessions/m/s/messages";
+    const error = await apiOp(path, { method: "POST", opId: OP, json: { text: "Review spacing" } }, clock).catch(e => e);
+    expect.soft(fetcher).toHaveBeenCalledTimes(1);
+    expect.soft(clock.waits).toEqual([]);
+    assert.instanceOf(error, ApiError);
+    expect(error).toMatchObject({
+      status, requestId: "request-1", requestPath: path, bodyReadFailed: true, isJson: false,
+      body: { delivered: "unknown", operation_id: OP },
+    });
+    expect(error.code).toBeUndefined();
+    expect(isTransient(error)).toBe(false);
+  });
+
   it.each([
     [502, { retryable: false }],
     [503, { error: "Unavailable", retryable: false }],

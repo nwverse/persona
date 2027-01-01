@@ -6,18 +6,14 @@ import (
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/senders"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
-	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
-	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -26,127 +22,34 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-const (
-	inboxSurfaceSuggestion = "inbox_suggestion"
-	inboxSurfaceReply      = "inbox_reply"
-	inboxSurfaceHandoff    = "handoff_card"
-	inboxSurfaceTaskDraft  = "task_draft"
+const inboxOutboundSendWait = 45 * time.Second
 
-	inboxOutboundSendWait = 45 * time.Second
-)
-
-var ()
-
-// ownFullDevice: r was relayed from one of the user's own registered full devices (requestrole.OwnFullDevice).
-func ownFullDevice(r *http.Request) bool { return requestrole.OwnFullDevice(r) }
-
-type inboxSelectedSender struct {
-	key      proto.SenderKey
-	surface  string
-	resolved *assistantwire.InboxOutboundOption
-	spec     record.ReplyDestination
-}
-
-type inboxSelectedSenderKey struct{}
-
-func withInboxSelectedSender(ctx context.Context, key proto.SenderKey, surface string) context.Context {
-	return context.WithValue(ctx, inboxSelectedSenderKey{}, &inboxSelectedSender{
-		key:     key,
-		surface: surface,
-	})
-}
-
-func withResolvedInboxSender(ctx context.Context, key proto.SenderKey, surface string, spec record.ReplyDestination, chosen assistantwire.InboxOutboundOption) context.Context {
-	copyOpt := chosen
-	return context.WithValue(ctx, inboxSelectedSenderKey{}, &inboxSelectedSender{
-		key:      key,
-		surface:  surface,
-		resolved: &copyOpt,
-		spec:     spec,
-	})
-}
-
-func inboxSelectedSenderFromCtx(ctx context.Context) *inboxSelectedSender {
-	sel, _ := ctx.Value(inboxSelectedSenderKey{}).(*inboxSelectedSender)
-	return sel
-}
-
-func validSelectedSenderKey(raw proto.SenderKey) bool {
-	return outboundvoice.ValidSelectedSenderKey(raw)
+// inboxSenders is the sender-selection owner over the same ledger.
+func (s *Service) inboxSenders() *senders.Senders {
+	return senders.New(s.inbox.Book, senderHost{s})
 }
 
 func (s *Service) inboxSendersRoutes() {
-	s.handle("GET /api/v1/inbox/{id}/senders", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
-			return
-		}
-		if !ownFullDevice(r) {
-			apierr.Write(w, http.StatusForbidden, errAnswerOnly)
-			return
-		}
-		version := 0
-		hasVersion := false
-		if raw := strings.TrimSpace(r.URL.Query().Get("version")); raw != "" {
-			v, err := strconv.Atoi(raw)
-			if err != nil || v < 0 {
-				apierr.Write(w, http.StatusBadRequest, errors.New("version must be a non-negative integer"))
-				return
-			}
-			version, hasVersion = v, true
-		}
-		ctx := r.Context()
-		inboxCfg, cfgErr := s.inboxConfigFresh(ctx)
-		if cfgErr != nil {
-			// Fail closed when fresh visibility configuration cannot be read.
-			apierr.WriteJSON(w, assistantwire.InboxSendersResponse{Options: []proto.SenderOption{}})
-			return
-		}
-		id := r.PathValue("id")
-		var asked *int
-		if hasVersion {
-			asked = &version
-		}
-		choice, ok := s.inbox.ReplyChoice(id, asked, inboxCfg.Visibility)
-		if !ok {
-			_, storedOK, err := s.inboxOrganizer().StoredItem(ctx, id)
-			if err != nil {
-				s.logf("inbox: senders: read a done item: %v", err)
-				apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, errInboxUnavailable)
-				return
-			}
-			if !storedOK {
-				apierr.Write(w, http.StatusNotFound, ledger.ErrNoItem)
-				return
-			}
-			apierr.WriteJSON(w, assistantwire.InboxSendersResponse{Options: []proto.SenderOption{}})
-			return
-		}
-		spec, eligible := choice.Destination()
-		textHint, mentionsHint := choice.Text()
-		if !eligible {
-			apierr.WriteJSON(w, assistantwire.InboxSendersResponse{Options: []proto.SenderOption{}})
-			return
-		}
-		ownerIdentity, _ := standing.Identity(ctx, s)
-		lang := i18n.OfWriter(w).Or(s.lang(ctx))
-		wireMentions, unmatchedPlain := outboundtext.InboxMentionsForPrepareDetail(textHint, mentionsHint)
-		opts, err := s.prepareInboxOutboundOptions(i18n.With(ctx, lang), spec, textHint, wireMentions, ownerIdentity)
-		if err != nil || len(opts) == 0 {
-			apierr.WriteJSON(w, assistantwire.InboxSendersResponse{Options: []proto.SenderOption{}})
-			return
-		}
-		outboundvoice.EnforceCrossChannelThreadGuard(opts, spec.Channel(), spec.InThread(), lang)
-		outboundtext.AnnotateMentionHints(lang, opts, unmatchedPlain)
-		defaultSender := outboundvoice.ChooseInboxDefaultSender(opts, spec.Channel(), spec.SourceAccount(), ownerIdentity)
-		protoOpts := outboundvoice.ToProtoSenderOptions(opts, outboundtext.SanitizeDisplay)
-		if protoOpts == nil {
-			protoOpts = []proto.SenderOption{}
-		}
-		apierr.WriteJSON(w, assistantwire.InboxSendersResponse{
-			Options:       protoOpts,
-			DefaultSender: defaultSender,
-		})
-	})
+	s.inboxSenders().Routes(s.handle, errAnswerOnly, errInboxUnavailable)
+}
+
+type senderHost struct{ s *Service }
+
+func (h senderHost) FreshConfig(ctx context.Context) (assistantwire.InboxConfig, error) {
+	return h.s.inboxConfigFresh(ctx)
+}
+func (h senderHost) Up(w http.ResponseWriter, r *http.Request) bool { return h.s.inboxUp(w, r) }
+func (h senderHost) Logf(format string, args ...any)                { h.s.logf(format, args...) }
+func (h senderHost) Lang(ctx context.Context) i18n.Lang             { return h.s.lang(ctx) }
+func (h senderHost) StoredItem(ctx context.Context, id string) (record.InboxItem, bool, error) {
+	return h.s.inboxOrganizer().StoredItem(ctx, id)
+}
+func (h senderHost) Prepare(ctx context.Context, spec record.ReplyDestination, text string, mentions []connectorwire.OutboundMention, ownerIdentity string) ([]assistantwire.InboxOutboundOption, error) {
+	return h.s.prepareInboxOutboundOptions(ctx, spec, text, mentions, ownerIdentity)
+}
+func (h senderHost) SenderChangedError() error { return errInboxSenderChanged }
+func (h senderHost) Identity(ctx context.Context) (string, error) {
+	return standing.Identity(ctx, h.s)
 }
 
 func (s *Service) prepareInboxOutboundOptions(ctx context.Context, spec record.ReplyDestination, text string, mentions []connectorwire.OutboundMention, ownerIdentity string) ([]assistantwire.InboxOutboundOption, error) {
@@ -166,29 +69,11 @@ func (s *Service) prepareInboxOutboundOptions(ctx context.Context, spec record.R
 	return res.Options, nil
 }
 
-// resolveSelectedInboxSender performs a live server-side prepare for spec and
-// requires selected to match an enabled prepared option exactly. Any missing,
-// disabled, malformed, cross-channel-thread, or mismatched selection fails
-// closed with record.ErrInvalidSender before any send attempt or transport call.
-func (s *Service) resolveSelectedInboxSender(ctx context.Context, spec record.ReplyDestination, text string, mentions []connectorwire.OutboundMention, selected proto.SenderKey) (assistantwire.InboxOutboundOption, error) {
-	if !validSelectedSenderKey(selected) {
-		return assistantwire.InboxOutboundOption{}, record.ErrInvalidSender
-	}
-	ownerIdentity, _ := standing.Identity(ctx, s)
-	opts, err := s.prepareInboxOutboundOptions(ctx, spec, text, mentions, ownerIdentity)
-	if err != nil || len(opts) == 0 {
-		return assistantwire.InboxOutboundOption{}, record.ErrInvalidSender
-	}
-	outboundvoice.EnforceCrossChannelThreadGuard(opts, spec.Channel(), spec.InThread(), "")
-	expected, _ := ctx.Value(inboxExpectedSenderKey{}).(string)
-	return inboxreconcile.SelectInboxOutboundOption(opts, selected, expected, record.ErrInvalidSender, errInboxSenderChanged)
-}
-
 // replyInboxSelectedSender dispatches an inbox reply or confirmed suggestion
 // strictly through InboxOutboundSend to the owner-chosen sender option, with
 // live whitelist verification, zero cross-connector fallback, and SentAsUser +
 // Recaller settlement parity. Called under r.once.mu from replyInboxDoFull.
-func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq, sel *inboxSelectedSender) (bool, error) {
+func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq, sel *senders.Selection) (bool, error) {
 	if len(r.changes) > 0 {
 		return false, record.ErrInvalidSender
 	}
@@ -215,14 +100,14 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 	approvedPayloadHash, approvedTransportHash := confirmedOrEmpty.Approved()
 	draftPayloadHash, unresolvedEntityCount := confirmedOrEmpty.DraftSummary()
 	sendText, auditText, wireMentions, rendererVersion, hasFrozenTransport := confirmedOrEmpty.FrozenTransport()
-	switch sent, _ := ctx.Value(sentDraftKey{}).(*outboundvoice.SentDraft); sel.surface {
-	case inboxSurfaceSuggestion, inboxSurfaceHandoff: // a handoff card's is its conversation's suggestion
+	switch sent, _ := ctx.Value(sentDraftKey{}).(*outboundvoice.SentDraft); sel.Surface() {
+	case senders.SurfaceSuggestion, senders.SurfaceHandoff: // a handoff card's is its conversation's suggestion
 		if g := cmp.Or(frozen, was.Suggestion()); g != nil {
 			lintReport, draft, card = outboundvoice.TelemetryLintReportForCard(g.TelemetryLintReport, g.LintReport, g.ComposeAnnotated), g.Text, g.ToneCard
 		}
-	case inboxSurfaceTaskDraft:
+	case senders.SurfaceTaskDraft:
 		draft, card = sent.Text(), sent.Card() // the message card's (sentDraft)
-	case inboxSurfaceReply: // a confirmed suggestion names its draft; else only enough shared text says one was used
+	case senders.SurfaceReply: // a confirmed suggestion names its draft; else only enough shared text says one was used
 		if frozen != nil {
 			handed, card = frozen.Text, frozen.ToneCard
 		} else {
@@ -240,7 +125,7 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 	if !ok {
 		return false, record.ErrInvalidSender
 	}
-	if sel.resolved != nil && spec != sel.spec {
+	if _, destination, resolved := sel.Resolved(); resolved && spec != destination {
 		return false, record.ErrSuggestionStale
 	}
 	if repeated {
@@ -274,21 +159,23 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 			return false, record.ErrInvalidSender
 		}
 	}
+	frozenOption, _, hasResolved := sel.Resolved()
 	var chosen assistantwire.InboxOutboundOption
-	if sel.resolved != nil {
-		chosen = *sel.resolved
+	if hasResolved {
+		chosen = *frozenOption
 		if spec.InThread() && chosen.Connector != spec.Channel() {
 			return false, record.ErrInvalidSender
 		}
-		if expected, _ := ctx.Value(inboxExpectedSenderKey{}).(string); expected != "" && string(chosen.Identity) != expected {
+		if expected := senders.Expected(ctx); expected != "" && string(chosen.Identity) != expected {
 			return false, errInboxSenderChanged
 		}
 	} else {
 		var err error
-		chosen, err = s.resolveSelectedInboxSender(ctx, spec, r.text, wireMentions, sel.key)
+		prepared, err := s.inboxSenders().Resolve(ctx, spec, r.text, wireMentions, sel.Key(), senders.Expected(ctx))
 		if err != nil {
 			return false, err
 		}
+		chosen = prepared
 	}
 
 	if !hasFrozenTransport {
@@ -300,9 +187,9 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 		auditText = sendText
 	}
 	dispatchTarget := cmp.Or(chosen.DispatchTarget, spec.Target())
-	surface := sel.surface
+	surface := sel.Surface()
 	if surface == "" {
-		surface = inboxSurfaceReply
+		surface = senders.SurfaceReply
 	}
 	sendReplyTo := spec.ReplyTo()
 	if chosen.Connector != spec.Channel() {
@@ -339,11 +226,11 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 		UnresolvedEntityCount: unresolvedEntityCount,
 	}
 	if confirmed != nil {
-		sentHash := record.DispatchPayloadHash(&liveCopy, sel.key, r.text, r.mentions, r.changes)
+		sentHash := record.DispatchPayloadHash(&liveCopy, sel.Key(), r.text, r.mentions, r.changes)
 		if err := outboundvoice.VerifyApprovedPayloadHash(approvedPayloadHash, sentHash); err != nil {
 			return false, err
 		}
-		if sel.resolved != nil || hasFrozenTransport || approvedTransportHash != "" {
+		if _, _, resolved := sel.Resolved(); resolved || hasFrozenTransport || approvedTransportHash != "" {
 			sentTransportHash := outboundvoice.ComputeInboxTransportPayloadHash(chosen.Connector, chosen.OptionKey, spec.Channel(), dispatchTarget, chosen.ResolvedTarget, sendReplyTo, spec.InThread(), sendText, wireMentions, rendererVersion)
 			if err := outboundvoice.VerifyApprovedPayloadHash(approvedTransportHash, sentTransportHash); err != nil {
 				return false, err

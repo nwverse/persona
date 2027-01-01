@@ -22,6 +22,7 @@ export interface PersonaCoreNative {
   coreProjectSidebarChats(input: string): string;
   coreProjectFoldChanges(input: string): string;
   coreProjectFoldSources(input: string): string;
+  coreProjectBackgroundFold(input: string): string;
   coreProjectSessionSearch(input: string): string;
   coreProjectChatSearch(input: string): string;
   coreProjectInbox(input: string): string;

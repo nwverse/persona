@@ -10,7 +10,6 @@ pub(crate) fn message_namespaces() -> [&'static str; CONTEXT_TAGS.len()] {
 }
 
 /// Historical relay headers use the capitalized product name of the sending client.
-#[cfg(feature = "chat-search")]
 pub(crate) fn relay_products() -> [String; CONTEXT_TAGS.len()] {
     message_namespaces().map(|namespace| {
         let mut product = namespace.to_owned();

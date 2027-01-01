@@ -9,6 +9,7 @@ package dispatchcap
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -265,4 +266,18 @@ func ReviewMode(fit TaskLauncher, limit string) string {
 		return limit
 	}
 	return proto.ModeDefault
+}
+
+// LaunchReceipt distinguishes the admitted mode from the node's observation.
+func LaunchReceipt(r assistantwire.ResolvedLaunchWire, actual string) string {
+	line := fmt.Sprintf("capability=%s, permission_mode=%s, enforce_readonly=%t, observed=%s", r.Capability, r.LegacyMode, r.EnforcesReadonly(), cmp.Or(actual, "unverified"))
+	switch {
+	case r.EnforcesReadonly():
+		line += ". The read-only restriction prevents writes."
+	case r.LegacyMode == proto.ModePlan:
+		line += ". Execution requires plan approval within the workspace limit."
+	case r.Capability == "workspace" && r.LegacyMode == proto.ModeDefault:
+		line += ". The verified grant is limited to workspace access with approval prompts."
+	}
+	return line
 }

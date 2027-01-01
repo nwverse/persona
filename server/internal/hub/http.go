@@ -177,7 +177,7 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 
 // auditRequest records a security-sensitive machine action as the actor behind the request's credential.
 func (h *Hub) auditRequest(r *http.Request, id, action string, raw []byte) {
-	h.machineAudit(r.Context(), id, action, trustActor(principalOf(r.Context())), raw)
+	h.machineTrust().Audit(r.Context(), id, action, principalOf(r.Context()).machineCaller().Actor, raw)
 }
 
 func (h *Hub) outerLayers(routes http.Handler) http.Handler {
@@ -874,7 +874,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p startpl
 		Wait: h.waitManagerOf, Offers: h.managerCan, Offline: func(w http.ResponseWriter) { callErrNoRequest(w, errManagerOffline) },
 	}, startplan.Target[Machine]{
 		Owner: h.sessionOwner, Own: h.managerSelector().Own, Machine: h.reg().MachineByID, ID: func(m *Machine) string { return m.cfg.ID },
-		Cwd: startCwd, Revoked: h.isRevokedID, Untrusted: h.machineUntrusted, Announces: (*Machine).announces,
+		Cwd: startCwd, Revoked: h.machineAccess().RevokedID, Untrusted: h.trust.Untrusted, Announces: (*Machine).announces,
 		Modes: h.modeAccess(), Sessions: h.privateSessions(),
 	}) {
 		return
