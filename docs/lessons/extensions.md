@@ -1,5 +1,11 @@
 # Lessons: extension settings lifecycle
 
+- A strict version-2 history decoder rejects new nonzero source settings (#52860).
+  Probe the optional capability before sharing the field, isolate the affected
+  source with an update hint, and retain the default wire shape for older programs.
+  Discard an entire corrupt quiet interval; a repaired zero start can manufacture
+  a persistent quiet wait. Display corruption in one source must not stop another.
+
 - A window-only history fixture needs an explicit clock and retention horizon
   (#52860). Otherwise empty calendar years legitimately add start probes and
   backward fallback calls, invalidating exact query-count assertions. Pin the

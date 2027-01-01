@@ -41,43 +41,56 @@ func RepairStatusTimes(raw []byte) ([]byte, int, error) {
 	fix(fields, "since", "until", "slow_until")
 	for _, key := range []string{"last_call", "last_slow", "last_pause", "last_stop", "remote_last_slow", "local_last_slow"} {
 		if err := object(fields, key, func(m map[string]json.RawMessage) { fix(m, "at") }); err != nil {
-			return nil, 0, err
+			delete(fields, key)
+			repaired++
 		}
 	}
 	for _, key := range []string{"pace", "local_pace"} {
-		var quietErr error
 		if err := object(fields, key, func(m map[string]json.RawMessage) {
 			fix(m, "not_before", "paused_since", "last_call", "watch_until", "next_long_rest")
 			if value, ok := m["quiet"]; ok {
-				var periods [][2]json.RawMessage
-				if quietErr = json.Unmarshal(value, &periods); quietErr != nil {
+				var periods [][]json.RawMessage
+				if json.Unmarshal(value, &periods) != nil {
+					delete(m, "quiet")
+					repaired++
 					return
 				}
-				for i := range periods {
-					for j, value := range periods[i] {
-						var at time.Time
-						if len(value) == 0 || json.Unmarshal(value, &at) != nil {
-							periods[i][j] = json.RawMessage(`null`)
+				kept := periods[:0]
+				for _, period := range periods {
+					valid := len(period) == 2
+					var ends [2]time.Time
+					for j, value := range period {
+						if j >= 2 {
+							break
+						}
+						if json.Unmarshal(value, &ends[j]) != nil || ends[j].IsZero() {
+							valid = false
 							repaired++
 						}
 					}
+					if valid && ends[1].After(ends[0]) {
+						kept = append(kept, period)
+					} else if valid || len(period) != 2 {
+						repaired++
+					}
 				}
-				m["quiet"], _ = json.Marshal(periods)
+				m["quiet"], _ = json.Marshal(kept)
 			}
 		}); err != nil {
 			return nil, 0, err
-		}
-		if quietErr != nil {
-			return nil, 0, quietErr
 		}
 	}
 	if err := object(fields, "chats", func(chats map[string]json.RawMessage) {
 		for key := range chats {
 			// Unknown chat shapes remain a normal decoding error.
-			_ = object(chats, key, func(m map[string]json.RawMessage) { fix(m, "updated_at") })
+			if object(chats, key, func(m map[string]json.RawMessage) { fix(m, "updated_at") }) != nil {
+				delete(chats, key)
+				repaired++
+			}
 		}
 	}); err != nil {
-		return nil, 0, err
+		delete(fields, "chats")
+		repaired++
 	}
 	if repaired == 0 {
 		return raw, 0, nil

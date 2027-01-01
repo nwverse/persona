@@ -960,6 +960,12 @@ before duration conversion. The ceiling never lengthens a shorter local rest.
 It applies to both pacing tracks and refreshes at the next gate. It does not
 shorten source-requested pauses or change any remote default without an explicit
 source override. Remove the override or set it to zero to restore the default.
+The ceiling also bounds the extra rest after a second coded read timeout. Before
+sharing a positive override, the host uses a source-free `probe_rest_limit`
+capability request on the version-2 history bridge. An older program that rejects
+the probe receives no new setting: only that source waits with the existing
+extension-update hint, while sources without the override can still run. Standard
+version-2 probes and zero/default source settings retain their previous bytes.
 
 #### Errors and stops
 
@@ -984,8 +990,12 @@ Empty or invalid known timestamp fields fall back to zero time when status is
 read and are repaired on the next successful status update. Valid timestamps,
 counters, control markers and unknown fields survive. Warnings contain only a
 repair count; source content and invalid timestamp values are never logged.
-Malformed JSON and non-time structural errors remain failures rather than
-silently discarding the status document.
+If either endpoint of a saved quiet interval is invalid or missing, the whole
+interval is discarded. Display-field damage is recoverable per field; corrupt
+source control rows are isolated without clearing healthy source status or
+writing a global STOP. Opaque malformed source rows survive another source's write.
+Malformed file JSON remains an error. Malformed source control records remain
+unavailable for that source rather than silently discarding its control markers.
 
 #### Backups
 
