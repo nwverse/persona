@@ -1935,11 +1935,8 @@ func (a *app) tick(ctx context.Context) {
 			if yesterdayPending {
 				dailySet[yesterday] = true
 			}
-			rerun, locked := a.rerunTickDays(today)
-			for _, day := range rerun.forced {
-				dailySet[day] = true
-			}
-			for _, day := range rerun.planned {
+			rerun, _, locked := a.rerunTickDays(today)
+			for _, day := range rerun {
 				dailySet[day] = true
 			}
 			if ready, missing := a.weeklyDaysReady(next, dailySet); locked && ready {
@@ -1960,24 +1957,13 @@ func (a *app) tick(ctx context.Context) {
 	if c.DailyInFlight() {
 		return
 	}
-	rerun, locked := a.rerunTickDays(today)
+	rerun, days, locked := a.rerunTickDays(today)
 	if !locked || c.DailyInFlight() {
 		return
 	}
-	days := rerun.all
-	// Days queued with force (enkeep_rerun force) run first, although they carry the current prompt's marker.
-	for _, day := range rerun.forced {
+	// Days queued with force (enkeep_rerun force) precede RerunPlan in the shared candidate list.
+	for _, day := range rerun {
 		if pressureBlocked || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
-			continue
-		}
-		a.startPass(ctx, "daily", day)
-		return
-	}
-	for _, day := range rerun.planned {
-		if pressureBlocked || a.dailyInBackoff(day, nowFn()) {
-			continue
-		}
-		if a.pressureHeld(tickCtx, day, nowFn()) {
 			continue
 		}
 		a.startPass(ctx, "daily", day)

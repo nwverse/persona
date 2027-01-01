@@ -49,39 +49,30 @@ func nextWeek(week string) (string, time.Time) {
 	return curate.ISOWeek(monday.Format("2006-01-02")), monday
 }
 
-type rerunTickDays struct {
-	forced  []string
-	planned []string
-	all     []string
-}
-
-func (a *app) rerunTickDays(today string) (rerunTickDays, bool) {
-	var out rerunTickDays
+func (a *app) rerunTickDays(today string) (run, all []string, ok bool) {
 	if !a.c.St.TryLock() {
-		return out, false
+		return nil, nil, false
 	}
-	out.all = a.c.RerunPlan()
-	out.forced = slices.Clone(a.c.St.S.ForceReruns)
+	all = a.c.RerunPlan()
+	forced := slices.Clone(a.c.St.S.ForceReruns)
 	a.c.St.Unlock()
-	for i, day := range out.all {
+	for i, day := range all {
 		if day >= today {
-			out.all = out.all[:i]
+			all = all[:i]
 			break
 		}
 	}
-	forced := out.forced[:0]
-	for _, day := range out.forced {
+	for _, day := range forced {
 		if day < today && !a.attempted(day) {
-			forced = append(forced, day)
+			run = append(run, day)
 		}
 	}
-	out.forced = forced
-	for _, day := range out.all {
+	for _, day := range all {
 		if !a.reran(day) && !a.attempted(day) {
-			out.planned = append(out.planned, day)
+			run = append(run, day)
 		}
 	}
-	return out, true
+	return run, all, true
 }
 
 func (a *app) weeklyDaysReady(week string, waiting map[string]bool) (bool, []string) {
