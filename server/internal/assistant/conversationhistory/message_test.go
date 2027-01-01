@@ -68,7 +68,7 @@ func TestMessageCardAnswers(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			it := proto.Item{ID: "u#0", Seq: 1, TS: at, Role: "user", Kind: proto.KindText, Text: tc.text}
-			msg, ok := projectMessage(it, OwnerReceipts{}, false, true)
+			msg, ok := projectMessage(it, OwnerReceipts{}, false, true, "")
 			if !ok || msg.Role != "user" {
 				t.Fatalf("ok=%v msg=%+v", ok, msg)
 			}
@@ -95,7 +95,7 @@ func TestMessageCardAnswers(t *testing.T) {
 	})
 	for _, text := range []string{expired, defaulted, dropped} {
 		it := proto.Item{ID: "u#0", Seq: 1, TS: at, Role: "user", Kind: proto.KindText, Text: text}
-		if msg, ok := projectMessage(it, OwnerReceipts{}, false, true); ok {
+		if msg, ok := projectMessage(it, OwnerReceipts{}, false, true, ""); ok {
 			t.Fatalf("non-owner or unanswered card projected: %+v", msg)
 		}
 	}
@@ -103,7 +103,7 @@ func TestMessageCardAnswers(t *testing.T) {
 	// ask_answered state; it stays filtered like any other automated line.
 	internalItem := proto.Item{ID: "u#0", Seq: 1, TS: at, Role: "user", Kind: proto.KindText, Text: internal,
 		Source: &proto.MessageSource{Kind: proto.SourceSupervision}}
-	if msg, ok := projectMessage(internalItem, OwnerReceipts{}, false, true); ok {
+	if msg, ok := projectMessage(internalItem, OwnerReceipts{}, false, true, ""); ok {
 		t.Fatalf("supervisor answer projected as owner: %+v", msg)
 	}
 
@@ -114,7 +114,7 @@ func TestMessageCardAnswers(t *testing.T) {
 			Botmux: &proto.Botmux{Kind: proto.BotmuxMessage, SenderType: proto.BotmuxSenderUser, Sender: "visitor"}},
 		{ID: "c2#0", Seq: 9, TS: at, Role: "user", Kind: proto.KindText, Text: channelText, From: "other-session"},
 	} {
-		if msg, ok := projectMessage(it, OwnerReceipts{}, false, true); ok {
+		if msg, ok := projectMessage(it, OwnerReceipts{}, false, true, ""); ok {
 			t.Fatalf("channel/relayed item projected as owner card answer: %+v", msg)
 		}
 	}
@@ -126,7 +126,7 @@ func TestMessageCardAnswers(t *testing.T) {
 		{ID: "s#0", Seq: 3, TS: at, Role: "user", Kind: proto.KindToolResult, ToolUseID: "secret_run", Text: "done"},
 		{ID: "o#0", Seq: 4, TS: at, Role: "user", Kind: proto.KindText, Text: "Please continue."},
 	} {
-		if msg, ok := projectMessage(it, OwnerReceipts{}, false, true); ok && it.Kind != proto.KindText {
+		if msg, ok := projectMessage(it, OwnerReceipts{}, false, true, ""); ok && it.Kind != proto.KindText {
 			t.Fatalf("tool result projected as user message: %+v", msg)
 		}
 	}
