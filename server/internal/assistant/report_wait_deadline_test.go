@@ -265,3 +265,110 @@ func TestReportedWaitInferenceRetainsDeclarationAndByteBound(t *testing.T) {
 		})
 	}
 }
+
+func TestReportedFractionalSecondWaitDeadlineParksAndWakes(t *testing.T) {
+	baseNow := time.Date(2026, 12, 1, 21, 0, 0, 0, time.UTC)
+	misreadAt := time.Date(2026, 12, 1, 21, 30, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name         string
+		rawTS        string
+		wantDeadline time.Time
+		backfillAt   time.Time
+	}{
+		{
+			name:         "zero milliseconds UTC",
+			rawTS:        "2026-12-02T18:21:30.000Z",
+			wantDeadline: time.Date(2026, 12, 2, 18, 21, 30, 0, time.UTC),
+			backfillAt:   baseNow.Add(2 * time.Minute),
+		},
+		{
+			name:         "non-zero milliseconds UTC",
+			rawTS:        "2026-12-02T18:21:30.123Z",
+			wantDeadline: time.Date(2026, 12, 2, 18, 21, 30, 123_000_000, time.UTC),
+			backfillAt:   baseNow.Add(2 * time.Minute),
+		},
+		{
+			name:         "non-zero milliseconds late backfill",
+			rawTS:        "2026-12-02T18:21:30.123Z",
+			wantDeadline: time.Date(2026, 12, 2, 18, 21, 30, 123_000_000, time.UTC),
+			backfillAt:   time.Date(2026, 12, 2, 18, 21, 0, 0, time.UTC),
+		},
+		{
+			name:         "non-zero milliseconds with timezone offset",
+			rawTS:        "2026-12-02T18:21:30.123+08:00",
+			wantDeadline: time.Date(2026, 12, 2, 10, 21, 30, 123_000_000, time.UTC),
+			backfillAt:   baseNow.Add(2 * time.Minute),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, task, c, _ := runtimeWaitFixture(t)
+			reason := "Wait until " + tc.rawTS + " for the observation window"
+			raw, err := json.Marshal(map[string]any{"kind": "blocked", "text": reason})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.State, c.Status = proto.StateWorking, proto.StatusWorking
+			f.setSessions(c.MachineID, c)
+			if _, err := s.reportToSupervisor(t.Context(), c.MachineID, c.SessionID, raw, baseNow); err != nil {
+				t.Fatal(err)
+			}
+			got := todoNow(s, task.ID)
+			if got.WaitState == nil || got.WaitState.WaitingOn != assistantwire.WaitDate || !got.WaitState.Until.Equal(tc.wantDeadline) {
+				t.Fatalf("persisted wait = %+v, want WaitDate until %v", got.WaitState, tc.wantDeadline)
+			}
+			c.State, c.Status, c.UpdatedAt = proto.StateIdle, proto.StatusDone, baseNow.Add(time.Minute)
+			f.setSessions(c.MachineID, c)
+			got, _ = s.backfillCloseout(t.Context(), todoNow(s, task.ID), machineSessions{c.MachineID: {list: []proto.Session{c}}}, tc.backfillAt)
+			p := got.Supervision.Parking()
+			if p == nil || !p.Until.Equal(tc.wantDeadline) {
+				t.Fatalf("park = %+v, want until %v", p, tc.wantDeadline)
+			}
+			if early := watchSignals(got, nil, misreadAt); len(early) != 0 {
+				t.Fatalf("premature wake at misread clock %v: %+v", misreadAt, early)
+			}
+			if early := watchSignals(got, nil, tc.wantDeadline.Add(-time.Nanosecond)); len(early) != 0 {
+				t.Fatalf("early wake 1ns before deadline: %+v", early)
+			}
+			due := watchSignals(got, nil, tc.wantDeadline)
+			if len(due) != 1 || due[0].Kind != supervisequeue.SigParkedDue {
+				t.Fatalf("due signals = %+v, want single SigParkedDue", due)
+			}
+		})
+	}
+
+	t.Run("structured wait_state takes precedence over prose timestamp", func(t *testing.T) {
+		s, f, task, c, _ := runtimeWaitFixture(t)
+		structuredUntil := time.Date(2026, 12, 3, 12, 0, 0, 250_000_000, time.UTC)
+		raw, err := json.Marshal(map[string]any{
+			"kind": "blocked",
+			"text": "Wait until 2026-12-02T18:21:30.000Z for the observation window",
+			"wait_state": assistantwire.TaskWaitState{
+				WaitingOn: assistantwire.WaitDate,
+				Target:    assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: structuredUntil.Format(time.RFC3339Nano)},
+				Reason:    "Wait for structured observation window",
+				Until:     structuredUntil,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.State, c.Status = proto.StateWorking, proto.StatusWorking
+		f.setSessions(c.MachineID, c)
+		if _, err := s.reportToSupervisor(t.Context(), c.MachineID, c.SessionID, raw, baseNow); err != nil {
+			t.Fatal(err)
+		}
+		got := todoNow(s, task.ID)
+		if got.WaitState == nil || !got.WaitState.Until.Equal(structuredUntil) {
+			t.Fatalf("structured wait = %+v, want %v", got.WaitState, structuredUntil)
+		}
+	})
+
+	t.Run("closeoutPark preserves fractional seconds", func(t *testing.T) {
+		want := time.Date(2026, 12, 2, 18, 21, 30, 123_000_000, time.UTC)
+		reply := "<closeout status=\"blocked\">\nunblock: agent\nwaiting: Wait until 2026-12-02T18:21:30.123Z for the observation window\n</closeout>"
+		p, ok := closeoutPark(reply, nil, baseNow, time.UTC)
+		if !ok || p.WaitingOn != parkDate || !p.Until.Equal(want) {
+			t.Fatalf("closeoutPark = (%+v, %v), want parkDate until %v", p, ok, want)
+		}
+	})
+}
