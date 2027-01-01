@@ -23,11 +23,10 @@ import (
 //     which the manager puts in the first message of a new conversation of the same launcher, then links
 //     (assistant.aside_link). Other runtime engines still use their existing unsupported response.
 
-// originAside is the manager's OriginAside: a side chat of another assistant conversation.
-const originAside = "aside"
-
-// asideToolSet marks discovery before a new Codex id has reached the manager's origin book. It no longer narrows tools.
-const asideToolSet = "aside"
+const (
+	originAside  = "aside" // the manager's OriginAside: a side chat of another assistant conversation
+	asideToolSet = "aside" // discovery before a new Codex id reaches the manager's origin book (no longer narrows tools)
+)
 
 func init() {
 	nodeRPC("assistant.aside", (*Node).assistantAsideRPC)
@@ -154,7 +153,9 @@ func (c claudeCLI) sideMode(id string) string       { return c.n.assistantModeOf
 func (claudeCLI) sideLauncher(proto.Session) string { return "" }
 
 func (codexCLI) hasSides(proto.Session) bool { return true }
-func (codexCLI) copySide(context.Context, proto.Session, assistantAsideParams) (*assistantAsideResult, error) { return nil, nil }
+func (codexCLI) copySide(context.Context, proto.Session, assistantAsideParams) (*assistantAsideResult, error) {
+	return nil, nil
+}
 func (c codexCLI) sideMode(id string) string       { return c.n.codexPermissionMode(id) }
 func (codexCLI) sideLauncher(proto.Session) string { return "" }
 
