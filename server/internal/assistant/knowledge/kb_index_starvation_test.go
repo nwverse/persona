@@ -3,8 +3,10 @@ package knowledge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,8 +17,40 @@ import (
 	"pgregory.net/rapid"
 )
 
+type indexStarvationLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *indexStarvationLog) logf(format string, args ...any) {
+	l.mu.Lock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+	l.mu.Unlock()
+}
+
+func (l *indexStarvationLog) count(sub string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, line := range l.lines {
+		if strings.Contains(line, sub) {
+			n++
+		}
+	}
+	return n
+}
+
+func indexStarvationFixture(t *testing.T) (*Component, *kb.Engine, *indexStarvationLog) {
+	t.Helper()
+	log := &indexStarvationLog{}
+	c := kbServiceOn(t, newFakeHub(), nil, t.TempDir(), log.logf)
+	c.kbPressure.sample = func() kbResourceSample { return kbResourceSample{} }
+	c.heavyDisk.getenv = func(string) string { return "" }
+	return c, kbEng(t, c), log
+}
+
 func TestKBIndexLaneAntiStarvationUnderSustainedHostPressure(t *testing.T) {
-	c, e, log, _ := heavyDiskFixture(t)
+	c, e, log := indexStarvationFixture(t)
 	var clockMu sync.Mutex
 	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
 	getNow := func() time.Time {
@@ -101,7 +135,7 @@ func TestKBIndexLaneAntiStarvationUnderSustainedHostPressure(t *testing.T) {
 }
 
 func TestKBIndexLaneResetsStaleHostPressureAfterQuietForegroundGap(t *testing.T) {
-	c, e, _, _ := heavyDiskFixture(t)
+	c, e, _ := indexStarvationFixture(t)
 	now := time.Date(2027, 1, 2, 0, 30, 0, 0, time.UTC)
 	c.heavyDisk.now = func() time.Time { return now }
 	c.kbPressure.now = func() time.Time { return now }
@@ -131,7 +165,7 @@ func TestKBIndexLaneResetsStaleHostPressureAfterQuietForegroundGap(t *testing.T)
 
 func TestKBIndexLaneStillYieldsToForegroundSignalsPastHostPressureCap(t *testing.T) {
 	t.Run("foreground_db_pool_saturation", func(t *testing.T) {
-		c, e, _, _ := heavyDiskFixture(t)
+		c, e, _ := indexStarvationFixture(t)
 		now := time.Date(2027, 1, 2, 1, 0, 0, 0, time.UTC)
 		c.heavyDisk.now = func() time.Time { return now }
 		c.kbPressure.now = func() time.Time { return now }
@@ -156,7 +190,7 @@ func TestKBIndexLaneStillYieldsToForegroundSignalsPastHostPressureCap(t *testing
 	})
 
 	t.Run("recent_foreground_interaction", func(t *testing.T) {
-		c, e, _, _ := heavyDiskFixture(t)
+		c, e, _ := indexStarvationFixture(t)
 		now := time.Date(2027, 1, 2, 2, 0, 0, 0, time.UTC)
 		c.heavyDisk.now = func() time.Time { return now }
 		c.kbPressure.now = func() time.Time { return now }
@@ -175,7 +209,7 @@ func TestKBIndexLaneStillYieldsToForegroundSignalsPastHostPressureCap(t *testing
 	})
 
 	t.Run("active_foreground_search", func(t *testing.T) {
-		c, e, _, _ := heavyDiskFixture(t)
+		c, e, _ := indexStarvationFixture(t)
 		now := time.Date(2027, 1, 2, 3, 0, 0, 0, time.UTC)
 		c.heavyDisk.now = func() time.Time { return now }
 		c.kbPressure.now = func() time.Time { return now }
@@ -228,7 +262,7 @@ func TestKBIndexLaneStillYieldsToForegroundSignalsPastHostPressureCap(t *testing
 
 func TestWaitForKBBackgroundBoundedHostPressureAndStrictPurgeFence(t *testing.T) {
 	t.Run("bounded_ambient_host_pressure", func(t *testing.T) {
-		c, e, _, _ := heavyDiskFixture(t)
+		c, e, _ := indexStarvationFixture(t)
 		var clockMu sync.Mutex
 		now := time.Date(2027, 1, 2, 4, 0, 0, 0, time.UTC)
 		clockReads := 0
@@ -311,7 +345,7 @@ func TestWaitForKBBackgroundBoundedHostPressureAndStrictPurgeFence(t *testing.T)
 	})
 
 	t.Run("per_run_budget_prevents_repeated_30m_stalls_across_yield_points", func(t *testing.T) {
-		c, e, _, _ := heavyDiskFixture(t)
+		c, e, _ := indexStarvationFixture(t)
 		var clockMu sync.Mutex
 		now := time.Date(2027, 1, 2, 4, 30, 0, 0, time.UTC)
 		clockReads := 0
