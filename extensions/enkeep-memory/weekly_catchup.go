@@ -12,28 +12,27 @@ func validWeek(week string) bool {
 	return err == nil
 }
 
-func (a *app) latestCompletedWeek() (string, string, bool) {
-	week, previous := "", ""
+func (a *app) latestCompletedWeek(lastWeek string) (string, bool) {
+	week := ""
 	ok := a.withStateNonBlocking(func(s *store.State) {
 		for _, r := range s.Runs {
-			if r == nil || r.Kind != "weekly" || r.Finished == "" || r.DryRun || !validWeek(r.Period) {
+			if r == nil || r.Kind != "weekly" || r.Finished == "" || r.DryRun || !validWeek(r.Period) || r.Period > lastWeek {
 				continue
 			}
 			if r.Period > week {
-				previous, week = week, r.Period
-			} else if r.Period < week && r.Period > previous {
-				previous = r.Period
+				week = r.Period
 			}
 		}
 	})
 	if !ok {
-		return "", "", false
+		return "", false
 	}
-	if cp, err := curate.LoadWeeklyCheckpoint(a.c.St.Dir); err == nil && cp != nil && validWeek(cp.Week) && cp.Week >= week &&
+	if cp, err := curate.LoadWeeklyCheckpoint(a.c.St.Dir); err == nil && cp != nil && validWeek(cp.Week) &&
+		cp.Week <= lastWeek && cp.Week >= week &&
 		(!cp.HasCompleted(curate.StageS11AutoApplyFinalize) || !cp.HasCompleted(curate.StageS12SynthPostWeekly)) {
-		return cp.Week, previous, true
+		return cp.Week, true
 	}
-	return week, previous, true
+	return week, true
 }
 
 func nextWeek(week string) (string, time.Time) {

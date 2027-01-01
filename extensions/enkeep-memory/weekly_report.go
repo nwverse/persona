@@ -258,7 +258,9 @@ func buildWeekly(st *store.State, week string, days []string, today, lang string
 	return rep
 }
 
-// weeklyTick sends one week's report after its weekly pass and overview are settled.
+// weeklyTick sends the given week's report, by the hub's time zone, once its weekly pass and overview have run.
+// A week is looked at once: with nothing new it is not pushed; a failed notify is noted and not retried every
+// minute (enkeep_overview_run report sends it again).
 func (a *app) weeklyTick(ctx context.Context, now time.Time, week string) error {
 	loc := a.hubLoc
 	if loc == nil {
