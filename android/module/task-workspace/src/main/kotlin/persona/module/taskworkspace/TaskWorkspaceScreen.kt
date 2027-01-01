@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
+import persona.core.contracts.generated.CoreTaskPhase
 import persona.core.contracts.generated.TodoBoardSectionKey
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
@@ -133,10 +134,9 @@ fun TaskWorkspaceScreen(
         },
         onDismissDecisionReceipt = model::dismissDecisionReceipt,
         onRefreshOkr = { scope.launch { model.refreshDirectionOkr() } },
-        onSelectOkrMetric = model::selectOkrMetric,
-        onToggleOkrPresentation = { scope.launch { model.toggleOkrPresentationExpanded() } },
-        onGoToOkrPresentationPage = { page -> scope.launch { model.goToOkrPresentationPage(page) } },
-        onReloadLatestOkrPresentation = { scope.launch { model.reloadLatestOkrPresentation() } },
+        onToggleKr = model::toggleKrExpanded,
+        onLoadMoreNotes = { krId -> scope.launch { model.loadMoreKrNotes(krId) } },
+        onLoadMorePoints = { metricId -> scope.launch { model.loadMoreMetricPoints(metricId) } },
         modifier = modifier,
     )
 }
@@ -173,10 +173,9 @@ internal fun TaskWorkspaceContent(
     onDismissDecisionReceipt: () -> Unit,
     modifier: Modifier = Modifier,
     onRefreshOkr: () -> Unit = {},
-    onSelectOkrMetric: (String) -> Unit = {},
-    onToggleOkrPresentation: () -> Unit = {},
-    onGoToOkrPresentationPage: (Int) -> Unit = {},
-    onReloadLatestOkrPresentation: () -> Unit = {},
+    onToggleKr: (String) -> Unit = {},
+    onLoadMoreNotes: (String) -> Unit = {},
+    onLoadMorePoints: (String) -> Unit = {},
     initialFilterSheetOpen: Boolean = false,
     initialOrganizingTask: WorkspaceTaskCard? = null,
     initialOrganizeTool: OrganizeTool = OrganizeTool.Direction,
@@ -189,6 +188,26 @@ internal fun TaskWorkspaceContent(
         state.effectiveBoard?.let { board ->
             TaskWorkspaceProjection.buildOpenTaskCards(board, state.taskSummaries, state.directions)
         } ?: LinkedHashMap()
+    }
+    // Resolve linked-task titles and status from the current workspace projection only; OKR state
+    // never stores titles, so deleted/unauthorized tasks fall back to a short-ID placeholder.
+    val okrTaskResolver: (String) -> OkrLinkedTask? = remember(openCardsById, state.taskSummaries) {
+        val cards = openCardsById
+        val summaries = state.taskSummaries
+        { taskId ->
+            val card = cards[taskId]
+            val summary = summaries[taskId]
+            val title = card?.title?.takeIf { it.isNotBlank() }
+                ?: summary?.title?.raw?.trim()?.takeIf { it.isNotEmpty() }
+            if (title == null) {
+                null
+            } else {
+                val status = card?.let { bucketStatus(it.bucket) }
+                    ?: summary?.let { phaseStatus(it.phase) }
+                    ?: Status.Unknown
+                OkrLinkedTask(id = taskId, title = title, status = status)
+            }
+        }
     }
     val directionOptions = remember(state.effectiveBoard, state.directions) {
         TaskWorkspaceProjection.buildDirectionOptions(state.effectiveBoard, state.directions)
@@ -365,10 +384,10 @@ internal fun TaskWorkspaceContent(
                         onRetryHistory = onRetryHistory,
                         onRetryBoard = onRefresh,
                         onRefreshOkr = onRefreshOkr,
-                        onSelectOkrMetric = onSelectOkrMetric,
-                        onToggleOkrPresentation = onToggleOkrPresentation,
-                        onGoToOkrPresentationPage = onGoToOkrPresentationPage,
-                        onReloadLatestOkrPresentation = onReloadLatestOkrPresentation,
+                        onToggleKr = onToggleKr,
+                        onLoadMoreNotes = onLoadMoreNotes,
+                        onLoadMorePoints = onLoadMorePoints,
+                        okrTaskResolver = okrTaskResolver,
                     )
                 }
             }
@@ -510,6 +529,16 @@ internal fun bucketStatus(key: TodoBoardSectionKey): Status = when (key) {
     TodoBoardSectionKey.Todo, TodoBoardSectionKey.Someday -> Status.Idle
     TodoBoardSectionKey.Done, TodoBoardSectionKey.Cancelled -> Status.Muted
     is TodoBoardSectionKey.Unknown -> Status.Unknown
+}
+
+internal fun phaseStatus(phase: CoreTaskPhase): Status = when (phase) {
+    CoreTaskPhase.NeedsYou -> Status.NeedsYou
+    CoreTaskPhase.Working -> Status.Working
+    CoreTaskPhase.PendingReview -> Status.Unread
+    CoreTaskPhase.Waiting -> Status.Waiting
+    CoreTaskPhase.Idle -> Status.Idle
+    CoreTaskPhase.Done, CoreTaskPhase.Cancelled -> Status.Muted
+    is CoreTaskPhase.Unknown -> Status.Unknown
 }
 
 private fun readGroupingPref(context: Context): WorkspaceGrouping {

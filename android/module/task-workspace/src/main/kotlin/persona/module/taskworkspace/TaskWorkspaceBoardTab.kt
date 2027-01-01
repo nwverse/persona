@@ -77,10 +77,10 @@ internal fun LazyListScope.taskWorkspaceBoardItems(
     onRetryHistory: () -> Unit,
     onRetryBoard: () -> Unit,
     onRefreshOkr: () -> Unit = {},
-    onSelectOkrMetric: (String) -> Unit = {},
-    onToggleOkrPresentation: () -> Unit = {},
-    onGoToOkrPresentationPage: (Int) -> Unit = {},
-    onReloadLatestOkrPresentation: () -> Unit = {},
+    onToggleKr: (String) -> Unit = {},
+    onLoadMoreNotes: (String) -> Unit = {},
+    onLoadMorePoints: (String) -> Unit = {},
+    okrTaskResolver: (String) -> OkrLinkedTask? = { null },
 ) {
     val board = state.effectiveBoard ?: return
     val isSoftError = state.boardOutcome is TaskWorkspaceOutcome.Failed ||
@@ -145,16 +145,27 @@ internal fun LazyListScope.taskWorkspaceBoardItems(
     }
 
     val activeOkrDirection = state.selectedDirectionId?.trim()?.takeIf { it.isNotEmpty() }
-    if (activeOkrDirection != null && (state.okr.directionId == null || state.okr.directionId == activeOkrDirection)) {
-        item(key = "tw-direction-okr-${state.scopeKey}-$activeOkrDirection") {
+    if (activeOkrDirection != null) {
+        if (state.okr.visible && state.okr.directionId == activeOkrDirection) {
+            item(key = "tw-direction-okr-${state.scopeKey}-$activeOkrDirection") {
+                Spacer(Modifier.height(Tokens.Space.s))
+                DirectionOkrBoardCard(
+                    okr = state.okr,
+                    resolveTask = okrTaskResolver,
+                    onOpenTask = onOpenTask,
+                    onRefresh = onRefreshOkr,
+                    onToggleKr = onToggleKr,
+                    onLoadMoreNotes = onLoadMoreNotes,
+                    onLoadMorePoints = onLoadMorePoints,
+                )
+            }
+        }
+    } else if (state.okrOverview.items.isNotEmpty()) {
+        item(key = "tw-okr-overview-${state.scopeKey}") {
             Spacer(Modifier.height(Tokens.Space.s))
-            DirectionOkrBoardCard(
-                okr = state.okr,
-                onRefresh = onRefreshOkr,
-                onSelectMetric = onSelectOkrMetric,
-                onTogglePresentation = onToggleOkrPresentation,
-                onGoToPage = onGoToOkrPresentationPage,
-                onReloadLatestPresentation = onReloadLatestOkrPresentation,
+            DirectionOkrOverviewCard(
+                state = state.okrOverview,
+                onSelectDirection = onSelectDirection,
             )
         }
     }

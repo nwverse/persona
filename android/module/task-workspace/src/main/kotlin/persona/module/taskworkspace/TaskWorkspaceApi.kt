@@ -104,11 +104,32 @@ interface TaskWorkspaceApi {
     suspend fun submitDecisionBatch(batch: WorkspaceDecisionBatch, manager: String? = null): WorkspaceDecisionReceipt
     suspend fun getWriteConflicts(taskId: String? = null, manager: String? = null): WorkspaceWriteConflicts
     suspend fun getMergeTrain(manager: String? = null): WorkspaceMergeTrainSnapshot
-    suspend fun getDirectionOkrBoard(
+    /** Full OKR + independent metrics snapshot for one direction. */
+    suspend fun getDirectionOkr(
         directionId: String,
-        query: WorkspaceOkrBoardQuery = WorkspaceOkrBoardQuery(),
         manager: String? = null,
-    ): OkrBoardWire
+    ): DirectionOkrSnapshotWire
+
+    /** One page of progress notes for a key result. */
+    suspend fun getOkrNotesPage(
+        directionId: String,
+        krId: String,
+        cursor: String? = null,
+        limit: Int? = null,
+        manager: String? = null,
+    ): OkrNotePageWire
+
+    /** One page of metric readings for a metric. */
+    suspend fun getOkrPointsPage(
+        directionId: String,
+        metricId: String,
+        cursor: String? = null,
+        limit: Int? = null,
+        manager: String? = null,
+    ): OkrPointPageWire
+
+    /** Cross-direction OKR overview for the all-directions board state. */
+    suspend fun getOkrOverview(manager: String? = null): OkrOverviewResponseWire
 }
 
 class HttpTaskWorkspaceApi(
@@ -324,22 +345,56 @@ class HttpTaskWorkspaceApi(
         return decode { TaskWorkspaceJson.decodeFromString(WorkspaceMergeTrainSnapshot.serializer(), body) }
     }
 
-    override suspend fun getDirectionOkrBoard(
+    override suspend fun getDirectionOkr(
         directionId: String,
-        query: WorkspaceOkrBoardQuery,
         manager: String?,
-    ): OkrBoardWire {
+    ): DirectionOkrSnapshotWire {
         val cleanDirectionId = cleanSegment(directionId, "direction id")
-        val url = workspaceUrl("okr", "directions", cleanDirectionId).apply {
-            query.tenureId?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("tenure_id", it) }
-            if (query.presentation) {
-                addQueryParameter("presentation", "view")
-                query.page?.takeIf { it >= 1 }?.let { addQueryParameter("page", it.toString()) }
-                query.observationId?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("observation_id", it) }
-            }
+        val url = workspaceUrl("directions", cleanDirectionId, "okr").build()
+        val body = execute(requestBuilder(url, manager).get().build())
+        return decode { decodeOkrSnapshot(body, fallbackDirectionId = cleanDirectionId) }
+    }
+
+    override suspend fun getOkrNotesPage(
+        directionId: String,
+        krId: String,
+        cursor: String?,
+        limit: Int?,
+        manager: String?,
+    ): OkrNotePageWire {
+        val cleanDirectionId = cleanSegment(directionId, "direction id")
+        val cleanKrId = cleanSegment(krId, "kr id")
+        val url = workspaceUrl("directions", cleanDirectionId, "okr").apply {
+            addQueryParameter("kr_id", cleanKrId)
+            cursor?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("cursor", it) }
+            limit?.takeIf { it in 1..100 }?.let { addQueryParameter("limit", it.toString()) }
         }.build()
         val body = execute(requestBuilder(url, manager).get().build())
-        return decode { decodeOkrBoard(body, fallbackDirectionId = cleanDirectionId) }
+        return decode { decodeOkrNotePage(body) }
+    }
+
+    override suspend fun getOkrPointsPage(
+        directionId: String,
+        metricId: String,
+        cursor: String?,
+        limit: Int?,
+        manager: String?,
+    ): OkrPointPageWire {
+        val cleanDirectionId = cleanSegment(directionId, "direction id")
+        val cleanMetricId = cleanSegment(metricId, "metric id")
+        val url = workspaceUrl("directions", cleanDirectionId, "okr").apply {
+            addQueryParameter("metric_id", cleanMetricId)
+            cursor?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("cursor", it) }
+            limit?.takeIf { it in 1..100 }?.let { addQueryParameter("limit", it.toString()) }
+        }.build()
+        val body = execute(requestBuilder(url, manager).get().build())
+        return decode { decodeOkrPointPage(body) }
+    }
+
+    override suspend fun getOkrOverview(manager: String?): OkrOverviewResponseWire {
+        val url = workspaceUrl("okr", "overview").build()
+        val body = execute(requestBuilder(url, manager).get().build())
+        return decode { decodeOkrOverview(body) }
     }
 
     private companion object {
