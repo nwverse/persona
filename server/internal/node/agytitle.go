@@ -21,7 +21,7 @@ func (n *Node) agyPaneTitleIn(s *proto.Session, conversation string, pass *agyRo
 		panebind.StandInTitle,
 		transcript.IsStartScriptTitle,
 		func(string) (proto.Session, bool) {
-			r, _, ok := n.runtimes.rowOf(cmp.Or(n.agyPrefixForRoot(n.agyRootKnownFor(conversation)), agyAgent+"-") + conversation)
+			r, _, ok := n.runtimes.RowOf(cmp.Or(n.agyPrefixForRoot(n.agyRootKnownFor(conversation)), agyAgent+"-") + conversation)
 			return r, ok
 		},
 		func() string { return n.agyNativeTitleIn(conversation, pass) },

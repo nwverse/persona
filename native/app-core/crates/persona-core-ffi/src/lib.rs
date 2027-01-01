@@ -444,17 +444,6 @@ pub unsafe extern "C" fn persona_core_project_sidebar_chats(input: *const u8, le
     .unwrap_or_else(|_| PersonaCoreBytes::empty())
 }
 
-#[cfg(not(feature = "release-android"))]
-fn replay_json(bytes: &[u8], project: fn(&str) -> Result<String, &'static str>) -> PersonaCoreBytes {
-    catch_unwind(AssertUnwindSafe(|| {
-        let result = project(std::str::from_utf8(bytes).ok()?).ok()?;
-        Some(PersonaCoreBytes::from_vec(result.into_bytes()))
-    }))
-    .ok()
-    .flatten()
-    .unwrap_or_else(PersonaCoreBytes::empty)
-}
-
 /// Projects one bot row, order or chat list. Not exported by Android Release.
 ///
 /// # Safety
@@ -462,10 +451,7 @@ fn replay_json(bytes: &[u8], project: fn(&str) -> Result<String, &'static str>) 
 #[cfg(all(feature = "agent-bots", not(feature = "release-android")))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn persona_core_project_agent_bots(input: *const u8, length: usize) -> PersonaCoreBytes {
-    replay_json(
-        unsafe { slice(input, length) },
-        persona_core_domain::agent_bots::project_json,
-    )
+    unsafe { replay_json(input, length, persona_core_domain::agent_bots::project_json) }
 }
 
 /// Projects one Persona Link snapshot. Not exported by Android Release.
@@ -475,10 +461,7 @@ pub unsafe extern "C" fn persona_core_project_agent_bots(input: *const u8, lengt
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn persona_core_project_attention(input: *const u8, length: usize) -> PersonaCoreBytes {
-    replay_json(
-        unsafe { slice(input, length) },
-        persona_core_domain::attention::project_json,
-    )
+    unsafe { replay_json(input, length, persona_core_domain::attention::project_json) }
 }
 
 /// Projects one settled background round. Not exported by Android Release.
@@ -488,10 +471,7 @@ pub unsafe extern "C" fn persona_core_project_attention(input: *const u8, length
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn persona_core_project_background_fold(input: *const u8, length: usize) -> PersonaCoreBytes {
-    replay_json(
-        unsafe { slice(input, length) },
-        persona_core_domain::background_fold::project_json,
-    )
+    unsafe { replay_json(input, length, persona_core_domain::background_fold::project_json) }
 }
 
 /// Searches a caller-timed session snapshot. A successful query with no hits returns `[]`.
@@ -625,6 +605,41 @@ pub unsafe extern "C" fn persona_core_project_card_actions(input: *const u8, len
     .ok()
     .flatten()
     .unwrap_or_else(PersonaCoreBytes::empty)
+}
+
+#[cfg(not(feature = "release-android"))]
+unsafe fn replay_json(
+    input: *const u8,
+    length: usize,
+    project: fn(&str) -> Result<String, &'static str>,
+) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let json = std::str::from_utf8(unsafe { slice(input, length) }).ok()?;
+        Some(PersonaCoreBytes::from_vec(project(json).ok()?.into_bytes()))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_else(PersonaCoreBytes::empty)
+}
+
+/// Replays one display operation. Even an empty label is JSON, not the failure sentinel.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_model_names(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::model_names::project_json) }
+}
+
+/// Classifies a filename for display. Does not open the path.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_file_kinds(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::file_kinds::project_json) }
 }
 
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or

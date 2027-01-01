@@ -10,6 +10,7 @@ import (
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -21,8 +22,8 @@ func (n *Node) cliCapabilityEngine(launcher string) assistantwire.CLIEngine {
 	if engine := assistantwire.EngineForCLIName(launcher); engine != "" {
 		return engine
 	}
-	if runtime := n.runtimes.launcherRuntime(launcher); runtime != nil {
-		return assistantwire.EngineForCLIName(runtime.agent())
+	if runtime := n.runtimes.LauncherRuntime(launcher); runtime != nil {
+		return assistantwire.EngineForCLIName(runtime.Agent())
 	}
 	detail, _ := mprobe.DefaultLauncherCache.CachedDetail(launcher)
 	return assistantwire.EngineForCLIName(detail.Agent)
@@ -40,7 +41,7 @@ func (n *Node) cliCapabilities(in assistantwire.CLICapabilitiesRequest) assistan
 
 // A current profile cannot reconstruct an offline session.
 func (n *Node) addContextInventory(s *proto.Session, p *listRound) {
-	if s.ContextBreakdown() == nil || s.Status == proto.StatusOffline || !filepath.IsAbs(n.home) || s.SourceInstanceID == agyRemoteRuntimeID {
+	if s.ContextBreakdown() == nil || s.Status == proto.StatusOffline || !filepath.IsAbs(n.home) || s.SourceInstanceID == runtimeowner.AgyRemoteRuntimeID {
 		return
 	}
 	profile, _, tools, _ := n.cli(s.Agent).contextSources(s, false)
@@ -53,7 +54,7 @@ func (n *Node) addContextInventory(s *proto.Session, p *listRound) {
 func (n *Node) sessionContextDetail(ctx context.Context, id string) (any, error) {
 	var s *proto.Session
 	if list, at := n.inventory.Probe(); !at.IsZero() {
-		s = localext.ContextSession(list, id, agyRemoteRuntimeID)
+		s = localext.ContextSession(list, id, runtimeowner.AgyRemoteRuntimeID)
 	}
 	if s != nil {
 		if guest, _, _, _, _ := n.guests(nil).Lookup(id, s.Cwd, false); !guest {

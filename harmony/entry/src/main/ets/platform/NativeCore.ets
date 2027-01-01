@@ -107,16 +107,16 @@ function ensureProjectionTargetsAttached(): void {
   });
 }
 
-// Isolate each optional probe: an older NAPI module may throw even on property access.
-function optionalReplay(resolve: () => (input: string) => string): ((input: string) => string) | undefined {
+// Probe each optional export separately. An older module can throw on lookup as well as on call.
+function displayReplay(available: () => boolean, project: (input: string) => string): ((input: string) => string) | undefined {
   try {
-    if (typeof resolve() !== 'function') return undefined;
+    if (!available()) return undefined;
   } catch (_) {
     return undefined;
   }
   return (input: string): string => {
     try {
-      return resolve()(input);
+      return project(input);
     } catch (_) {
       return '';
     }
@@ -125,9 +125,16 @@ function optionalReplay(resolve: () => (input: string) => string): ((input: stri
 
 function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
-  hooks.coreProjectAgentBots = optionalReplay(() => native.coreProjectAgentBots);
-  hooks.coreProjectAttention = optionalReplay(() => native.coreProjectAttention);
-  hooks.coreProjectBackgroundFold = optionalReplay(() => native.coreProjectBackgroundFold);
+  hooks.coreProjectBackgroundFold = displayReplay(() => typeof native.coreProjectBackgroundFold === 'function',
+    (input: string): string => native.coreProjectBackgroundFold(input));
+  hooks.coreProjectAgentBots = displayReplay(() => typeof native.coreProjectAgentBots === 'function',
+    (input: string): string => native.coreProjectAgentBots(input));
+  hooks.coreProjectAttention = displayReplay(() => typeof native.coreProjectAttention === 'function',
+    (input: string): string => native.coreProjectAttention(input));
+  hooks.coreProjectModelNames = displayReplay(() => typeof native.coreProjectModelNames === 'function',
+    (input: string): string => native.coreProjectModelNames(input));
+  hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
+    (input: string): string => native.coreProjectFileKinds(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -314,6 +321,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectDeepLinks) names.push('coreProjectDeepLinks');
   if (hooks.coreProjectSideFold) names.push('coreProjectSideFold');
   if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
+  if (hooks.coreProjectModelNames) names.push('coreProjectModelNames');
+  if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

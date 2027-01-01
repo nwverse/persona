@@ -3,11 +3,13 @@
 import { t } from "../i18n";
 import { toast } from "../ui/atoms";
 import { api, ApiError, credentialOwner, getToken, isTransient } from "./api";
+import { errorObjectHasTerminalStop } from "./api-errors";
 import { START_OPS_FEATURE, type StartRetry } from "./assistant-start";
 import { uuid } from "./format";
 import { apiOp, untilDelivered } from "./ops";
 import { navigate } from "./router";
 import { getState } from "./store";
+import { isPreHandlerRouteAbsent } from "./task-twin";
 import type { Session } from "./types";
 
 type TurnReceipt = {
@@ -135,6 +137,12 @@ export function showLauncherNote(conversation: string, note?: string) {
   toast(note, "info", { label: t("lib-readiness.action_main_chat_model"), run: () => navigate("/settings?tab=models#settings-model-config") });
 }
 
+export function isInboxHandoffRouteAbsent(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 404 || error.status === 405)
+    && !error.bodyReadFailed && isPreHandlerRouteAbsent(error)
+    && error.body.delivered === undefined && !errorObjectHasTerminalStop(error.body);
+}
+
 /** Older managers have no queue endpoint. Its 404/405 is the only fallback
  *  because a response lost after admission may already represent a real turn. */
 export async function enqueueInboxTurn(path: string, input: unknown, id: string, headers?: HeadersInit, accepted?: () => void, uncertainBefore = false): Promise<Started | undefined> {
@@ -154,7 +162,7 @@ export async function enqueueInboxTurn(path: string, input: unknown, id: string,
   } catch (e) {
     const lost = e instanceof ApiError && e.bodyReadFailed && (e.body.delivered === "unknown" || e.status === 404 || e.status === 405 || e.status === 409);
     if (!mayBeAccepted && !lost) {
-      if (e instanceof ApiError && (e.status === 404 || e.status === 405)) return undefined;
+      if (isInboxHandoffRouteAbsent(e)) return undefined;
       throw e;
     }
     first = await request.recover(id, lost ? uncertain({ operation_id: id }, e) : uncertain());

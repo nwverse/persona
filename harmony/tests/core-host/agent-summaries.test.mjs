@@ -29,8 +29,8 @@ assert.equal(doc.version, 1);
 const attention = suite('attention', doc.cases, 6);
 const hooks = await import('../../entry/src/main/ets/core/CoreProjections.ts');
 const domains = [
-  ['agent_bots', bots, 'coreProjectAgentBots', hostAgentBots, hooks.projectAgentBotsOr],
-  ['attention', attention, 'coreProjectAttention', hostAttention, hooks.projectAttentionOr],
+  ['agent_bots', bots, 'coreProjectAgentBots', hostAgentBots, hooks.projectAgentBotsOrFallback],
+  ['attention', attention, 'coreProjectAttention', hostAttention, hooks.projectAttentionOrFallback],
 ];
 
 test('ArkTS host: all 13 bot projections and 6 attention summaries, including refusal boundaries', async t => {
@@ -54,7 +54,7 @@ test('ArkTS host: all 13 bot projections and 6 attention summaries, including re
   await host.end();
 });
 
-for (const [kind, cases, symbol, real, project] of domains) {
+for (const [kind, cases, symbol, real, replay] of domains) {
   test(`NativeCore: ${symbol} replays all ${cases.length} cases and falls back exactly once`, t => {
     const other = domains.find(row => row[0] !== kind)[2];
     t.after(() => {
@@ -65,6 +65,7 @@ for (const [kind, cases, symbol, real, project] of domains) {
     const input = JSON.stringify(cases[0].input);
     let calls = 0;
     const fallback = () => { calls++; return 'pure TS'; };
+    const project = (input, fallback) => replay(input, JSON.parse, fallback);
     assert.ok(!registerNativeCoreProjections().includes(symbol));
     assert.equal(project(input, fallback), 'pure TS');
     Object.defineProperty(native, symbol, { configurable: true, get() { throw new Error('older module'); } });
@@ -77,19 +78,26 @@ for (const [kind, cases, symbol, real, project] of domains) {
     assert.ok(registerNativeCoreProjections().includes(symbol));
     registerCoreProjections({ coreProjectSort: () => 'unrelated' });
     for (const c of cases) {
-      const raw = project(JSON.stringify(c.input), () => assert.fail(`unexpected fallback: ${c.name}`));
-      assert.deepEqual(JSON.parse(raw), c.expected, c.name);
+      const actual = project(JSON.stringify(c.input), () => assert.fail(`unexpected fallback: ${c.name}`));
+      assert.deepEqual(actual, c.expected, c.name);
     }
     assert.equal(getCoreProjections()[symbol]('{}'), '');
     assert.equal(project('{}', fallback), 'pure TS');
     native[symbol] = () => { throw new Error('native call failed'); };
     assert.equal(project(input, fallback), 'pure TS');
+    native[symbol] = () => 'not JSON';
+    assert.equal(project(input, fallback), 'pure TS');
+    native[symbol] = () => '{}';
+    assert.equal(replay(input, () => undefined, fallback), 'pure TS');
     registerCoreProjections({ [symbol]: () => { throw new Error('hook failed'); } });
     assert.equal(project(input, fallback), 'pure TS');
+    let attempts = 0;
+    assert.throws(() => project(input, () => { attempts++; throw new Error('TS error'); }), /TS error/);
+    assert.equal(attempts, 1);
     assert.equal(getCoreProjections().coreProjectSort(''), 'unrelated');
     resetNativeCoreProjections();
     assert.equal(hasCoreProjection(symbol), false);
     assert.equal(project(input, fallback), 'pure TS');
-    assert.equal(calls, 6);
+    assert.equal(calls, 8);
   });
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -26,7 +27,7 @@ type workStartOptions struct {
 	PromptRequired bool               `json:"prompt_required"`
 	Attachments    bool               `json:"attachments"`
 
-	runtime      *runtimeConn
+	runtime      *runtimeowner.Conn
 	runtimeModel string
 	host         string
 }
@@ -48,7 +49,7 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 	if runtime, model := n.startRuntimeIn(ctx, name); runtime != nil {
 		opts.runtime, opts.runtimeModel = runtime, model
 		opts.AgentType = configuredAgent
-		l, own := runtime.launcherNamed(name)
+		l, own := runtime.LauncherNamed(name)
 		if own && opts.AgentType == "" {
 			opts.AgentType = l.Agent
 		}
@@ -70,7 +71,7 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 	if err := n.checkStartHost(kind); err != nil {
 		return opts, sessionexec.Refusal("work_launcher_unavailable", "The session host cannot start this launcher.", nil)
 	}
-	if _, isRuntime := engineRuntimes[kind]; isRuntime {
+	if isRuntime := runtimeowner.IsEngine(kind); isRuntime {
 		// A launcher the engine does not have would run on another of its providers (one of the same kind, said on the
 		// answer, or its default): not the selected harness.
 		return opts, sessionexec.Refusal("work_launcher_unavailable", "Choose a launcher offered by the active runtime.", nil)

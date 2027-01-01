@@ -243,15 +243,11 @@ func TaskDefault(fit TaskLauncher, readonly bool, current, configured string, al
 	return current
 }
 
-// PromptOnlyReadonlyMode is the mode a read-only Agent starts in when instructions alone hold it back, the same for its
-// first start, a pipeline stage and a replacement. A start that names no mode falls back to plan, and Claude Code
-// without the guard then really plans and waits for an approval. Codex keeps its plan sandbox for a read-only role.
-func PromptOnlyReadonlyMode(fit TaskLauncher, readonlyRole bool) string {
-	mode := proto.ModeDefault
-	if readonlyRole {
-		mode = proto.ModePlan
-	}
-	return TaskDefault(fit, true, mode, "", nil)
+// PromptOnlyReadonlyMode is the mode a read-only Agent starts in when prompt instructions hold it back, the same for
+// its first start, a pipeline stage and a replacement. Allow-all launchers run bypassPermissions; others default to
+// normal default permission mode instead of forcing plan mode.
+func PromptOnlyReadonlyMode(fit TaskLauncher, _ bool) string {
+	return TaskDefault(fit, true, proto.ModeDefault, "", nil)
 }
 
 // ReviewMode is the mode a pipeline review starts in when only its instructions hold it back: never plan, in which an

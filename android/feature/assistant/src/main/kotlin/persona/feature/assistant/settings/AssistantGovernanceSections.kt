@@ -29,7 +29,6 @@ internal class GovernanceActions(
     val onOpenTaskTrust: () -> Unit,
     val onOpenDirectionNotes: () -> Unit,
     val onOpenRepositories: () -> Unit,
-    val onReadonlyMode: (String) -> Unit,
     val onStartRequestedTasks: (Boolean) -> Unit,
     val onDeliveryGate: (String) -> Unit,
     val onAcceptLandingGuard: (AcceptLandingGuardSwitch, Boolean) -> Unit = { _, _ -> },
@@ -107,8 +106,7 @@ internal fun LazyListScope.assistantGovernanceSections(
         }
     }
 
-    val hasTaskGovernance = config.readonlyMode != null ||
-        config.deliveryGate != null ||
+    val hasTaskGovernance = config.deliveryGate != null ||
         AcceptLandingGuardSwitch.entries.any { it.value(config) != null } ||
         config.taskWorkspacePreference != null ||
         config.agentReplyWakeDefault != null ||
@@ -121,32 +119,6 @@ internal fun LazyListScope.assistantGovernanceSections(
 
     if (hasTaskGovernance) {
         item("governance-tasks-header") { JSectionHeader(stringResource(R.string.assistant_governance_tasks_header)) }
-
-        config.readonlyMode?.let { mode ->
-            item("governance-readonly-mode") {
-                val modes = AssistantGovernanceBounds.READONLY_MODES
-                val selected = modes.indexOf(mode).coerceAtLeast(0)
-                val canEdit = !busy && !config.manager.isNullOrBlank() && config.manager == owner
-                JCard(Modifier.testTag("governance-readonly-mode")) {
-                    Text(
-                        stringResource(R.string.assistant_governance_readonly_mode),
-                        style = PersonaTheme.type.label,
-                        color = PersonaTheme.palette.ink,
-                    )
-                    Spacer(Modifier.height(Tokens.Space.s))
-                    JSegmented(
-                        options = listOf(
-                            JSegment(stringResource(R.string.assistant_governance_readonly_sandbox)),
-                            JSegment(stringResource(R.string.assistant_governance_readonly_prompt)),
-                        ),
-                        selected = selected,
-                        onSelect = { if (canEdit) actions.onReadonlyMode(modes[it]) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                Caption(stringResource(R.string.assistant_governance_readonly_caption))
-            }
-        }
 
         config.deliveryGate?.let { gate ->
             item("governance-delivery-gate") {
@@ -180,7 +152,7 @@ internal fun LazyListScope.assistantGovernanceSections(
         }
         if (landingGuards.isNotEmpty()) {
             val canToggleGuards = !busy && (config.manager.isNullOrBlank() || config.manager == owner)
-            if (config.readonlyMode != null || config.deliveryGate != null) {
+            if (config.deliveryGate != null) {
                 item("governance-accept-landing-spacer") { Spacer(Modifier.height(Tokens.Space.s)) }
             }
             landingGuards.forEachIndexed { index, (guard, on) ->

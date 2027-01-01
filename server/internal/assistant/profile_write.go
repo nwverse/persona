@@ -74,13 +74,14 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		WorkspaceReclaimOnArchive  *bool                   `json:"workspace_reclaim_on_archive"`
 		Permission                 json.RawMessage         `json:"default_permission_mode"`
 		PermissionTierRaw          json.RawMessage         `json:"permission_tier"`
-		Readonly                   json.RawMessage         `json:"readonly_mode"`
-		ExtensionInstructionsMode  *string                 `json:"extension_instructions_mode"`
-		OrchestrationPolicyRaw     json.RawMessage         `json:"orchestration_policy"`
-		PermissionPolicyRaw        json.RawMessage         `json:"permission_policy"`
-		AutoApproveReversible      *bool                   `json:"auto_approve_reversible_settings"`
-		ConfirmAutonomous          *bool                   `json:"confirm_autonomous"`
-		OwnerWordsTriagePatch      json.RawMessage         `json:"owner_words_triage_enabled"`
+		// Deprecated: retired assistant.readonly_mode input is accepted and ignored for backward compatibility.
+		ReadonlyIgnored           json.RawMessage `json:"readonly_mode"`
+		ExtensionInstructionsMode *string         `json:"extension_instructions_mode"`
+		OrchestrationPolicyRaw    json.RawMessage `json:"orchestration_policy"`
+		PermissionPolicyRaw       json.RawMessage `json:"permission_policy"`
+		AutoApproveReversible     *bool           `json:"auto_approve_reversible_settings"`
+		ConfirmAutonomous         *bool           `json:"confirm_autonomous"`
+		OwnerWordsTriagePatch     json.RawMessage `json:"owner_words_triage_enabled"`
 		// Supervision prompts are saved only after the persona_settings approval. Keep ignoring these keys here.
 		LeaderAcceptancePromptIgnored json.RawMessage `json:"leader_acceptance_prompt"`
 		AutoReviewFocusPromptIgnored  json.RawMessage `json:"auto_review_focus_prompt"`
@@ -144,7 +145,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	var mode, readonly, tier, policy string
+	var mode, tier, policy string
 	if in.Permission != nil {
 		if err := json.Unmarshal(in.Permission, &mode); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -196,15 +197,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
-	}
-	if in.Readonly != nil {
-		if err := permissions.ReadReadonly(in.Readonly, &readonly); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		if !s.explicitSettingsTarget(w, r) {
-			return
-		}
 	}
 	var extInstrMode string
 	if in.ExtensionInstructionsMode != nil {
@@ -703,9 +695,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.TaskWorkspacePreference = in.TaskWorkspacePreference
 		}
 		v.ReplyWake.Apply(in.ReplyWake)
-		if in.Readonly != nil {
-			v.Permissions.SetReadonly(readonly)
-		}
 		if in.ExtensionInstructionsMode != nil {
 			v.Instructions.SetMode(extInstrMode)
 		}

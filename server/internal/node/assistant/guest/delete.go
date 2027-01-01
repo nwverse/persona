@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	execassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -24,8 +23,8 @@ type Deletion struct {
 func (r Deletion) SessionID() string { return r.session }
 
 // CheckDeletion verifies both the path and the session's ownership.
-func (d Sessions) CheckDeletion(params json.RawMessage, runtimeIDs *lazyre.Regexp, transcriptPath func(string) string) (Deletion, error) {
-	rawDir, sessionID, err := nodekit.ParseGuestDelete(params, execassistant.MeetingRoomDir, nodeclient.ValidSessionID, runtimeIDs.MatchString)
+func (d Sessions) CheckDeletion(params json.RawMessage, validRuntimeID func(string) bool, transcriptPath func(string) string) (Deletion, error) {
+	rawDir, sessionID, err := nodekit.ParseGuestDelete(params, execassistant.MeetingRoomDir, nodeclient.ValidSessionID, validRuntimeID)
 	if err != nil {
 		return Deletion{}, err
 	}

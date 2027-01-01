@@ -54,7 +54,7 @@ func TestRuntimeAssistantFirstMessageIsVerbatimWithoutAutomaticCommands(t *testi
 				t.Fatal(err)
 			}
 			waitFor(t, "nearly full runtime row", func() bool {
-				got, _, ok := n.runtimes.rowOf(id)
+				got, _, ok := n.runtimes.RowOf(id)
 				return ok && proto.ContextNearlyFull(int(got.ContextTokens), int(got.ContextWindow))
 			})
 			if engine == "agy" {
@@ -158,7 +158,7 @@ func TestRuntimeAssistantQueue(t *testing.T) {
 	}
 	_ = host.conn.Close()
 	waitFor(t, "runtime disconnected", func() bool {
-		conn, _, _ := n.runtimes.belongs(id)
+		conn, _, _ := n.runtimes.Belongs(id)
 		return conn == nil
 	})
 	for _, method := range []string{edit, sendNow} {
@@ -556,8 +556,8 @@ func TestAssistantRuntimePIDReportsOnTheSocket(t *testing.T) {
 		}
 	}
 	waitFor(t, "runtimes own their Assistant-directory rows", func() bool {
-		_, _, chatListed := n.runtimes.rowOf(chat)
-		_, _, otherListed := n.runtimes.rowOf(other)
+		_, _, chatListed := n.runtimes.RowOf(chat)
+		_, _, otherListed := n.runtimes.RowOf(other)
 		return chatListed && otherListed
 	})
 	report := func(t *testing.T, client *fakeRuntime, pids map[string]int) {
@@ -587,16 +587,16 @@ func TestAssistantRuntimePIDReportsOnTheSocket(t *testing.T) {
 	t.Run("hub reconnect", func(t *testing.T) {
 		report(t, host, map[string]int{chat: pid})
 		detachTestHub(rh, n)
-		if workers := rh.reg.assistantWorkers(); len(workers) != 0 {
+		if workers := rh.reg.AssistantWorkers(); len(workers) != 0 {
 			t.Fatalf("hub detach kept assistant workers: %v", workers)
 		}
 		report(t, host, map[string]int{chat: pid})
-		if workers := rh.reg.assistantWorkers(); len(workers) != 0 {
+		if workers := rh.reg.AssistantWorkers(); len(workers) != 0 {
 			t.Fatalf("accepted PIDs without a hub: %v", workers)
 		}
 		report(t, host, map[string]int{})
 		reconnected, _ := runtimeNodeOn(t, rh)
-		if _, _, ok := reconnected.runtimes.rowOf(chat); !ok {
+		if _, _, ok := reconnected.runtimes.RowOf(chat); !ok {
 			t.Fatal("assistant row did not survive hub reconnect")
 		}
 		if got := reconnected.assistantCallers().AssistantRoots()[pid]; got != "" {
@@ -944,7 +944,7 @@ func TestAssistantOnAgyBlocksWorkflowPromotionForInboxAndGuest(t *testing.T) {
 				st.Cwd = cwd
 			}
 			recordtest.Put(n.state, id, st)
-			n.runtimes.setSessions(conn, []proto.Session{{SessionID: id, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusIdle}})
+			n.runtimes.SetSessions(conn, []proto.Session{{SessionID: id, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusIdle}})
 			host.mu.Lock()
 			host.answer = func(method string, _ json.RawMessage) (any, error) {
 				return map[string]bool{"ok": true}, nil
@@ -1325,8 +1325,8 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "non-assistant runtime sessions owned", func() bool {
-		_, _, remoteOK := n.runtimes.rowOf("pac-nonassist-1")
-		_, _, localOK := n.runtimes.rowOf("dsh-nonassist-1")
+		_, _, remoteOK := n.runtimes.RowOf("pac-nonassist-1")
+		_, _, localOK := n.runtimes.RowOf("dsh-nonassist-1")
 		return remoteOK && localOK
 	})
 	n.gateAlways.Remember("pac-nonassist-1", "CLI /docs/+create")
@@ -1473,7 +1473,7 @@ func TestRemoteAgentMemoryToolsSymlinkDirAndWorkspaceScoping(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "empty-cwd runtime session owned", func() bool {
-		_, _, ok := n.runtimes.rowOf("pac-empty-cwd")
+		_, _, ok := n.runtimes.RowOf("pac-empty-cwd")
 		return ok
 	})
 	var emptyTools struct {
@@ -1554,7 +1554,7 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 		t.Fatal(err)
 	}
 	waitFor(t, "remote non-assistant owned", func() bool {
-		_, _, ok := n.runtimes.rowOf("pac-nonassist-1")
+		_, _, ok := n.runtimes.RowOf("pac-nonassist-1")
 		return ok
 	})
 	n.gateAlways.Remember("pac-nonassist-1", "CLI /docs/+create")
@@ -1609,7 +1609,7 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 	// 1. Disconnect the remote runtime: belongs() now returns (nil, label, true).
 	_ = remoteHost.conn.Close()
 	waitFor(t, "remote runtime disconnected", func() bool {
-		conn, _, known := n.runtimes.belongs("pac-bypass-1")
+		conn, _, known := n.runtimes.Belongs("pac-bypass-1")
 		return conn == nil && known
 	})
 	assertPosture("after disconnect", n, hub, proxyBase)
@@ -1637,9 +1637,9 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 		t.Fatal(err)
 	}
 	waitFor(t, "local runtime owns sessions", func() bool {
-		c1, _, _ := n.runtimes.belongs("pac-bypass-1")
-		c2, _, _ := n.runtimes.belongs("pac-nonassist-1")
-		return c1 != nil && c1.id() == "dsh" && !c1.remoteAgent() && c2 != nil && c2.id() == "dsh" && !c2.remoteAgent()
+		c1, _, _ := n.runtimes.Belongs("pac-bypass-1")
+		c2, _, _ := n.runtimes.Belongs("pac-nonassist-1")
+		return c1 != nil && c1.ID() == "dsh" && !c1.RemoteAgent() && c2 != nil && c2.ID() == "dsh" && !c2.RemoteAgent()
 	})
 	assertPosture("after non-remote takeover", n, hub, proxyBase)
 	hub.mu.Lock()

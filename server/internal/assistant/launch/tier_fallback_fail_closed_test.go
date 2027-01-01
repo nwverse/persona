@@ -454,7 +454,7 @@ func TestTaskPlanExplicitTierFailClosedWhenUnhealthy(t *testing.T) {
 			t.Fatalf("started = %+v, want strict-b (second candidate inside tier)", starts)
 		}
 		task := p.Tasks[0]
-		if task.Tier != "strict-multi" || task.Permission != "plan" || task.Capability != "readonly" {
+		if task.Tier != "strict-multi" || task.Permission != "default" || task.Capability != "readonly" {
 			t.Fatalf("task fields altered: tier=%q perm=%q cap=%q", task.Tier, task.Permission, task.Capability)
 		}
 		if strings.Contains(task.Why, "Skipped unhealthy") || strings.Contains(task.Why, "claude") {
@@ -539,11 +539,11 @@ func TestTaskPlanReadonlyOrderedRoleDispatch(t *testing.T) {
 			})
 			plan := waitForPlan(t, svc, id, func(p assistant.TaskPlan) bool { return len(p.Tasks) == 1 && p.Tasks[0].Dispatch != nil })
 			task := plan.Tasks[0]
-			if task.Dispatch.Candidate != 2 || task.Dispatch.Tier != "review" || task.Tier != tier || !task.Readonly || task.Capability != "readonly" {
+			if task.Dispatch.Candidate != 0 || task.Dispatch.Tier != "review" || task.Tier != tier || !task.Readonly || task.Capability != "readonly" {
 				t.Fatalf("unexpected dispatch: %+v", task)
 			}
-			if starts := hub.started(); len(starts) != 1 || starts[0]["launcher"] != "codex" || starts[0]["permission_mode"] != "plan" || starts[0]["enforce_readonly"] != true {
-				t.Fatalf("expected only a sandboxed Codex start, got %+v", starts)
+			if starts := hub.started(); len(starts) != 1 || starts[0]["launcher"] != "agy-first" || starts[0]["enforce_readonly"] != nil {
+				t.Fatalf("expected first ordered role candidate without enforce_readonly, got %+v", starts)
 			}
 		})
 	}

@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"slices"
 	"strings"
 
@@ -50,12 +51,12 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 	}
 	if h == nil {
 		if m, ok := n.managed.Launcher(name); ok && m.AgentType() == agyAgent {
-			h, runtimeName = n.runtimes.launcherRuntime(agyAgent), agyAgent
+			h, runtimeName = n.runtimes.LauncherRuntime(agyAgent), agyAgent
 		}
 	}
 	if h != nil && !n.usesAgyPane(ctx, name, agentType) {
 		res, _ := launcherModelsOf(h, runtimeName)
-		if launchers.AssistantPurpose(ctx) && h.id() == agyAgent && launchers.HasDiscoveredAgyWrapperEnv(name) {
+		if launchers.AssistantPurpose(ctx) && h.ID() == agyAgent && launchers.HasDiscoveredAgyWrapperEnv(name) {
 			runtimeName = agyAgent
 			// The native catalog belongs to a different account when live discovery is unavailable.
 			res = proto.LauncherModels{Agent: agyAgent}
@@ -108,7 +109,7 @@ func (n *Node) knownLauncher(ctx context.Context, name string) bool {
 		_, offered := codexdesktop.OfferLauncher(nil, n.sessionScope != nil, n.codexHome(), codexAppCLI)
 		return offered
 	}
-	if n.modelCatalogRuntime(name) != nil || shellLauncherNames()[name] {
+	if n.modelCatalogRuntime(name) != nil || runtimeowner.ShellLauncherNames()[name] {
 		return true // a runtime's live catalog or the shell's last list: no shell is needed to learn the models
 	}
 	list, err := n.launchers(ctx)
@@ -126,13 +127,13 @@ func (n *Node) launcherModelsAgent(ctx context.Context, name, agentType string) 
 	if _, ok := n.codexLauncher(ctx, name); ok {
 		return "codex"
 	}
-	if !shellLauncherNames()[name] {
+	if !runtimeowner.ShellLauncherNames()[name] {
 		if h := n.modelCatalogRuntime(name); h != nil {
-			launcher, _ := h.launcherNamed(name)
+			launcher, _ := h.LauncherNamed(name)
 			if launcher.Agent != "" {
 				return launcher.Agent
 			}
-			return h.agent()
+			return h.Agent()
 		}
 	}
 	if d, _ := n.launcherConfig().ProbeCached(ctx, name, n.keptProbe); d.Agent != "" {

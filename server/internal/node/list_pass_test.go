@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/resident/listpush"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -172,10 +173,9 @@ func TestSessionListMixesEverySource(t *testing.T) {
 	for _, id := range []string{codex, stopped} {
 		writeRollout(t, home, id, work, time.Now(), time.Now().Add(-time.Hour), event("task_started"), event("task_complete"))
 	}
-	n.runtimes = newRuntimeRegistry()
-	companion := n.runtimes.add(nil)
-	companion.ready, companion.hello.Runtime = true, agyAgent
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: "agy-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle},
+	n.runtimes = newRuntimeDir()
+	companion := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: "agy-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle},
 		{SessionID: "desktop-agy-" + agyOtherTestID, Agent: "renamed-desktop", Status: proto.StatusIdle}})
 	for id, agent := range map[string]string{claude: "claude", codex: "codex", trae: traexAgent, cursor: cursorAgent, plugin: opencodeAgent,
 		pi: piAgent, "agy-w1-agy": agyAgent, "gemini-w1-gemini": "gemini"} {

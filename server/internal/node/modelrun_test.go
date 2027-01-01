@@ -846,7 +846,7 @@ printf '\n'
 			"launcher": "agy",
 			"caps":     map[string]any{"start": true},
 		})
-		ls := n.runtimes.launchers()
+		ls := n.runtimes.Launchers()
 		if len(ls) != 1 || ls[0].Name != "agy" || !ls[0].BuiltinCompanion {
 			t.Fatalf("expected BuiltinCompanion=true for built-in agy, got %+v", ls)
 		}
@@ -872,7 +872,7 @@ printf '\n'
 			"launcher": "agy",
 			"caps":     map[string]any{"start": true},
 		})
-		ls := n.runtimes.launchers()
+		ls := n.runtimes.Launchers()
 		if len(ls) != 1 || ls[0].Name != "agy" || ls[0].BuiltinCompanion {
 			t.Fatalf("expected BuiltinCompanion=false for external agy, got %+v", ls)
 		}
@@ -899,7 +899,7 @@ printf '\n'
 			},
 			"caps": map[string]any{"start": true},
 		})
-		for _, l := range n.runtimes.launchers() {
+		for _, l := range n.runtimes.Launchers() {
 			if l.BuiltinCompanion {
 				t.Fatalf("non-builtin runtime launcher marked BuiltinCompanion: %+v", l)
 			}
@@ -981,7 +981,7 @@ printf '\n'
 					tc.edit(hello)
 				}
 				dialRuntime(t, n, hello)
-				ls := n.runtimes.launchers()
+				ls := n.runtimes.Launchers()
 				if len(ls) != 1 || ls[0].Name != "agy" || ls[0].BuiltinCompanion || ls[0].ModelRun != tc.admitted {
 					t.Fatalf("want ModelRun=%v and BuiltinCompanion=false, got %+v", tc.admitted, ls)
 				}

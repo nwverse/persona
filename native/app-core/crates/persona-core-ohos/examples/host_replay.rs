@@ -5,8 +5,8 @@
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
 //! fold changes and sources, background folds, session and chat search, deep links, Inbox, side fold, pending cards,
-//! Needs You, answer/display, stream chunks, task indexes and turns. Only a device build links the NAPI library and
-//! exercises its argument conversion and thread-safe functions.
+//! model names, file kinds, Needs You, answer/display, stream chunks, task indexes and turns. Only a device build
+//! links the NAPI library and exercises its argument conversion and thread-safe functions.
 //!
 //! # Framing
 //!
@@ -435,19 +435,22 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
             let run = serde_json::from_value(input.clone()).map_err(|_| "fold_sources: invalid run")?;
             serde_json::to_string(&persona_core::fold_sources::project(&run)).map_err(|e| e.to_string())
         }
-        "background_fold" | "agent_bots" | "attention" => {
-            // Keep duplicate input fields observable, just as on the NAPI entry points.
+        "background_fold" | "agent_bots" | "attention" | "model_names" | "file_kinds" => {
+            // Preserve duplicate fields in the dispatcher and the raw request passed to NAPI.
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Request<'a> {
-                kind: &'a str,
+                #[serde(rename = "kind")]
+                _kind: &'a str,
                 #[serde(borrow)]
                 input: &'a serde_json::value::RawValue,
             }
             let request: Request = serde_json::from_slice(bytes).map_err(|_| format!("{kind}: invalid request"))?;
-            let project = match request.kind {
+            let project = match kind {
                 "agent_bots" => persona_core::agent_bots::project_json,
                 "attention" => persona_core::attention::project_json,
+                "model_names" => persona_core::model_names::project_json,
+                "file_kinds" => persona_core::file_kinds::project_json,
                 _ => persona_core::background_fold::project_json,
             };
             project(request.input.get()).map_err(str::to_owned)

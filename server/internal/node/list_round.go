@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -34,10 +36,10 @@ type listRound struct {
 	guests  sessionassistant.GuestDirMemo
 	// runtimes is the runtime session each Codex thread is listed as (runtimecodex.go); the list has that row, so the
 	// thread's own is left out and its subagents hang off the session.
-	runtimes    map[string]codexClaim
+	runtimes    map[string]runtimewire.CodexThreadClaim
 	runtimeRows map[string]*proto.Session
 	// runtimeSnap captures unlisted runtime state and initial-list generation atomically with appendSessions.
-	runtimeSnap runtimeListSnapshot
+	runtimeSnap runtimeowner.ListSnapshot
 	// assistantRoutes memoizes assistantSessionRoute within one rebuild.
 	assistantRoutes map[string]assistantRouteMemo
 	// agentKinds maps a listed session id to its row's agent kind, so transcript lookup can skip a TRAE probe.
@@ -90,9 +92,9 @@ func (p *listRound) claudeFacts() *claudeRound   { return p.parts().claude }
 func (p *listRound) agyFacts() *agyRound         { return p.parts().agy }
 
 // runtimeOf is the runtime session that names Codex thread as its conversation; the zero claim when none does.
-func (p *listRound) runtimeOf(thread string) codexClaim {
+func (p *listRound) runtimeOf(thread string) runtimewire.CodexThreadClaim {
 	if p == nil || thread == "" {
-		return codexClaim{}
+		return runtimewire.CodexThreadClaim{}
 	}
 	return p.runtimes[thread]
 }

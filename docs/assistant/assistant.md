@@ -473,26 +473,11 @@ the existing settings approval, main/direction scope and durable relay, and fina
 `assistant.owner` / `notes` / `machine` / `launcher` in the manager's `manager.json` supply the defaults (laid over the hub's handshake answer); JSON matches the old hub-written form without migration. `assistant.supervision_batch_minutes` is an administrator pin instead: when present, including explicit `0`, it overrides the saved supervision interval; when omitted, the saved setting is unchanged. Reads are cached for 5 seconds (only it writes; `manager.updated` triggers immediate reread).
 `GET/PUT /api/v1/assistant` also reads and saves `default_permission_mode` in this manager’s settings. Reads identify the answering manager with `manager`. New non-guest conversations without an explicit `permission_mode` inherit it, including new main chats, scheduled new conversations and side chats. A stopped Claude Code process resumes with the current default unless the conversation has an explicit mode; a live process keeps its current mode. An explicit session mode, including `default`, always wins over the manager default. Legacy Claude state and transcript modes without that explicit marker are inherited values, not a pin. Non-Claude launchers keep their legacy `AppMode` / in-memory / transcript precedence and do not receive the manager's resume default, even when their declared modes include it. An unset preference selects the built-in `bypassPermissions` default. Web Settings › Persona and Android's native Assistant settings expose the control; on the web, Direction notes links to the same control and Settings search finds it by either the permission or direction name.
 
-The same endpoint exposes `readonly_mode`, also available in Web Settings and `persona_settings` as
-`assistant.readonly_mode`. It applies when a read-only task starts, retries or is continued, and to each read-only stage of
-a pipeline. Work that began with protection keeps it until the assistant dispatches it again, and whoever goes on with a
-task the owner started from its card is always protected ([to-dos](todos.md), "Read-only planned tasks").
-
-- `sandbox` (default) enforces read-only access on supported launchers. Codex uses a read-only sandbox, Claude Code uses
-  read-only hooks, and Antigravity uses a sandbox where supported.
-- `prompt` turns off enforced read-only protection for Claude Code and Codex. The task receives a read-only instruction
-  and runs with the launcher's usual permissions, which may allow writes. Other supported launchers keep hard protection.
-
-Both modes refuse launchers that cannot enforce read-only access. To change the setting, the request must name a matching
-manager and have the full role. Agent-initiated changes require owner confirmation. See `docs/assistant/todos.md` for rollback.
-
-With no operator configuration, read-only dispatch includes two built-in CLI rules. They allow `yct-developer review`
-and `post --skip-exec --no-state`. Both flags on `post` are required. Operators can add verified queries under
-`assistant.command_gate.readonly_cli_prefixes` or `assistant.command_gate.readonly_cli_rules` in `manager.json`.
-The execution hook and permission check accept a bare name or the exact path the node finds on `PATH`.
-By default, `env` accepts only `LANG`, standard `LC_*` locale variables, `TZ`, `NO_COLOR` and `TERM`.
-A structured rule can allow specific global flags and additional environment selectors. Shell, credential-path
-and write-flag checks still apply. See [manager configuration](../operations/config.md#managerjson) for details.
+The legacy `assistant.readonly_mode` setting has been retired. Read-only tasks and read-only pipeline stages rely on
+the first-message read-only instruction and run under the launcher's normal permission mode without hard runtime
+`enforce_readonly` hooks or static Bash command allowlists ([to-dos](todos.md), "Read-only planned tasks"). Historical
+`readonly_mode` fields in stored settings or older client `PUT /api/v1/assistant` requests are ignored cleanly for
+backward compatibility. When hard runtime enforcement is required, pass explicit `boundary_constraints` on the task.
 
 It also exposes a two-tier `orchestration_policy`: `guided` (Default) and opt-in `autonomous` (full autonomy), available in Web Settings › Automation, Android Settings (Glass, Brief, and Board styles) and the iOS Agent Follow-Up page, and readable/writable via `persona_settings` as `assistant.orchestration_policy`. `guided` keeps the step-by-step workflow instructions and strict ceremony checks; a trusted caller still makes strictly internal, reversible changes there without a card, each recorded first: the settings, model presets, and plan starts listed under `assistant.internal_fleet_autonomy` in `docs/operations/config.md`, a plain `todo_reopen` (`docs/assistant/todos.md`), and an extension's declared scalar settings (`docs/extensions/extensions.md`). `autonomous` keeps every safety, approval, ownership, delivery-gate, and anti-runaway guardrail intact while replacing tactical supervision scripts with concise principles, turning non-safety plan/review ceremony refusals into structured advisories, surfacing open unstarted backlog and direction capacity on task closeout, and attaching a bounded read-only `<persona-work-queue>` block to scheduled rounds. Enabling `autonomous` always requires explicit owner confirmation: either `confirm_autonomous: true` on authenticated full-role `PUT`/`PATCH /api/v1/assistant` with an explicit matching manager (returning HTTP `400` with code `autonomous_confirmation_required` when omitted or false), or an explicit owner-only confirmation card (`DecisionInPerson`, `Tier3HardRedLine`) via `persona_settings` (single `set` or `batch`). No AI or MCP tool — including `persona_settings` (single or batch), an assistant already in `autonomous` mode, or audit rollback — can cardlessly self-escalate `orchestration_policy` to `autonomous`. Stepping down to `guided` via REST succeeds immediately without confirmation. `assistant.autopull_idle_directions` and `assistant.autopull_replenish_idle_directions` stay opt-in switches that take effect only under `autonomous`; their stored values are never rewritten. Details: `docs/assistant/todos.md`.
 

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -200,7 +202,7 @@ func TestRuntimeSessionIsItsAgyConversation(t *testing.T) {
 			// the companion is not driving the turn so agy-<conv> stays suppressed.
 			pushAgy("working", true, &inactive)
 			waitFor(t, "companion pushed working with acp_active=false", func() bool {
-				row, _, ok := n.runtimes.rowOf(agyID)
+				row, _, ok := n.runtimes.RowOf(agyID)
 				return ok && row.Status == proto.StatusWorking
 			})
 			if _, twice := listed(t, n)[agyID]; twice {
@@ -227,8 +229,8 @@ func TestRuntimeSessionIsItsAgyConversation(t *testing.T) {
 			// then suppresses again once at rest.
 			pushAgy("working", false, nil)
 			waitFor(t, "non-native working companion row remains visible", func() bool {
-				row, _, ok := n.runtimes.rowOf(agyID)
-				return ok && row.Status == proto.StatusWorking && !n.runtimes.agyNativeRows()[agyID]
+				row, _, ok := n.runtimes.RowOf(agyID)
+				return ok && row.Status == proto.StatusWorking && !n.runtimes.AgyNativeRows()[agyID]
 			})
 			if _, hasAgy := listed(t, n)[agyID]; !hasAgy {
 				t.Fatal("non-native working companion row suppressed beside offline Paseo row")
@@ -263,28 +265,26 @@ func TestRuntimeSessionIsItsAgyConversation(t *testing.T) {
 func TestAgyConversationNamedTwice(t *testing.T) {
 	const conv = "2586fbd7-0a15-45b4-88d9-c9900c30a2f9"
 	at := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
-	reg := newRuntimeRegistry()
-	h := reg.add(nil)
-	h.hello, h.ready = runtimeHello{Runtime: "paseo", Name: "Paseo"}, true
+	reg := newRuntimeDir()
+	h := linkRuntime(t, reg, nil, 0, runtimewire.Hello{Runtime: "paseo", Name: "Paseo"})
 	list := []proto.Session{
 		{SessionID: "paseo-a", Status: proto.StatusOffline, UpdatedAt: at.Add(time.Hour)},
 		{SessionID: "paseo-b", Status: proto.StatusIdle, UpdatedAt: at},
 		{SessionID: "paseo-c", Status: proto.StatusIdle, UpdatedAt: at},
 		{SessionID: "paseo-d", Status: proto.StatusWorking, UpdatedAt: at.Add(time.Minute)},
 	}
-	reg.setSessions(h, list)
+	reg.SetSessions(h, list)
 
 	// Daemon and agy companion connections naming the same conversation must be ignored.
-	daemon := reg.add(nil)
-	daemon.hello, daemon.ready, daemon.daemon = runtimeHello{Runtime: "remote", Name: "Remote"}, true, "remote"
-	reg.setSessions(daemon, []proto.Session{{SessionID: "remote.s1", Status: proto.StatusWorking, UpdatedAt: at.Add(2 * time.Hour)}})
-	daemon.setAgyConversations(map[string]string{"remote.s1": conv})
+	daemon := linkDaemon(t, reg, nil, "remote", runtimewire.Hello{Runtime: "remote", Name: "Remote"})
+	reg.TakeSessionList(daemon, runtimeowner.NewListPush(
+		[]proto.Session{{SessionID: "remote.s1", Status: proto.StatusWorking, UpdatedAt: at.Add(2 * time.Hour)}},
+	).WithExtras(&runtimewire.RowExtras{AgyConversations: map[string]string{"remote.s1": conv}}), nil)
 
-	agyConn := reg.add(nil)
-	agyConn.ready = true
-	agyConn.acceptHello(runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent})
-	reg.setSessions(agyConn, []proto.Session{{SessionID: "agy-self", Status: proto.StatusWorking, UpdatedAt: at.Add(3 * time.Hour)}})
-	agyConn.setAgyConversations(map[string]string{"agy-self": conv})
+	agyConn := linkRuntime(t, reg, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent})
+	reg.TakeSessionList(agyConn, runtimeowner.NewListPush(
+		[]proto.Session{{SessionID: "agy-self", Status: proto.StatusWorking, UpdatedAt: at.Add(3 * time.Hour)}},
+	).WithExtras(&runtimewire.RowExtras{AgyConversations: map[string]string{"agy-self": conv}}), nil)
 
 	for _, c := range []struct {
 		name     string
@@ -303,15 +303,15 @@ func TestAgyConversationNamedTwice(t *testing.T) {
 		for _, id := range c.named {
 			m[id] = conv
 		}
-		h.setAgyConversations(m)
+		reg.TakeSessionList(h, runtimeowner.NewListPush(list).WithExtras(&runtimewire.RowExtras{AgyConversations: m}), nil)
 		for range 20 {
-			got := reg.agyConversations()[conv]
-			if got.session != c.want || got.live != c.wantLive {
+			got := reg.AgyConversations()[conv]
+			if got.Session != c.want || got.Live != c.wantLive {
 				t.Fatalf("%s: got %+v, want {session:%q live:%v}", c.name, got, c.want, c.wantLive)
 			}
 		}
 	}
-	if (*runtimeRegistry)(nil).agyConversations() != nil {
+	if (*runtimeowner.Directory)(nil).AgyConversations() != nil {
 		t.Fatal("nil registry returned claims")
 	}
 }
@@ -362,10 +362,7 @@ func TestAgyConversationRespectsAssistantAndDaemonBoundaries(t *testing.T) {
 	})
 
 	h := daemonConn(rh, "remote")
-	h.mu.Lock()
-	daemonClaims := len(h.agyConversations)
-	h.mu.Unlock()
-	if daemonClaims != 0 {
-		t.Fatalf("daemon kept %d agy_conversation claims, want 0", daemonClaims)
+	if got := h.AgyConversation("remote.s1"); got != "" {
+		t.Fatalf("daemon kept agy_conversation claim %q, want empty", got)
 	}
 }

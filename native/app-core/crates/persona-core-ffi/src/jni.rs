@@ -355,22 +355,6 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectSidebarCha
     .unwrap_or_default()
 }
 
-#[cfg(not(feature = "release-android"))]
-fn replay_json<'a>(
-    mut env: JNIEnv<'a>,
-    input: JString<'a>,
-    project: fn(&str) -> Result<String, &'static str>,
-) -> JString<'a> {
-    catch_unwind(AssertUnwindSafe(|| {
-        let input: String = env.get_string(&input).ok()?.into();
-        env.new_string(project(&input).ok()?).ok()
-    }))
-    .ok()
-    .flatten()
-    .or_else(|| env.new_string("").ok())
-    .unwrap_or_default()
-}
-
 /// Only the host and Android Debug export these replays. Empty means no decision.
 #[cfg(all(feature = "agent-bots", not(feature = "release-android")))]
 #[unsafe(no_mangle)]
@@ -553,6 +537,44 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectCardAction
     .flatten()
     .or_else(|| env.new_string("").ok())
     .unwrap_or_default()
+}
+
+#[cfg(not(feature = "release-android"))]
+fn replay_json<'a>(
+    mut env: JNIEnv<'a>,
+    input: JString<'a>,
+    project: fn(&str) -> Result<String, &'static str>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        env.new_string(project(&input).unwrap_or_default()).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
+/// Host/debug only. Successful false and empty labels are JSON, not the failure sentinel.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectModelNames<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::model_names::project_json)
+}
+
+/// Host/debug only. An unknown extension still returns a complete JSON result.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectFileKinds<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::file_kinds::project_json)
 }
 
 /// Projects a session_state or hub_state fixture through the same pure host adapter as ArkTS. Debug/test only: no

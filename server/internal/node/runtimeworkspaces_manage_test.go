@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -395,7 +396,7 @@ func TestRuntimeAgentWorktreeRemove(t *testing.T) {
 // A closed Agent's worktree Paseo does not remove is never called removed: Paseo's refusal in its own words, no answer
 // in time said in the user's language, and an archive that kept the folder said as such.
 func TestRuntimeAgentWorktreeRemoveFails(t *testing.T) {
-	r := runtimeRepoNode(t)
+	r := runtimeRepoNodeTimed(t, runtimeowner.NewTiming().WithRemoveWait(time.Second))
 	r.manageAnswers(t, nil)
 	added, err := request(t, r.n, "worktree.add", map[string]any{"cwd": r.repo, "name_hint": "Fix it"})
 	if err != nil {
@@ -428,7 +429,6 @@ func TestRuntimeAgentWorktreeRemoveFails(t *testing.T) {
 	})
 	remove("refused", "Paseo could not archive it")
 
-	r.n.runtimes.removeWait = time.Second
 	// no answer until the test ends (or after 4 s, so that a node that never gives up fails the test rather than hangs)
 	held := make(chan struct{})
 	t.Cleanup(func() { close(held) })
@@ -444,7 +444,6 @@ func TestRuntimeAgentWorktreeRemoveFails(t *testing.T) {
 	if took := time.Since(start); took > 3*time.Second {
 		t.Fatalf("no answer took %s", took)
 	}
-	r.n.runtimes.removeWait = 0
 
 	archive(func() (any, error) { return map[string]any{"archived_at": "2026-11-12T00:00:00.000Z"}, nil }) // the folder left
 	remove("folder kept", "archived the workspace but kept its folder")
@@ -466,8 +465,8 @@ func TestRuntimeRemoveWaitsAsLongAsTheBridge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if wait := time.Duration(ms) * time.Millisecond; runtimeRemoveDeadline < wait || runtimeRemoveDeadline != runtimeWorktreeDeadline {
-		t.Fatalf("worktree.remove gives the runtime %s, the bridge waits %s for the archive (a delete: %s)", runtimeRemoveDeadline, wait, runtimeWorktreeDeadline)
+	if wait := time.Duration(ms) * time.Millisecond; runtimeowner.RemoveDeadline < wait || runtimeowner.RemoveDeadline != runtimeWorktreeDeadline {
+		t.Fatalf("worktree.remove gives the runtime %s, the bridge waits %s for the archive (a delete: %s)", runtimeowner.RemoveDeadline, wait, runtimeWorktreeDeadline)
 	}
 }
 
