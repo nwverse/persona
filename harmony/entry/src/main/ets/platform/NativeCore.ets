@@ -233,6 +233,12 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectReplyLanguage(input));
   hooks.coreProjectLookColors = displayReplay(() => typeof native.coreProjectLookColors === 'function',
     (rgba: Uint8Array): string => native.coreProjectLookColors(rgba));
+  hooks.coreProjectNavigation = displayReplay(() => typeof native.coreProjectNavigation === 'function',
+    (input: string): string => native.coreProjectNavigation(input));
+  hooks.coreProjectUsageWindows = displayReplay(() => typeof native.coreProjectUsageWindows === 'function',
+    (input: string): string => native.coreProjectUsageWindows(input));
+  hooks.coreProjectAgentNames = displayReplay(() => typeof native.coreProjectAgentNames === 'function',
+    (input: string): string => native.coreProjectAgentNames(input));
   hooks.coreProjectForward = displayReplay(() => typeof native.coreProjectForward === 'function',
     (input: string): string => native.coreProjectForward(input));
   hooks.coreProjectTimeRule = displayReplay(() => typeof native.coreProjectTimeRule === 'function',
@@ -439,6 +445,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectToolNames) names.push('coreProjectToolNames');
   if (hooks.coreProjectReplyLanguage) names.push('coreProjectReplyLanguage');
   if (hooks.coreProjectLookColors) names.push('coreProjectLookColors');
+  if (hooks.coreProjectNavigation) names.push('coreProjectNavigation');
+  if (hooks.coreProjectUsageWindows) names.push('coreProjectUsageWindows');
+  if (hooks.coreProjectAgentNames) names.push('coreProjectAgentNames');
   if (hooks.coreProjectForward) names.push('coreProjectForward');
   if (hooks.coreProjectTimeRule) names.push('coreProjectTimeRule');
   if (hooks.coreProjectInputClip) names.push('coreProjectInputClip');

@@ -118,6 +118,8 @@ go server/internal/assistant/acceptexpiry/integration core
 go server/internal/assistant/admissionline core
 go server/internal/assistant/admissionline/integration core
 go server/internal/assistant/loadadmit core
+go server/internal/assistant/agent/archive core
+go server/internal/assistant/agent/archive/idle core
 go server/internal/assistant/agentdays core
 go server/internal/assistant/agentdelivery core
 go server/internal/assistant/agentdelivery/deliverytest core
@@ -970,6 +972,7 @@ go server/internal/identity core
 go server/internal/imageorient core
 go server/internal/jsonsubset core
 go server/internal/kb core
+go server/internal/kb/eventstore core
 go server/internal/kb/heavydisk core
 go server/internal/kb/historyconsent core
 go server/internal/kb/historyconsent/historyconsentadapt core

@@ -588,7 +588,7 @@ func TestEngineSwitchStopsWhenTheStartMayHaveTheMessage(t *testing.T) {
 				t.Error("the switch still waits, or is left under way")
 			}
 			bound, guarded := n.panes.View().Session("w1:p1"), n.panes.View().Starting("w1:p1")
-			if st, _ := recordtest.Get(n.state, sidA); bound == sidA || st.Pane == "w1:p1" || !guarded || n.readonlyReports.Make().Has(token) {
+			if st, _ := recordtest.Get(n.state, sidA); bound == sidA || st.Pane == "w1:p1" || !guarded || n.reportGrants.Make().Has(token) {
 				t.Fatalf("the pane is still the old session's (bound %q, record %q) or open to a guess (%v)", bound, st.Pane, guarded)
 			}
 			row := proto.Session{SessionID: sidA} // listed as switching while the thread is looked for: it may yet make a session (#33523)

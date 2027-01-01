@@ -709,7 +709,7 @@ func resumedNoNewWork(ctx context.Context, s *Service, t Todo) (func() bool, boo
 	if t.Supervision == nil || t.DoneAt != nil || t.Cancelled() || t.Supervision.ResumedAt == nil {
 		return nil, true
 	}
-	at, active, mark := *t.Supervision.ResumedAt, activeUnsupersededAgents(t, nil), s.archiveMark()
+	at, active, mark := *t.Supervision.ResumedAt, activeUnsupersededAgents(t, nil), s.archives().Mark()
 	e, known, _ := s.tasks.turns.Lookup(ctx, t.ID)
 	_, unconf := s.tasks.turns.Unconfirmed(ctx, t.ID)
 	heard, settling := s.turnStartHeard(t.ID)

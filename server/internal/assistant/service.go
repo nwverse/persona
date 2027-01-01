@@ -19,6 +19,8 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
+	agentidle "github.com/nwverse/persona/server/internal/assistant/agent/archive/idle"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
@@ -55,6 +57,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/hometerm"
+	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/infoaccess"
 	"github.com/nwverse/persona/server/internal/assistant/infotagcap"
 	"github.com/nwverse/persona/server/internal/assistant/infotagwait"
@@ -598,15 +601,17 @@ type Service struct {
 	devs               Devices     // the computers (devices.go); nil: no fleet
 	devicesList        *devicelist.Cache[devicesListReply]
 	mcpWaits           mcpwaitreport.Calls // live opted-in mcp.call requests, by their validated call id
-	agentArchives      agentArchiveBook
-	spaceCloses        spaceCloseBook                          // close a space's previews and undos (space_close.go)
-	orphans            orphans.Book                            // tasks_orphan.go: the open to-dos nobody works on
-	agentNative        agentNativeBook                         // the tools' own archives (agent_archive_native.go)
-	switchQ            agentswitch.Queue                       // agents_switch's switches waiting for their agents' turns to end (internal/assistant/agentswitch)
-	fleet              fleetBook                               // what comes from the nodes (fleet.go)
-	convAttention      atomic.Pointer[convattention.Component] // the main conversation's silent-round unread cache
-	nextSug            atomic.Pointer[suggestnext.Component]   // the hub-made next-message suggestions
-	qTimeout           cardpolicy.Book                         // due questions left waiting for the owner (ask_timeout.go)
+	agentArchives      agentarchive.Owner
+	agentIdle          agentidle.Owner
+	spaceCloses        spaceCloseBook // close a space's previews and undos (space_close.go)
+	orphans            orphans.Book   // tasks_orphan.go: the open to-dos nobody works on
+
+	idleCloseFences idleclose.CloseFenceBook                // shared by task writers and guarded closes
+	switchQ         agentswitch.Queue                       // agents_switch's switches waiting for their agents' turns to end (internal/assistant/agentswitch)
+	fleet           fleetBook                               // what comes from the nodes (fleet.go)
+	convAttention   atomic.Pointer[convattention.Component] // the main conversation's silent-round unread cache
+	nextSug         atomic.Pointer[suggestnext.Component]   // the hub-made next-message suggestions
+	qTimeout        cardpolicy.Book                         // due questions left waiting for the owner (ask_timeout.go)
 	// convswitchComponent is the conversation switch book's component; convswitch() makes it on first use, including
 	// for a Service built as a literal.
 	convswitchComponent atomic.Pointer[convswitch.Component]
@@ -664,9 +669,9 @@ type Service struct {
 	sockets   sync.Once
 	socketMux *http.ServeMux
 	// navMu: one change of the user's navigation choices at a time, each read and written whole (navigation.go)
-	navMu            sync.Mutex
-	idleArchiveAudit idleArchiveAuditBook   // agent_archive_idle.go: audited guarded idle archive-and-close records
-	commandGate      *commandgate.Component // assistant/commandgate: the file-only assistant.command_gate policy
+	navMu sync.Mutex
+
+	commandGate *commandgate.Component // assistant/commandgate: the file-only assistant.command_gate policy
 	// repomirrorsComponent is the repomirrors component (repositories.go: repomirrors() reads it, and makes it for a
 	// Service a test builds as a literal).
 	repomirrorsComponent atomic.Pointer[repomirrors.Component]
@@ -874,9 +879,9 @@ func New(o Options) *Service {
 	s.models().LastGoodRoutes()  // execution_lastgood.go
 	s.models().ExecutionRoutes() // execution_routes.go
 	s.executionPoolRoutes()      // execpool_layer.go
-	s.agentArchiveRoutes()
+	s.archives().Routes(s.handle)
 	s.spaceCloseRoutes()
-	s.idleArchiveRoutes()
+	s.idleArchives().IdleRoutes(s.handle)
 	s.alwaysRoutes()
 	s.infoAccess().Routes()
 	s.trackRoutes()
@@ -2163,7 +2168,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	s.taskSpacesSessionsChanged(ctx, d)
 	todoRunsChangedForSessions(s, "raw", d.MachineID, d.Sessions, !s.fleetOn()) // the local fleet already invalidates on publication; recheck below after processing
 	s.taskStageSessions(ctx, d)
-	s.nativeArchivesListed(d.MachineID)                                 // agent_archive_native.go
+	s.archives().Native().Listed(d.MachineID)                           // agent_archive_native.go
 	agentswitch.New(agentSwitchHost{s}, &s.switchQ).Listed(d.MachineID) // a queued launcher switch whose turn ended (internal/assistant/agentswitch)
 	s.convswitch().Wake()                                               // queued Assistant conversation batch items (internal/assistant/convswitch)
 	s.models().FollowStarts(ctx, d)                                     // the app's starts, for launcher health (launcher_health_starts.go)

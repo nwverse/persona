@@ -315,7 +315,7 @@ func (n *Node) compactIdle(p *nodeassistant.Process) {
 
 // recoversOrHooks: a recovery of id's turn or a hook of its CLI is under way.
 func (n *Node) recoversOrHooks(id string) bool {
-	return n.processes.Recoveries().Of(id) != nil || n.hookFlights.active(id)
+	return n.processes.Recoveries().Of(id) != nil || n.flow.InFlight(id)
 }
 
 // subagentUnder: a subagent works under p.

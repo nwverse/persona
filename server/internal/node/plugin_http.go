@@ -98,7 +98,7 @@ func (n *Node) approvalLedger() *resident.PermLedger {
 	return n.pluginApprovals
 }
 
-func (n *Node) notePersonaHook(sessionID string, pid int) {
+func (n *Node) NotePersonaHook(sessionID string, pid int) {
 	n.ccPlugins.NotePersonaHook(sessionID, pid, time.Now())
 	n.approvalLedger().Withdraw(sessionID, pid)
 }

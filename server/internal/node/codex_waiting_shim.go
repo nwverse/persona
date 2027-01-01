@@ -131,7 +131,7 @@ func (n *Node) openCodexWait(ctx context.Context, pane, cwd, launcher, mode stri
 	at := recordwire.StartHost{Pane: pane, Backend: localws.LaunchFrom(ctx) != nil && host.ParsePane(pane).Kind == host.Orca}
 	n.state.StartCodexWait(id, record.NewStartPlace(at, clearedBy(ctx), retryStartFrom(ctx)), launcher, cwd, execution.terminal(), codexStartFacts(mode, execution, began, false))
 	// The hub gives the binding back after a restart, which is how the row is known again (codexWaitOf).
-	previous := n.panes.AddWait(n.paneGrants(), w, reportToken)
+	previous := n.panes.AddWait(readonlyreport.NewPaneGrants(&n.reportGrants), w, reportToken)
 	n.mu.Lock()
 	n.lookForWaitsLocked()
 	n.mu.Unlock()
@@ -478,7 +478,7 @@ func (n *Node) codexWaitGone(ctx context.Context, w *panes.Wait) bool {
 	if look.missing++; look.missing < codexWaitGone {
 		return false
 	}
-	if n.panes.DropWait(readonlyreport.NewWaitGrants(&n.readonlyReports, n.serveCtx), w) { // else it went before, and the record under its id may be another row's now
+	if n.panes.DropWait(readonlyreport.NewWaitGrants(&n.reportGrants, n.serveCtx), w) { // else it went before, and the record under its id may be another row's now
 		n.codexWaitEnded(w)
 	}
 	return true
@@ -566,14 +566,14 @@ func (n *Node) attachCodexWait(ctx context.Context, w *panes.Wait, thread, how s
 	var attached bool
 	if state == nil {
 		n.mu.Lock()
-		grants := readonlyreport.NewWaitGrants(&n.readonlyReports, n.serveCtx) // the look outlasts its connection by a round
+		grants := readonlyreport.NewWaitGrants(&n.reportGrants, n.serveCtx) // the look outlasts its connection by a round
 		attached = n.panes.Promote(grants, w, thread, time.Now())
 		n.mu.Unlock()
 	} else {
 		attached = state.PromoteWait(w, thread, func(promote func(*panes.PaneBook, panes.GrantStore, time.Time)) {
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			grants := readonlyreport.NewWaitGrants(&n.readonlyReports, n.serveCtx)
+			grants := readonlyreport.NewWaitGrants(&n.reportGrants, n.serveCtx)
 			promote(&n.panes, grants, time.Now())
 		})
 	}

@@ -251,9 +251,9 @@ func (s launchRecordSource) StartingHoldAfter(id string, at int64) bool {
 func (s launchRecordSource) WithinStartWindow(id string, at int64) bool {
 	return s.n.withinStartWindowAfter(id, at)
 }
-func (s launchRecordSource) UnlistedSession(id string) (recordsLoaded, starting bool, transcript string, desktop bool) {
-	recordsLoaded = s.n.recordsLoaded()
-	if !recordsLoaded {
+func (s launchRecordSource) UnlistedSession(id string) (RecordsLoaded, starting bool, transcript string, desktop bool) {
+	RecordsLoaded = s.n.RecordsLoaded()
+	if !RecordsLoaded {
 		return false, false, "", false
 	}
 	starting = s.n.StartingSession(id)
@@ -318,7 +318,7 @@ func (s codexStopSource) AppServerActive(id string) bool {
 
 func (s codexStopSource) StopProof(ctx context.Context, id string, idleDaemon bool, stopAt int64, inWindow bool) bool {
 	n := s.n
-	if n.state == nil || n.codexPool == nil || !n.recordsLoaded() {
+	if n.state == nil || n.codexPool == nil || !n.RecordsLoaded() {
 		return false
 	}
 	clear := func(ctx context.Context) bool {

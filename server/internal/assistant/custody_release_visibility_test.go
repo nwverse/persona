@@ -253,22 +253,22 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 		key := linkDoneA2A(t, s, st, "a2a_done_err", row.SessionID, doneAt)
 		seen, refused := doneSeen{key: {stopped: true, archivePending: true, archiveRow: row}}, taskCloseRefused{}
 		s.closeDoneA2ASubagents(ctx, refused, seen)
-		if m := s.agentArchives.snapshot.Load(); !seen[key].archivePending || (m != nil && (*m)[runtimeListID("mac", row.SessionID)].Archived) {
+		if !seen[key].archivePending || s.agentArchives.Published().Archived("mac", row) {
 			t.Fatalf("sessions list error did not defer archive: pending=%v", seen[key].archivePending)
 		}
 		listErr = nil
-		if _, err := s.noteAgentArchiveAt(idleclose.WithExpectedArchiveGen(ctx, doneAt), row, true); !errors.Is(err, idleclose.ErrArchiveGenerationChanged) {
+		if _, err := s.archives().RecordAt(idleclose.WithExpectedArchiveGen(ctx, doneAt), row, true); !errors.Is(err, idleclose.ErrArchiveGenerationChanged) {
 			t.Fatalf("stale archive gen err = %v, want ErrArchiveGenerationChanged", err)
 		}
 		// Transient storage failure on zero-gen retry must preserve archivePending for later retry (never self-cancel).
 		st.FailPuts(errors.New("transient store failure"))
 		s.closeDoneA2ASubagents(ctx, refused, seen)
-		if m := s.agentArchives.snapshot.Load(); !seen[key].archivePending || (m != nil && (*m)[runtimeListID("mac", row.SessionID)].Archived) {
+		if !seen[key].archivePending || s.agentArchives.Published().Archived("mac", row) {
 			t.Fatalf("transient store error cleared archivePending: %+v", seen[key])
 		}
 		st.FailPuts(nil)
 		s.closeDoneA2ASubagents(ctx, refused, seen)
-		if m := s.agentArchives.snapshot.Load(); seen[key].archivePending || m == nil || !(*m)[runtimeListID("mac", row.SessionID)].Archived {
+		if seen[key].archivePending || !s.agentArchives.Published().Archived("mac", row) {
 			t.Fatalf("authoritative absence did not finish archive: pending=%v", seen[key].archivePending)
 		}
 	})
