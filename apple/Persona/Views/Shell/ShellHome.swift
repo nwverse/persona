@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 /// Pure testable presentation configuration shared by `ShellHome` (iPhone / unfolded Duo) and `AssistantHome`

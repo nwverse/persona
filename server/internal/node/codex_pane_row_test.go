@@ -50,8 +50,8 @@ func TestCodexPaneKeepsItsRowUnderATitleTheIndexDoesNotName(t *testing.T) {
 			other := host.Agent{Agent: "claude", PaneID: "w4:p2", TabID: "w4:t2", WorkspaceID: "w4", Cwd: cwd,
 				Title: "Fix the build | repo", AgentStatus: proto.StatusIdle, AgentSession: &host.AgentSession{Kind: "id", Value: claude}}
 			n.setAgents([]host.Agent{codex, other})
-			n.joinCodexPanes(context.Background())
-			waitFor(t, "joined", func() bool { return n.codexJoined(remoteRaw) })
+			n.codexPool.JoinPanes(context.Background(), n.codexPool.ObserveExits(&n.codexPanes))
+			waitFor(t, "joined", func() bool { return n.codexPool.Joined(remoteRaw) })
 
 			codex.Title = title // Codex names the thread: in the title, not in session_index.jsonl
 			n.setAgents([]host.Agent{codex, other})
@@ -223,8 +223,8 @@ func TestCodexPaneOfARenamedJoinedThreadKeepsItsRow(t *testing.T) {
 	codex := host.Agent{Agent: "codex", PaneID: "w4:p1", TabID: "w4:t1", WorkspaceID: "w4", Cwd: cwd, ForegroundCwd: cwd,
 		Title: "repo", AgentStatus: proto.StatusIdle, AgentSession: &host.AgentSession{Kind: "id", Value: remoteRaw}}
 	n.setAgents([]host.Agent{codex})
-	n.joinCodexPanes(context.Background())
-	waitFor(t, "joined", func() bool { return n.codexJoined(remoteRaw) })
+	n.codexPool.JoinPanes(context.Background(), n.codexPool.ObserveExits(&n.codexPanes))
+	waitFor(t, "joined", func() bool { return n.codexPool.Joined(remoteRaw) })
 
 	index := `{"id":"` + remoteRaw + `","thread_name":"调研 合成浏览器操控能力"}` + "\n" +
 		`{"id":"` + remoteRaw + `","thread_name":"1114｜调研｜合成浏览器适配"}` + "\n"

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
@@ -135,7 +136,7 @@ func TestLogicalDetachedApprovalKeepsRoutePendingUntilResolved(t *testing.T) {
 
 	// Detach the card into approvalWaitingWindow (24h), as happens on owner message
 	// or when approvalInitialWait elapses.
-	clarifyFlow.OwnerSpoke(resolvePortFor(ft.s), "mac", "side-chat")
+	(approvaldurable.ClarifyFlow{}).OwnerSpoke(resolvePortFor(ft.s), "mac", "side-chat")
 
 	select {
 	case res := <-done:

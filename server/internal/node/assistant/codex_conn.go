@@ -7,10 +7,11 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
@@ -30,7 +31,7 @@ type CodexConn struct {
 	nameGates     func(id string)
 	queueRecovery QueueRecovery
 	ledger        codexLedger
-	queueCache    codexqueue.WireCache[*CodexConn]
+	queueCache    codexcache.WireCache[*CodexConn]
 
 	mu                  sync.Mutex
 	policy              nodekit.CodexPolicy

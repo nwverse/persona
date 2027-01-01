@@ -80,29 +80,39 @@ func (p *flowPort) DispatchConversationScheduled(context.Context, string, string
 	p.did("scheduled?")
 	return p.scheduled
 }
-func (p *flowPort) StartApprovalJournal(context.Context, proto.Interaction, time.Time) error {
+func (p *flowPort) Journal() (JournalSteps, JournalPort) { return p, nil }
+
+func (p *flowPort) Start(_ JournalPort, _ context.Context, _ proto.Interaction, _ time.Time) error {
 	p.did("journal start")
 	if p.startJournal != nil {
 		return p.startJournal()
 	}
 	return nil
 }
-func (p *flowPort) UpdateInteractionDeadline(context.Context, string, time.Time, time.Time) error {
-	p.did("deadline")
+func (p *flowPort) Started(_ JournalPort, _ context.Context, _ proto.Interaction) error {
+	p.did("journal started")
 	return nil
 }
-func (p *flowPort) UpdatePreparedExpiry(context.Context, *cardbook.Card, time.Time) error {
-	p.did("expiry")
-	return nil
-}
-func (p *flowPort) JournalAborted(context.Context, proto.Interaction) {
+func (p *flowPort) Aborted(_ JournalPort, _ context.Context, _ proto.Interaction) {
 	p.did("journal aborted")
 	if p.aborted != nil {
 		p.aborted()
 	}
 }
-func (p *flowPort) JournalStarted(context.Context, proto.Interaction) error {
-	p.did("journal started")
+func (p *flowPort) Applying(_ JournalPort, _ context.Context, _ proto.Interaction) error {
+	p.did("journal applying")
+	return nil
+}
+func (p *flowPort) Finished(_ JournalPort, _ context.Context, _ proto.Interaction, status, _ string, _ bool) JournalEntry {
+	p.did("journal finished")
+	p.reported = status
+	return JournalEntry{}
+}
+func (p *flowPort) Record(_ platform.Base, _ context.Context, _ proto.Interaction) (JournalEntry, bool, error) {
+	return JournalEntry{}, false, nil
+}
+func (p *flowPort) UpdateInteractionDeadline(context.Context, string, time.Time, time.Time) error {
+	p.did("deadline")
 	return nil
 }
 func (p *flowPort) PrepareClarifySend(context.Context, proto.Interaction, string, string, string, *ClarificationOrigin) (ClarifySend, error) {
@@ -112,8 +122,6 @@ func (p *flowPort) PrepareClarifySend(context.Context, proto.Interaction, string
 func (p *flowPort) UserSpoke(context.Context, string, string) { p.did("user spoke") }
 func (p *flowPort) JustMeSent(string, string)                 { p.did("just me") }
 func (p *flowPort) SameMachine(a, b string) bool              { return a == b }
-func (p *flowPort) RandomHex(int) string                      { return "abcdef" }
-func (p *flowPort) RelayInDoubt(error) bool                   { return false }
 func (p *flowPort) ShowCard(proto.Interaction)                { p.did("show") }
 func (p *flowPort) ArmPendingReminder(proto.Interaction)      { p.did("remind") }
 
@@ -121,12 +129,9 @@ func (p *flowPort) Durable() *Component { return p.durable }
 func (p *flowPort) AlreadyAnswered(id, status string, _ proto.Resolution) error {
 	return errors.New("already answered " + id + ":" + status)
 }
-func (p *flowPort) TerminalError(n cardbook.TerminalNotice) error { return n.Msg }
-func (p *flowPort) JournalApplying(context.Context, proto.Interaction) error {
-	p.did("journal applying")
-	return nil
-}
-func (p *flowPort) KeepAlways(proto.Interaction, proto.Resolution) { p.did("always") }
+func (p *flowPort) TerminalError(n cardbook.TerminalNotice) error         { return n.Msg }
+func (p *flowPort) RecordEndBy(string, string, string, *proto.Resolution) { p.did("record end") }
+func (p *flowPort) KeepAlways(proto.Interaction, proto.Resolution)        { p.did("always") }
 func (p *flowPort) RecordEndOccurrenceStrictBy(_ proto.Interaction, _, _ string, kept *proto.Resolution) error {
 	p.did("record end")
 	if kept != nil {
@@ -134,12 +139,6 @@ func (p *flowPort) RecordEndOccurrenceStrictBy(_ proto.Interaction, _, _ string,
 	}
 	return nil
 }
-func (p *flowPort) RecordEndBy(string, string, string, *proto.Resolution) { p.did("record end") }
-func (p *flowPort) JournalFinished(_ context.Context, _ proto.Interaction, status, _ string, _ bool) {
-	p.did("journal finished")
-	p.reported = status
-}
-func (p *flowPort) ClearCardNotice(string, time.Time)                  { p.did("clear notice") }
 func (p *flowPort) ChannelsEnded(proto.Interaction, *proto.Resolution) { p.did("channels") }
 func (p *flowPort) CardBurstResolved(context.Context, proto.Interaction, proto.Resolution, string) {
 	p.did("burst")
@@ -414,7 +413,7 @@ func TestARecoveredEntryEndsALiveApprovalAsItSays(t *testing.T) {
 		c := p.register(ix, cardbook.NewRetained(t.Context(), approvalops.Operation{}, nil, time.Now().Add(time.Hour)))
 		entry := JournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID, CreatedAt: ix.CreatedAt, Status: status, Result: "the end", UpdatedAt: ix.CreatedAt}
 		var flow JournalFlow
-		flow.Journal.loaded, flow.Journal.list = true, []JournalEntry{entry}
+		flow.journal.loaded, flow.journal.list = true, []JournalEntry{entry}
 		if err := flow.FinishRecoveredEntry(p, entry); err != nil {
 			t.Fatalf("%s: %v", status, err)
 		}

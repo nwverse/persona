@@ -2,14 +2,10 @@ package node
 
 import (
 	"context"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// Live rows request renewal before this freshness window closes (#21867).
-const codexQueueCacheTTL = 30 * time.Second
 
 type queueRevisionKey struct{}
 
@@ -28,77 +24,9 @@ func (n *Node) codexTerminalQueueDispatch(ctx context.Context, id string) (bool,
 	if _, err := n.paneForRoute(id, route); err != nil {
 		return false, err
 	}
-	c, t, err := n.codexOwner(id)
-	return err == nil && c.wire != nil && t.id != "" &&
-		(t.status == proto.StatusWorking || t.status == proto.StatusBlocked || t.turn != ""), nil
-}
-
-// Registration and inventory removal share c.mu. A late connection can
-// only touch its own cache. Refresh callbacks never take the owner lock.
-func (c *codexRemote) refreshQueueLocked(t remoteThread) {
-	if !c.ready || c.wire == nil || t.id == "" || t.archived || t.queueClosed {
-		return
-	}
-	c.queues.RefreshRevisionInternal(t.publicID, c, func(cur *codexRemote, _ string) ([]string, []string, string, int, error) {
-		return cur.n.codexWithdrawals.Snapshot(cur.ctx, t.publicID, codexqueue.NewThread(cur.wire.Call, t.id))
-	}, func(cur *codexRemote, ids []string, ok bool) { cur.queueChanged(t, ids, ok) })
-}
-
-func (c *codexRemote) queueChanged(t remoteThread, ids []string, ok bool) {
-	if ok {
-		c.n.observeCodexQueueSnapshot(t.publicID, c.spec.Home, t.id, ids, codexqueue.SourceWire, true)
-	}
-	c.n.notifySessionsSoon()
-}
-
-func (c *codexRemote) projectQueue(s *proto.Session, source remoteThread) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	t, ok := c.threads[source.id]
-	if !ok || t.queueEpoch != source.queueEpoch || s.Capabilities == nil || !c.ready || c.wire == nil || t.archived || t.queueClosed || t.publicID != s.SessionID {
-		return
-	}
-	// Discovery alone does not make an idle history row an active owner.
-	// A live or resumed top-level thread can inherit a quiet queue.
-	if t.parent == "" && t.created.IsZero() && len(s.Queued) == 0 &&
-		(t.joined || t.interrupted || t.turn != "" || t.status == proto.StatusWorking || t.status == proto.StatusBlocked) {
-		c.queues.BeginThread(t.publicID, true)
-	}
-	// A native row without Send now needs no wire lookup to be displayed.
-	// A clickable row needs a persistent revision before it can be acted on.
-	sendNow := s.Capabilities.QueueSendNow
-	verify := (len(s.Queued) > 0 || s.QueuedInternal() > 0) && sendNow != nil && *sendNow
-	texts, revision, internal, unknown := c.queues.ProjectInternal(t.publicID, codexQueueCacheTTL, verify, func() ([]string, []string, string, int, error) {
-		return c.n.codexWithdrawals.Snapshot(c.ctx, t.publicID, codexqueue.NewThread(c.wire.Call, t.id))
-	}, func(ids []string, ok bool) { c.queueChanged(t, ids, ok) })
-	if texts != nil || unknown {
-		s.Queued = texts
-		s.SetQueuedInternal(internal)
-		caps := *s.Capabilities
-		caps.QueueRevision, caps.QueueUnverified = revision, unknown
-		s.Capabilities = &caps
-	}
-}
-
-// sendNowTurn is the turn of t a queued message can join now, "" when none runs; interrupted is then whether the thread's
-// queue waits because its last turn was stopped.
-func (c *codexRemote) sendNowTurn(ctx context.Context, t remoteThread) (turn string, interrupted bool) {
-	c.mu.Lock()
-	if live, ok := c.threads[t.id]; ok {
-		t = live
-	}
-	c.mu.Unlock()
-	if t.turn != "" && t.turn != t.ended && (t.status == proto.StatusWorking || t.status == proto.StatusBlocked || t.status == "") {
-		return t.turn, false
-	}
-	id, paused, ok := c.turnState(ctx, t.id)
-	switch {
-	case !ok:
-		return "", t.interrupted
-	case id != "" && id != t.ended:
-		return id, false
-	}
-	return "", paused
+	c, t, err := n.codexPool.Owner(id)
+	return err == nil && c.Connected() && t.ID() != "" &&
+		(t.Status() == proto.StatusWorking || t.Status() == proto.StatusBlocked || t.Turn() != ""), nil
 }
 
 // sendCodexQueuedNow delivers the first queued follow-up now. While a turn runs it joins that turn (#21867). After an
@@ -110,62 +38,47 @@ func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
 		return err
 	}
 	defer unlock()
-	c, t, err := n.codexOwnerCtx(ctx, id)
+	c, t, err := n.codexPool.OwnerCtx(ctx, id)
 	if rpcCode(err) == codeRouteUnavailable {
 		return err
 	}
-	if err != nil || c.wire == nil || t.id == "" {
+	if err != nil || !c.Connected() || t.ID() == "" {
 		return refusal("send_now_unsupported", "This Codex conversation has no shared app-server route Persona can send through.", nil)
 	}
 	want := displayedRevision(ctx)
-	queue := codexqueue.NewThread(c.wire.Call, t.id)
+	queue := codexqueue.NewThread(c.Call, t.ID())
 	// Only a mark of the entry's own says that it ran: the line its echo matched may be the same words typed elsewhere.
 	consumed := func(e codexqueue.Entry) bool {
 		rec, _ := n.echoes.Record(id, e.ClientMsgID())
-		return n.codexWithdrawals.Delivered(t.publicID, e) || e.ClientMsgID() != "" && !rec.Consumed.IsZero()
+		return n.codexWithdrawals.Delivered(t.PublicID(), e) || e.ClientMsgID() != "" && !rec.Consumed.IsZero()
 	}
 	takeConsumed := func(e codexqueue.Entry) {
-		n.codexWithdrawals.NoteDelivered(t.publicID, e)
+		n.codexWithdrawals.NoteDelivered(t.PublicID(), e)
 		n.markCodexQueuedConsumed(id, e.ClientMsgID())
 	}
 	var left []codexqueue.Entry
-	switch turn, interrupted := c.sendNowTurn(ctx, t); {
+	switch turn, interrupted := c.SendNowTurn(ctx, t); {
 	case turn != "":
 		left, err = queue.Steer(ctx, want, turn, consumed, takeConsumed)
 	case interrupted:
 		left, err = queue.Start(ctx, want, consumed, func(e codexqueue.Entry, turn string) {
 			takeConsumed(e)
-			c.queueStarted(t, turn)
+			c.QueueStarted(t, turn)
 		})
 	default:
 		err = refusal("send_now_unsupported", "The Codex turn just ended, so Send now cannot steer into it without starting a new turn.", nil)
 	}
 	if err != nil {
 		if rpcCode(err) == "send_now_unrecognized" || rpcCode(err) == "nothing_queued" {
-			c.updateQueue(t, nil, true)
+			c.RefreshQueue(t)
 		}
 		return err
 	}
-	c.updateQueue(t, left, false)
-	n.notifyCodex()
+	texts, _, hidden := codexqueue.ProjectSnapshot(left)
+	c.RememberQueue(t.PublicID(), t, texts, codexqueue.Revision(t.ID(), left), hidden)
+	n.codexPool.Notify()
 	n.notifySessionsSoon()
 	return nil
-}
-
-// queueStarted notes the turn a queued message started, before Codex reports it.
-func (c *codexRemote) queueStarted(owner remoteThread, turn string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	t, ok := c.threads[owner.id]
-	if !ok || t.queueEpoch != owner.queueEpoch || t.queueClosed || t.archived {
-		return
-	}
-	t.interrupted, t.externalTurn, t.status = false, false, proto.StatusWorking
-	if turn != "" {
-		t.turn, t.personaTurn = turn, turn
-	}
-	t.revision++
-	c.threads[t.id] = t
 }
 
 // editCodexQueue takes one entry off the queue: a deletion, or the start of an edit, which puts the entry back in the
@@ -180,48 +93,44 @@ func (n *Node) editCodexQueue(ctx context.Context, id string, keep []int, shown 
 		return nil, err
 	}
 	defer unlock()
-	c, t, err := n.codexOwnerCtx(ctx, id)
+	c, t, err := n.codexPool.OwnerCtx(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if c.wire == nil || t.id == "" || t.parent != "" {
+	if !c.Connected() || t.ID() == "" || t.Parent() != "" {
 		return nil, refusal("queue_edit_unsupported", "This Codex conversation has no writable app-server queue.", nil)
 	}
-	queue := codexqueue.NewThread(c.wire.Call, t.id)
+	queue := codexqueue.NewThread(c.Call, t.ID())
 	entry, err := edit.Find(ctx, queue)
 	if err != nil {
 		return nil, err
 	}
 	if err = queue.Delete(ctx, entry); err == nil {
 		left := edit.Remaining()
-		c.mu.Lock()
-		if cur, ok := c.threads[t.id]; ok && cur.queueEpoch == t.queueEpoch && !cur.queueClosed && !cur.archived {
-			texts, _, hidden := codexqueue.ProjectSnapshot(left)
-			c.queues.RememberRevision(id, texts, codexqueue.Revision(t.id, left), time.Now(), hidden)
-		}
-		c.mu.Unlock()
+		texts, _, hidden := codexqueue.ProjectSnapshot(left)
+		c.RememberQueue(id, t, texts, codexqueue.Revision(t.ID(), left), hidden)
 		n.markCodexQueuedWithdrawn(id, entry.ClientMsgID(), nil)
 	}
-	c.updateQueue(t, nil, true)
+	c.RefreshQueue(t)
 	if err != nil {
 		return nil, err
 	}
-	n.notifyCodex()
+	n.codexPool.Notify()
 	n.notifySessionsSoon()
 	return shown, nil
 }
 
-func (c *codexRemote) updateQueue(t remoteThread, left []codexqueue.Entry, refresh bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	cur, ok := c.threads[t.id]
-	if !ok || cur.queueEpoch != t.queueEpoch || cur.queueClosed || cur.archived {
-		return
+func (n *Node) ObserveWire(session, home, thread string, ids []string) {
+	n.Observe(session, home, thread, ids, codexqueue.SourceWire, true)
+}
+func (n *Node) WireQueued(session, home, thread, client string) {
+	n.noteCodexQueued(session, home, thread, client, codexqueue.SourceWire)
+}
+func (n *Node) WireQueue(ctx context.Context, session, thread string, call func(context.Context, string, any, any) error) ([]string, []string, string, int, error) {
+	queue := codexqueue.NewThread(call, thread)
+	if session == "" {
+		texts, ids, revision, err := queue.Snapshot(ctx)
+		return texts, ids, revision, 0, err
 	}
-	if refresh {
-		c.refreshQueueLocked(cur)
-		return
-	}
-	texts, _, hidden := codexqueue.ProjectSnapshot(left)
-	c.queues.RememberRevision(t.publicID, texts, codexqueue.Revision(t.id, left), time.Now(), hidden)
+	return n.codexWithdrawals.Snapshot(ctx, session, queue)
 }

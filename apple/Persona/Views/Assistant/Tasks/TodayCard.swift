@@ -1,4 +1,5 @@
 import EventKit
+import PersonaWire
 import SwiftUI
 
 // The top of the day in the main conversation (docs/assistant/unified-entry.md「Chat structure」): a line with the date, and the

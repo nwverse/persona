@@ -1,4 +1,5 @@
 #if os(iOS)
+import PersonaWire
 import SwiftUI
 
 /// What the live sheet shows while a meeting records (docs/design/proposals/meeting-recording.md section 4C): the title, the

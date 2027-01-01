@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 extension Session {
     /// A Codex agent, by its agent or where it was read from (Android's `hasCodexIdentity`). TRAE CLI is not: only Codex's

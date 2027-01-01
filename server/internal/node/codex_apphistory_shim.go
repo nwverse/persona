@@ -3,10 +3,12 @@ package node
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"path/filepath"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
@@ -55,36 +57,36 @@ func (n *Node) codexAppHistoryDir() string {
 }
 
 // codexAppHistoryWritable reports whether src can have an App history file on this node.
-func (n *Node) codexAppHistoryWritable(src codexSource) bool {
-	return n.codexAppHistoryEnabled() && validID(src.thread)
+func (n *Node) codexAppHistoryWritable(src codexdaemon.Source) bool {
+	return n.codexAppHistoryEnabled() && validID(src.Thread())
 }
 
 // codexAppHistoryFile is where the transcript of src, an App chat with no rollout, is written ("" when none can be).
-func (n *Node) codexAppHistoryFile(src codexSource) string {
+func (n *Node) codexAppHistoryFile(src codexdaemon.Source) string {
 	if !n.codexAppHistoryWritable(src) {
 		return ""
 	}
-	return filepath.Join(n.codexAppHistoryDir(), codexhome.CodexHomeTag(src.home)+"-"+src.thread+".jsonl")
+	return filepath.Join(n.codexAppHistoryDir(), codexhome.CodexHomeTag(src.Home())+"-"+src.Thread()+".jsonl")
 }
 
 // withoutGoneRollout clears a source's rollout when the file is gone: the registry keeps a path once known (the App
 // deletes a rollout after moving its history into the database), as listedCodexSource does for the list.
-func withoutGoneRollout(src codexSource, pass *listFS) codexSource {
-	src.path = codexhistory.KeepExistingRollout(src.path, func(path string) (string, error) {
+func withoutGoneRollout(src codexdaemon.Source, pass *listFS) codexdaemon.Source {
+	src = src.WithPath(codexhistory.KeepExistingRollout(src.Path(), func(path string) (string, error) {
 		return resolveCodexRolloutPath(path, pass)
-	})
+	}))
 	return src
 }
 
 // codexAppHistoryPath returns the existing projection for a rolloutless App chat or a paginated continuation.
 // Ordinary chats keep their rollout as the transcript. The list's shared existence check avoids extra work (#5970).
-func (n *Node) codexAppHistoryPath(src codexSource, pass *rolloutRound) string {
+func (n *Node) codexAppHistoryPath(src codexdaemon.Source, pass *rolloutRound) string {
 	if !n.codexAppHistoryWritable(src) {
 		return ""
 	}
 	rolloutless := func() bool { // an App chat whose rollout is gone, as the App still lists it
 		src := withoutGoneRollout(src, pass.files())
-		if src.path != "" {
+		if src.Path() != "" {
 			return false
 		}
 		_, ok := codexAppThreadOfIn(src, pass)
@@ -107,30 +109,30 @@ func (n *Node) codexAppHistoryPath(src codexSource, pass *rolloutRound) string {
 }
 
 // codexAppHistoryChat: session id is an App chat with no rollout, whose transcript comes from the App's database.
-func (n *Node) codexAppHistoryChat(id string) (codexSource, appdb.Thread, bool) {
+func (n *Node) codexAppHistoryChat(id string) (codexdaemon.Source, appdb.Thread, bool) {
 	if t, ok := n.traexThread(id); ok {
-		return codexSource{home: n.traexHome(), thread: id}, t, true
+		return codexdaemon.NewSource(n.traexHome(), id, ""), t, true
 	}
-	src, ok := n.codexSource(id)
+	src, ok := n.codexPool.Source(id)
 	if !ok || n.codexBlocked(id) || n.ownedAssistantSource(id) { // as findTranscriptPath: no transcript of these here
-		return codexSource{}, appdb.Thread{}, false
+		return codexdaemon.Source{}, appdb.Thread{}, false
 	}
 	t, paginated := codexPaginatedThreadOf(src)
 	if paginated {
-		if _, thread, err := n.codexOwner(id); err == nil && thread.path != "" {
-			t.RolloutPath = thread.path
+		if _, thread, err := n.codexPool.Owner(id); err == nil && thread.Path() != "" {
+			t.RolloutPath = thread.Path()
 		}
 		if codexdesktop.IsContinuationPath(t.RolloutPath) {
 			return src, t, true
 		}
 	}
 	src = withoutGoneRollout(src, nil)
-	if src.path != "" || rolloutPath(src.home, src.thread) != "" {
-		return codexSource{}, appdb.Thread{}, false // a rollout is there: it is the transcript
+	if src.Path() != "" || rolloutPath(src.Home(), src.Thread()) != "" {
+		return codexdaemon.Source{}, appdb.Thread{}, false // a rollout is there: it is the transcript
 	}
 	app, ok := codexAppThreadOfIn(src, nil)
 	if !ok {
-		return codexSource{}, appdb.Thread{}, false
+		return codexdaemon.Source{}, appdb.Thread{}, false
 	}
 	if paginated {
 		return src, t, true
@@ -173,10 +175,10 @@ func (n *Node) pollCodexHistoryReply(w *watch, historyReady bool) {
 		return
 	}
 	leaf := ""
-	if running, _ := n.codexDesktopProcessRunning(src.home); running {
+	if running, _ := n.codexPool.DesktopProcessRunning(src.Home()); running {
 		leaf = codexHistoryPreviewThread(src, thread)
 	}
-	reply, changed := w.historyReply.Poll(w.ctx, codexhistory.HistoryDBPath(src.home, codexNumberedDBGlob), leaf, time.Now(), historyReady, querySQLite)
+	reply, changed := w.historyReply.Poll(w.ctx, codexhistory.HistoryDBPath(src.Home(), codexNumberedDBGlob), leaf, time.Now(), historyReady, querySQLite)
 	if !changed {
 		return
 	}
@@ -192,6 +194,6 @@ func (n *Node) pollCodexHistoryReply(w *watch, historyReady bool) {
 }
 
 func (n *Node) codexHistoryHasLiveSource(id string) bool {
-	_, thread, err := n.codexOwner(id)
-	return thread.joined || err != nil && !errors.Is(err, errCodexNoOwner)
+	_, thread, err := n.codexPool.Owner(id)
+	return thread.Joined() || err != nil && !errors.Is(err, codexdaemon.ErrNoOwner)
 }

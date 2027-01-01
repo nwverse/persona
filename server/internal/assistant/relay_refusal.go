@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
@@ -117,7 +118,7 @@ func (s *Service) relayRefused(machine, to string, head *relay.Message, err erro
 		switch supervisequeue.AnswerFallback((*relay.Stored)(&msg), err, supervisionRefusalCode(code), relay.ApprovalResultFrom) {
 		case supervisequeue.NotifyApprovalUnconfirmed:
 			what = "approval result " + relay.MessageID(to, msg) + " remains unconfirmed after retry and leaves the queue. The owner is notified"
-			return false, func(ctx context.Context) { s.approvalUnconfirmed(ctx, machine, to, msg, false) }
+			return false, func(ctx context.Context) { approvaldurable.NotifyUnconfirmed(ctx, s, s, machine, to, msg, false) }
 		case supervisequeue.NotifyOwner:
 			return false, push
 		case supervisequeue.KeepApproval:
@@ -185,7 +186,7 @@ func (s *Service) moveRelay(to string, msg relay.Message) bool {
 func (s *Service) queueRelaySaved(to string, msg relay.Message) bool {
 	saved, added := s.relays.EnqueueOnce(to, msg)
 	if added {
-		go s.releaseHeldAsks(to) // as queueRelay: a turn to holds with its own question lets go of it for the answer
+		go s.ReleaseHeldAsks(to) // as queueRelay: a turn to holds with its own question lets go of it for the answer
 	}
 	return saved
 }

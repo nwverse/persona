@@ -75,42 +75,42 @@ func TestCodexRemoteTurnFailed(t *testing.T) {
 	n, f, c := effortPane(t)
 	joinPane(t, n)
 	turn := func(id string) {
-		f.push(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": remoteRaw, "turn": map[string]any{"id": id, "status": "inProgress"}}})
-		waitFor(t, "turn "+id+" runs", func() bool { return threadOf(c, remoteRaw).turn == id })
+		f.Push(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": remoteRaw, "turn": map[string]any{"id": id, "status": "inProgress"}}})
+		waitFor(t, "turn "+id+" runs", func() bool { return threadOf(c, remoteRaw).Turn() == id })
 	}
 	end := func(id, status string, err any) {
-		f.push(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": remoteRaw,
+		f.Push(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": remoteRaw,
 			"turn": map[string]any{"id": id, "status": status, "error": err}}})
-		waitFor(t, "turn "+id+" ends", func() bool { return threadOf(c, remoteRaw).turn == "" })
+		waitFor(t, "turn "+id+" ends", func() bool { return threadOf(c, remoteRaw).Turn() == "" })
 	}
 
 	turn("t1")
 	end("t1", "failed", map[string]any{"message": "unexpected status 503", "codexErrorInfo": map[string]any{"httpConnectionFailed": map[string]any{"httpStatusCode": 503}}})
-	if th := threadOf(c, remoteRaw); th.failure != "unexpected status 503" || th.failureKind != proto.TurnErrorTransient {
-		t.Fatalf("failed: %q, %q", th.failure, th.failureKind)
+	if th := threadOf(c, remoteRaw); th.Failure() != "unexpected status 503" || th.FailureKind() != proto.TurnErrorTransient {
+		t.Fatalf("failed: %q, %q", th.Failure(), th.FailureKind())
 	}
 	turn("t2")
-	if th := threadOf(c, remoteRaw); th.failure != "" {
-		t.Fatalf("a new turn keeps the old failure: %q", th.failure)
+	if th := threadOf(c, remoteRaw); th.Failure() != "" {
+		t.Fatalf("a new turn keeps the old failure: %q", th.Failure())
 	}
 	end("t2", "failed", map[string]any{"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"})
-	if th := threadOf(c, remoteRaw); th.failureKind != proto.TurnErrorUsageLimit {
-		t.Fatalf("usage limit: %q, %q", th.failure, th.failureKind)
+	if th := threadOf(c, remoteRaw); th.FailureKind() != proto.TurnErrorUsageLimit {
+		t.Fatalf("usage limit: %q, %q", th.Failure(), th.FailureKind())
 	}
 	turn("t3")
 	end("t3", "failed", nil)
-	if th := threadOf(c, remoteRaw); th.failure == "" {
+	if th := threadOf(c, remoteRaw); th.Failure() == "" {
 		t.Fatal("failed with no error said nothing")
 	}
 	turn("t4")
 	end("t4", "interrupted", map[string]any{"message": "interrupted"})
-	if th := threadOf(c, remoteRaw); th.failure != "" {
-		t.Fatalf("the user's Esc is a failure: %q", th.failure)
+	if th := threadOf(c, remoteRaw); th.Failure() != "" {
+		t.Fatalf("the user's Esc is a failure: %q", th.Failure())
 	}
 	turn("t5")
 	end("t5", "completed", nil)
-	if th := threadOf(c, remoteRaw); th.failure != "" {
-		t.Fatalf("completed: %q", th.failure)
+	if th := threadOf(c, remoteRaw); th.Failure() != "" {
+		t.Fatalf("completed: %q", th.Failure())
 	}
 }
 
@@ -152,43 +152,43 @@ func TestCodexRemoteTurnBegunBeforeJoining(t *testing.T) {
 	}
 
 	joinPane(t, n)
-	if th := threadOf(c, remoteRaw); th.turn != "" {
-		t.Fatalf("a turn known before any began: %q", th.turn)
+	if th := threadOf(c, remoteRaw); th.Turn() != "" {
+		t.Fatalf("a turn known before any began: %q", th.Turn())
 	}
-	f.push(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": remoteRaw,
+	f.Push(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": remoteRaw,
 		"item": map[string]any{"id": "m1", "type": "agentMessage", "text": "done"}}})
 	waitFor(t, "the reply's live text", func() bool { text, _ := last(); return text == "done" })
 	_, before := last()
-	f.push(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": remoteRaw,
+	f.Push(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": remoteRaw,
 		"turn": map[string]any{"id": "t-before", "status": "completed"}}})
 	waitFor(t, "the live text cleared", func() bool { text, n := last(); return n > before && text == "" })
-	if th := threadOf(c, remoteRaw); th.status != proto.StatusDone {
-		t.Errorf("status after the turn = %q", th.status)
+	if th := threadOf(c, remoteRaw); th.Status() != proto.StatusDone {
+		t.Errorf("status after the turn = %q", th.Status())
 	}
 
 	// Its end arriving again does not end anything again: a failure it left stays.
-	if th := threadOf(c, remoteRaw); th.ended != "t-before" {
-		t.Fatalf("ended = %q", th.ended)
+	if th := threadOf(c, remoteRaw); th.Ended() != "t-before" {
+		t.Fatalf("ended = %q", th.Ended())
 	}
-	f.push(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": remoteRaw, "turn": map[string]any{"id": "t-fail", "status": "inProgress"}}})
-	waitFor(t, "turn t-fail runs", func() bool { return threadOf(c, remoteRaw).turn == "t-fail" })
-	f.push(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": remoteRaw,
+	f.Push(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": remoteRaw, "turn": map[string]any{"id": "t-fail", "status": "inProgress"}}})
+	waitFor(t, "turn t-fail runs", func() bool { return threadOf(c, remoteRaw).Turn() == "t-fail" })
+	f.Push(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": remoteRaw,
 		"turn": map[string]any{"id": "t-fail", "status": "failed", "error": map[string]any{"message": "boom"}}}})
-	waitFor(t, "t-fail ends", func() bool { return threadOf(c, remoteRaw).failure == "boom" })
-	f.push(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": remoteRaw, "turn": map[string]any{"id": "t-fail", "status": "interrupted"}}})
-	f.push(map[string]any{"method": "thread/settings/updated", "params": map[string]any{"threadId": remoteRaw, "threadSettings": map[string]any{"model": "sync-1"}}})
-	waitFor(t, "events read", func() bool { return threadOf(c, remoteRaw).model == "sync-1" })
-	if th := threadOf(c, remoteRaw); th.failure != "boom" {
-		t.Errorf("its end again cleared the failure: %q", th.failure)
+	waitFor(t, "t-fail ends", func() bool { return threadOf(c, remoteRaw).Failure() == "boom" })
+	f.Push(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": remoteRaw, "turn": map[string]any{"id": "t-fail", "status": "interrupted"}}})
+	f.Push(map[string]any{"method": "thread/settings/updated", "params": map[string]any{"threadId": remoteRaw, "threadSettings": map[string]any{"model": "sync-1"}}})
+	waitFor(t, "events read", func() bool { return threadOf(c, remoteRaw).Model() == "sync-1" })
+	if th := threadOf(c, remoteRaw); th.Failure() != "boom" {
+		t.Errorf("its end again cleared the failure: %q", th.Failure())
 	}
 
 	// A known turn still ends only on its own turn/completed.
-	f.push(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": remoteRaw, "turn": map[string]any{"id": "t1", "status": "inProgress"}}})
-	waitFor(t, "turn t1 runs", func() bool { return threadOf(c, remoteRaw).turn == "t1" })
-	f.push(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": remoteRaw, "turn": map[string]any{"id": "t0"}}})
-	f.push(map[string]any{"method": "thread/settings/updated", "params": map[string]any{"threadId": remoteRaw, "threadSettings": map[string]any{"model": "sync-marker"}}})
-	waitFor(t, "events read", func() bool { return threadOf(c, remoteRaw).model == "sync-marker" })
-	if th := threadOf(c, remoteRaw); th.turn != "t1" || th.status != proto.StatusWorking {
-		t.Fatalf("another turn's end ended t1: turn %q status %q", th.turn, th.status)
+	f.Push(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": remoteRaw, "turn": map[string]any{"id": "t1", "status": "inProgress"}}})
+	waitFor(t, "turn t1 runs", func() bool { return threadOf(c, remoteRaw).Turn() == "t1" })
+	f.Push(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": remoteRaw, "turn": map[string]any{"id": "t0"}}})
+	f.Push(map[string]any{"method": "thread/settings/updated", "params": map[string]any{"threadId": remoteRaw, "threadSettings": map[string]any{"model": "sync-marker"}}})
+	waitFor(t, "events read", func() bool { return threadOf(c, remoteRaw).Model() == "sync-marker" })
+	if th := threadOf(c, remoteRaw); th.Turn() != "t1" || th.Status() != proto.StatusWorking {
+		t.Fatalf("another turn's end ended t1: turn %q status %q", th.Turn(), th.Status())
 	}
 }

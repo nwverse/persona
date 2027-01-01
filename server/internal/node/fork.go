@@ -59,7 +59,7 @@ func (n *Node) forkableIn(s proto.Session, pass *listRound) bool {
 		default:
 			return false
 		}
-		if _, codex := n.codexSource(s.SessionID); codex || !copies || !validID(s.SessionID) || n.runtimeAssistantIn(s.SessionID, pass) {
+		if _, codex := n.codexPool.Source(s.SessionID); codex || !copies || !validID(s.SessionID) || n.runtimeAssistantIn(s.SessionID, pass) {
 			return false
 		}
 		ok = copied.forkSource(s.SessionID) != ""
@@ -546,9 +546,7 @@ func (n *Node) forkMade(newID, dst string) {
 	if !n.isAssistantSession(newID) && n.state != nil {
 		n.state.MarkFreshFork(newID)
 	}
-	offlineCache.Lock()
-	offlineCache.at = time.Time{} // listed at once, not with the next scan
-	offlineCache.Unlock()
+	forgetOfflineScan() // listed at once, not with the next scan
 	n.notifySessions()
 }
 func forkTitle(title, first string) string {

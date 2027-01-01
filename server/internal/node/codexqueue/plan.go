@@ -7,8 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -66,7 +65,7 @@ func (e Entry) HasID() bool {
 
 // ClientMsgID returns the trimmed Persona client message id carried by the entry, if any.
 func (e Entry) ClientMsgID() string {
-	return FirstTrimmedNonEmpty(e.clientUserMessageID, e.clientUserMessageIDSnake, e.clientID)
+	return codexcache.FirstTrimmedNonEmpty(e.clientUserMessageID, e.clientUserMessageIDSnake, e.clientID)
 }
 
 // Text concatenates the entry's text input items separated by newlines.
@@ -100,18 +99,12 @@ func (e Entry) TextOnly() bool {
 // alone, is left out there, so the positions a client edits by do not count it.
 func Listed(text string) bool { return text != "" }
 
-// Internal reports whether queued text carries verified Persona supervision provenance.
-func Internal(text string) bool {
-	source := prompts.StructuredItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text})
-	return source != nil && source.Kind == proto.SourceSupervision
-}
-
 // ExtractSnapshot returns non-empty display texts and Persona client message ids from queue entries.
 func ExtractSnapshot(entries []Entry) (texts, clientIDs []string) {
 	texts = make([]string, 0, len(entries))
 	clientIDs = make([]string, 0, len(entries))
 	for _, e := range entries {
-		if tx := e.Text(); Listed(tx) && !Internal(tx) {
+		if tx := e.Text(); Listed(tx) && !codexcache.Internal(tx) {
 			texts = append(texts, tx)
 		}
 		if cid := e.ClientMsgID(); cid != "" {
@@ -125,7 +118,7 @@ func ExtractSnapshot(entries []Entry) (texts, clientIDs []string) {
 func ProjectSnapshot(entries []Entry) (texts, clientIDs []string, internal int) {
 	texts, clientIDs = ExtractSnapshot(entries)
 	for _, entry := range entries {
-		if Internal(entry.Text()) {
+		if codexcache.Internal(entry.Text()) {
 			internal++
 		}
 	}

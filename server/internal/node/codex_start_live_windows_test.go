@@ -115,13 +115,13 @@ func TestCodexStartWindowsLive(t *testing.T) {
 	if failed.id == neighbor.id {
 		t.Fatalf("both starts matched thread %s", failed.id)
 	}
-	n.codices = newCodexRegistry()
-	defer func() { n.codices = nil }()
+	resetCodexPool(n)
+	defer func() { n.codexPool = nil }()
 	n.logger = log.New(liveLog{t}, "node: ", 0)
 	identify, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	session := n.failedCodexSession(identify, failed.pane.String(), failed.began)
 	cancel()
-	if session != n.codexPublicID(codexHome, failed.id) {
+	if session != n.codexPool.PublicID(codexHome, failed.id) {
 		t.Fatalf("the failed start's pane identifies thread %q, want %s", session, failed.id)
 	}
 	if other := n.failedCodexSession(context.Background(), host.PaneRef{Kind: host.Orca, ID: "persona-test-none"}.String(), failed.began); other != "" {

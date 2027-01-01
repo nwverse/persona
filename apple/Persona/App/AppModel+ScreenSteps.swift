@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// Previous, Next and answers on a terminal dialog of several questions (#2970, ScreenStepsLogic). Every one goes out as
 /// the card's answer, so the node checks the dialog before it presses anything, and the hub reads the screen again after

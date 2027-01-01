@@ -108,11 +108,32 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_triage(input: String) -> Result<String> {
+        let snapshot =
+            serde_json::from_str(&input).map_err(|_| napi_ohos::Error::from_reason("triage: invalid input"))?;
+        let projection = persona_core::triage::project(&snapshot).map_err(napi_ohos::Error::from_reason)?;
+        to_json(&projection)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_sidebar_chats(input: String) -> Result<String> {
+        let snapshot = serde_json::from_str(&input)
+            .map_err(|_| napi_ohos::Error::from_reason("sidebar_chats: invalid snapshot"))?;
+        let sections = persona_core::sidebar_chats::project(&snapshot).map_err(napi_ohos::Error::from_reason)?;
+        to_json(&sections)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_session_search(input: String) -> Result<String> {
         let snapshot = serde_json::from_str(&input)
             .map_err(|_| napi_ohos::Error::from_reason("session_search: invalid snapshot"))?;
         let hits = persona_core::session_search::project(&snapshot).map_err(napi_ohos::Error::from_reason)?;
         to_json(&hits)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_inbox(input: String) -> Result<String> {
+        persona_core::inbox::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }
 
     #[napi(catch_unwind)]
