@@ -4839,7 +4839,9 @@ test('desktop close R7 hardening: profile isolation, consumed waits/dismissed ca
   nativeSteps = [qStep]
   resolveNext = () => ({ dismiss: true })
   await runtime.listNow()
-  await waitUntil('question card asked and dismissed', () => node.asked.length === 3 && !runtime.busy())
+  await waitUntil('question card asked and dismissed', () => node.asked.at(-1)?.kind === 'question' && !runtime.busy())
+  assert.equal(node.asked.at(-1).session_id, sessionId)
+  assert.equal(node.asked.filter(card => card.kind === 'question').length, 1)
   await assert.rejects(
     node.peer.call('session.close', { session_id: sessionId, force: true, expected_rev: 3 }),
     err => err?.code === 'agent_busy',

@@ -42,8 +42,8 @@ func HooksState(path string, want map[string]json.RawMessage) (string, error) {
 func EditHooks(path string, want map[string]json.RawMessage) (bool, error) {
 	return editCursorHooks(path, want)
 }
-func HooksWanted(bin, dir, home string) map[string]json.RawMessage {
-	return cursorHooksWanted(bin, dir, home)
+func HooksWanted(bin, dir, home string, resolveStable ...func(bin, dir, home string) string) map[string]json.RawMessage {
+	return cursorHooksWanted(bin, dir, home, resolveStable...)
 }
 
 func Root(home string) string              { return cursorRoot(home) }

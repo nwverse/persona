@@ -19,22 +19,34 @@ const (
 	MaxWakeRetryAfterSeconds = 60
 )
 
-// WakeState and WakingResponse re-export the shared waking contract types from
-// internal/proto so callers in hub and proxy code can consume them directly via
-// hubhealth without introducing application-layer exported records.
+// WakeStage, WakeState, and WakingResponse re-export the shared waking contract
+// types from internal/proto so callers in hub and proxy code can consume them
+// directly via hubhealth without introducing application-layer exported records.
 type (
+	WakeStage      = proto.WakeStage
 	WakeState      = proto.WakeState
 	WakingResponse = proto.WakingResponse
 )
 
 // NormalizeWakeStage maps empty or unrecognized stage strings to a canonical
-// domain-neutral wake stage (defaulting to WakeStageWaking).
-func NormalizeWakeStage(stage string) string {
+// domain-neutral wake stage (defaulting to proto.WakeStageWaking).
+func NormalizeWakeStage(stage string) proto.WakeStage {
 	normalized := proto.WakeStage(strings.ToLower(strings.TrimSpace(stage)))
 	if normalized.Valid() {
-		return string(normalized)
+		return normalized
 	}
-	return string(proto.WakeStageWaking)
+	return proto.WakeStageWaking
+}
+
+func wakingErrorMessage(stage proto.WakeStage) string {
+	switch stage {
+	case proto.WakeStageStarting:
+		return "Persona server is starting up; please try again shortly"
+	case proto.WakeStageProvisioning:
+		return "Persona server is being prepared; please try again shortly"
+	default:
+		return "Persona server is waking up; please try again shortly"
+	}
 }
 
 // ClampWakeRetryAfterSeconds clamps retryAfterSeconds into the valid positive
@@ -51,12 +63,13 @@ func ClampWakeRetryAfterSeconds(retryAfterSeconds int) int {
 }
 
 // NewWakingResponse builds a canonical WakingResponse payload with normalized
-// stage and clamped retry interval.
+// stage, human-readable error message, and clamped retry interval.
 func NewWakingResponse(stage string, retryAfterSeconds int, reason string) WakingResponse {
 	s := NormalizeWakeStage(stage)
 	retry := ClampWakeRetryAfterSeconds(retryAfterSeconds)
 	return WakingResponse{
 		Ready:     false,
+		Message:   wakingErrorMessage(s),
 		Code:      proto.CodeHubWaking,
 		Retryable: true,
 		Reason:    strings.TrimSpace(reason),

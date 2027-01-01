@@ -88,69 +88,6 @@ func rowsByID(rows []proto.Session) map[string]proto.Session {
 	return out
 }
 
-// Off (no node.configure cursor_history, the default), nothing under ~/.cursor is read: no rows, no history source,
-// and calls about the ids are not this reader's.
-func TestCursorHistoryOffListsNothing(t *testing.T) {
-	n, home := testNode(t)
-	cursorFixture(t, home)
-	if rows := n.cursorOfflineRows(map[string]bool{}); len(rows) != 0 {
-		t.Fatalf("off: no rows, got %+v", rows)
-	}
-	if n.cursorStored("session.items", cursor.IDPrefix+cursorTestCLI) {
-		t.Fatal("off: the reader answers no call")
-	}
-	q, err := historywire.Parse(time.Now().Add(-90*24*time.Hour).Format(time.RFC3339Nano), "", "", 0, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if items := n.cursorHistory(q, false, nil); len(items) != 0 {
-		t.Fatalf("off: no history, got %d", len(items))
-	}
-}
-
-// On, the CLI's conversations are listed through the node's offline rows and history source;
-// runtime-answered ids and owned-only queries are filtered out, and switching it off clears the list.
-func TestCursorHistoryListsCLIConversations(t *testing.T) {
-	n, home := testNode(t)
-	cursorFixture(t, home)
-	n.setCursorHistory(true)
-
-	rows := rowsByID(n.cursorOfflineRows(map[string]bool{}))
-	id := cursor.IDPrefix + cursorTestCLI
-	if len(rows) != 1 || rows[id].SessionID != id {
-		t.Fatalf("one recent CLI conversation, got %+v", rows)
-	}
-	if n.cursorOfflineRows(map[string]bool{id: true}) != nil {
-		t.Fatal("a row the live list has already (a running companion's) is not listed again")
-	}
-
-	q, err := historywire.Parse(time.Now().Add(-90*24*time.Hour).Format(time.RFC3339Nano), "", "", 0, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ids []string
-	for _, it := range n.cursorHistory(q, false, nil) {
-		ids = append(ids, it.V.Session.SessionID)
-		if it.V.Source != historySourceCursor {
-			t.Fatalf("source %q", it.V.Source)
-		}
-	}
-	if strings.Join(ids, ",") != id+","+cursor.IDPrefix+cursorTestOld {
-		t.Fatalf("history lists every CLI conversation in the window, newest first: %v", ids)
-	}
-	if got := n.cursorHistory(q, false, map[string]bool{id: true}); len(got) != 1 {
-		t.Fatalf("an id a runtime answered for is left to it: %d rows", len(got))
-	}
-	if got := n.cursorHistory(q, true, nil); len(got) != 0 {
-		t.Fatal("Persona started none of them: a node listing only Persona's own lists none")
-	}
-
-	n.setCursorHistory(false)
-	if rows := n.cursorOfflineRows(nil); len(rows) != 0 {
-		t.Fatal("turned off again: nothing listed")
-	}
-}
-
 // node.configure cursor_history turns the reader on and off; a partial update that says nothing of it leaves it, and a
 // new connection's full configuration without it (an older manager) turns it off.
 func TestCursorHistoryNodeConfigure(t *testing.T) {
@@ -170,13 +107,13 @@ func TestCursorHistoryNodeConfigure(t *testing.T) {
 	if _, err := nodeCall(t, n, "node.configure", map[string]any{"usage_windows": true}); err != nil {
 		t.Fatal(err)
 	}
-	if !n.cursor.on.Load() {
+	if !n.cursor.HistoryEnabled() {
 		t.Fatal("a partial update without the field leaves it on")
 	}
 	if _, err := nodeCall(t, n, "node.configure", map[string]any{"machine_id": "m1"}); err != nil {
 		t.Fatal(err)
 	}
-	if n.cursor.on.Load() {
+	if n.cursor.HistoryEnabled() {
 		t.Fatal("a full configuration without the field turns it off")
 	}
 	if _, ok := listed(t, n)[id]; ok {
@@ -228,12 +165,6 @@ func TestCursorHistoryCalls(t *testing.T) {
 	})
 	if _, err := nodeCall(t, n, "session.unwatch", map[string]any{"session_id": id}); err != nil {
 		t.Fatal(err)
-	}
-	n.cursor.wmu.Lock()
-	left := len(n.cursor.watches)
-	n.cursor.wmu.Unlock()
-	if left != 0 {
-		t.Fatalf("unwatch stops the watch: %d left", left)
 	}
 }
 

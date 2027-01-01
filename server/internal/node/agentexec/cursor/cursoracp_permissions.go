@@ -66,8 +66,15 @@ func loadCursorCLIConfigPermissions(home, cwd string) cursorCLIConfigPermissions
 	return out
 }
 
-func cursorACPAutoApprove(mode, toolName string, toolInput json.RawMessage, cwd, home string) bool {
-	return cursorACPAutoApproveWithPolicy(mode, toolName, toolInput, cwd, home, false)
+func cursorACPAutoApprove(mode, toolName string, toolInput json.RawMessage, cwd, home string, policies ...ReadonlyPolicy) bool {
+	return cursorACPAutoApproveWithPolicy(mode, toolName, toolInput, cwd, home, false, policies...)
+}
+
+func cursorPolicy(policies []ReadonlyPolicy) ReadonlyPolicy {
+	if len(policies) > 0 {
+		return policies[0]
+	}
+	return nil
 }
 
 // cursorACPAutoApproveWithPolicy evaluates Cursor ACP auto-approval rules. When
@@ -75,7 +82,8 @@ func cursorACPAutoApprove(mode, toolName string, toolInput json.RawMessage, cwd,
 // session invoking a structured Persona MCP tool), pure internal completion/handoff
 // report signals (report_to_supervisor, a2a_report) are also auto-approved in plan mode
 // unless explicitly denied by cli-config.json.
-func cursorACPAutoApproveWithPolicy(mode, toolName string, toolInput json.RawMessage, cwd, home string, readonlyReportBound bool) bool {
+func cursorACPAutoApproveWithPolicy(mode, toolName string, toolInput json.RawMessage, cwd, home string, readonlyReportBound bool, policies ...ReadonlyPolicy) bool {
+	policy := cursorPolicy(policies)
 	mode = normalizeCursorACPMode(mode)
 	// 1. bypassPermissions (Allow all): approve every request with allow-once.
 	if mode == proto.ModeBypass {
@@ -111,15 +119,15 @@ func cursorACPAutoApproveWithPolicy(mode, toolName string, toolInput json.RawMes
 	//    - Strictly read-only local Bash commands verified by the 4-layer AST allowlist
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
 	case "read":
-		return cursorACPReadInWorkspaceSafe(toolInput, cwd, home)
+		return cursorACPReadInWorkspaceSafe(policy, toolInput, cwd, home)
 	case "search", "grep", "glob":
-		return cursorACPSearchInWorkspaceSafe(toolInput, cwd, home)
+		return cursorACPSearchInWorkspaceSafe(policy, toolInput, cwd, home)
 	case "bash":
 		cmd := cursorACPExtractBashCommand(toolInput)
 		if cmd == "" {
 			return false
 		}
-		return cursorACPReadOnlyBash(unwrapShell(cmd), cwd, home)
+		return cursorACPReadOnlyBash(policy, unwrapShell(cmd), cwd, home)
 	}
 
 	// 5. Narrow internal completion/handoff signal exemption for verified bound read-only
@@ -152,8 +160,8 @@ func cursorACPIsReadonlyInternalReportTool(toolName string) bool {
 // and literal-only `echo`/`printf` (no expansions, no printf -v variable writes, and
 // no file-writing redirects). Working-directory changes are tracked structurally over
 // the AST so commands are validated against every directory they can actually run in.
-func cursorACPReadOnlyBash(cmd, cwd, home string) bool {
-	if localBashReadOnly(home, cmd, cwd, cwd) {
+func cursorACPReadOnlyBash(policy ReadonlyPolicy, cmd, cwd, home string) bool {
+	if localBashReadOnly(policy, home, cmd, cwd, cwd) {
 		return true
 	}
 	if len(cmd) == 0 || len(cmd) > inboxReadOnlyMaxBytes || truncatedCommandNoteRe.MatchString(cmd) {
@@ -216,7 +224,7 @@ func cursorACPReadOnlyBash(cmd, cwd, home string) bool {
 
 	possibleCwds := []string{cwd}
 	for _, stmt := range tree.Stmts {
-		okCwds, errCwds, ok := cursorACPCheckReadOnlyCmd(stmt.Cmd, possibleCwds, cwd, home, false, false)
+		okCwds, errCwds, ok := cursorACPCheckReadOnlyCmd(policy, stmt.Cmd, possibleCwds, cwd, home, false, false)
 		if !ok {
 			return false
 		}
@@ -263,7 +271,7 @@ func mergeCursorCwds(a, b []string) ([]string, bool) {
 // rejected inside them; `&&`/`||` and sequential statements propagate both
 // success and failure directory sets so fallback/subsequent commands are checked
 // against every directory they can actually execute in.
-func cursorACPCheckReadOnlyCmd(cmd syntax.Command, inCwds []string, cwd, home string, inPipe, piped bool) (okCwds, errCwds []string, ok bool) {
+func cursorACPCheckReadOnlyCmd(policy ReadonlyPolicy, cmd syntax.Command, inCwds []string, cwd, home string, inPipe, piped bool) (okCwds, errCwds []string, ok bool) {
 	switch x := cmd.(type) {
 	case *syntax.BinaryCmd:
 		if x.X == nil || x.Y == nil || x.X.Cmd == nil || x.Y.Cmd == nil {
@@ -271,19 +279,19 @@ func cursorACPCheckReadOnlyCmd(cmd syntax.Command, inCwds []string, cwd, home st
 		}
 		switch x.Op {
 		case syntax.Pipe, syntax.PipeAll:
-			if _, _, ok := cursorACPCheckReadOnlyCmd(x.X.Cmd, inCwds, cwd, home, true, false); !ok {
+			if _, _, ok := cursorACPCheckReadOnlyCmd(policy, x.X.Cmd, inCwds, cwd, home, true, false); !ok {
 				return nil, nil, false
 			}
-			if _, _, ok := cursorACPCheckReadOnlyCmd(x.Y.Cmd, inCwds, cwd, home, true, true); !ok {
+			if _, _, ok := cursorACPCheckReadOnlyCmd(policy, x.Y.Cmd, inCwds, cwd, home, true, true); !ok {
 				return nil, nil, false
 			}
 			return inCwds, inCwds, true
 		case syntax.AndStmt:
-			xOk, xErr, ok := cursorACPCheckReadOnlyCmd(x.X.Cmd, inCwds, cwd, home, inPipe, false)
+			xOk, xErr, ok := cursorACPCheckReadOnlyCmd(policy, x.X.Cmd, inCwds, cwd, home, inPipe, false)
 			if !ok {
 				return nil, nil, false
 			}
-			yOk, yErr, ok := cursorACPCheckReadOnlyCmd(x.Y.Cmd, xOk, cwd, home, inPipe, false)
+			yOk, yErr, ok := cursorACPCheckReadOnlyCmd(policy, x.Y.Cmd, xOk, cwd, home, inPipe, false)
 			if !ok {
 				return nil, nil, false
 			}
@@ -293,11 +301,11 @@ func cursorACPCheckReadOnlyCmd(cmd syntax.Command, inCwds []string, cwd, home st
 			}
 			return yOk, errOut, true
 		case syntax.OrStmt:
-			xOk, xErr, ok := cursorACPCheckReadOnlyCmd(x.X.Cmd, inCwds, cwd, home, inPipe, false)
+			xOk, xErr, ok := cursorACPCheckReadOnlyCmd(policy, x.X.Cmd, inCwds, cwd, home, inPipe, false)
 			if !ok {
 				return nil, nil, false
 			}
-			yOk, yErr, ok := cursorACPCheckReadOnlyCmd(x.Y.Cmd, xErr, cwd, home, inPipe, false)
+			yOk, yErr, ok := cursorACPCheckReadOnlyCmd(policy, x.Y.Cmd, xErr, cwd, home, inPipe, false)
 			if !ok {
 				return nil, nil, false
 			}
@@ -335,7 +343,7 @@ func cursorACPCheckReadOnlyCmd(cmd syntax.Command, inCwds []string, cwd, home st
 				if !ok || !pathWithinCanonicalDir(target, cwd) || identity.InSpace(target) {
 					return nil, nil, false
 				}
-				if !pathAllowed(home, target, cwd, false) {
+				if !pathAllowed(policy, home, target, cwd, false) {
 					return nil, nil, false
 				}
 				fi, err := os.Stat(target)
@@ -361,7 +369,7 @@ func cursorACPCheckReadOnlyCmd(cmd syntax.Command, inCwds []string, cwd, home st
 			return inCwds, inCwds, true
 		default:
 			for _, dir := range inCwds {
-				if !localCommandAllowed(home, words[0], words[1:], dir, piped) {
+				if !localCommandAllowed(policy, home, words[0], words[1:], dir, piped) {
 					return nil, nil, false
 				}
 			}
@@ -382,7 +390,7 @@ func cursorACPExtractBashCommand(toolInput json.RawMessage) string {
 	return strings.TrimSpace(in.Command)
 }
 
-func cursorACPReadInWorkspaceSafe(toolInput json.RawMessage, cwd, home string) bool {
+func cursorACPReadInWorkspaceSafe(policy ReadonlyPolicy, toolInput json.RawMessage, cwd, home string) bool {
 	if strings.TrimSpace(cwd) == "" {
 		return false
 	}
@@ -394,22 +402,22 @@ func cursorACPReadInWorkspaceSafe(toolInput json.RawMessage, cwd, home string) b
 	if !ok || !pathWithinCanonicalDir(absPath, cwd) || identity.InSpace(absPath) {
 		return false
 	}
-	return pathAllowed(home, absPath, cwd, false)
+	return pathAllowed(policy, home, absPath, cwd, false)
 }
 
-func cursorACPSearchInWorkspaceSafe(toolInput json.RawMessage, cwd, home string) bool {
+func cursorACPSearchInWorkspaceSafe(policy ReadonlyPolicy, toolInput json.RawMessage, cwd, home string) bool {
 	if strings.TrimSpace(cwd) == "" {
 		return false
 	}
 	rawPath := cursorACPInputPath(toolInput)
 	if rawPath == "" {
-		return pathAllowed(home, cwd, cwd, true)
+		return pathAllowed(policy, home, cwd, cwd, true)
 	}
 	absPath, ok := resolveCursorWorkspacePath(rawPath, cwd, home)
 	if !ok || !pathWithinCanonicalDir(absPath, cwd) || identity.InSpace(absPath) {
 		return false
 	}
-	return pathAllowed(home, absPath, cwd, true)
+	return pathAllowed(policy, home, absPath, cwd, true)
 }
 
 func joinRawPath(base, rel string) string {
