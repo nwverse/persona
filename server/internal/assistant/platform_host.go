@@ -453,26 +453,19 @@ func (s *Service) models() *models.Component {
 	}
 	s.modelsComponent.CompareAndSwap(nil, assembly.NewModels(s, s, s, s, assembly.ModelsPorts{
 		AdmissionLauncherGroups:  s.admissionLauncherGroups,
-		AgyNodeConfigureCall:     s.agyNodeConfigureCall,
 		AssistantDefaultLauncher: s.assistantDefaultLauncher,
 		AssistantID:              func() string { return s.id },
 		ModelPurposeAllowed: func(ctx context.Context, purpose string) bool {
 			v, _ := s.settingsLastGood(ctx)
 			return models.InboxTriageModelAllowed(ctx, inboxTriageEnabledOf(v), purpose)
 		},
-		BotmuxOwnerNodeCall: func(ctx context.Context, machine string) (devicewire.NodeCall, bool) {
-			return s.botmuxOwner().NodeCall(ctx, machine)
-		},
-		Canonical:               s.canonical,
 		ConversationMachine:     s.conversationMachine,
 		RootMachine:             func(sid, machine string) string { return s.rootMachine(machine, sid) },
 		SameConversationMachine: s.logicalHistory().SameConversationMachine,
 		DeviceLayer:             func() models.DeviceLayer { return s.devs },
 		ExternalScope:           s.externalScope,
 		ExternalStartScope:      s.externalStartScope,
-		FleetOn:                 s.fleetOn,
 		GatewayPool:             s.gatewayPool,
-		LauncherNow:             s.launcherNow,
 		LogicalAdapterPick:      s.logicalHistory().LogicalAdapterPick,
 		LogicalExecutionMachine: s.logicalExecutionMachine,
 		LogicalIndex: func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
@@ -481,9 +474,7 @@ func (s *Service) models() *models.Component {
 		LogicalLiveTarget:       func(machine string) (string, string, bool) { return s.logicalHistory().LogicalLiveTarget(machine) },
 		LogicalPickConversation: s.logicalHistory().LogicalPickConversation,
 		LogicalUpdatePick:       s.logicalHistory().LogicalUpdatePick,
-		MachineByName:           s.machineByName,
 		MachinePending:          s.machinePending,
-		MainMachine:             s.mainMachine,
 		NameDesktopStart:        func(machine string, started StartedSession) { s.agentNaming().NameDesktopStart(machine, started) },
 		NewLinkedTodo:           s.newLinkedTodo,
 		NodeSessionsWhere:       s.nodeSessionsWhere,
@@ -501,12 +492,9 @@ func (s *Service) models() *models.Component {
 				s.publishSessions(m.ID)
 			}
 		},
-		SameMachine:            s.sameMachine,
-		SavedEffectiveLauncher: s.savedEffectiveLauncher,
-		SavedLauncher:          s.savedLauncher,
-		SecretRefs:             func() models.LauncherSecrets { return secrets.ForModels(s.refs) },
-		Settings:               s.modelSettings,
-		SettleDelay:            s.settleDelay,
+		SavedLauncher: s.savedLauncher,
+		SecretRefs:    func() models.LauncherSecrets { return secrets.ForModels(s.refs) },
+		Settings:      s.modelSettings,
 		SpaceDispatchDefaults: func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput {
 			return trackdispatch.LaunchDefaults(s.spaceConversationDispatch(ctx, space))
 		},
@@ -521,9 +509,6 @@ func (s *Service) models() *models.Component {
 			return s.schedule().TaskTierCandidates(ctx, tier, machine, candidates, requireCatalog)
 		},
 		TaskViews:             func(ctx context.Context) []TaskView { return s.schedule().TaskViews(ctx) },
-		LimitOfTurn:           limitOfTurn,
-		LatestTurnError:       models.LatestTurnError,
-		LogicalRefusal:        logicalRefusal,
 		IsVisitorConversation: s.isConfirmedVisitor,
 		SwitchAllConversation: func(ctx context.Context, machine, sid string) (string, assistantwire.ModelConversationRole, string) {
 			return switchAllConversation(s, ctx, machine, sid)
@@ -534,10 +519,6 @@ func (s *Service) models() *models.Component {
 		HistoryTimeout:           func() time.Duration { return historyTimeout },
 		TaskStartTimeout:         func() time.Duration { return taskStartTimeout },
 		AgentStartListTimeout:    func() time.Duration { return agentStartListTimeout },
-		WithRequestDeviceMemo:    withRequestDeviceMemo,
-		WithoutRequestDeviceMemo: withoutRequestDeviceMemo,
-		WithRequestDevices:       withRequestDevices,
-		InRequestDeviceMemo:      func(ctx context.Context) bool { return requestDevicesMemo(ctx) != nil },
 		WorkflowBudgetController: func() *workflowbudget.Controller { return budgetCtrl(s) },
 		OnWorkflowBudgetResumed:  func(ctx context.Context, wf assistantwire.WorkflowID) { wakeBudgetPausedTasks(s, ctx, wf) },
 	}))

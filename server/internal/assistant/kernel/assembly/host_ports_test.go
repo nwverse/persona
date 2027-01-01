@@ -161,7 +161,6 @@ func TestModelsHostExplicitPorts(t *testing.T) {
 			Settings:                func(context.Context) models.SettingsView { return models.SettingsView{} },
 			ConversationMachine:     func(_ context.Context, _, m string) string { return m },
 			LogicalExecutionMachine: func(_ context.Context, m, _ string) string { return m },
-			LogicalRefusal:          func(context.Context, string) error { return nil },
 			ExternalScope:           func(context.Context, string, string) bool { return false },
 			ExternalStartScope:      func(context.Context, string, string, models.ModelPick) bool { return false },
 			ModelPurposeAllowed:     func(context.Context, string) bool { return true },
