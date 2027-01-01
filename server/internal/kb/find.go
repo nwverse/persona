@@ -590,7 +590,7 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 				return
 			}
 			readStart := time.Now()
-			c, ok := e.find.textAtObserved(stats[i].path, gen, stats[i], runStats)
+			c, ok := e.find.textAtObservedWithStore(e.Store, stats[i].path, gen, stats[i], runStats)
 			runStats.readDone(readStart, ok)
 			if !ok {
 				runStats.noteInterrupted()

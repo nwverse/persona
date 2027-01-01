@@ -134,7 +134,7 @@ func (s *Store) ingestStateView(source string, sc SourceChat) (*Chat, bool, rece
 		return nil, false, receiptView{}, err
 	}
 	var c Chat
-	exists, err := readJSON(s.entityPath(KindChat, id), &c)
+	exists, err := s.readCodecJSON(s.entityPath(KindChat, id), &c)
 	if err != nil {
 		return nil, false, rv, err
 	}
@@ -159,7 +159,7 @@ func (s *Store) ingestState(source string, sc SourceChat, cut time.Time) (*Chat,
 		return nil, false, r, err
 	}
 	var c Chat
-	exists, err := readJSON(s.entityPath(KindChat, id), &c)
+	exists, err := s.readCodecJSON(s.entityPath(KindChat, id), &c)
 	if err != nil {
 		return nil, false, r, err
 	}
@@ -316,7 +316,15 @@ func (s *Store) finishIngestLocked(in *ingestIntent, c *Chat, recovering bool) e
 	} else if err := s.finishReceiptDelta(in, c, recovering); err != nil {
 		return err
 	}
-	if err := s.writeIngest(s.path(KindChat, in.ChatID, "meta.json"), in.Meta); err != nil {
+	metaToWrite := in.Meta
+	if codec, _ := s.blobCodecConfig(); codec != nil {
+		sealed, err := s.sealBlob(KindChat, in.ChatID, "meta.json", in.Meta)
+		if err != nil {
+			return err
+		}
+		metaToWrite = sealed
+	}
+	if err := s.writeIngest(s.path(KindChat, in.ChatID, "meta.json"), metaToWrite); err != nil {
 		return err
 	}
 	s.reads.invalidate(KindChat)
@@ -383,6 +391,7 @@ func (s *Store) replaceReceiptBaseline(id string, raw []byte) error {
 func (s *Store) commitIngest(c *Chat, lines []ingestLine, receipts archiveDelta[messageReceiptEntries], selected bool, usual string, duplicates ...ingestLine) error {
 	messages := len(lines) != 0 || len(receipts.Entries.IDs) != 0 || len(receipts.Entries.Lines) != 0
 	committed := false
+	var committedMeta []byte
 	s.lockArchive()
 	defer func() {
 		s.unlockArchive()
@@ -391,6 +400,7 @@ func (s *Store) commitIngest(c *Chat, lines []ingestLine, receipts archiveDelta[
 				s.notify(KindChat, c.ID, "messages")
 			}
 			s.notify(KindChat, c.ID, "metadata")
+			s.notifyContextPut(KindChat, c.ID, committedMeta, "", false)
 		}
 	}()
 	if s.archiveClosed {
@@ -481,7 +491,7 @@ func (s *Store) commitIngest(c *Chat, lines []ingestLine, receipts archiveDelta[
 		}
 	}
 	current := map[string]json.RawMessage{}
-	existed, err := readJSON(s.entityPath(KindChat, c.ID), &current)
+	existed, err := s.readCodecJSON(s.entityPath(KindChat, c.ID), &current)
 	if err != nil {
 		return err
 	}
@@ -508,6 +518,7 @@ func (s *Store) commitIngest(c *Chat, lines []ingestLine, receipts archiveDelta[
 		return err
 	}
 	c.Persisted = true
+	committedMeta = in.Meta
 	committed = true
 	return nil
 }

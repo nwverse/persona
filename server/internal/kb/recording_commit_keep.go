@@ -91,7 +91,15 @@ func (s *Store) commitRecording(r *Recording, segs []RecordingSegment) error {
 func (s *Store) saveRecording(r *Recording, segs []RecordingSegment) (err error) {
 	s.recFilesMu.Lock()
 	s.metaMu.Lock()
-	defer func() { s.metaMu.Unlock(); s.recFilesMu.Unlock() }()
+	var committedMeta []byte
+	committed := false
+	defer func() {
+		s.metaMu.Unlock()
+		s.recFilesMu.Unlock()
+		if err == nil && committed {
+			s.notifyContextPut(KindRecording, string(r.ID), committedMeta, "", false)
+		}
+	}()
 	if err := s.recoverRecordingLocked(string(r.ID)); err != nil {
 		return err
 	}
@@ -101,7 +109,11 @@ func (s *Store) saveRecording(r *Recording, segs []RecordingSegment) (err error)
 	}
 	current := map[string]json.RawMessage{}
 	if before["meta.json"] != nil {
-		if err := json.Unmarshal(before["meta.json"], &current); err != nil {
+		metaPlain, err := s.openBlob(KindRecording, string(r.ID), "meta.json", before["meta.json"])
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(metaPlain, &current); err != nil {
 			return err
 		}
 	}
@@ -109,6 +121,14 @@ func (s *Store) saveRecording(r *Recording, segs []RecordingSegment) (err error)
 	meta, err := json.MarshalIndent(incoming, "", "  ")
 	if err != nil {
 		return err
+	}
+	metaDisk := append(meta, '\n')
+	if codec, _ := s.blobCodecConfig(); codec != nil {
+		sealed, err := s.sealBlob(KindRecording, string(r.ID), "meta.json", metaDisk)
+		if err != nil {
+			return err
+		}
+		metaDisk = sealed
 	}
 	type commitFile struct {
 		name string
@@ -128,7 +148,7 @@ func (s *Store) saveRecording(r *Recording, segs []RecordingSegment) (err error)
 			commitFile{"transcript.md", transcript},
 		)
 	}
-	files = append(files, commitFile{"meta.json", append(meta, '\n')})
+	files = append(files, commitFile{"meta.json", metaDisk})
 	undo, err := json.Marshal(recordingUndo{Version: 1, ID: string(r.ID), Files: before})
 	if err != nil {
 		return err
@@ -173,5 +193,7 @@ func (s *Store) saveRecording(r *Recording, segs []RecordingSegment) (err error)
 	*r = Recording{}
 	_ = json.Unmarshal(meta, r)
 	r.Persisted, r.Conv = true, conv
+	committedMeta = meta
+	committed = true
 	return nil
 }

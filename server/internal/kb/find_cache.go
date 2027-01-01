@@ -613,7 +613,7 @@ func (e *Engine) searchTextAtRel(p, rel string, gen uint64, recording *recording
 			return nil, fileStat{}, false
 		}
 	}
-	return e.find.textObserved(p, gen, stats)
+	return e.find.textObservedWithStore(e.Store, p, gen, stats)
 }
 
 func (c *findCache) removeTextLocked(p string) {
@@ -699,9 +699,17 @@ func (c *findCache) text(p string, gen uint64) (*findText, fileStat, bool) {
 	return c.textObserved(p, gen, nil)
 }
 
+func (c *findCache) textWithStore(s *Store, p string, gen uint64) (*findText, fileStat, bool) {
+	return c.textObservedWithStore(s, p, gen, nil)
+}
+
 // textObserved is text with the stat it performs reported to the search's counters. Search paths that do not stat
 // before reading still account for the os.Stat here; a nil stats keeps non-search callers unchanged.
 func (c *findCache) textObserved(p string, gen uint64, stats *searchRunStats) (*findText, fileStat, bool) {
+	return c.textObservedWithStore(nil, p, gen, stats)
+}
+
+func (c *findCache) textObservedWithStore(s *Store, p string, gen uint64, stats *searchRunStats) (*findText, fileStat, bool) {
 	fi, err := os.Stat(p)
 	stats.noteStat()
 	if err != nil {
@@ -716,10 +724,14 @@ func (c *findCache) textObserved(p string, gen uint64, stats *searchRunStats) (*
 		return t, st, true
 	}
 	c.mu.Unlock()
-	return c.readText(p, gen, st, stats)
+	return c.readTextWithStore(s, p, gen, st, stats)
 }
 
 func (c *findCache) readText(p string, gen uint64, st fileStat, stats *searchRunStats) (*findText, fileStat, bool) {
+	return c.readTextWithStore(nil, p, gen, st, stats)
+}
+
+func (c *findCache) readTextWithStore(s *Store, p string, gen uint64, st fileStat, stats *searchRunStats) (*findText, fileStat, bool) {
 	c.reads.Add(1)
 	stats.noteDiskRead()
 	// The text is read through one handle between two stats of it, so it is kept only under the stat of the file
@@ -735,13 +747,26 @@ func (c *findCache) readText(p string, gen uint64, st fileStat, stats *searchRun
 		return nil, st, false
 	}
 	st = read
-	s := string(searchableReplayText(p, raw)) // a copy: nothing kept points into raw, which the next read overwrites
+	decoded := raw
+	if s != nil {
+		plain, openErr := s.openFileIfSealed(p, raw)
+		if openErr != nil {
+			if cap(raw) <= findReadBufBytes {
+				clear(raw)
+				*buf = raw[:0]
+				c.readBuf.Put(buf)
+			}
+			return nil, st, false
+		}
+		decoded = plain
+	}
+	sText := string(searchableReplayText(p, decoded)) // a copy: nothing kept points into raw, which the next read overwrites
 	if cap(raw) <= findReadBufBytes {
 		clear(raw) // a deleted file's text does not stay behind in an idle buffer
 		*buf = raw[:0]
 		c.readBuf.Put(buf)
 	}
-	t := newFindText(st, s)
+	t := newFindText(st, sText)
 	t.gen = gen
 	if !kept || settling(st) {
 		return t, st, true // changing while read, or just now: used once, not kept
@@ -819,6 +844,10 @@ func (c *findCache) textAt(p string, gen uint64, st fileStat) (*findText, bool) 
 
 // On a cache miss readStable checks the opened handle, avoiding another path stat.
 func (c *findCache) textAtObserved(p string, gen uint64, st fileStat, stats *searchRunStats) (*findText, bool) {
+	return c.textAtObservedWithStore(nil, p, gen, st, stats)
+}
+
+func (c *findCache) textAtObservedWithStore(s *Store, p string, gen uint64, st fileStat, stats *searchRunStats) (*findText, bool) {
 	c.mu.Lock()
 	if t := c.texts[p]; t != nil && t.stat == st {
 		c.touchLocked(t, gen)
@@ -826,7 +855,7 @@ func (c *findCache) textAtObserved(p string, gen uint64, st fileStat, stats *sea
 		return t, true
 	}
 	c.mu.Unlock()
-	t, _, ok := c.readText(p, gen, st, stats)
+	t, _, ok := c.readTextWithStore(s, p, gen, st, stats)
 	return t, ok
 }
 

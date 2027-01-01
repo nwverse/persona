@@ -59,7 +59,10 @@ func (s *Store) recordingReadLocked(id, name string) ([]byte, error) {
 	}
 	if groupUndo != nil {
 		if raw, ok := groupUndo.Files[name]; ok {
-			return raw, nil
+			if raw == nil || name != "meta.json" {
+				return raw, nil
+			}
+			return s.openBlob(KindRecording, id, "meta.json", raw)
 		}
 	}
 	undo, err := s.readRecordingUndo(id)
@@ -68,14 +71,20 @@ func (s *Store) recordingReadLocked(id, name string) ([]byte, error) {
 	}
 	if undo != nil {
 		if raw, ok := undo.Files[name]; ok {
-			return raw, nil
+			if raw == nil || name != "meta.json" {
+				return raw, nil
+			}
+			return s.openBlob(KindRecording, id, "meta.json", raw)
 		}
 	}
 	raw, err := os.ReadFile(s.path(KindRecording, id, name))
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
-	return raw, err
+	if err != nil || name != "meta.json" {
+		return raw, err
+	}
+	return s.openBlob(KindRecording, id, "meta.json", raw)
 }
 
 // recordingTripleLocked reads the core recording triple (meta.json,
@@ -94,12 +103,24 @@ func (s *Store) recordingTripleLocked(id string) (map[string][]byte, error) {
 	for _, name := range recordingFiles {
 		if groupUndo != nil {
 			if raw, ok := groupUndo.Files[name]; ok {
+				if raw != nil && name == "meta.json" {
+					raw, err = s.openBlob(KindRecording, id, "meta.json", raw)
+					if err != nil {
+						return nil, err
+					}
+				}
 				files[name] = raw
 				continue
 			}
 		}
 		if undo != nil {
 			if raw, ok := undo.Files[name]; ok {
+				if raw != nil && name == "meta.json" {
+					raw, err = s.openBlob(KindRecording, id, "meta.json", raw)
+					if err != nil {
+						return nil, err
+					}
+				}
 				files[name] = raw
 				continue
 			}
@@ -107,6 +128,12 @@ func (s *Store) recordingTripleLocked(id string) (map[string][]byte, error) {
 		raw, err := os.ReadFile(s.path(KindRecording, id, name))
 		if err != nil && !os.IsNotExist(err) {
 			return nil, err
+		}
+		if raw != nil && name == "meta.json" {
+			raw, err = s.openBlob(KindRecording, id, "meta.json", raw)
+			if err != nil {
+				return nil, err
+			}
 		}
 		files[name] = raw
 	}
@@ -398,21 +425,34 @@ func (s *Store) recordingSearchOverlays(id string) (*kbdocCommitUndo, *recording
 
 // acceptedRecordingFile returns name from the newest pending journal, else from disk. The caller holds recFilesMu.
 func (s *Store) acceptedRecordingFile(id, name string, groupUndo *kbdocCommitUndo, undo *recordingUndo) ([]byte, bool) {
+	openIfMeta := func(raw []byte) ([]byte, bool) {
+		if raw == nil {
+			return nil, false
+		}
+		if name == "meta.json" {
+			plain, err := s.openBlob(KindRecording, id, "meta.json", raw)
+			if err != nil {
+				return nil, false
+			}
+			return plain, true
+		}
+		return raw, true
+	}
 	if groupUndo != nil {
 		if raw, ok := groupUndo.Files[name]; ok {
-			return raw, raw != nil
+			return openIfMeta(raw)
 		}
 	}
 	if undo != nil {
 		if raw, ok := undo.Files[name]; ok {
-			return raw, raw != nil
+			return openIfMeta(raw)
 		}
 	}
 	raw, err := os.ReadFile(s.path(KindRecording, id, name))
 	if err != nil {
 		return nil, false
 	}
-	return raw, true
+	return openIfMeta(raw)
 }
 
 // metas freezes every recording's metadata for Find's entry list through the same cache the hit reads use. An

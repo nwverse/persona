@@ -188,9 +188,8 @@ func (s *Store) prepareReplayMetadata(kind, id string, edit replayMetadataEdit, 
 	if edit.summary == "" {
 		return false, nil
 	}
-	path := s.path(kind, id, "summary.md")
 	next := replaySummaryBody(kind, edit.summary)
-	old, exists, err := readRegularFileStrict(path)
+	old, exists, err := s.readSummaryBytesStrict(kind, id)
 	if err != nil {
 		return false, err
 	}
@@ -202,7 +201,7 @@ func (s *Store) prepareReplayMetadata(kind, id string, edit replayMetadataEdit, 
 	}
 	changed := !bytes.Equal(old, next)
 	if changed {
-		if err := writeFile(path, next); err != nil {
+		if err := s.writeSummaryBytes(kind, id, next); err != nil {
 			return false, err
 		}
 	}

@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // testAEADCodec is a standard-library AES-256-GCM BlobCodec keyed by KeyScope.
@@ -683,5 +685,179 @@ func TestStoreSPIHooksConcurrentRace(t *testing.T) {
 	}
 	if codec.sealCalls.Load() == 0 || codec.openCalls.Load() == 0 {
 		t.Fatalf("expected non-zero codec calls, got seal=%d open=%d", codec.sealCalls.Load(), codec.openCalls.Load())
+	}
+}
+
+func TestStoreSPIConsistencyAcrossIngestTreeRecordingSearchNormalizedIDAndRestore(t *testing.T) {
+	sharedScope, err := SharedKeyScope("group-7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec := newTestAEADCodec(t, ScopePersonal, sharedScope)
+	backend := &recordedContextBackend{}
+
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Store: st}
+
+	// Scope resolver keyed by normalized ID for an item whose raw ID contains "/" and "<".
+	rawItemID := "folder/doc<alpha>"
+	safeItemID := SafeID(rawItemID)
+	if safeItemID == rawItemID {
+		t.Fatalf("expected SafeID(%q) to differ from raw ID", rawItemID)
+	}
+	st.SetBlobCodec(codec, func(kind, id, relPath string) KeyScope {
+		if kind == KindDoc && id == safeItemID {
+			return sharedScope
+		}
+		return ScopePersonal
+	})
+	st.SetContextBackend(backend)
+
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. Normalized ID scope resolution across PutItem -> ItemStrict -> Items.
+	if err := st.PutItem(&Item{
+		Kind: KindDoc, ID: rawItemID, Title: "Normalized Doc", Content: "UNIQUE_DOC_NEEDLE", Seen: now,
+	}); err != nil {
+		t.Fatalf("PutItem(rawItemID): %v", err)
+	}
+	if err := st.PutItem(&Item{
+		Kind: KindDoc, ID: "doc-search-1", Title: "Searchable Doc", Content: "SEALED_DOC_SEARCH_NEEDLE", Seen: now,
+	}); err != nil {
+		t.Fatalf("PutItem(doc-search-1): %v", err)
+	}
+	if it, ok, err := st.ItemStrict(KindDoc, rawItemID); err != nil || !ok || it.Content != "UNIQUE_DOC_NEEDLE" {
+		t.Fatalf("ItemStrict(rawItemID) = (%+v, %v, %v)", it, ok, err)
+	}
+	if items := st.Items(KindDoc); len(items) != 2 {
+		t.Fatalf("Items(KindDoc) = %+v, want 2", items)
+	}
+
+	// 2. Chat ingestion (create + second ingest on already-sealed meta.json) + ContextBackend callback.
+	sc := SourceChat{ID: "oc_ingest1", Kind: "dm", Name: "Ingest Sealed Chat"}
+	if _, err := eng.Ingest(context.Background(), named("mail"), sc, []SourceMessage{{ID: "m1", At: now, SenderName: "Alice", Text: "first line"}}); err != nil {
+		t.Fatalf("first Ingest: %v", err)
+	}
+	chatID := ChatID("mail", sc.ID)
+	chatMetaDisk, err := os.ReadFile(st.path(KindChat, chatID, "meta.json"))
+	if err != nil || !bytes.HasPrefix(chatMetaDisk, []byte("ENV1")) {
+		t.Fatalf("ingested chat meta.json not sealed: err=%v prefix=%q", err, chatMetaDisk[:min(4, len(chatMetaDisk))])
+	}
+	if _, err := eng.Ingest(context.Background(), named("mail"), sc, []SourceMessage{{ID: "m2", At: now.Add(time.Minute), SenderName: "Bob", Text: "second line"}}); err != nil {
+		t.Fatalf("second Ingest on sealed chat: %v", err)
+	}
+	if c, ok, err := st.ChatStrict(chatID); err != nil || !ok || c.Messages != 2 {
+		t.Fatalf("ChatStrict after 2 ingests = (%+v, %v, %v)", c, ok, err)
+	}
+
+	// 3. Direct project tree edits (parent + milestones) with sealed meta.json + ContextBackend callback.
+	if err := st.PutProject(&Project{Slug: "parent-p", Name: "Parent Project", Kind: "long", Status: "active", Created: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutProject(&Project{Slug: "child-p", Name: "Child Project", Kind: "short", Status: "active", Created: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSummary(KindProject, "child-p", "SEALED_PROJECT_SUMMARY_NEEDLE for search and prompt"); err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	putsBeforeTree := len(backend.puts)
+	backend.mu.Unlock()
+	if err := eng.setParentAs("child-p", "parent-p"); err != nil {
+		t.Fatalf("setParentAs on sealed project: %v", err)
+	}
+	if pr, ok, err := st.ProjectStrict("child-p"); err != nil || !ok || pr.Parent != "parent-p" {
+		t.Fatalf("ProjectStrict(child-p) after tree edit = (%+v, %v, %v)", pr, ok, err)
+	}
+	backend.mu.Lock()
+	putsAfterTree := len(backend.puts)
+	backend.mu.Unlock()
+	if putsAfterTree <= putsBeforeTree {
+		t.Fatalf("expected editProjectTree to emit ContextBackend.PutEntity")
+	}
+
+	// 4. Recording commit + subsequent putEntity metadata update with sealed meta.json.
+	recID := "11111111-1111-4111-8111-111111111111"
+	rec := &Recording{
+		ID:        recordingwire.ID(recID),
+		Kind:      RecordingNote,
+		Name:      "Sealed Recording",
+		StartedAt: now,
+		Revision:  1,
+		Complete:  true,
+	}
+	if err := st.saveRecording(rec, []RecordingSegment{{Start: 0, End: 2, Text: "recorded line"}}); err != nil {
+		t.Fatalf("saveRecording: %v", err)
+	}
+	recMetaDisk, err := os.ReadFile(st.path(KindRecording, recID, "meta.json"))
+	if err != nil || !bytes.HasPrefix(recMetaDisk, []byte("ENV1")) {
+		t.Fatalf("recording meta.json not sealed: err=%v", err)
+	}
+	loadedRec, ok := st.Recording(recID)
+	if !ok || loadedRec.Name != "Sealed Recording" {
+		t.Fatalf("Recording(%s) = (%+v, %v)", recID, loadedRec, ok)
+	}
+	loadedRec.Tags = []string{"sealed-tag"}
+	if err := st.putEntity(KindRecording, recID, loadedRec, &loadedRec.Tagging, true); err != nil {
+		t.Fatalf("putEntity(KindRecording) after saveRecording: %v", err)
+	}
+	reloadedRec, ok := st.Recording(recID)
+	if !ok || len(reloadedRec.Tags) != 1 || reloadedRec.Tags[0] != "sealed-tag" {
+		t.Fatalf("Recording(%s) after putEntity = (%+v, %v)", recID, reloadedRec, ok)
+	}
+
+	// 5. Search and project context readers decrypt sealed files (ProjectSummary, Matches, Find, UpdateSearchIndex).
+	if got := st.ProjectSummary("child-p", 40); !strings.HasPrefix(got, "SEALED_PROJECT_SUMMARY_NEEDLE") {
+		t.Fatalf("ProjectSummary(child-p) = %q, want decrypted prefix", got)
+	}
+	if matches := eng.Matches(KindProject, "child-p", "SEALED_PROJECT_SUMMARY_NEEDLE", 5); len(matches) == 0 {
+		t.Fatalf("Engine.Matches missed sealed summary.md")
+	}
+	if _, err := eng.UpdateSearchIndex(context.Background()); err != nil {
+		t.Fatalf("UpdateSearchIndex: %v", err)
+	}
+	found := eng.Find("SEALED_PROJECT_SUMMARY_NEEDLE", 5)
+	if len(found) == 0 {
+		t.Fatalf("Engine.Find missed sealed project summary after UpdateSearchIndex")
+	}
+	foundDoc := eng.Find("SEALED_DOC_SEARCH_NEEDLE", 5)
+	if len(foundDoc) == 0 {
+		t.Fatalf("Engine.Find missed sealed doc content")
+	}
+
+	// 6. RestoreProject reindexes both primary and merged project slugs.
+	if err := st.PutProject(&Project{Slug: "keep-proj", Name: "Keep Proj", Kind: "short", Status: "active", Created: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutProject(&Project{Slug: "merged-proj", Name: "Merged Proj", Kind: "short", Status: "merged", MergedInto: "keep-proj", Created: now}); err != nil {
+		t.Fatal(err)
+	}
+	trashEntry, err := eng.DeleteProject("keep-proj", now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("DeleteProject(keep-proj): %v", err)
+	}
+	if len(trashEntry.Merged) != 1 || trashEntry.Merged[0] != "merged-proj" {
+		t.Fatalf("expected merged-proj in trashEntry.Merged, got %+v", trashEntry.Merged)
+	}
+	backend.mu.Lock()
+	putsBeforeRestore := len(backend.puts)
+	backend.mu.Unlock()
+	if _, err := eng.RestoreProject(trashEntry.ID); err != nil {
+		t.Fatalf("RestoreProject: %v", err)
+	}
+	backend.mu.Lock()
+	restoredPuts := append([]EntityEnvelope(nil), backend.puts[putsBeforeRestore:]...)
+	backend.mu.Unlock()
+	restoredSet := map[string]bool{}
+	for _, env := range restoredPuts {
+		if env.Kind == KindProject {
+			restoredSet[string(env.ID)] = true
+		}
+	}
+	if !restoredSet["keep-proj"] || !restoredSet["merged-proj"] {
+		t.Fatalf("RestoreProject did not emit PutEntity for all restored projects: %+v", restoredSet)
 	}
 }

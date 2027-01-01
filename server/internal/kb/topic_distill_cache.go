@@ -232,7 +232,15 @@ func decodeTopicMark(raw []byte, err error) topicMark {
 
 // distillSummaryHash reads a chat summary's digest without keeping its text in the cache.
 func (s *Store) distillSummaryHash(id string) string {
-	return s.distillHashes.read(distillSourceKey{KindChat, id}, s.path(KindChat, id, "summary.md"), hashDistillSummary)
+	path := s.path(KindChat, id, "summary.md")
+	return s.distillHashes.read(distillSourceKey{KindChat, id}, path, func(raw []byte, err error) string {
+		if err == nil {
+			if decoded, openErr := s.openFileIfSealed(path, raw); openErr == nil {
+				raw = decoded
+			}
+		}
+		return hashDistillSummary(raw, err)
+	})
 }
 
 // hashDistillSummary uses any bytes returned with a read error, as Store.Summary does. An empty summary has no digest.

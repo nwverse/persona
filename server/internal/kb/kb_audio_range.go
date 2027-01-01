@@ -444,7 +444,7 @@ func (s *Store) audioWriteAuthorityAtLocked(id string, now time.Time) error {
 	if _, gone := s.tombstones()[id]; gone {
 		return recordingwire.ErrRecordingDeleted
 	}
-	raw, err := os.ReadFile(s.path(KindRecording, id, "meta.json"))
+	raw, err := s.readFileOpened(s.path(KindRecording, id, "meta.json"))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return ErrNotFound
@@ -748,7 +748,7 @@ const dayAudioFirstChunkTTL = 36 * time.Hour
 // an empty day recording. The caller holds rec.mu and recFilesMu, and has
 // already applied delete/trim/final/deadline authority and sample bounds.
 func (s *Store) ensureDayAudioFirstChunkWindowLocked(id string, rec *audioRangeRec, now time.Time) error {
-	raw, err := os.ReadFile(s.path(KindRecording, id, "meta.json"))
+	raw, err := s.readFileOpened(s.path(KindRecording, id, "meta.json"))
 	if err != nil {
 		return err
 	}

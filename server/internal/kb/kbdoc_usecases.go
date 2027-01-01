@@ -796,7 +796,7 @@ func (k *KBDoc) replaceMeetingLocked(rid string, raw []byte, expectRev int64) (i
 	// multi-step CommitDomain sees its own just-created domain and earlier meeting
 	// patches while .kbdoc-commit-undo.json shields external readers.
 	st.recFilesMu.RLock()
-	metaRaw, metaErr := os.ReadFile(st.path(KindRecording, rid, "meta.json"))
+	metaRaw, metaErr := st.readFileOpened(st.path(KindRecording, rid, "meta.json"))
 	var rec Recording
 	if metaErr != nil || json.Unmarshal(metaRaw, &rec) != nil {
 		st.recFilesMu.RUnlock()

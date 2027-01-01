@@ -107,13 +107,14 @@ func blobAAD(kind, id, file string) []byte {
 }
 
 func resolveBlobScope(resolver func(kind, id, relPath string) KeyScope, kind, id, file string) (KeyScope, error) {
+	safeID := SafeID(id)
 	scope := ScopePersonal
 	if resolver != nil {
-		relPath := filepath.ToSlash(filepath.Join(kind, SafeID(id), file))
-		scope = resolver(kind, id, relPath)
+		relPath := filepath.ToSlash(filepath.Join(kind, safeID, file))
+		scope = resolver(kind, safeID, relPath)
 	}
 	if !scope.Valid() {
-		return "", fmt.Errorf("invalid blob key scope %q for %s/%s/%s", scope, kind, SafeID(id), file)
+		return "", fmt.Errorf("invalid blob key scope %q for %s/%s/%s", scope, kind, safeID, file)
 	}
 	return scope, nil
 }
@@ -281,6 +282,46 @@ func (s *Store) readSummaryBytes(kind, id string) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	return plain, true, nil
+}
+
+func (s *Store) readSummaryBytesStrict(kind, id string) ([]byte, bool, error) {
+	p := s.path(kind, id, "summary.md")
+	raw, ok, err := readRegularFileStrict(p)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	codec, _ := s.blobCodecConfig()
+	if codec == nil {
+		return raw, true, nil
+	}
+	plain, err := s.openBlob(kind, id, "summary.md", raw)
+	if err != nil {
+		return nil, false, &fs.PathError{Op: "open summary", Path: p, Err: err}
+	}
+	return plain, true, nil
+}
+
+// openFileIfSealed decodes raw bytes through the configured BlobCodec if p is a codec-managed
+// entity metadata or summary path. When no codec is configured or p is unmanaged, raw is returned unchanged.
+func (s *Store) openFileIfSealed(p string, raw []byte) ([]byte, error) {
+	codec, _ := s.blobCodecConfig()
+	if codec == nil {
+		return raw, nil
+	}
+	kind, id, file, ok := s.blobTarget(p)
+	if !ok {
+		return raw, nil
+	}
+	return s.openBlob(kind, id, file, raw)
+}
+
+// readFileOpened reads p from disk and decodes it through BlobCodec when p is a codec-managed blob.
+func (s *Store) readFileOpened(p string) ([]byte, error) {
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
+	}
+	return s.openFileIfSealed(p, raw)
 }
 
 func (s *Store) writeSummaryBytes(kind, id string, plaintext []byte) error {

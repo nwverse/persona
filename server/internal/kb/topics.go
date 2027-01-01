@@ -84,7 +84,7 @@ type topicFile struct {
 
 func (s *Store) Topic(slug string) (*Topic, bool) {
 	var t Topic
-	ok, err := readJSON(s.path(KindTopic, slug, "meta.json"), &t)
+	ok, err := s.readCodecJSON(s.path(KindTopic, slug, "meta.json"), &t)
 	if !ok || err != nil || t.Slug == "" {
 		return nil, false
 	}

@@ -557,7 +557,7 @@ func (e *Engine) Get(kind, id string, recentChars int) (detail *Detail, err erro
 		project, err = e.projectDetail(d)
 		raw = d.Meta
 	} else {
-		raw, err = os.ReadFile(meta)
+		raw, err = e.Store.readFileOpened(meta)
 	}
 	if err != nil {
 		return nil, ErrNotFound

@@ -709,15 +709,17 @@ func (s *Store) editTopicParent(slug string, edit func(parent *string, t *Taggin
 	}
 	s.metaMu.Lock()
 	changed := false
+	var committedMeta []byte
 	defer func() {
 		s.metaMu.Unlock()
 		if err == nil && changed {
 			s.notify(KindTopic, slug, "metadata")
+			s.notifyContextPut(KindTopic, slug, committedMeta, "", false)
 		}
 	}()
 	path := s.entityPath(KindTopic, slug)
 	current := map[string]json.RawMessage{}
-	exists, err := readJSON(path, &current)
+	exists, err := s.readCodecJSON(path, &current)
 	if err != nil {
 		return err
 	}
@@ -749,7 +751,10 @@ func (s *Store) editTopicParent(slug string, edit func(parent *string, t *Taggin
 	before, _ := json.Marshal(current)
 	after, _ := json.Marshal(next)
 	if changed = string(before) != string(after); changed {
-		err = writeJSON(path, next)
+		err = s.writeEntityJSON(KindTopic, slug, path, next)
+		if err == nil {
+			committedMeta = after
+		}
 	}
 	return err
 }

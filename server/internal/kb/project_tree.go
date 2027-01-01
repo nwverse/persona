@@ -338,15 +338,17 @@ func (s *Store) editProjectTree(slug string, edit func(*treeFields) bool) (err e
 	}
 	s.metaMu.Lock()
 	changed := false
+	var committedMeta []byte
 	defer func() {
 		s.metaMu.Unlock()
 		if err == nil && changed {
 			s.notify(KindProject, slug, "metadata")
+			s.notifyContextPut(KindProject, slug, committedMeta, "", false)
 		}
 	}()
 	path := s.entityPath(KindProject, slug)
 	current := map[string]json.RawMessage{}
-	exists, err := readJSON(path, &current)
+	exists, err := s.readCodecJSON(path, &current)
 	if err != nil {
 		return err
 	}
@@ -378,7 +380,10 @@ func (s *Store) editProjectTree(slug string, edit func(*treeFields) bool) (err e
 	after, _ := json.Marshal(next)
 	changed = !bytes.Equal(before, after)
 	if changed {
-		err = writeJSON(path, next)
+		err = s.writeEntityJSON(KindProject, slug, path, next)
+		if err == nil {
+			committedMeta = after
+		}
 	}
 	return err
 }

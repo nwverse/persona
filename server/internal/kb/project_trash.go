@@ -236,10 +236,10 @@ func (e *Engine) RestoreProject(id string) (TrashEntry, error) {
 		return TrashEntry{}, ErrReadOnly
 	}
 	st := e.Store
-	var restoredSlug string
+	var restoredSlugs []string
 	defer func() {
-		if restoredSlug != "" {
-			st.notifyContextPut(KindProject, restoredSlug, nil, "", false)
+		for _, slug := range restoredSlugs {
+			st.notifyContextPut(KindProject, slug, nil, "", false)
 		}
 	}()
 	st.applyMu.Lock()
@@ -323,7 +323,7 @@ func (e *Engine) RestoreProject(id string) (TrashEntry, error) {
 	}
 	e.index(KindProject, p.Slug, p.Name, p.Tagging, p.OneLine, p.Updated)
 	st.notify(KindProject, p.Slug, "metadata")
-	restoredSlug = p.Slug
+	restoredSlugs = append([]string{p.Slug}, entry.Merged...)
 	st.syncIndexIfRelevant()
 	return entry, nil
 }
