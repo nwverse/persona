@@ -674,7 +674,7 @@ func (g *grantFixture) roundAs(id string, retried bool, earlier []proto.Item, ex
 		g.t.Fatalf("no task %s", id)
 	}
 	now := time.Now()
-	sess, err := g.s.schedule().RunTask(task, now, now, true, retried) // Run now: a round the hub starts too
+	sess, err := g.s.schedule().RunTask(task, now, now, false, retried) // a scheduled round the hub starts
 	if err != nil {
 		g.t.Fatal(err)
 	}

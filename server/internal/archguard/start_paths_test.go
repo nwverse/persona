@@ -56,7 +56,7 @@ var startWrappers = map[string]string{
 	// runTaskOnce opens its conversation through these two since #29249 (scheduled briefing pushes): its own start, and
 	// a briefing's start in the node's native session that it then resumes with the prompt.
 	"startScheduledConversation":     "a scheduled task's run start (schedule/schedule_execution_dispatch.go), called by runTaskOnce",
-	"startBriefingInNativeSession":   "a scheduled briefing's start in a native session (schedule/schedule_execution_dispatch.go), called by startScheduledConversation",
+	"startEmptyThreadThenSend":       "a scheduled briefing or trusted round's start in an empty native thread (schedule/schedule_execution_dispatch.go), called by startScheduledConversation",
 	"launchWorkTurn1PlanReplacement": "a planned task's Turn-1 zero-progress 503/529 failover replacement start (agents_work_turns.go), called only by tryWorkTurn1Failover",
 }
 

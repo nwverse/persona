@@ -393,7 +393,8 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		ex.Cwd = c.resolvedTaskCwd(ctx, here, ex.Cwd)
 	}
 	run.Execution = &ex
-	canNameSession := c.host.Models().LauncherAgent(ctx, here, launcher) == "claude"
+	launcherAgent := c.host.Models().LauncherAgent(ctx, here, launcher)
+	canNameSession := launcherAgent == "claude"
 	if t.RunSessionID != "" {
 		m, ok := c.host.Device(ctx, t.RunMachineID)
 		switch {
@@ -491,7 +492,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	if err := dispatch.check(ctx); err != nil {
 		return taskAttemptResult{err: err, handled: true}
 	}
-	sess, unknown, adopt, err := c.startScheduledConversation(ctx, t, briefingSnapshot, text, ex, canNameSession, dispatch)
+	sess, unknown, adopt, err := c.startScheduledConversation(ctx, t, briefingSnapshot, text, ex, canNameSession, launcherAgent, manual, dispatch)
 	if err != nil {
 		c.host.Logf("task %s: %v", t.ID, err)
 		return taskAttemptResult{task: t, run: run, err: err, unknown: unknown}

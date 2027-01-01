@@ -348,10 +348,14 @@ func (c *Component) OwnerRunCleanConversation(ctx context.Context, machine, sess
 		if !t.ownerRoundEligible() || !ownerConfigTrusted(t) {
 			return false
 		}
+		if !cleanRoundLauncherAgent(t.RunLauncher) {
+			return false // executor cannot prove a snapshot-free first turn
+		}
 		return true
 	}
 	// Pre-start registration window: the node may fetch context before AdoptConversation persists the session.
-	// A mismatched/unsupported id is ended and never leaves a registration for the returned session, so it fails here.
+	// Only capable executors register before sending; an unsupported executor's ordinary registration happens after
+	// its first fetch, and once adopted the saved RunLauncher gate above denies it.
 	if machine == "" {
 		return false
 	}
@@ -361,9 +365,13 @@ func (c *Component) OwnerRunCleanConversation(ctx context.Context, machine, sess
 	}
 	for i := range sc.Tasks {
 		t := sc.Tasks[i]
-		if t.ID == round.Task && t.ownerRoundEligible() && ownerConfigTrusted(t) {
-			return true
+		if t.ID != round.Task || !t.ownerRoundEligible() || !ownerConfigTrusted(t) {
+			continue
 		}
+		if t.RunLauncher != "" && !cleanRoundLauncherAgent(t.RunLauncher) {
+			return false
+		}
+		return true
 	}
 	return false
 }

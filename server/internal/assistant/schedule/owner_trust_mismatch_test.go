@@ -35,7 +35,7 @@ func TestTrustedRoundIDMismatchIsNotAdopted(t *testing.T) {
 	ex := TaskExecution{MachineID: "box", Launcher: "claude"}
 	now := time.Now()
 
-	first, _, adopt, err := c.startScheduledConversation(ctx, task, task, "prompt", ex, false, &scheduledDispatchTracker{})
+	first, _, adopt, err := c.startScheduledConversation(ctx, task, task, "prompt", ex, true, "claude", false, &scheduledDispatchTracker{})
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -57,7 +57,7 @@ func TestTrustedRoundIDMismatchIsNotAdopted(t *testing.T) {
 	}
 
 	// The next occurrence pre-registers a fresh id rather than reusing the mismatched conversation.
-	second, _, adoptAgain, err := c.startScheduledConversation(ctx, task, task, "prompt", ex, false, &scheduledDispatchTracker{})
+	second, _, adoptAgain, err := c.startScheduledConversation(ctx, task, task, "prompt", ex, true, "claude", false, &scheduledDispatchTracker{})
 	if err != nil {
 		t.Fatalf("second start: %v", err)
 	}

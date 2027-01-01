@@ -31,7 +31,7 @@ type WorkoutRouting struct {
 }
 
 // nativeThreadStartedError is a briefing's failure to send its prompt after its native thread was made
-// (startBriefingInNativeSession): a retry of the run would make another empty thread, so the node's preparation timeout
+// (startEmptyThreadThenSend): a retry of the run would make another empty thread, so the node's preparation timeout
 // is not retried there (isTransientPreDeliveryError).
 type nativeThreadStartedError struct{ error }
 
@@ -116,19 +116,25 @@ func TaskResumeParamsFor(t Task, text string, ex TaskExecution, compactIfFull bo
 	return params
 }
 
-func (c *Component) startScheduledConversation(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, canNameSession bool, dispatch *scheduledDispatchTracker) (proto.Session, bool, bool, error) {
+func (c *Component) startScheduledConversation(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, canNameSession bool, launcherAgent string, manual bool, dispatch *scheduledDispatchTracker) (proto.Session, bool, bool, error) {
 	ctx = c.withDefaultLauncher(ctx, task)
 	briefing := snapshot.ScheduledBriefingAllowed()
 	if briefing && !canNameSession {
-		sess, unknown, err := c.startBriefingInNativeSession(ctx, task, snapshot, text, ex, dispatch)
+		sess, unknown, err := c.startEmptyThreadThenSend(ctx, task, snapshot, text, ex, dispatch)
 		return sess, unknown, true, err
 	}
-	// A fingerprint-trusted owner round must prove its first turn has no live snapshot: pre-register the hub-provided
-	// session id before the node starts, so the agent's context fetch during session.start already sees the clean round.
-	trustedRound := task.ownerRoundEligible() && ownerConfigTrusted(task)
+	// A fingerprint-trusted owner round must prove its first turn has no live snapshot. Executors that cannot name
+	// the session id but can create an empty native thread (Codex) get the same proof by registering that thread
+	// before the first message. Other executors start normally and are not proven clean.
+	trustedRound := !manual && task.ownerRoundEligible() && ownerConfigTrusted(task)
+	nativeEmpty := trustedRound && !canNameSession && launcherAgent == "codex"
+	if nativeEmpty {
+		sess, unknown, err := c.startEmptyThreadThenSend(ctx, task, snapshot, text, ex, dispatch)
+		return sess, unknown, true, err
+	}
 	startedAt := time.Now()
 	var newID string
-	if briefing || trustedRound {
+	if briefing || (trustedRound && canNameSession) {
 		newID = c.host.NewGuestSessionID()
 		c.noteRunRound(ex.MachineID, newID, task.ID, "", task.promptRunID, startedAt, snapshot)
 	}
@@ -136,19 +142,30 @@ func (c *Component) startScheduledConversation(ctx context.Context, task, snapsh
 	// matched keeps the original meaning: a named id came back unchanged; rounds that did not name an id are the
 	// ordinary post-start registration path.
 	matched := newID != "" && sess.SessionID == newID && sess.MachineID == ex.MachineID
-	trustedMismatch := trustedRound && newID != "" && !matched
+	trustedMismatch := trustedRound && canNameSession && newID != "" && !matched
 	if newID != "" && (err != nil || !matched) {
 		c.EndRound(ex.MachineID, newID, task.ID)
 	}
-	// Register the actual conversation as before, except on a trusted-round id mismatch: that conversation cannot be
-	// proven snapshot-free, so it gets no clean round and the caller drops its adoption.
+	// Register the actual conversation as before, except on a Claude id mismatch: that conversation cannot be proven
+	// snapshot-free, so it gets no clean round and the caller drops its adoption.
 	if err == nil && !matched && !trustedMismatch {
 		c.noteRunRound(sess.MachineID, sess.SessionID, task.ID, "", task.promptRunID, startedAt, snapshot)
 	}
 	return sess, err != nil && c.host.SendUnknown(err), !trustedMismatch, err
 }
 
-func (c *Component) startBriefingInNativeSession(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
+// cleanRoundLauncherAgent reports which executors can prove the first turn snapshot-free before the hub sends it:
+// Claude names the conversation id; Codex creates an empty native thread that the hub registers before the first
+// message. Other agents (agy, older runtimes) pick their own id and must start normally, without clean proof.
+func cleanRoundLauncherAgent(agent string) bool {
+	switch agent {
+	case "claude", "codex":
+		return true
+	}
+	return false
+}
+
+func (c *Component) startEmptyThreadThenSend(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
 	sess, err := c.host.StartTaskConversation(ctx, task, "", ex, "")
 	if err != nil {
 		return sess, false, err

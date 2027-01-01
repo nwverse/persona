@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func mergedRunArgs(key, text string) json.RawMessage {
@@ -625,12 +626,8 @@ func seedLiveSnapshotForStart(t *testing.T, s *Service) {
 	}, nil, true, time.Millisecond, time.Now())
 }
 
-const cleanStartChatMarker = "CHAT_MARKER_51797"
-const cleanStartInboxMarker = "INBOX_MARKER_51797"
+const cleanStartChatMarker, cleanStartInboxMarker = "CHAT_MARKER_51797", "INBOX_MARKER_51797"
 
-// The agent's first context fetch can arrive while session.start is still being handled, before the returned id is
-// adopted. The pre-start round registration must already make that conversation's context snapshot-free, for an
-// ordinary new conversation and for fresh_each_run.
 func TestCleanRoundContextDuringSessionStart(t *testing.T) {
 	for _, fresh := range []bool{false, true} {
 		name := "ordinary"
@@ -645,7 +642,6 @@ func TestCleanRoundContextDuringSessionStart(t *testing.T) {
 			}
 			setTasks(g.s, task)
 			seedLiveSnapshotForStart(t, g.s)
-
 			var duringStart ContextResult
 			var requestedID string
 			hook := func(ctx context.Context, p DeviceCall) error {
@@ -670,14 +666,12 @@ func TestCleanRoundContextDuringSessionStart(t *testing.T) {
 			for _, method := range []string{DeviceSessionStart, DeviceAssistantPrepare, DeviceAssistantSend} {
 				g.f.beforeNodeCall(method, hook)
 			}
-			// A node that honors the requested id returns it.
 			g.f.startReply = func(a map[string]any, sess *proto.Session) *proto.StartInstead {
 				if id, _ := a["new_session_id"].(string); id != "" {
 					sess.SessionID = id
 				}
 				return nil
 			}
-
 			_, session := g.round("deps", nil)
 			if session == "" || session != requestedID {
 				t.Fatalf("session=%q requested=%q", session, requestedID)
@@ -691,11 +685,9 @@ func TestCleanRoundContextDuringSessionStart(t *testing.T) {
 		})
 	}
 }
-
 func TestEligibleScheduleContextOmitsLiveSnapshot(t *testing.T) {
 	g := newGrantFixture(t)
 	machine, session := g.round("deps", nil)
-
 	text := g.s.Context(context.Background(), ContextParams{MachineID: machine, SessionID: session}).Text
 	if strings.Contains(text, "现在：") {
 		t.Fatalf("eligible scheduled round carried the live snapshot:\n%s", text)
@@ -703,8 +695,6 @@ func TestEligibleScheduleContextOmitsLiveSnapshot(t *testing.T) {
 	if !g.s.schedule().OwnerRunCleanConversation(context.Background(), machine, session) {
 		t.Fatal("the persisted run conversation should be clean")
 	}
-
-	// Restart: a new Service over the same store reaches the same decision without an in-memory marker.
 	restarted := newServiceOn(t, g.f, g.s.store())
 	if !restarted.schedule().OwnerRunCleanConversation(context.Background(), machine, session) {
 		t.Fatal("clean decision must survive restart from persisted task state")
@@ -713,8 +703,6 @@ func TestEligibleScheduleContextOmitsLiveSnapshot(t *testing.T) {
 	if strings.Contains(restartedText, "现在：") {
 		t.Fatalf("restarted eligible round carried the live snapshot:\n%s", restartedText)
 	}
-
-	// A facts-bearing (ineligible) task keeps its snapshot.
 	task := depsTask()
 	task.ID = "facts"
 	task.Facts = true
@@ -726,14 +714,11 @@ func TestEligibleScheduleContextOmitsLiveSnapshot(t *testing.T) {
 	}
 }
 
-// Saving the full editor form unchanged attests a legacy task, and its next run conversation then auto-starts without
-// the owner's Start. A toggle-only body carries no definition and must not attest (covered in the schedule routes tests).
 func TestEditorSaveAttestsDefinitionAndNextRoundAutoStarts(t *testing.T) {
 	g := newGrantFixture(t)
 	stored, _ := taskByID(g.s, "deps")
 	stored.OwnerConfigTrust = nil
 	setTasks(g.s, stored)
-
 	body := `{"title":"Dependency update","prompt":"Update the app's dependencies and open a PR","repeat":"daily","time":"09:00","enabled":true}`
 	rec := request(g.s, "PUT", "/api/v1/assistant/tasks/deps", body)
 	if rec.Code != 200 {
@@ -743,26 +728,21 @@ func TestEditorSaveAttestsDefinitionAndNextRoundAutoStarts(t *testing.T) {
 	if !saved.HasOwnerTrust() || saved.OwnerTrustFingerprint() != schedule.OwnerConfigFingerprint(saved) {
 		t.Fatalf("the unchanged full form must attest: %+v", saved)
 	}
-
 	machine, session := g.round("deps", nil)
 	if _, out := g.plan(machine, session, "/wt/app/deps"); !strings.Contains(out, "without asking") {
 		t.Fatalf("the next round after an unchanged editor save waited for Start: %s", out)
 	}
 }
 
-// Moved from the root schedule_*_test.go files: root Service wiring (task-plan tool, HTTP start and the cardbook queue) that stays in the assistant root.
-
 func TestScheduledRunRerunsInNewChatWhilePermissionCardWaits(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
 	setTasks(h, schedule.Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
-
 	first, err := runNow(t, h, "p")
 	if err != nil || first.SessionID == "" {
 		t.Fatalf("first run: %+v err=%v", first, err)
 	}
 	old := first.SessionID
-
 	ix := proto.Interaction{ID: "ix_perm", MachineID: "server", SessionID: old, Kind: proto.IxPermission, ToolName: "Bash", CreatedAt: time.Now()}
 	q := n.withQueue(ix)
 	pendCard(h, cardbooktest.Card{Ix: ix})
@@ -770,8 +750,6 @@ func TestScheduledRunRerunsInNewChatWhilePermissionCardWaits(t *testing.T) {
 		SessionID: old, Status: proto.StatusBlocked, State: proto.StateNeedsYou,
 		PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute),
 	})
-
-	// The due occurrence diverts to a new conversation and tells once.
 	second, err := runNow(t, h, "p")
 	if err != nil {
 		t.Fatalf("second run should start a new conversation: %v", err)
@@ -785,15 +763,12 @@ func TestScheduledRunRerunsInNewChatWhilePermissionCardWaits(t *testing.T) {
 	if task, _ := taskByID(h, "p"); task.RunSessionID != second.SessionID {
 		t.Fatalf("the task adopts the new conversation: %+v", task)
 	}
-
-	// The old card is still pending in the old conversation and nobody answered it.
 	if !h.fleet.cards.Has("ix_perm") {
 		t.Fatal("the old permission card was removed")
 	}
 	if len(q.answered) != 0 {
 		t.Fatalf("the scheduler must not answer the card: %+v", q.answered)
 	}
-
 	notices := permissionRerunNotices(n)
 	if len(notices) != 1 {
 		t.Fatalf("exactly one rerun notice, got %d: %+v", len(notices), notices)
@@ -804,8 +779,6 @@ func TestScheduledRunRerunsInNewChatWhilePermissionCardWaits(t *testing.T) {
 	if !strings.Contains(notices[0].Body, "新对话") {
 		t.Fatalf("body should explain the new conversation: %q", notices[0].Body)
 	}
-
-	// The next occurrence continues in the new conversation; the same wait is not notified again.
 	third, err := runNow(t, h, "p")
 	if err != nil {
 		t.Fatalf("third run: %v", err)
@@ -821,15 +794,12 @@ func TestScheduledRunRerunsInNewChatWhilePermissionCardWaits(t *testing.T) {
 	}
 }
 
-// The permission-card rerun opens the switched conversation through the same pre-start registration: its first
-// context fetch during the new conversation's start must also be snapshot-free.
 func TestCleanRoundContextDuringPermissionSwitchStart(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
 	task := withOwnerTrust(schedule.Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
 	setTasks(h, task)
 	seedLiveSnapshotForStart(t, h)
-
 	type seen struct {
 		text  string
 		clean bool
@@ -854,7 +824,6 @@ func TestCleanRoundContextDuringPermissionSwitchStart(t *testing.T) {
 	n.beforeNodeCall(DeviceAssistantPrepare, hook)
 	n.beforeNodeCall(DeviceAssistantSend, hook)
 	n.beforeNodeCall(DeviceSessionStart, hook)
-
 	first, err := runNow(t, h, "p")
 	if err != nil || first.SessionID == "" {
 		t.Fatalf("first run: %+v err=%v", first, err)
@@ -864,7 +833,6 @@ func TestCleanRoundContextDuringPermissionSwitchStart(t *testing.T) {
 	n.withQueue(ix)
 	pendCard(h, cardbooktest.Card{Ix: ix})
 	n.setSessions("server", proto.Session{SessionID: old, Status: proto.StatusBlocked, State: proto.StateNeedsYou, PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute)})
-
 	second, err := runNow(t, h, "p")
 	if err != nil || second.SessionID == "" || second.SessionID == old {
 		t.Fatalf("switch run: %+v err=%v", second, err)
@@ -880,7 +848,6 @@ func TestCleanRoundContextDuringPermissionSwitchStart(t *testing.T) {
 		t.Fatalf("the switched first-turn context carried chat/inbox content:\n%s", got.text)
 	}
 }
-
 func TestPermissionWaitRerunSurvivesRestart(t *testing.T) {
 	n := newFakeHub().withMachine()
 	st := &memStore{}
@@ -889,7 +856,6 @@ func TestPermissionWaitRerunSurvivesRestart(t *testing.T) {
 	if err := h.schedule().SaveLocked(sc, sc.Tasks); err != nil {
 		t.Fatal(err)
 	}
-
 	first, err := runNow(t, h, "p")
 	if err != nil || first.SessionID == "" {
 		t.Fatalf("first run: %+v err=%v", first, err)
@@ -902,7 +868,6 @@ func TestPermissionWaitRerunSurvivesRestart(t *testing.T) {
 		SessionID: old, Status: proto.StatusBlocked, State: proto.StateNeedsYou,
 		PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute),
 	})
-
 	second, err := runNow(t, h, "p")
 	if err != nil || second.SessionID == old || second.SessionID == "" {
 		t.Fatalf("rerun in a new conversation: %+v err=%v", second, err)
@@ -910,17 +875,13 @@ func TestPermissionWaitRerunSurvivesRestart(t *testing.T) {
 	if got := permissionRerunNotices(n); len(got) != 1 {
 		t.Fatalf("one notice before restart, got %d", len(got))
 	}
-
 	h.Close()
 	h2 := newServiceOn(t, n, st)
-
-	// The node reports the old conversation still blocked with its card after restart.
 	pendCard(h2, cardbooktest.Card{Ix: ix})
 	n.setSessions("server", proto.Session{
 		SessionID: old, Status: proto.StatusBlocked, State: proto.StateNeedsYou,
 		PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute),
 	})
-
 	third, err := runNow(t, h2, "p")
 	if err != nil {
 		t.Fatalf("run after restart: %v", err)
@@ -935,7 +896,6 @@ func TestPermissionWaitRerunSurvivesRestart(t *testing.T) {
 		t.Fatalf("no card answer after restart: %+v", q.answered)
 	}
 }
-
 func permissionRerunNotices(n *fakeHub) []Notification {
 	var out []Notification
 	for _, p := range n.pushed() {
@@ -945,7 +905,6 @@ func permissionRerunNotices(n *fakeHub) []Notification {
 	}
 	return out
 }
-
 func blockPermissionCard(t *testing.T, n *fakeHub, h *Service, machine, session, id string) {
 	t.Helper()
 	ix := proto.Interaction{ID: id, MachineID: machine, SessionID: session, Kind: proto.IxPermission, ToolName: "Bash", CreatedAt: time.Now()}
@@ -955,28 +914,22 @@ func blockPermissionCard(t *testing.T, n *fakeHub, h *Service, machine, session,
 		PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute),
 	})
 }
-
 func TestPermissionCardSwitchBoundSkipsThirdChat(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
 	setTasks(h, schedule.Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
-
 	first, err := runNow(t, h, "p")
 	if err != nil || first.SessionID == "" {
 		t.Fatalf("first run: %+v err=%v", first, err)
 	}
 	old := first.SessionID
 	blockPermissionCard(t, n, h, "server", old, "ix_old")
-
 	second, err := runNow(t, h, "p")
 	if err != nil || second.SessionID == "" || second.SessionID == old {
 		t.Fatalf("first card rerun should open a new conversation: %+v err=%v", second, err)
 	}
 	switched := second.SessionID
-
-	// The switched conversation stops on its own unanswered card; the old one is still pending.
 	blockPermissionCard(t, n, h, "server", switched, "ix_new")
-
 	third, err := runNow(t, h, "p")
 	if err == nil || third.SessionID != "" {
 		t.Fatalf("the bounded occurrence should be a busy skip, got session=%q err=%v", third.SessionID, err)
@@ -998,7 +951,6 @@ func TestPermissionCardSwitchBoundSkipsThirdChat(t *testing.T) {
 		t.Fatalf("the bounded occurrence should be recorded skipped: %+v", run)
 	}
 }
-
 func TestPermissionCardSwitchBoundSurvivesRestart(t *testing.T) {
 	n := newFakeHub().withMachine()
 	st := &memStore{}
@@ -1007,7 +959,6 @@ func TestPermissionCardSwitchBoundSurvivesRestart(t *testing.T) {
 	if err := h.schedule().SaveLocked(sc, sc.Tasks); err != nil {
 		t.Fatal(err)
 	}
-
 	first, err := runNow(t, h, "p")
 	if err != nil || first.SessionID == "" {
 		t.Fatalf("first run: %+v err=%v", first, err)
@@ -1020,14 +971,12 @@ func TestPermissionCardSwitchBoundSurvivesRestart(t *testing.T) {
 	}
 	switched := second.SessionID
 	blockPermissionCard(t, n, h, "server", switched, "ix_new")
-
 	h.Close()
 	h2 := newServiceOn(t, n, st)
 	pendCard(h2, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_old", MachineID: "server", SessionID: old, Kind: proto.IxPermission, CreatedAt: time.Now()}})
 	pendCard(h2, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_new", MachineID: "server", SessionID: switched, Kind: proto.IxPermission, CreatedAt: time.Now()}})
 	n.setSessions("server", proto.Session{SessionID: old, Status: proto.StatusBlocked, State: proto.StateNeedsYou, PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute)})
 	n.setSessions("server", proto.Session{SessionID: switched, Status: proto.StatusBlocked, State: proto.StateNeedsYou, PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute)})
-
 	third, err := runNow(t, h2, "p")
 	if err == nil || third.SessionID != "" {
 		t.Fatalf("restart bounded skip expected, got session=%q err=%v", third.SessionID, err)
@@ -1037,12 +986,9 @@ func TestPermissionCardSwitchBoundSurvivesRestart(t *testing.T) {
 	}
 }
 
-// Moved from the root schedule_*_test.go files: root Service wiring (task-plan tool, HTTP start and the cardbook queue) that stays in the assistant root.
-
 func toolResult() proto.Item {
 	return proto.Item{Role: "user", Kind: proto.KindToolResult, Text: "ok"}
 }
-
 func TestScheduledRoundWithoutTrustedCleanRoundWaits(t *testing.T) {
 	t.Run("not a round the hub started", func(t *testing.T) {
 		g := newGrantFixture(t)
@@ -1082,7 +1028,6 @@ func TestScheduledRoundWithoutTrustedCleanRoundWaits(t *testing.T) {
 		}
 	})
 }
-
 func TestInventoryCleanupApprovalStillWaitsForOwnerStart(t *testing.T) {
 	for _, step := range []string{"irreversible", "outward", "money"} {
 		t.Run(step, func(t *testing.T) {
@@ -1103,8 +1048,6 @@ func TestInventoryCleanupApprovalStillWaitsForOwnerStart(t *testing.T) {
 			if !task.HasOwnerTrust() || task.OwnerTrustFingerprint() == "" {
 				t.Fatal("the owner fingerprint was lost from the schedule")
 			}
-
-			// The owner starts this one plan; the fingerprint is not rewritten and no kind grant is stored.
 			w := httptest.NewRecorder()
 			g.s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/task-plans/"+id+"/start",
 				strings.NewReader(`{"remember":true}`)))
@@ -1117,5 +1060,69 @@ func TestInventoryCleanupApprovalStillWaitsForOwnerStart(t *testing.T) {
 				t.Fatalf("the Start changed the owner fingerprint: before=%q after=%q", task.OwnerTrustFingerprint(), again.OwnerTrustFingerprint())
 			}
 		})
+	}
+}
+
+func TestRoundInRepoScopeIsCoveredByPreviousRound(t *testing.T) {
+	g := newGrantFixture(t)
+	machine, session := g.round("deps", nil)
+	out, err := roundTaskPlan(g, machine, session, "/wt/app/deps-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	g.s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/task-plans/"+planIDPattern.FindString(out)+"/start", strings.NewReader(`{}`)))
+	waitFor(t, "the first round's agent", func() bool { return startCount(g.f) == 1 && len(onlyTodo(g.s).Agents) == 1 })
+	firstID := onlyTodo(g.s).ID
+	g.s.schedule().EndRound(machine, session, "deps")
+	if _, ok, err := g.s.schedule().ForgetConversation(context.Background(), "deps"); err != nil || !ok {
+		t.Fatalf("forget the conversation: ok=%v err=%v", ok, err)
+	}
+	machine, session2 := g.round("deps", nil)
+	if session2 == session {
+		t.Fatalf("the next round reused the first conversation")
+	}
+	out2, err := roundTaskPlan(g, machine, session2, "/wt/app/deps-1")
+	if err != nil {
+		t.Fatalf("a confirmed same-scope duplicate is auto-covered, not refused: %v", err)
+	}
+	planID := planIDPattern.FindString(out2)
+	waitFor(t, "the covered round's plan to settle", func() bool {
+		p, perr := g.s.loadPlan(context.Background(), planID)
+		return perr == nil && p.State == planDismissed
+	})
+	p, err := g.s.loadPlan(context.Background(), planID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Tasks) != 1 || !p.Tasks[0].Skipped || p.Tasks[0].CoveredBy == nil || p.Tasks[0].CoveredBy.TodoID != wireids.TodoID(firstID) {
+		t.Fatalf("second round plan = %+v, want dismissed task covered by %s", p.Tasks, firstID)
+	}
+	if starts := startCount(g.f); starts != 1 {
+		t.Fatalf("covered round started %d agents, want only the first", starts)
+	}
+	if first := newestRun(t, g.s, "deps", session); first.Status != schedule.RunOK {
+		t.Fatalf("the previous round's run = %+v, want it left ok", first)
+	}
+	if run := newestRun(t, g.s, "deps", session2); run.Status != schedule.RunOK {
+		t.Fatalf("the covered round's run = %+v, want ok (the plan was covered, not refused)", run)
+	}
+}
+
+func TestRoundRefusedForItsOwnTaskKeepsItsRun(t *testing.T) {
+	g := newGrantFixture(t)
+	machine, session := g.round("deps", nil)
+	out, err := roundTaskPlan(g, machine, session, "/wt/app/deps-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	g.s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/task-plans/"+planIDPattern.FindString(out)+"/start", strings.NewReader(`{}`)))
+	waitFor(t, "the round's agent", func() bool { return startCount(g.f) == 1 && len(onlyTodo(g.s).Agents) == 1 })
+	if _, err := roundTaskPlan(g, machine, session, "/wt/app/deps-1"); err == nil || !strings.Contains(err.Error(), "matches this request") {
+		t.Fatalf("the round's same task planned again: %v", err)
+	}
+	if run := newestRun(t, g.s, "deps", session); run.Status != schedule.RunOK || run.Error != "" {
+		t.Fatalf("the round's run = %+v, want it left as it was", run)
 	}
 }
