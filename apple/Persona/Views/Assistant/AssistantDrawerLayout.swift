@@ -208,6 +208,9 @@ struct AssistantDrawerLayout<Sidebar: View, Page: View, CodexRail: View>: View {
     var codexRailEdge: HorizontalEdge? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #if os(iOS)
+    @StoredValue(CompactFloatingChromePrefs.enabledKey) private var compactFloatingChrome = CompactFloatingChromePrefs.enabledByDefault
+    #endif
     @ViewBuilder var sidebar: Sidebar
     var page: Page
     @ViewBuilder var codexRail: CodexRail
@@ -237,13 +240,31 @@ struct AssistantDrawerLayout<Sidebar: View, Page: View, CodexRail: View>: View {
             let codexOverlay = activeCodexEdge != nil
             let width = (history || codexOverlay) ? geo.size.width : min(geo.size.width * 0.82, 380)
             let inPlace = railEdge != nil || history || codexOverlay
-            let top = SplitTopPadState.pad(sideBars: !history && (sideBars || railEdge != nil || codexOverlay), listSafeTop: 0,
-                                           own: geo.safeAreaInsets.top, minimum: SplitTopPadState.minimum)
+            let hasSideBars = !history && (sideBars || railEdge != nil || codexOverlay)
+            let sidebarTop = SplitTopPadState.pad(sideBars: hasSideBars, listSafeTop: 0,
+                                                  own: geo.safeAreaInsets.top, minimum: SplitTopPadState.minimum)
+            #if os(iOS)
+            let foldedCompactRail = CompactFloatingFoldedRailLayout.isActive(
+                preferenceEnabled: compactFloatingChrome,
+                isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+                isCompactWidth: horizontalSizeClass == .compact,
+                railEdge: activeCodexEdge,
+                windowWidth: fullWindowWidth
+            )
+            let pageTop = CompactFloatingFoldedRailLayout.pageTopPad(
+                sideBars: hasSideBars,
+                ownSafeTop: geo.safeAreaInsets.top,
+                minimum: SplitTopPadState.minimum,
+                foldedCompactRail: foldedCompactRail
+            )
+            #else
+            let pageTop = sidebarTop
+            #endif
             let travel = codexOverlay
                 ? width * Theme.Shell.codexDrawerDragShare
                 : (history ? width * Theme.PhoneChats.historyTravel : width)
             ZStack(alignment: .leading) {
-                DrawerSidebarHost(drawer: drawer, content: sidebar.padding(.top, top),
+                DrawerSidebarHost(drawer: drawer, content: sidebar.padding(.top, sidebarTop),
                                   ground: inPlace && !history && !codexOverlay ? backdrop : nil)
                     .frame(width: width)
                     // Down under the faded tab bar, to the screen's own edge.
@@ -251,10 +272,10 @@ struct AssistantDrawerLayout<Sidebar: View, Page: View, CodexRail: View>: View {
                     .zIndex(inPlace ? 1 : 0)
                 if codexOverlay {
                     #if os(iOS)
-                    page.padding(.top, top)
+                    page.padding(.top, pageTop)
                         .modifier(DuoFoldedCodexPageOverlay(drawer: drawer))
                     #else
-                    page.padding(.top, top)
+                    page.padding(.top, pageTop)
                     #endif
                 } else if history {
                     page
@@ -262,7 +283,7 @@ struct AssistantDrawerLayout<Sidebar: View, Page: View, CodexRail: View>: View {
                         .accessibilityHidden(drawer.isOut)
                         .overlay { HistoryVeil(drawer: drawer) }
                 } else {
-                    page.padding(.top, top)
+                    page.padding(.top, pageTop)
                         .modifier(DrawerPageMotion(drawer: drawer, width: width, inPlace: inPlace))
                 }
                 #if os(iOS)
@@ -276,7 +297,7 @@ struct AssistantDrawerLayout<Sidebar: View, Page: View, CodexRail: View>: View {
             }
             .environment(\.duoFoldedCodexEdge, activeCodexEdge)
             .environment(\.duoFoldedCodexDrawer, codexOverlay ? drawer : nil)
-            .environment(\.duoFoldedCodexTopPad, codexOverlay ? top : 0)
+            .environment(\.duoFoldedCodexTopPad, codexOverlay ? pageTop : 0)
             .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
             .background { (codexOverlay ? Theme.pageBackground : backdrop).ignoresSafeArea() }
             #if os(iOS)
