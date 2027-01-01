@@ -1,5 +1,10 @@
 # Lessons: extension settings lifecycle
 
+- A window-only history fixture needs an explicit clock and retention horizon
+  (#52860). Otherwise empty calendar years legitimately add start probes and
+  backward fallback calls, invalidating exact query-count assertions. Pin the
+  fixture inputs, keep those assertions, and retain separate year-fallback tests.
+
 - History status crosses the host/program boundary before the program can repair
   it (#52860). Normalize known timestamp fields on the host read path as well as
   in the program's decoder, preserve counters and unknown fields, and log only
