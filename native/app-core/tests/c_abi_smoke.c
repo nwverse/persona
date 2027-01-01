@@ -2343,6 +2343,70 @@ static void check_display_errors(Projection project, const char *domain) {
     expect_empty(project, domain, "positional", "[\"a.rs\"]");
 }
 
+/* The view replay consumes only {given,when}; the label replay takes input as-is. Neither
+ * receives the case name or answer. Compare whole payloads, including row and card order. */
+static void check_counts(const char *fixtures, const char *manifest_path) {
+    static const struct { const char *domain, *file; size_t count; Projection project; } suites[] = {
+        {"counts_views", "counts/views.json", 14, persona_core_project_counts_views},
+        {"token_count", "token-count/cases.json", 26, persona_core_project_token_count},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (jcount(manifest) != 2) fail("counts", "manifest", "expected two suites");
+    for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
+        const char *domain = suites[s].domain, *file = suites[s].file;
+        const int views = suites[s].project == persona_core_project_counts_views;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", fixtures, file);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases"), *names = jget(manifest, domain);
+        long version = 0;
+        if (!jint(jget(doc, "version"), &version) || version != 1 ||
+            !ordered_manifest_matches(cases, names, suites[s].count)) {
+            fail(domain, file, "version, case name or order differs");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(domain, file, cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[s].count; ++i) {
+            const JValue *c = jat(cases, i), *expected = jget(c, views ? "then" : "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *request = views ? jnew(J_OBJECT) : jclone(jget(c, "input"));
+            if (views) {
+                jset(request, "given", jclone(jget(c, "given")));
+                jset(request, "when", jclone(jget(c, "when")));
+            }
+            JValue *actual = project_case(suites[s].project, request);
+            if (!actual || !expected || !jequal(actual, expected)) {
+                fail(domain, name, "complete projection differs");
+            } else {
+                ++matched;
+                JValue *wrong = jclone(expected);
+                if (views) jset(jget(wrong, "totals"), "absent", jnumber(0));
+                else jset(wrong, "text", jstring("wrong"));
+                if (!wrong || jequal(actual, wrong)) fail(domain, name, "wrong result not detected");
+                jfree(wrong);
+            }
+            jfree(actual);
+            jfree(request);
+        }
+        printf("c-abi: %s %zu/%zu complete results; swapped manifest rejected\n", file, matched, suites[s].count);
+        jfree(doc);
+        check_display_errors(suites[s].project, domain);
+    }
+    jfree(manifest);
+    expect_empty(persona_core_project_counts_views, "counts_views", "unknown_event",
+                 "{\"given\":{\"kept\":[]},\"when\":{\"event\":\"unknown\",\"hub\":\"h\"}}");
+    expect_empty(persona_core_project_counts_views, "counts_views", "missing_manager",
+                 "{\"given\":{\"kept\":[]},\"when\":{\"event\":\"leftRoster\",\"hub\":\"h\"}}");
+    expect_empty(persona_core_project_counts_views, "counts_views", "injected_result",
+                 "{\"given\":{\"kept\":[]},\"when\":{\"event\":\"signedOut\",\"hub\":\"h\"},\"then\":{}}");
+    expect_empty(persona_core_project_token_count, "token_count", "fraction", "{\"tokens\":1.5}");
+    expect_empty(persona_core_project_token_count, "token_count", "overflow", "{\"tokens\":9223372036854775808}");
+    expect_empty(persona_core_project_token_count, "token_count", "positional", "[123]");
+    expect_empty(persona_core_project_token_count, "token_count", "injected_result", "{\"tokens\":1,\"text\":\"2\"}");
+}
+
 static void check_model_names(const char *fixtures) {
     const char *domain = "model-names";
     static const struct { const char *op, *field; size_t count; } suites[] = {
@@ -3322,12 +3386,11 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 15) {
+    if (argc != 16) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
-                        "<background fold manifest> <agent summaries manifest> "
-                        "<link and title manifest>\n");
+                        "<background fold manifest> <link and title manifest> <counts manifest> <agent summaries manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -3348,6 +3411,7 @@ int main(int argc, char **argv) {
         "agent-bots/rows.json", "agent-bots/order.json", "agent-bots/chats.json", "attention/cases.json",
         "link-routing/url-classification.json", "permission-title/cases.json",
         "model-names/names.json", "file-kinds/kinds.json",
+        "counts/views.json", "token-count/cases.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -3380,10 +3444,11 @@ int main(int argc, char **argv) {
     check_owner_paths(argv[1]);
     check_card_actions(argv[1], argv[11]);
     check_background_fold(argv[1], argv[12]);
-    check_agent_summaries(argv[1], argv[13]);
-    check_link_and_title(argv[1], argv[14]);
+    check_link_and_title(argv[1], argv[13]);
     check_model_names(argv[1]);
     check_file_kinds(argv[1]);
+    check_counts(argv[1], argv[14]);
+    check_agent_summaries(argv[1], argv[15]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -3402,6 +3467,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, agent-bots 8+2+3, attention 6, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, background-fold 20, link-routing 50, permission-title 16, model-names 164, file-kinds 426, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, agent-bots 8+2+3, attention 6, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, background-fold 20, link-routing 50, permission-title 16, model-names 164, file-kinds 426, counts-views 14, token-count 26, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

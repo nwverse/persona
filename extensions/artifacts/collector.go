@@ -235,9 +235,9 @@ type conversation struct {
 	cwd        string
 	start      time.Time // when it was last read from its first line
 	archived   bool
-	blind      bool         // the hub gives this conversation's words but not the session behind it
-	partial    bool         // the latest read saw partial or non-contiguous history coverage
-	applied    map[int]bool // item seqs already folded beyond after while partial, so refreshes stay idempotent
+	blind      bool                 // the hub gives this conversation's words but not the session behind it
+	partial    bool                 // the latest read saw partial or non-contiguous history coverage
+	applied    map[appliedItem]bool // items already folded beyond after while partial, so refreshes stay idempotent
 
 	whole  bool // read to its end at least once
 	readAt time.Time
@@ -267,8 +267,26 @@ func (cv *conversation) take(next *conversation) {
 	cv.whole, cv.readAt, cv.err, cv.busy, cv.began, cv.usedAt = was.whole, was.readAt, was.err, was.busy, was.began, was.usedAt
 }
 
+// hasState reports whether cv already folded history that a rising clear_floor_seq must discard.
+func (cv *conversation) hasState() bool {
+	return cv.after > 0 || len(cv.applied) > 0 || len(cv.files) > 0 || len(cv.cited) > 0 || len(cv.wrote) > 0 ||
+		len(cv.names) > 0 || len(cv.said) > 0 || len(cv.runs) > 0
+}
+
 func emptyConversation() *conversation {
 	return &conversation{files: map[string]Artifact{}, wrote: map[string]Artifact{}, created: map[string]bool{}, names: map[string]bool{}, said: map[string]bool{}}
+}
+
+// appliedItem identifies one item folded beyond cv.after during a partial read so repeated refreshes stay idempotent
+// without blocking unmatched tool_results sharing the same seq from replaying once their tool_use arrives.
+type appliedItem struct {
+	seq       int
+	kind      string
+	toolUseID string
+}
+
+func itemKey(it hubSessionItem) appliedItem {
+	return appliedItem{seq: it.Seq, kind: it.Kind, toolUseID: it.ToolUseID}
 }
 
 // artifacts are the conversation's files, newest first.
@@ -708,7 +726,7 @@ func (c *Collector) readOn(ctx context.Context, focus Focus, cv *conversation, s
 		if cv.history != "" && got.History != cv.history && (got.History != "" || first) {
 			return errAnew
 		}
-		if got.ClearFloorSeq > cv.clearFloor && cv.after > 0 {
+		if got.ClearFloorSeq > cv.clearFloor && cv.hasState() {
 			return errAnew
 		}
 		c.addItems(ctx, focus.ID, cv, got, at)
@@ -763,26 +781,31 @@ func (c *Collector) addItems(ctx context.Context, id string, cv *conversation, p
 	} else {
 		cv.after = max(cv.after, page.ToSeq, page.ClearFloorSeq)
 	}
-	// Collect seqs already folded on earlier partial reads so a single seq with multiple items is applied whole on its
-	// first sight and skipped on later refreshes while the cursor is stalled.
-	var newlyApplied []int
+	// Collect items folded during partial reads so repeated refreshes skip them without blocking unmatched tool_results
+	// (whose matching tool_use is still inside the missing gap) from replaying once the gap heals.
+	var newlyApplied []appliedItem
 	for _, it := range page.Items {
-		if it.Seq <= start || cv.applied[it.Seq] { // a computer that does not page this way answers everything
+		key := itemKey(it)
+		if it.Seq <= start || cv.applied[key] { // a computer that does not page this way answers everything
 			continue
 		}
 		if contiguous {
 			cv.after = max(cv.after, it.Seq)
-		} else {
-			newlyApplied = append(newlyApplied, it.Seq)
 		}
 		if it.Withdrawn {
+			if !contiguous {
+				newlyApplied = append(newlyApplied, key)
+			}
 			continue
 		}
+		folded := true
 		switch {
 		case it.Kind == "tool_result" && cv.shell != nil:
+			folded = false
 			for i := len(cv.runs) - 1; i >= 0; i-- {
 				if cv.runs[i].id == it.ToolUseID {
 					cv.runs[i].end(it)
+					folded = true
 					break
 				}
 			}
@@ -799,19 +822,22 @@ func (c *Collector) addItems(ctx context.Context, id string, cv *conversation, p
 				return c.artifact(raw, explicit, at.machineID, at.name, it.TS)
 			})
 		}
+		if !contiguous && folded {
+			newlyApplied = append(newlyApplied, key)
+		}
 	}
 	if len(newlyApplied) > 0 {
 		if cv.applied == nil {
-			cv.applied = map[int]bool{}
+			cv.applied = map[appliedItem]bool{}
 		}
-		for _, seq := range newlyApplied {
-			cv.applied[seq] = true
+		for _, key := range newlyApplied {
+			cv.applied[key] = true
 		}
 	}
 	if contiguous && len(cv.applied) > 0 {
-		for seq := range cv.applied {
-			if seq <= cv.after {
-				delete(cv.applied, seq)
+		for key := range cv.applied {
+			if key.seq <= cv.after {
+				delete(cv.applied, key)
 			}
 		}
 	}

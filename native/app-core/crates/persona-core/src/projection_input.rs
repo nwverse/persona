@@ -3,7 +3,7 @@
 
 use std::{fmt, marker::PhantomData, ops::Deref};
 
-use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::de::{DeserializeOwned, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -198,9 +198,8 @@ impl TryFrom<String> for Time {
     }
 }
 
-/// Wire words must be strings. A unit-variant decoder alone also accepts objects and indices.
-pub(super) fn word<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
-    use serde::de::IntoDeserializer;
+/// Unit variants also accept externally tagged objects. A projection tag must be a string.
+pub(super) fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<T, D::Error> {
     T::deserialize(String::deserialize(d)?.into_deserializer())
 }
 
@@ -230,10 +229,7 @@ impl From<String> for CardKind {
     }
 }
 
-pub(super) fn optional_word<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
-    d: D,
-) -> Result<Option<T>, D::Error> {
-    use serde::de::IntoDeserializer;
+pub(super) fn optional_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
     Option::<String>::deserialize(d)?
         .map(|s| T::deserialize(s.into_deserializer()))
         .transpose()
