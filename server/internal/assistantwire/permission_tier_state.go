@@ -1,5 +1,7 @@
 package assistantwire
 
+import "github.com/nwverse/persona/server/internal/permissionmodel/modelwire"
+
 // PermissionTier is the canonical four-tier global permission level projected on the wire.
 type PermissionTier string
 
@@ -66,18 +68,24 @@ type PermissionState struct {
 	ReconciliationRequired bool
 	LegacyAgentMode        LegacyAgentPermissionMode
 	AssistantPolicy        AssistantOrchestrationPolicy
+	// PermissionPolicy is the canonical 3+1 policy projection derived once on the server.
+	PermissionPolicy modelwire.PolicyProjection
+	// PermissionMigration is the canonical 3+1 migration state derived beside the policy.
+	PermissionMigration modelwire.PermissionMigrationView
 }
 
 // PermissionStateView is the wire projection of PermissionState on the assistant view. Embedding it flattens its
 // fields into the parent JSON object.
 type PermissionStateView struct {
-	PermissionTierExplicit      bool                         `json:"permission_tier_explicit"`
-	EffectiveTier               PermissionTier               `json:"effective_tier"`
-	LegacyMixed                 bool                         `json:"legacy_mixed"`
-	ReconciliationRequired      bool                         `json:"reconciliation_required"`
-	LegacyAgentMode             LegacyAgentPermissionMode    `json:"legacy_agent_mode"`
-	AssistantPolicy             AssistantOrchestrationPolicy `json:"assistant_policy"`
-	PermissionTierMigrationHint string                       `json:"permission_tier_migration_hint,omitempty"`
+	PermissionTierExplicit      bool                              `json:"permission_tier_explicit"`
+	EffectiveTier               PermissionTier                    `json:"effective_tier"`
+	LegacyMixed                 bool                              `json:"legacy_mixed"`
+	ReconciliationRequired      bool                              `json:"reconciliation_required"`
+	LegacyAgentMode             LegacyAgentPermissionMode         `json:"legacy_agent_mode"`
+	AssistantPolicy             AssistantOrchestrationPolicy      `json:"assistant_policy"`
+	PermissionTierMigrationHint string                            `json:"permission_tier_migration_hint,omitempty"`
+	PermissionPolicy            modelwire.PolicyProjection        `json:"permission_policy"`
+	PermissionMigration         modelwire.PermissionMigrationView `json:"permission_migration"`
 }
 
 // View returns the wire projection with the owner-facing migration hint.
@@ -86,5 +94,6 @@ func (s PermissionState) View(hint string) PermissionStateView {
 		PermissionTierExplicit: s.PermissionTierExplicit, EffectiveTier: s.EffectiveTier, LegacyMixed: s.LegacyMixed,
 		ReconciliationRequired: s.ReconciliationRequired, LegacyAgentMode: s.LegacyAgentMode,
 		AssistantPolicy: s.AssistantPolicy, PermissionTierMigrationHint: hint,
+		PermissionPolicy: s.PermissionPolicy, PermissionMigration: s.PermissionMigration,
 	}
 }
