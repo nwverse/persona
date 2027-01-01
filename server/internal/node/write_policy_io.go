@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"time"
 
@@ -58,7 +59,7 @@ func (n *Node) FileBoundaryDecision(ctx context.Context, session, cwd, tool stri
 }
 
 // hookWriteBoundary is zero when the write boundary has no say. A card that could not be asked is a refusal with the error.
-func (n *Node) hookWriteBoundary(ctx context.Context, in hookInput, ix proto.Interaction, raw json.RawMessage) (hooks.Decision, error) {
+func (n *Node) hookWriteBoundary(ctx context.Context, in hookwire.Input, ix proto.Interaction, raw json.RawMessage) (hooks.Decision, error) {
 	d := n.FileBoundaryDecision(ctx, string(in.SessionID), in.Cwd, in.ToolName, raw, nil)
 	res, handled, err := n.ResolveWriteBoundary(ctx, ix, d)
 	return nodeassistant.HookWriteDecision(in.PermissionMode, d, res, handled, err)

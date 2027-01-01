@@ -815,7 +815,7 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeowner.Conn, method
 		var agyReadonlySandbox []string
 		enforceReadonlySent := false
 		if !h.IsDaemon() {
-			features = append(features, append([]string{"usage_windows", "leader_tools", "supervision_policy", "a2a_mcp", "remote_agent", "memory_tools", "codex_claims", "input", "runtime_pools", "keep_sessions", "agy_conversation", nodekit.VisitorRunFeature}, rh.remoteBridge.DriverSPIFeatures()...)...)
+			features = append(features, append([]string{"usage_windows", "leader_tools", "supervision_policy", "a2a_mcp", "agent_browser_mcp", "remote_agent", "memory_tools", "codex_claims", "input", "runtime_pools", "keep_sessions", "agy_conversation", nodekit.VisitorRunFeature}, rh.remoteBridge.DriverSPIFeatures()...)...)
 			if cur, ok := rh.current().(*Node); !updateOnly && ok && cur != nil && h.SupportsEnforcedReadonlyMode(false) {
 				if sandbox, offered := agentBehind(h).readonlyOffer(cur); offered {
 					features, agyReadonlySandbox, enforceReadonlySent = append(features, "enforce_readonly"), sandbox, true
@@ -882,6 +882,8 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeowner.Conn, method
 		return rh.servePackage(h, params)
 	case "runtime.a2a_mcp":
 		return rh.a2aMCPToken(h, params)
+	case "runtime.agent_browser_mcp":
+		return rh.agentBrowserMCPToken(h, params)
 	case "runtime.visitor_run":
 		if n := rh.current(); n != nil {
 			bin, visitor, loaded := n.visitorCommandSource(ctx)
@@ -985,7 +987,7 @@ func (rh *RuntimeHost) event(h *runtimeowner.Conn, event string, params json.Raw
 				p.PIDs = nil
 			}
 			rh.reg.SetAssistantPIDs(h, p.PIDs, func(id string) bool {
-				return n != nil && (!n.recordsLoaded() || n.assistantCallers().RuntimeWorkerBoundToSession(h, id))
+				return n != nil && (!n.RecordsLoaded() || n.assistantCallers().RuntimeWorkerBoundToSession(h, id))
 			})
 			if p.WriteSandboxed != nil || p.WriteProfiles != nil {
 				var snapshot execpolicy.Snapshot

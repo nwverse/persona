@@ -1,23 +1,23 @@
 package hub
 
-import (
-	"testing"
-)
+import "testing"
 
 // The manager is told where node builds come from: hub.json's node_packages.url, else this build's update URL
 // (trailing slash dropped), "off" none; the proxy goes with it, and the environment's PERSONA_NODE_PACKAGES wins.
 func TestDevicesConfigNodePackages(t *testing.T) {
 	h := newTestHub(t)
 	h.build.UpdateURL = "https://dl.example.com/dl/"
-	if c := h.devicesConfig(); c.NodePackagesURL != "https://dl.example.com/dl" || c.NodePackagesProxy != "" {
+	if c := h.devicesConfig(); c.NodePackagesURL != "https://dl.example.com/dl" || c.NodePackagesProxy != "" || c.NodePackagesPullURL != nil {
 		t.Fatalf("default: %+v", c)
 	}
-	h.cfg.NodePackages = NodePackagesConfig{URL: "https://mirror.example.com/persona/dl", Proxy: "http://[fd00::20]:3128"}
-	if c := h.devicesConfig(); c.NodePackagesURL != "https://mirror.example.com/persona/dl" || c.NodePackagesProxy != "http://[fd00::20]:3128" {
+	const pullURL = "https://nodes.example.com/dl"
+	h.cfg.NodePackages = NodePackagesConfig{URL: "https://mirror.example.com/persona/dl", Proxy: "http://[fd00::20]:3128", PullURL: pullURL}
+	if c := h.devicesConfig(); c.NodePackagesURL != "https://mirror.example.com/persona/dl" || c.NodePackagesProxy != "http://[fd00::20]:3128" ||
+		c.NodePackagesPullURL == nil || *c.NodePackagesPullURL != pullURL {
 		t.Fatalf("mirror: %+v", c)
 	}
 	h.cfg.NodePackages.URL = "off"
-	if c := h.devicesConfig(); c.NodePackagesURL != "" || c.NodePackagesProxy != "" {
+	if c := h.devicesConfig(); c.NodePackagesURL != "" || c.NodePackagesProxy != "" || c.NodePackagesPullURL != nil {
 		t.Fatalf("off: %+v", c)
 	}
 	h.build.UpdateURL, h.cfg.NodePackages = "", NodePackagesConfig{}

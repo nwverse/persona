@@ -111,10 +111,10 @@ func (n *Node) markSide(id, parent, source string) {
 	if _, ok := n.state.Get(id); !ok {
 		cwd = n.sessionCwd(id)
 	}
-	ro, bc := n.isDispatchReadonly(parent), n.sessionBoundaryConstraints(parent)
+	ro, bc := n.isDispatchReadonly(parent), n.SessionBoundaryConstraints(parent)
 	if source != "" && source != parent && source != id {
 		ro = ro || n.isDispatchReadonly(source)
-		bc = proto.MergeBoundaryConstraints(bc, n.sessionBoundaryConstraints(source))
+		bc = proto.MergeBoundaryConstraints(bc, n.SessionBoundaryConstraints(source))
 	}
 	n.state.LinkSide(id, parent, cwd, ro, bc, time.Now().UTC())
 	n.notifySessions()

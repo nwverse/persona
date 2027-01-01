@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -179,8 +180,8 @@ func TestCodexStartInAReusedPaneIsNoOlderSession(t *testing.T) {
 	const older = "5b0e9a52-6f3c-4d21-9a7e-2c8b1d4f6e30" // ran in a tab w1:p2 before herdr's restart
 	recordtest.Put(n.state, older, recordtest.Row{Launcher: "claude", Cwd: mkdir(t, filepath.Join(n.home, "elsewhere")), Pane: "w1:p2"})
 	n.mu.Lock()
-	seedManualWait(n, "w1:p2")                   // a Codex waited there too
-	n.panes.Bind(n.paneGrants(), "w1:p2", older) // as the hub's stored bindings come back (fetchState)
+	seedManualWait(n, "w1:p2")                                                  // a Codex waited there too
+	n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), "w1:p2", older) // as the hub's stored bindings come back (fetchState)
 	n.mu.Unlock()
 	typed := make(chan struct{}, 1)
 	f.after(func(c herdrCall) {

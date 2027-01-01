@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -127,7 +128,7 @@ func TestCCPluginServesManualClaudePanes(t *testing.T) {
 			if !n.ccPluginServesPermissions(c) {
 				t.Fatal("manual Claude did not regain authorization after removing hook argv")
 			}
-			n.notePersonaHook(c.SessionID, c.pid)
+			n.NotePersonaHook(c.SessionID, c.pid)
 			if n.ccPluginServes(c) != wantServes || n.ccPluginServesPermissions(c) {
 				t.Fatal("observed Persona hook did not revoke plugin authorization")
 			}
@@ -186,7 +187,7 @@ func TestCCPluginTmuxPersonaHookRevokesActivePermission(t *testing.T) {
 		t.Fatalf("tmux permission card: %d %v", status, out)
 	}
 	waitFor(t, "tmux plugin card published", func() bool { asked, _, _ := h.counts(); return asked == 1 })
-	n.notePersonaHook(sidA, os.Getpid())
+	n.NotePersonaHook(sidA, os.Getpid())
 	if n.ccPlugins.PermissionsCapable(sidA, os.Getpid(), time.Now()) || n.approvalLedger().HasActive(sidA) {
 		t.Fatal("Persona hook left plugin authorization or an active card")
 	}
@@ -267,8 +268,8 @@ func TestCCPluginPollAuthorizesPermissionsAndBlocksPersonaHooks(t *testing.T) {
 	}
 
 	// A ReportOnly global hook must NOT suppress plugin permissions.
-	roRaw, _ := json.Marshal(hookInput{HookEventName: "SessionStart", SessionID: sidA, Cwd: home})
-	if _, err := n.handleHook(context.Background(), sockRequest{Input: roRaw, ReportOnly: true, AgentPID: os.Getpid()}); err != nil {
+	roRaw, _ := json.Marshal(hookwire.Input{HookEventName: "SessionStart", SessionID: sidA, Cwd: home})
+	if _, err := n.hookRequest(context.Background(), sockRequest{Input: roRaw, ReportOnly: true, AgentPID: os.Getpid()}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !n.ccPlugins.PermissionsCapable(sidA, os.Getpid(), time.Now()) {
@@ -325,8 +326,8 @@ func TestCCPluginPollAuthorizesPermissionsAndBlocksPersonaHooks(t *testing.T) {
 	if status != http.StatusOK || out["permissions"] != true {
 		t.Fatalf("re-authorize poll: %d %v", status, out)
 	}
-	managedRaw, _ := json.Marshal(hookInput{HookEventName: "SessionStart", SessionID: sidA, Cwd: home})
-	if _, err := n.handleHook(context.Background(), sockRequest{Input: managedRaw, ReportOnly: false, AgentPID: os.Getpid()}); err != nil {
+	managedRaw, _ := json.Marshal(hookwire.Input{HookEventName: "SessionStart", SessionID: sidA, Cwd: home})
+	if _, err := n.hookRequest(context.Background(), sockRequest{Input: managedRaw, ReportOnly: false, AgentPID: os.Getpid()}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if n.ccPlugins.PermissionsCapable(sidA, os.Getpid(), time.Now()) {
@@ -355,7 +356,7 @@ func TestCCPluginPollAuthorizesPermissionsAndBlocksPersonaHooks(t *testing.T) {
 	if status != http.StatusOK || out["permissions"] != true {
 		t.Fatalf("external tmux /poll denied permissions: %d %v", status, out)
 	}
-	n.notePersonaHook(sidB, os.Getpid())
+	n.NotePersonaHook(sidB, os.Getpid())
 	status, out = pluginPost(t, c, "permission", map[string]any{
 		"session_id": sidB,
 		"req_id":     "req-blocked-tmux",
@@ -1004,7 +1005,7 @@ func TestCCPluginPermissionDedupWithHookDecidedAndOutsideAskAndDesktopPersonOnly
 
 	// Another PermissionRequest hook already decided this tool call (hookdecided.go): no card created.
 	bashInput, _ := json.Marshal(map[string]any{"command": "echo bypass"})
-	n.toolGate.Authorizer().Decide(hookInput{
+	n.toolGate.Authorizer().Decide(hookwire.Input{
 		HookEventName: "PermissionRequest",
 		SessionID:     sidA,
 		ToolName:      "Bash",

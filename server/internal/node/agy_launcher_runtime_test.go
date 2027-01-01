@@ -475,10 +475,17 @@ func TestAgyCompanionPlanStartNeedsReadonly(t *testing.T) {
 			n.logger = log.New(io.Discard, "", 0)
 			path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
 			ctx, cancel := context.WithCancel(t.Context())
-			t.Cleanup(cancel)
-			if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
+			rh, err := listenNodeTestRuntime(ctx, n, path)
+			if err != nil {
+				cancel()
 				t.Fatal(err)
 			}
+			// Removing the companion reads the presence clock. Finish before
+			// another test can replace that clock.
+			t.Cleanup(func() {
+				cancel()
+				rh.waitDone()
+			})
 			hello := assistantRuntimeHello()
 			hello["runtime"], hello["agent"], hello["launcher"] = agyAgent, agyAgent, agyAgent
 			hello["launchers"] = []map[string]any{{"name": agyAgent, "agent": agyAgent}}
@@ -492,7 +499,7 @@ func TestAgyCompanionPlanStartNeedsReadonly(t *testing.T) {
 				return map[string]any{"ok": true}, nil
 			}
 			companion.mu.Unlock()
-			_, err := nodeCall(t, n, "session.start", map[string]any{"cwd": home, "launcher": agyAgent, "host": proto.HostAgy,
+			_, err = nodeCall(t, n, "session.start", map[string]any{"cwd": home, "launcher": agyAgent, "host": proto.HostAgy,
 				"permission_mode": "plan", "prompt": "Inspect the project"})
 			starts := companion.got("session.start")
 			var start map[string]any

@@ -7,7 +7,6 @@
 # python3 scripts/ci/lower_baselines.py --only node-interface-width lowers the numbers and drops the line of an
 # interface that is gone. Nothing raises them.
 agentexec/termhost/orcahost.Local                 24
-taskworkspace/local.Host                          21
 agentexec/termhost/orcahost.BridgeLocal           22
 machineops/local.BrowserHost                      19
 assistant.ProxyEnvDeps                            2 

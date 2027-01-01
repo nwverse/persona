@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
@@ -66,7 +67,7 @@ func guardCodexWritableSymlinks(ctx context.Context, argv, env []string, cwd, ho
 	}
 	roots[0] = effective
 	configs := writeboundary.CodexGuardConfigPaths(envValue(env, "CODEX_HOME"), effective, home)
-	reason := codexSandboxModeReason(argv, env, home, configs...)
+	reason := secgate.CodexSandboxModeReason(argv, env, home, configs...)
 	if reason == nil || reason.Key != "node-doctor.sandbox_codex_own" || reason.Args["mode"] != "workspace-write" {
 		return nil
 	}

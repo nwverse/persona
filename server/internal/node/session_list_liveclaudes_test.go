@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -19,7 +20,7 @@ import (
 // Claude transcripts and unhooked live panes, while still discovering BypassAvailable on live Claude panes.
 func TestSessionListScansLiveClaudesOnceAcrossOfflineAndLiveRows(t *testing.T) {
 	n := transcriptListNode(t, 20)
-	n.hooks = newHookTurns()
+	n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 	liveBypassID := listID(101)
 	livePlainID := listID(102)
@@ -69,7 +70,7 @@ func TestSessionListScansLiveClaudesOnceAcrossOfflineAndLiveRows(t *testing.T) {
 
 func TestDecorateOfflineRowDoesNotScanLiveClaudes(t *testing.T) {
 	n, _ := listNode(t)
-	n.hooks = newHookTurns()
+	n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 	before := n.liveClaudeScans.Load()
 	row := proto.Session{SessionID: listID(200), Agent: "claude", Status: proto.StatusOffline}

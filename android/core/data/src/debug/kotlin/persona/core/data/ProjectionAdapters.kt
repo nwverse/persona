@@ -1,6 +1,7 @@
 package persona.core.data
 
 import java.time.Instant
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import persona.core.contracts.FeedItem
 import persona.core.contracts.Interaction
@@ -9,6 +10,9 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.contracts.api.HubPreferenceSet
+import persona.core.contracts.api.ManagerRoster
+import persona.core.domain.counts.CountsViewEvent
+import persona.core.domain.counts.KeptCountsViews
 import persona.core.domain.inbox.InboxBar
 import persona.core.domain.inbox.InboxGroup
 import persona.core.domain.inbox.InboxItem
@@ -34,6 +38,17 @@ object ProjectionAdapters {
     private val sides = ShadowSideFoldAdapter(worker)
     private val actions = ShadowCardActionsAdapter(worker)
     private val models = ShadowModelNamesAdapter(worker)
+    private val counts = ShadowCountsViewAdapter(worker)
+    private val tools = ShadowToolNamesAdapter(worker)
+    private val presentation = ShadowLinkPermissionAdapter(worker)
+
+    internal fun countsViews(before: KeptCountsViews, event: CountsViewEvent, after: KeptCountsViews) =
+        counts.observe(before, event, after)
+    internal fun countsRoster(before: KeptCountsViews, hub: String, features: Set<String>, roster: ManagerRoster, after: KeptCountsViews) =
+        counts.roster(before, hub, features, roster, after)
+    fun toolNames(name: String, input: JsonElement?) = tools.observe(name, input)
+    fun linkRouting(url: String, decision: () -> ObservedLink) = presentation.link(url, decision)
+    fun permissionTitle(decision: () -> ObservedTitle?) = presentation.title(decision)
 
     fun sideFold(rows: List<AgentSession>, listed: List<AgentSession>, hierarchy: Boolean) = sides.rows(rows, listed, hierarchy)
     fun sidePanel(parent: Session?, children: List<Session>, held: List<Session>, local: SideRollup) =

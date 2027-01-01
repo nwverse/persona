@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"io"
 	"os"
 	"path/filepath"
@@ -138,7 +139,7 @@ func TestManualCodexPaneNeedsAnUnambiguousThread(t *testing.T) {
 		t.Fatal("a manual pane took another start's in-flight claim, or a thread that runs in another pane")
 	}
 	n.panes.Unclaim(first)
-	n.panes.Bind(n.paneGrants(), "w1:p77", first) // a previous app start is remembered for restore, but its tab is closed
+	n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), "w1:p77", first) // a previous app start is remembered for restore, but its tab is closed
 	// Both panes can hear the same thread before a refresh has published its owner.
 	var group sync.WaitGroup
 	var attached [2]bool

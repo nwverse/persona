@@ -21,7 +21,8 @@ test-support = ["persona-core-runtime/test-support"]
 # Device counters for Debug and the opt-in optimized instrumentation APK, without host test hooks.
 android-attribution = ["persona-core-runtime/android-attribution"]
 # Android Release excludes debug/test JNI projections and the entries, triage, sidebar chats, session search,
-# chat search, fold summaries, Inbox, side fold, link classification, permission title, tool names and sync replay exports.
+# chat search, fold summaries, Inbox, side fold, link classification, permission title, tool names, injected, star prompt
+# and sync replay exports.
 release-android = []
 
 [dependencies]
@@ -30,6 +31,8 @@ persona-core-domain.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 jni = { version = "=0.21.1", default-features = false }
+# Use jni's existing decoder directly to distinguish malformed input from a literal U+FFFD.
+cesu8 = "1.1"
 
 [dev-dependencies]
 persona-core-ffi = { path = ".", features = ["test-support"] }

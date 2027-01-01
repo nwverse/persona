@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -18,7 +19,7 @@ import (
 
 func TestCloseEndedTerminalsIsOffByDefault(t *testing.T) {
 	s, _ := newTaskService(t)
-	if s.closeEndedTerminals(context.Background()) {
+	if s.archives().ClosesEnded(context.Background(), s.agentArchiveHost()) {
 		t.Fatal("close-on-end is on by default")
 	}
 	if v := s.view(context.Background(), false); v.CloseEndedTerminals {
@@ -201,11 +202,11 @@ func TestEndedAgentTerminalIsClosed(t *testing.T) {
 			ctx := context.Background()
 			s, f := newTaskService(t)
 			closeOnEnd(t, s, tc.on)
-			seen := endedSeen{}
+			seen := agentarchive.EndedSeen{}
 			running := idleAgent(time.Now())
 			if tc.seen {
 				f.setSessions("box", running)
-				s.closeEndedAgentTerminals(ctx, seen)
+				s.archives().CloseEndedAgents(ctx, s.agentArchiveHost(), &seen)
 			}
 			if got := retireCalls(f); len(got) != 0 {
 				t.Fatalf("a running agent was asked: %v", got)
@@ -215,7 +216,7 @@ func TestEndedAgentTerminalIsClosed(t *testing.T) {
 				tc.edit(&c)
 			}
 			f.setSessions("box", c)
-			s.closeEndedAgentTerminals(ctx, seen)
+			s.archives().CloseEndedAgents(ctx, s.agentArchiveHost(), &seen)
 			got := retireCalls(f)
 			if !tc.closes {
 				if len(got) != 0 {
@@ -226,7 +227,7 @@ func TestEndedAgentTerminalIsClosed(t *testing.T) {
 			if len(got) != 1 || got[0] != "session.retire close_terminal=true,after_exit=true" {
 				t.Fatalf("calls %v", got)
 			}
-			s.closeEndedAgentTerminals(ctx, seen) // once per end
+			s.archives().CloseEndedAgents(ctx, s.agentArchiveHost(), &seen) // once per end
 			if got := retireCalls(f); len(got) != 1 {
 				t.Fatalf("asked again: %v", got)
 			}
@@ -242,16 +243,16 @@ func TestEndedAgentRefusalIsNotRepeated(t *testing.T) {
 	f.answerNode(deviceSessionRetire, func(_ string, _ json.RawMessage) (any, error) {
 		return nil, &rpc.Error{Code: "agent_busy", Message: "the stopped terminal changed or is in use"}
 	})
-	seen := endedSeen{}
+	seen := agentarchive.EndedSeen{}
 	running := idleAgent(time.Now())
 	f.setSessions("box", running)
-	s.closeEndedAgentTerminals(ctx, seen)
+	s.archives().CloseEndedAgents(ctx, s.agentArchiveHost(), &seen)
 	c := running
 	c.Status, c.PaneID = proto.StatusOffline, ""
 	c.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true}
 	f.setSessions("box", c)
-	s.closeEndedAgentTerminals(ctx, seen)
-	s.closeEndedAgentTerminals(ctx, seen)
+	s.archives().CloseEndedAgents(ctx, s.agentArchiveHost(), &seen)
+	s.archives().CloseEndedAgents(ctx, s.agentArchiveHost(), &seen)
 	if got := retireCalls(f); len(got) != 1 {
 		t.Fatalf("calls %v", got)
 	}
@@ -262,7 +263,7 @@ func TestCloseEndedTerminalsHTTP(t *testing.T) {
 	s, _ := newTaskService(t)
 	for _, on := range []bool{true, false} {
 		w, view := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", "", "full", `{"close_ended_terminals":`+closeArgString(on)+`}`)
-		if w.Code != 200 || view.CloseEndedTerminals != on || s.closeEndedTerminals(context.Background()) != on {
+		if w.Code != 200 || view.CloseEndedTerminals != on || s.archives().ClosesEnded(context.Background(), s.agentArchiveHost()) != on {
 			t.Fatalf("PUT %v: %d %v", on, w.Code, view.CloseEndedTerminals)
 		}
 	}
@@ -274,12 +275,15 @@ func TestOpenTaskKeepsTerminalAfterUnexplainedStop(t *testing.T) {
 	a := todo.Agents[0]
 	run := idleAgent(time.Now())
 	run.SessionID = a.SessionID
-	seen := endedSeen{[2]string{a.MachineID, a.SessionID}: true}
+	seen := agentarchive.EndedSeen{}
+	run.PaneID, run.StartedByPersona = "pane", true
+	f.setSessions(a.MachineID, run)
+	s.archives().CloseEndedAgents(t.Context(), s.agentArchiveHost(), &seen)
 	run.PaneID, run.Status, run.State = "", proto.StatusOffline, proto.StateUnknown
 	run.StartedByPersona = true
 	run.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true}
 	f.setSessions(a.MachineID, run)
-	s.closeEndedAgentTerminals(t.Context(), seen)
+	s.archives().CloseEndedAgents(t.Context(), s.agentArchiveHost(), &seen)
 	if got := retireCalls(f); len(got) != 0 {
 		t.Fatalf("closed the open task's terminal: %v", got)
 	}

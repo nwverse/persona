@@ -215,7 +215,7 @@ func TestEnginesExtraDisabledDegradesCleanly(t *testing.T) {
 		byID[e.ID] = e
 	}
 	choice := proto.EngineChoice{Hosts: []string{proto.EngineHerdr, proto.EngineTern, proto.EngineRex}, Default: proto.EngineHerdr}
-	hs := engineHostsFor(choice, nil)
+	hs := engineDrivers.hosts(choice, nil)
 	if len(hs) != 1 || hs[0].Kind() != host.Herdr {
 		t.Fatalf("disabled hosts: %v, want only herdr", hs)
 	}
@@ -339,7 +339,7 @@ func TestEnginesExtraRuntimeSwitch(t *testing.T) {
 }
 
 func watchDriver(kind string) engineport.Driver {
-	return engineport.NewDriver(kind, func(engineLog) *watchStubHost { return newWatchHost(kind) },
+	return engineport.NewDriver(kind, func(func(string, ...any)) *watchStubHost { return newWatchHost(kind) },
 		func(context.Context) (bool, string) { return true, "test" })
 }
 
@@ -579,7 +579,7 @@ func TestEnginesExtraTerminalEndReleasesEngineLocks(t *testing.T) {
 		defer n.mu.Unlock()
 		return n.terms.Of(scan.PanePrefix+"tern:11") == nil
 	})
-	if n.readonlyReports.Get().Has(token) {
+	if n.reportGrants.Get().Has(token) {
 		t.Fatal("the removed host's pane kept its grant")
 	}
 	if err := reader.Close(); err != nil {
