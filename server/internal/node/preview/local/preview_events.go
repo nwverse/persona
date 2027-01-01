@@ -235,10 +235,24 @@ func (t *previewTab) event(method string, params json.RawMessage) bool {
 	return false
 }
 
+// pageMessage builds the page event. A remote tab on a known http(s) app-link or device-bound SSO redirector adds
+// additive non-blocking handoff metadata without changing navigation or blocking error handling.
+func (t *previewTab) pageMessage(back, forward bool) map[string]any {
+	msg := map[string]any{"t": "page", "url": t.url, "title": t.title, "loading": t.loading, "back": back, "forward": forward}
+	if t.remote {
+		if handoff, ok := classifyPageHandoff(t.url, t.allowPrivate); ok {
+			msg["handoff_reason"] = handoff.Reason
+			msg["handoff_url"] = handoff.URL
+			msg["handoff_host"] = handoff.Host
+		}
+	}
+	return msg
+}
+
 // pushPage tells the web what the tab shows; with history, whether it can go back or forward too.
 func (t *previewTab) pushPage(history bool) {
 	send := func(back, forward bool) {
-		msg := map[string]any{"t": "page", "url": t.url, "title": t.title, "loading": t.loading, "back": back, "forward": forward}
+		msg := t.pageMessage(back, forward)
 		b, _ := json.Marshal(msg)
 		if string(b) == t.lastPage {
 			return
