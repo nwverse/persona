@@ -198,6 +198,36 @@ func TestDirectionSessionsFollowTakeover(t *testing.T) {
 	}
 }
 
+// A legacy conversation-spelling row that is no longer the current lead must not collapse onto the new lead's bucket;
+// fixed-id rows (what current releases store) and the current lead's own row are kept.
+func TestDirectionSessionsDropStaleLeadSpelling(t *testing.T) {
+	store, observer, _ := postgres(t)
+	seedSessionProfile(t, store, "x")
+	svc, _ := sessionPGService(t, store, idleAssistant("keep-fixed"), idleAssistant("keep-current"), idleAssistant("drop-old"))
+	ensureSeat(t, observer, "x")
+	book := map[string]any{
+		`["mac","keep-fixed"]`:  map[string]any{"direction": "x", "at": time.Now().UTC()},
+		`["mac","keep-current"]`: map[string]any{"direction": "y", "at": time.Now().UTC()},
+		`["mac","drop-old"]`:     map[string]any{"direction": "x-old-lead", "at": time.Now().UTC()},
+	}
+	if err := store.PutSetting(context.Background(), "assistant.direction_sessions", book); err != nil {
+		t.Fatal(err)
+	}
+	handOverExisting(t, observer, "x", "y", "x")
+	seedSessionProfile(t, store, "y")
+	svc, _ = sessionPGService(t, store, idleAssistant("keep-fixed"), idleAssistant("keep-current"), idleAssistant("drop-old"))
+
+	ids := readDirectionSessions(t, svc, "y")
+	for _, want := range []string{"keep-fixed", "keep-current"} {
+		if !containsID(ids, want) {
+			t.Fatalf("y sessions %v missing %s", ids, want)
+		}
+	}
+	if containsID(ids, "drop-old") {
+		t.Fatalf("stale lead row leaked into y: %v", ids)
+	}
+}
+
 // Class 3: x leads a new direction after handing x to y. Filing as x writes the new fixed id; y's history stays on y.
 func TestDirectionSessionsSameNameDifferentDirection(t *testing.T) {
 	store, observer, _ := postgres(t)

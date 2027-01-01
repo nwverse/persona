@@ -191,14 +191,30 @@ func RecordsForLeads(records map[string]DirectionFiling, ids supervisionstore.Id
 		out[key] = record
 	}
 	for key, e := range out {
-		if e.Direction != "" {
-			if lead, ok := ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: e.Direction})); ok {
-				e.Direction = lead
-			} else {
-				e.Direction = ""
-			}
-			out[key] = e
+		if e.Direction == "" {
+			continue
 		}
+		stored := e.Direction
+		d := ids.Of(stored)
+		if directionidadapt.Store(d).ID == "" {
+			// Unknown direction: do not let it render under a conversation id.
+			e.Direction = ""
+			out[key] = e
+			continue
+		}
+		fixed := directionidadapt.Store(d).ID
+		lead, leadOK := ids.Lead(d)
+		// A legacy conversation-keyed row is authoritative only while that conversation is the current lead. An old
+		// lead A left behind after the handoff must not collapse onto B's bucket together with B's own row; fixed-id
+		// rows (what current releases write) always map through their lead.
+		if stored != fixed && (!leadOK || lead != stored) {
+			e.Direction = ""
+		} else if leadOK {
+			e.Direction = lead
+		} else {
+			e.Direction = ""
+		}
+		out[key] = e
 	}
 	return out
 }
