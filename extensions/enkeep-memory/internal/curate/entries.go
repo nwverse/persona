@@ -2241,8 +2241,16 @@ func (c *Curator) Invalidate(oldID, newerID, day, run string) error {
 	if old == nil {
 		return fmt.Errorf("no entry %s", oldID)
 	}
-	if rightDay := c.latestUserRightDay(old); rightDay != "" && newer != nil && newer.Last != "" && rightDay >= newer.Last {
-		return nil // the person's later "right" decision wins; same day counts as theirs
+	if rightDay := c.latestUserRightDay(old); rightDay != "" && newer != nil {
+		newerDay := newer.Last
+		for _, ev := range newer.Evidence {
+			if ev.Day > newerDay {
+				newerDay = ev.Day
+			}
+		}
+		if newerDay != "" && rightDay >= newerDay {
+			return nil // the person's later "right" decision wins; same day counts as theirs
+		}
 	}
 	if old.Pinned || old.User != nil {
 		return fmt.Errorf("%s is the user's: not invalidated by the curator", oldID)

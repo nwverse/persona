@@ -53,7 +53,7 @@ func TestInvalidateSameDayUserRightWinsAndNewerEvidenceReplaces(t *testing.T) {
 	if old.ValidTo != "" {
 		t.Fatalf("same-day user right must win, got ValidTo=%q", old.ValidTo)
 	}
-	newer.Last, newer.Evidence[0].Day = "2026-02-08", "2026-02-08"
+	newer.Evidence[0].Day = "2026-02-08" // Last intentionally stays behind: evidence is authoritative
 	if err := c.Invalidate(old.ID, newer.ID, "2026-02-08", ""); err != nil {
 		t.Fatal(err)
 	}
