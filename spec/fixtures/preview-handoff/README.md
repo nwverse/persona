@@ -15,8 +15,8 @@ The Go node policy `server/internal/node/preview/local/handoff_rules.go` replays
   handoff only when the tab's current originating page URL is a strict valid `http(s)` URL within 8192 bytes.
 - **Denied schemes:** `javascript`, `file`, `data`, `chrome`, `chrome-extension`, `vbscript`, `about`, `blob`, and
   every unknown scheme fail closed: `handoff_eligible: false`, no `handoff_reason`, no `handoff_url`.
-- **Known `http(s)` redirector hosts:** `applink.larkoffice.com` and `applink.feishu.cn` emit non-blocking
-  `handoff_reason: "app_link"`; `login.microsoftonline.com`, `login.microsoft.com`, `login.live.com`, `okta.com`
+- **Known `http(s)` redirector hosts:** `applink.larkoffice.com`, `applink.larksuite.com` and `applink.feishu.cn`
+  emit non-blocking `handoff_reason: "app_link"`; `login.microsoftonline.com`, `login.microsoft.com`, `login.live.com`, `okta.com`
   and `oktapreview.com` emit `handoff_reason: "sso_device_binding"`. Matching is exact domain or subdomain at a dot
   boundary, case-insensitive, and never a substring match. Normal `http(s)` rendering is never blocked.
 - **Hard invariant:** `open-url` and every `handoff_url` stay strictly `http(s)`. A custom scheme is never placed in

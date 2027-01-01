@@ -11,6 +11,7 @@ package local
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"net"
 	"net/url"
@@ -26,19 +27,24 @@ const (
 )
 
 // handoffAllowedCustomSchemes are the normalized custom schemes a blocked top-frame navigation may offer as a
-// one-click handoff through the tab's current http(s) origin. Every scheme is lower-case.
-var handoffAllowedCustomSchemes = map[string]struct{}{
-	"lark":            {},
-	"feishu":          {},
-	"slack":           {},
-	"vscode":          {},
-	"vscode-insiders": {},
-	"zoommtg":         {},
-	"teams":           {},
-	"msteams":         {},
-	"notion":          {},
-	"linear":          {},
-	"figma":           {},
+// one-click handoff through the tab's current http(s) origin. Every scheme is lower-case and listed in the embedded
+// policy table alongside this file.
+//
+//go:embed handoff_custom_schemes.txt
+var handoffCustomSchemesTable string
+
+var handoffAllowedCustomSchemes = parseHandoffCustomSchemes(handoffCustomSchemesTable)
+
+func parseHandoffCustomSchemes(table string) map[string]struct{} {
+	schemes := make(map[string]struct{})
+	for _, line := range strings.Split(table, "\n") {
+		scheme := strings.TrimSpace(line)
+		if scheme == "" {
+			continue
+		}
+		schemes[scheme] = struct{}{}
+	}
+	return schemes
 }
 
 // handoffDeniedSchemes are explicitly refused as dangerous or non-handoff schemes. Every scheme outside http(s) and
@@ -58,6 +64,7 @@ var handoffDeniedSchemes = map[string]struct{}{
 // (the domain itself or a subdomain), never by substring.
 var handoffAppLinkHosts = []string{
 	"applink.larkoffice.com",
+	"applink.larksuite.com",
 	"applink.feishu.cn",
 }
 

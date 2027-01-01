@@ -409,6 +409,22 @@
       }
     },
     {
+      "name": "page_applink_larksuite",
+      "description": "applink.larksuite.com is the international sibling app-link redirector host.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "https://applink.larksuite.com/client/moments/detail?postId=7000000000000000002",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": true,
+        "handoff_reason": "app_link",
+        "handoff_url": "https://applink.larksuite.com/client/moments/detail?postId=7000000000000000002",
+        "handoff_host": "applink.larksuite.com"
+      }
+    },
+    {
       "name": "page_applink_subdomain",
       "description": "A subdomain of a known app-link host matches at a dot boundary.",
       "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
@@ -574,7 +590,7 @@
       "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
       "input": {
         "kind": "page",
-        "url": "https://user:pass@applink.larkoffice.com/client/open",
+        "url": "https://user:@applink.larkoffice.com/client/open",
         "allow_private": false
       },
       "expected": {
