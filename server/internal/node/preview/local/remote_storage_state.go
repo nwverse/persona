@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -205,8 +206,34 @@ var remoteStorageOriginsFile = func(allowPrivate bool) (string, error) {
 	return filepath.Join(dir, "persona", "storage-state-origins.json"), nil
 }
 
+// maxStoredStorageOrigins bounds the sidecar entries; on overflow the most recently imported origins are kept.
+const maxStoredStorageOrigins = 512
+
+// maxStoredStorageOriginsBytes bounds how much of a sidecar is read so an oversized or corrupt file cannot cause
+// unbounded memory growth. A legitimate capped sidecar is far smaller.
+const maxStoredStorageOriginsBytes = 256 << 10
+
 type storedStorageOrigins struct {
 	Origins []string `json:"origins"`
+}
+
+// loadStoredStorageOrigins reads the sidecar with a bounded read. It reports ok=false when the file is missing,
+// oversized or corrupt; callers treat that as "no usable metadata" and never create a file merely to read.
+func loadStoredStorageOrigins(path string) (origins []string, ok bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxStoredStorageOriginsBytes+1))
+	if err != nil || len(data) > maxStoredStorageOriginsBytes {
+		return nil, false
+	}
+	var stored storedStorageOrigins
+	if json.Unmarshal(data, &stored) != nil {
+		return nil, false
+	}
+	return stored.Origins, true
 }
 
 func readStoredStorageOrigins(allowPrivate bool) []string {
@@ -214,18 +241,41 @@ func readStoredStorageOrigins(allowPrivate bool) []string {
 	if err != nil {
 		return nil
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	var stored storedStorageOrigins
-	if json.Unmarshal(data, &stored) != nil {
-		return nil
-	}
-	return stored.Origins
+	origins, _ := loadStoredStorageOrigins(path)
+	return origins
 }
 
-// appendStoredStorageOrigin merges one canonical origin into the sidecar, deduplicating and writing atomically.
+// writeStoredStorageOrigins atomically replaces the sidecar with 0600 content in the 0700 profile directory.
+func writeStoredStorageOrigins(path string, origins []string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(storedStorageOrigins{Origins: origins})
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".storage-state-origins-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// appendStoredStorageOrigin merges one canonical origin into the sidecar, moving an existing entry to the most recent
+// position and retaining only the newest maxStoredStorageOrigins entries. The write is atomic.
 func appendStoredStorageOrigin(allowPrivate bool, origin string) {
 	if origin == "" {
 		return
@@ -234,28 +284,49 @@ func appendStoredStorageOrigin(allowPrivate bool, origin string) {
 	if err != nil {
 		return
 	}
-	var stored storedStorageOrigins
-	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, &stored)
-	}
-	for _, existing := range stored.Origins {
-		if existing == origin {
-			return
+	existing, _ := loadStoredStorageOrigins(path)
+	origins := make([]string, 0, len(existing)+1)
+	for _, old := range existing {
+		if old != origin {
+			origins = append(origins, old)
 		}
 	}
-	stored.Origins = append(stored.Origins, origin)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return
+	origins = append(origins, origin)
+	if len(origins) > maxStoredStorageOrigins {
+		origins = origins[len(origins)-maxStoredStorageOrigins:]
 	}
-	data, err := json.Marshal(stored)
+	_ = writeStoredStorageOrigins(path, origins)
+}
+
+// pruneStoredStorageOrigins removes exactly the origins whose clearDataForOrigin call succeeded. When clearAll is true
+// and every origin clear succeeded, the sidecar is removed entirely (a missing file is a clean no-op). Otherwise it is
+// rewritten atomically with the origins that were not successfully cleared, preserving other sites and failed entries.
+func pruneStoredStorageOrigins(allowPrivate bool, cleared map[string]bool, clearAll bool, clearFailed bool) {
+	path, err := remoteStorageOriginsFile(allowPrivate)
 	if err != nil {
 		return
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if clearAll && !clearFailed {
+		_ = os.Remove(path) // os.ErrNotExist is a clean no-op; nothing is created
 		return
 	}
-	_ = os.Rename(tmp, path)
+	stored, ok := loadStoredStorageOrigins(path)
+	if !ok {
+		return // missing, oversized or corrupt: leave it untouched rather than creating or truncating
+	}
+	kept := make([]string, 0, len(stored))
+	changed := false
+	for _, origin := range stored {
+		if cleared[origin] {
+			changed = true
+			continue
+		}
+		kept = append(kept, origin)
+	}
+	if !changed {
+		return
+	}
+	_ = writeStoredStorageOrigins(path, kept)
 }
 
 func canonicalRequestOrigin(raw string) (string, bool) {

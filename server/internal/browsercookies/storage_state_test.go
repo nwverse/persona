@@ -332,3 +332,21 @@ func TestStorageStateCookieDualJSONNames(t *testing.T) {
 		t.Fatalf("domain cookie = %q", cdp[1].Domain)
 	}
 }
+
+// TestNormalizeClearSitesIPv6Loopback accepts only the closed IPv6 loopback forms and canonicalizes them to "::1",
+// while rejecting host:port and non-loopback IPv6 literals.
+func TestNormalizeClearSitesIPv6Loopback(t *testing.T) {
+	got := NormalizeClearSites([]string{
+		"::1", "[::1]", "::1",
+		"example.com:8080", "localhost:3000",
+		"2001:db8::1", "[fe80::1]", "[::1]:3000",
+	})
+	want := []string{"::1"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("NormalizeClearSites IPv6 = %q, want %q", got, want)
+	}
+	// The normalized site matches the bare loopback host used in origin/cookie domains.
+	if !DomainMatchesClearSite("::1", got) {
+		t.Fatalf("DomainMatchesClearSite did not match ::1: %v", got)
+	}
+}

@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -655,5 +657,173 @@ func TestRemoteCookiesClearSubdomainSkipsStoredApex(t *testing.T) {
 	want := []string{"http://app.example.com", "https://app.example.com"}
 	if !slices.Equal(cleared, want) {
 		t.Fatalf("subdomain clear origins = %q, want %q", cleared, want)
+	}
+}
+
+func useTempStorageOriginsFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "persona", "storage-state-origins.json")
+	old := remoteStorageOriginsFile
+	remoteStorageOriginsFile = func(bool) (string, error) { return path, nil }
+	t.Cleanup(func() { remoteStorageOriginsFile = old })
+	return path
+}
+
+func TestStoredStorageOriginsCapKeepsNewest(t *testing.T) {
+	path := useTempStorageOriginsFile(t)
+	for i := 0; i < maxStoredStorageOrigins+2; i++ {
+		appendStoredStorageOrigin(false, fmt.Sprintf("https://site%04d.example.com", i))
+	}
+	got := readStoredStorageOrigins(false)
+	if len(got) != maxStoredStorageOrigins {
+		t.Fatalf("sidecar entries = %d, want %d", len(got), maxStoredStorageOrigins)
+	}
+	if got[0] != "https://site0002.example.com" || got[len(got)-1] != "https://site0513.example.com" {
+		t.Fatalf("cap did not retain the newest entries: first=%q last=%q", got[0], got[len(got)-1])
+	}
+	// Re-importing an older origin moves it to the most-recent position without growing the cap.
+	appendStoredStorageOrigin(false, "https://site0002.example.com")
+	got = readStoredStorageOrigins(false)
+	if len(got) != maxStoredStorageOrigins || got[len(got)-1] != "https://site0002.example.com" {
+		t.Fatalf("recency update failed: len=%d last=%q", len(got), got[len(got)-1])
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("sidecar file missing after append: %v", err)
+	}
+}
+
+func TestRemoteCookiesClearPrunesOnlyClearedStoredOrigins(t *testing.T) {
+	var cleared []string
+	fake := clearOriginsFakeCDP(t, &cleared)
+	h := hostsWithFakeCDP(t, fake)
+	appendStoredStorageOrigin(false, "https://app.example.com")
+	appendStoredStorageOrigin(false, "https://other.test")
+	params := proto.BrowserCookiesParams{Profile: proto.BrowserCookieProfileRemoteStrict, Sites: []string{"example.com"}, IncludeStorage: true}
+	if _, handled, err := h.RemoteCookiesForCall(context.Background(), "ego", "cookies.clear", rawJSON(t, params), t.Logf); err != nil || !handled {
+		t.Fatalf("clear handled=%v err=%v", handled, err)
+	}
+	remaining := readStoredStorageOrigins(false)
+	if !slices.Equal(remaining, []string{"https://other.test"}) {
+		t.Fatalf("sidecar after site clear = %q, want only other-site origin", remaining)
+	}
+}
+
+func TestRemoteCookiesClearAllRemovesStoredOrigins(t *testing.T) {
+	var cleared []string
+	fake := clearOriginsFakeCDP(t, &cleared)
+	h := hostsWithFakeCDP(t, fake)
+	path, _ := remoteStorageOriginsFile(false)
+	appendStoredStorageOrigin(false, "https://app.example.com")
+	params := proto.BrowserCookiesParams{Profile: proto.BrowserCookieProfileRemoteStrict, All: true, IncludeStorage: true}
+	if _, handled, err := h.RemoteCookiesForCall(context.Background(), "ego", "cookies.clear", rawJSON(t, params), t.Logf); err != nil || !handled {
+		t.Fatalf("clear all handled=%v err=%v", handled, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("sidecar should be removed after all=true clear, stat err=%v", err)
+	}
+	if got := readStoredStorageOrigins(false); got != nil {
+		t.Fatalf("sidecar read after removal = %q, want nil", got)
+	}
+}
+
+func TestRemoteCookiesClearFailedOriginIsNotPruned(t *testing.T) {
+	handler := func(req fakeCDPRequest) fakeCDPResult {
+		switch req.Method {
+		case "Storage.getCookies":
+			return fakeCDPResult{Result: map[string]any{"cookies": []any{}}}
+		case "Storage.clearDataForOrigin":
+			origin, _ := req.Params["origin"].(string)
+			if origin == "https://zzz.example.com" {
+				return fakeCDPResult{Error: 1}
+			}
+			return fakeCDPResult{Result: map[string]any{}}
+		case "Target.createTarget":
+			return fakeCDPResult{Result: map[string]any{"targetId": "tab-1"}}
+		case "Target.attachToTarget":
+			return fakeCDPResult{Result: map[string]any{"sessionId": "tab-session"}}
+		case "Target.closeTarget":
+			return fakeCDPResult{Result: map[string]any{}}
+		}
+		return fakeCDPResult{Result: map[string]any{}}
+	}
+	fake := newFakeCDP(t, handler)
+	h := hostsWithFakeCDP(t, fake)
+	appendStoredStorageOrigin(false, "https://app.example.com")
+	appendStoredStorageOrigin(false, "https://zzz.example.com")
+	params := proto.BrowserCookiesParams{Profile: proto.BrowserCookieProfileRemoteStrict, Sites: []string{"example.com"}, IncludeStorage: true}
+	if _, handled, err := h.RemoteCookiesForCall(context.Background(), "ego", "cookies.clear", rawJSON(t, params), t.Logf); err == nil || !handled {
+		t.Fatalf("expected clear error after failed origin, handled=%v err=%v", handled, err)
+	}
+	remaining := readStoredStorageOrigins(false)
+	if !slices.Equal(remaining, []string{"https://zzz.example.com"}) {
+		t.Fatalf("failed origin must remain; sidecar = %q", remaining)
+	}
+}
+
+// TestRemoteStorageStateIPv6LoopbackImportAndClear verifies the [::1] localStorage origin is imported with its exact
+// port, recorded in the sidecar, and cleared end-to-end with site "::1".
+func TestRemoteStorageStateIPv6LoopbackImportAndClear(t *testing.T) {
+	origin := "http://[::1]:3000"
+	handler := func(req fakeCDPRequest) fakeCDPResult {
+		switch req.Method {
+		case "Target.createTarget":
+			return fakeCDPResult{Result: map[string]any{"targetId": "target-1"}}
+		case "Target.attachToTarget":
+			return fakeCDPResult{Result: map[string]any{"sessionId": "session-1"}}
+		case "Page.enable", "DOMStorage.enable", "Fetch.enable", "DOMStorage.setDOMStorageItem":
+			return fakeCDPResult{Result: map[string]any{}}
+		case "Page.navigate":
+			return fakeCDPResult{
+				Result: map[string]any{"frameId": "frame-1"},
+				Events: []fakeCDPEvent{{
+					Session: "session-1", Method: "Fetch.requestPaused",
+					Params: map[string]any{"requestId": "req-1", "resourceType": "Document", "request": map[string]any{"url": origin + "/"}},
+				}},
+			}
+		case "Fetch.fulfillRequest":
+			return fakeCDPResult{Result: map[string]any{}, Events: []fakeCDPEvent{{Session: "session-1", Method: "Page.loadEventFired", Params: map[string]any{}}}}
+		case "Fetch.failRequest", "Target.closeTarget":
+			return fakeCDPResult{Result: map[string]any{}}
+		case "Storage.getCookies":
+			return fakeCDPResult{Result: map[string]any{"cookies": []any{}}}
+		case "Storage.clearDataForOrigin":
+			return fakeCDPResult{Result: map[string]any{}}
+		}
+		return fakeCDPResult{Result: map[string]any{}}
+	}
+	fake := newFakeCDP(t, handler)
+	h := hostsWithFakeCDP(t, fake)
+	importParams := proto.BrowserStorageStateImportParams{
+		Profile: proto.BrowserCookieProfileRemoteStrict,
+		Sites:   []string{"::1"},
+		Origins: []browsercookieswire.StorageStateOrigin{{
+			Origin:       origin,
+			LocalStorage: []browsercookieswire.StorageStateItem{{Name: "token", Value: "v"}},
+		}},
+	}
+	if _, handled, err := h.RemoteCookiesForCall(context.Background(), "ego", "storage_state.import", rawJSON(t, importParams), t.Logf); err != nil || !handled {
+		t.Fatalf("ipv6 import handled=%v err=%v", handled, err)
+	}
+	if got := readStoredStorageOrigins(false); !slices.Contains(got, origin) {
+		t.Fatalf("sidecar after ipv6 import = %q, want %q", got, origin)
+	}
+
+	clearParams := proto.BrowserCookiesParams{Profile: proto.BrowserCookieProfileRemoteStrict, Sites: []string{"::1"}, IncludeStorage: true}
+	if _, handled, err := h.RemoteCookiesForCall(context.Background(), "ego", "cookies.clear", rawJSON(t, clearParams), t.Logf); err != nil || !handled {
+		t.Fatalf("ipv6 clear handled=%v err=%v", handled, err)
+	}
+	var cleared []string
+	for _, c := range fake.recorded() {
+		if c.Method == "Storage.clearDataForOrigin" {
+			if o, ok := c.Params["origin"].(string); ok {
+				cleared = append(cleared, o)
+			}
+		}
+	}
+	if !slices.Contains(cleared, origin) {
+		t.Fatalf("clearDataForOrigin calls = %q, missing %q", cleared, origin)
+	}
+	if got := readStoredStorageOrigins(false); len(got) != 0 {
+		t.Fatalf("sidecar not pruned after ipv6 clear: %q", got)
 	}
 }

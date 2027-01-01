@@ -361,10 +361,17 @@ func remoteClearCookies(ctx context.Context, conn *cdpConn, sites []string, clea
 	if includeStorage {
 		importedOrigins := readStoredStorageOrigins(allowPrivate)
 		origins := browsercookies.StorageStateClearOrigins(before, sites, clearAll, importedOrigins)
-		clearedOrigins, err = remoteClearOriginStorage(ctx, conn, origins, clearAll, logf)
-		if err != nil {
-			return 0, 0, err
+		cleared, clearErr := remoteClearOriginStorage(ctx, conn, origins, clearAll, logf)
+		clearedSet := make(map[string]bool, len(cleared))
+		for _, origin := range cleared {
+			clearedSet[origin] = true
 		}
+		// Prune only origins whose CDP clear succeeded; on a partial failure the failed and remaining entries stay.
+		pruneStoredStorageOrigins(allowPrivate, clearedSet, clearAll, clearErr != nil)
+		if clearErr != nil {
+			return 0, 0, clearErr
+		}
+		clearedOrigins = len(cleared)
 	}
 	if clearAll {
 		if err := conn.call(ctx, "", "Storage.clearCookies", map[string]any{}, nil); err == nil {
@@ -434,8 +441,10 @@ func remoteClearCookies(ctx context.Context, conn *cdpConn, sites []string, clea
 
 // remoteClearOriginStorage revokes origin storage (cookies, localStorage, IndexedDB, service workers and cache
 // storage) for every discovered origin. With clearAll it also asks Chromium to clear "*" where the build supports it.
-func remoteClearOriginStorage(ctx context.Context, conn *cdpConn, origins []string, clearAll bool, logf func(string, ...any)) (int, error) {
-	cleared := 0
+// It returns the exact origins whose clearDataForOrigin call succeeded, so the caller can prune only those from the
+// persisted import metadata; a failed origin is never reported as cleared.
+func remoteClearOriginStorage(ctx context.Context, conn *cdpConn, origins []string, clearAll bool, logf func(string, ...any)) ([]string, error) {
+	cleared := make([]string, 0, len(origins))
 	err := withRemoteCDPTab(ctx, conn, func(tabSID string) error {
 		for _, origin := range origins {
 			if err := conn.call(ctx, tabSID, "Storage.clearDataForOrigin", map[string]any{
@@ -445,7 +454,7 @@ func remoteClearOriginStorage(ctx context.Context, conn *cdpConn, origins []stri
 				logf("remote cookies: clear origin storage failed for %d origins", len(origins))
 				return errors.New("could not clear site storage in the remote browser profile")
 			}
-			cleared++
+			cleared = append(cleared, origin)
 		}
 		if clearAll {
 			if err := conn.call(ctx, tabSID, "Storage.clearDataForOrigin", map[string]any{
@@ -457,10 +466,7 @@ func remoteClearOriginStorage(ctx context.Context, conn *cdpConn, origins []stri
 		}
 		return nil
 	})
-	if err != nil {
-		return 0, err
-	}
-	return cleared, nil
+	return cleared, err
 }
 
 // waitRemoteCookies waits briefly for Chromium's cookie store to make newly set cookies visible before reading the
