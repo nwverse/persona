@@ -752,8 +752,11 @@ the Hub's own version, so left in place it would put the previous version back o
 every computer that Redeploy reaches (#1825). Set aside, Redeploy fetches the Hub's
 version from the release (`docs/operations/node-update.md`, "Node packages"). A build
 with a `.version` file says which one it is and stays; the directory is never
-created. With the policy on, this happens too, before the release's builds go in:
-a platform the release does not carry would otherwise keep the old build. Releases
+created. With the policy on, this happens too: a platform the update does not
+bring would otherwise keep the old build. There it includes the builds that an
+earlier update published, whose `.version` is the version in `package-manifest.json`:
+once that index names the new version, the manager would take them for builds the
+owner pinned by hand (#52680). Releases
 up to v0.9.1 carry no Windows `personad` in `files`, so a Windows build stayed
 behind and every Redeploy to a Windows computer failed its self-check (#12958).
 
@@ -1291,12 +1294,12 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
 ```
 
 1. **Download**:
-   - Download into `~/.persona/update/<build>/`: the archive for the hub's own platform, plus node binaries for **every platform** in the release (four platforms, for updating nodes along with the hub);
-     not just the platforms of machines currently connected or known to the hub at the moment of the update. Machines added after the update, or that had never connected when it happened,
-     need these for **Redeploy** too, and the manifest is only read during this self-update (#3186). The node binary for the hub's own platform is the hub binary itself,
+   - Download into `~/.persona/update/<build>/`: the archive for the hub's own platform, plus, with `auto_update_nodes` on, the packages for updating nodes along with the hub. Only **deployed platforms** are downloaded (#52680):
+     `personad`, `persona-node` and `persona-link` for the hub's own platform and the last known one of every registered computer, offline ones included; `persona-manager` for the hub's own platform and those of the independent managers, or `personad` for a manager's platform that the release has no `persona-manager` for.
+     A computer of another platform added after the update, or one that had never connected when it happened, gets its build from the release when it is needed ([node-update.md](node-update.md), "Node packages").
+     With `node_packages.url` set to `off` nothing is fetched then: put the build in `bin/nodes` by hand, or wait for a later hub update. That one brings it if the hub knows the platform by then, `auto_update_nodes` is on and the release has a build for it. The node binary for the hub's own platform is the hub binary itself,
      so reuse the copy already downloaded and verified rather than downloading it twice;
-   - If a node binary for any platform fails to download or verify, the self-update fails (just like programs below). Previously it downloaded only the platforms of the machines known at the time;
-     now a missing platform is one that should have been in the release, and installing cannot recover it later. The release script uploads every `.gz` first, then switches the site serving `latest.json`
+   - If one of these packages fails to download or verify, or the platforms of the independent managers cannot be read, the self-update fails (just like programs below). The release script uploads every `.gz` first, then switches the site serving `latest.json`
      (`scripts/release/publish.sh`), so "listed in the manifest but not uploaded yet" cannot happen;
    - Restart interrupted downloads, at most 3 attempts; rename the temporary file only after the download finishes.
    - Every file comes from where the release checked stays, its tag on GitHub, so a release published since the check cannot serve its files in its place; another source is read once more when a download does not match, to tell a newer release from a broken download ("Update source", #9263).

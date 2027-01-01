@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -190,7 +191,7 @@ func (a *Artifacts) stage(ctx context.Context, p SourcePolicy, d prepareDeps) er
 	}
 	// Never fetch or create the package directory for nothing: a Hub-only release can contain just one platform.
 	if p.stagesNodes(d.UpdatesNodes()) {
-		if a.nodes, err = a.stageNodes(ctx, d, filepath.Join(staged, "nodes")); err != nil {
+		if a.nodes, err = a.stageNodes(ctx, p, d, filepath.Join(staged, "nodes")); err != nil {
 			return err
 		}
 	}
@@ -214,26 +215,61 @@ func (a *Artifacts) stage(ctx context.Context, p SourcePolicy, d prepareDeps) er
 	return nil
 }
 
-// stageNodes puts the packages for the computers of every platform in the release in nodes.
-func (a *Artifacts) stageNodes(ctx context.Context, d prepareDeps, nodes string) (string, error) {
+// stageNodes puts the packages of a published release for this hub's platform and those of its computers (the
+// independent managers' for persona-manager) in nodes: the manager fetches another platform's from the release when a
+// computer needs it (internal/devices/packages.go). Files made on this computer are all staged: only the platforms to
+// stage were made.
+func (a *Artifacts) stageNodes(ctx context.Context, p SourcePolicy, d prepareDeps, nodes string) (string, error) {
 	if err := os.MkdirAll(nodes, 0o755); err != nil {
 		return "", err
 	}
 	m, own := a.selection.release.Manifest, runtime.GOOS+"-"+runtime.GOARCH
+	var computers, managers []string // nil: every platform in the manifest
+	var personad []string            // computers, and the managers that run personad
+	if !p.development {
+		if d.Platforms != nil {
+			computers = append([]string{own}, d.Platforms(true)...)
+		}
+		if d.ManagerPlatforms != nil {
+			platforms, err := d.ManagerPlatforms(ctx)
+			if err != nil {
+				return "", err
+			}
+			managers = append([]string{own}, platforms...)
+		}
+		personad = slices.Clone(computers)
+		if personad != nil {
+			// A manager takes personad from this hub where the release has no persona-manager
+			// (internal/devices/development_packages.go).
+			candidates := managers
+			if candidates == nil {
+				candidates = SortedKeys(m.Files)
+			}
+			for _, plat := range candidates {
+				if _, ok := m.Programs["persona-manager"][plat]; !ok {
+					personad = append(personad, plat)
+				}
+			}
+		}
+	}
 	for _, pkg := range []struct {
-		program string
-		files   map[string]update.File
-		own     string
+		program   string
+		files     map[string]update.File
+		own       string
+		platforms []string
 	}{
-		{"personad", m.Files, a.hub},
-		{"persona-node", m.Nodes["persona-node"], ""},
-		{"persona-manager", m.Programs["persona-manager"], a.programs["persona-manager"]},
-		{"persona-link", m.Links, ""},
+		{"personad", m.Files, a.hub, personad},
+		{"persona-node", m.Nodes["persona-node"], "", computers},
+		{"persona-manager", m.Programs["persona-manager"], a.programs["persona-manager"], managers},
+		{"persona-link", m.Links, "", computers},
 	} {
 		for _, plat := range SortedKeys(pkg.files) {
 			name := update.PackageName(pkg.program, plat)
 			if filepath.Base(name) != name || strings.ContainsAny(plat, `/\`) {
 				return "", fmt.Errorf("invalid platform %q", plat)
+			}
+			if pkg.platforms != nil && !slices.Contains(pkg.platforms, plat) {
+				continue
 			}
 			d.Downloading(name)
 			dest := filepath.Join(nodes, name)

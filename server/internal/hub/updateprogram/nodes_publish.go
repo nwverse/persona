@@ -43,13 +43,20 @@ func PublishConfirmedNodes(p update.Pending, dir, version string, build update.B
 			return err
 		}
 	}
+	setAside := !managed && from != "" && from != version && (!dev || p.Development.BackupID == "")
+	if setAside {
+		// Before the package index names the new version: it tells the builds published here from the owner's.
+		if err := unlabelPublishedNodes(dir, version); err != nil {
+			return err
+		}
+	}
 	if staged != "" && !managed {
 		build.Version = version
 		if err := update.PublishPackages(staged, dir, build, p.HubPreflight); err != nil {
 			return err
 		}
 	}
-	if !managed && from != "" && from != version && (!dev || p.Development.BackupID == "") {
+	if setAside {
 		// Canonical replacements are already labelled. Set aside unlabelled
 		// packages for platforms this build did not supply.
 		if _, err := SetAsideOldNodes(dir); err != nil {
