@@ -61,6 +61,9 @@ func (d *DB) ClaimFrontLane(ctx context.Context, c FrontLaneClaim) (FrontLaneCla
 	if c.Conversation == "" || c.ClientMsgID == "" || c.Claim == "" || c.At.IsZero() {
 		return FrontLaneClaim{}, errors.New("front lane claim: conversation, message, claim and time are required")
 	}
+	if (c.Claim == FrontLaneLead) != (c.Lead != "") {
+		return FrontLaneClaim{}, errors.New("front lane claim: a lead's claim, and no other, names its lead")
+	}
 	tag, err := d.pool.Exec(ctx, `INSERT INTO assistant_front_lane_claims (`+frontLaneColumns+`)
 		VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (conversation, client_msg_id, part) DO NOTHING`,
 		c.Conversation, c.ClientMsgID, c.Claim, c.Said, c.Answer, c.Lead, c.At)

@@ -2,5 +2,3 @@
 -- the main conversation's, when the owner takes the message back before the lead has it. told_by is then the message it
 -- went to the main conversation as.
 ALTER TABLE assistant_front_lane_claims ADD COLUMN IF NOT EXISTS lead text NOT NULL DEFAULT '';
-ALTER TABLE assistant_front_lane_claims DROP CONSTRAINT IF EXISTS assistant_front_lane_claims_lead;
-ALTER TABLE assistant_front_lane_claims ADD CONSTRAINT assistant_front_lane_claims_lead CHECK ((claim = 'lead') = (lead <> ''));
