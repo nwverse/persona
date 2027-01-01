@@ -1274,9 +1274,11 @@ Merged as before, and the folded Duo keeps the side rail it was given (#4231).
   drawer button with its options menu and New Session.
 - **More** (`MoreTab`, `MorePage`): every available, non-omitted page of the owner's navigation as two columns of cards, in their saved order
   (`SidebarNavigationCatalog`), each its name over its page's symbol in the web's sidebar color
-  (`DESIGN_SYSTEM.md` "Sidebar icon colors"); because More already stows pages off the bottom bar, it does not filter
-  out pages absent from `sidebar_enabled` (`navigation_sidebar_visibility_v2`), while still honoring capability
-  availability and explicit `sidebar_omitted` (#50343). A page this app does not have is passed over, and the pages put away on
+  (`DESIGN_SYSTEM.md` "Sidebar icon colors"); because iOS More already stows pages off the bottom bar, it does not
+  filter out pages absent from `sidebar_enabled` (`navigation_sidebar_visibility_v2`), while still honoring capability
+  availability and explicit `sidebar_omitted` (#50343). In the standard Tab Bar layout, fixed primary tabs remain
+  unchanged and **More** keeps showing the full available catalog with pin state tracked via `TabPins` (without
+  hiding cards behind `sidebar_enabled`). A page this app does not have is passed over, and the pages put away on
   the web come last under **Put Away**, so none is lost on the phone. The two cards of a row are one height, the taller
   one's (`ExtensionColumnsLayout`), and neither a symbol nor a count makes a card taller, so with one-line names every
   card is one height (#38461). Search sits over the bar and Settings at the top

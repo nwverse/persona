@@ -137,8 +137,7 @@ import { ShellOverlayHost } from '../components/ShellOverlayHost';
 import { ShellHoverDeck } from '../components/ShellHoverDeck';
 import { PostureScrollContinuity, type ContinuationTarget } from '../core/ContinuationState';
 import { compactHeaderUsesCanvas, computePhoneBottomBarRoomVp, hasAnyShellOverlayOpen, hasCompetingShellModalOverlay, isCompactPairingSheet, isPhoneHeaderVisible, isPhoneLargeTitle, isPhonePeerMode, isRailMode, planWidePairingReconciliation, resolveCompactPeerIndex, resolvePeerIndex, resolveSheetTitleKey, resolveSplitEmptyDetailState, shouldShowNarrowSidebarFullscreen, topScrimUsesCanvas, usesCustomSheetHeader, type ShellOverlayFlags, type SplitEmptyDetailState } from '../core/ShellRouteState';
-import { parseHiddenHubPages } from '../core/HubModules';
-import { arrangeHarmonyNavigationPages, filterSidebarConversationRows, readSidebarOmitted, readSidebarPages } from '../core/SidebarNavigation';
+import { filterSidebarConversationRows } from '../core/SidebarNavigation';
 import { isSidebarDerivedNavEnabled, parseSidebarDerivedNavEnabled, setSidebarDerivedNavEnabled, SIDEBAR_DERIVED_NAV_STORAGE_KEY, subscribeSidebarDerivedNav } from '../core/LabsSettings';
 import { QuickCommandEntry } from '../core/QuickCommandPalette';
 import { QuickCommandSheet } from '../components/QuickCommandSheet';
@@ -576,7 +575,7 @@ struct Index {
   private applyPhoneChatsResume(target: PhoneChatResumeTarget): void { if (!this.phoneChatsOn()) return; if (target.kind === 'conversation' && target.key) { const row = this.phoneChats.findConversationRow(this.model, target.key); if (row) { this.routes.openPickedChat(row); return; } } if (target.kind === 'starter') { void this.newConversation(); return; } this.openSpace('persona'); }
   private handlePhoneChatsToggle(next: boolean): Promise<boolean> { return this.phoneChats.toggleTrial(next, this.model, this.wide(), this.detailModel.selected, (t: PhoneChatResumeTarget): void => this.applyPhoneChatsResume(t), (sec: number, choice: PhoneChatChoice): void => { if (choice.kind === 'conversation') { const row = this.phoneChats.findConversationRow(this.model, choice.key); if (row) { this.routes.openPickedChat(row); return; } } if (sec !== this.model.section) this.changeSection(sec); }, (): void => { this.phoneMoreShown = false; this.phoneMoreDragFraction = 0; this.spacesShown = false; }, (): void => this.syncPhoneChatsCatalog()); }
   private openPhoneChatsTab(card: PhoneBarCard): void { this.spacesShown = false; if (card.id === 'more') { this.phoneChats.activeMoreShown = true; this.syncPhoneChatsCatalog(); return; } this.phoneChats.activeMoreShown = false; this.phoneChats.cancelBarEdit(); if (card.id === 'assistant') { if (this.model.section !== 0) this.browsePeer(0); return; } this.openSpace(card.spaceKind); }
-  @Monitor('look.phoneChatsEnabled', 'model.profile', 'model.connected', 'model.conversations', 'model.section', 'model.sidebarConfig', 'routes.applications.visible', 'workstation.breakpoint') onPhoneChatsContextChanged(): void { if (!this.phoneChatsOn()) { this.phoneChats.activeMoreShown = false; this.phoneChats.cancelBarEdit(); return; } this.syncPhoneChatsCatalog(); if (this.phoneChats.reconcileAfterDirectoryUpdate(this.model) === 'fallback_main') this.openSpace('persona'); void this.phoneChats.syncScope(this.model, this.wide()).then((t) => { if (t && this.phoneChatsOn() && this.model.section === 0 && !this.phoneChats.activeMoreShown) this.applyPhoneChatsResume(t); }); }
+  @Monitor('look.phoneChatsEnabled', 'model.profile', 'model.connected', 'model.conversations', 'model.section', 'workstation.breakpoint') onPhoneChatsContextChanged(): void { if (!this.phoneChatsOn()) { this.phoneChats.activeMoreShown = false; this.phoneChats.cancelBarEdit(); return; } this.syncPhoneChatsCatalog(); if (this.phoneChats.reconcileAfterDirectoryUpdate(this.model) === 'fallback_main') this.openSpace('persona'); void this.phoneChats.syncScope(this.model, this.wide()).then((t) => { if (t && this.phoneChatsOn() && this.model.section === 0 && !this.phoneChats.activeMoreShown) this.applyPhoneChatsResume(t); }); }
   @Local longDraftIdentity: string = '';
   @Local agentReadingHeader:AgentReadingHeader=new AgentReadingHeader();
   @Computed get readingHeaderOwner():string {
@@ -2082,15 +2081,6 @@ struct Index {
       wide: this.wide(), fontScale: this.environment.fontScale,
       compact: this.wide() ? Tokens.isCompactWidth(this.activeFoldLayout.masterWidth) : this.environment.isCompactSlab })
   }
-  private gateSpaces(available: string[]): string[] {
-    return available.filter((kind: string) => {
-      if (kind === 'inbox') return this.model.inboxPageVisible();
-      if (kind === 'todo') return this.model.todosPageVisible();
-      if (kind === 'knowledge') return this.model.knowledgePageVisible();
-      if (kind === 'applications') return this.applications.visible;
-      return true;
-    });
-  }
   private arrangedSpaces(context: 'drawer' | 'wide' | 'rail'): string[] {
     let available: string[];
     if (context === 'drawer') {
@@ -2102,22 +2092,14 @@ struct Index {
     } else {
       available = ['overview', 'inbox', 'todo', 'knowledge', 'health', 'resources', 'settings'];
     }
-    return this.model.arrangedSidebarSpaces(this.gateSpaces(available));
-  }
-  private phoneMoreSpaces(): string[] {
-    const available = this.mergedPhone()
-      ? ['overview', 'agents', 'projects', 'recordings', 'inbox', 'todo', 'schedules', 'knowledge', 'health', 'resources', 'applications']
-      : ['overview', 'recordings', 'inbox', 'todo', 'schedules', 'knowledge', 'health', 'resources', 'applications'];
-    const config = Wire.parse(this.model.sidebarConfig);
-    const arranged = arrangeHarmonyNavigationPages(
-      this.gateSpaces(available),
-      readSidebarPages(config['pages']),
-      parseHiddenHubPages(this.model.sidebarConfig),
-      readSidebarOmitted(config['sidebar_omitted']),
-      [],
-      false
-    );
-    return arranged.shownSpaces.concat(arranged.hiddenSpaces);
+    const gated = available.filter((kind: string) => {
+      if (kind === 'inbox') return this.model.inboxPageVisible();
+      if (kind === 'todo') return this.model.todosPageVisible();
+      if (kind === 'knowledge') return this.model.knowledgePageVisible();
+      if (kind === 'applications') return this.applications.visible;
+      return true;
+    });
+    return this.model.arrangedSidebarSpaces(gated);
   }
 
   @Builder spacesContent() {
@@ -3850,7 +3832,7 @@ struct Index {
         this.phoneSearch()
       }.width('100%').height('100%').backgroundColor(Colors.grouped).zIndex(2).id('shell.chat_search')
       if (!this.wide() && (this.phoneMoreShown || this.phoneMoreDragFraction > 0)) {
-        PhoneMoreOverlay({ model: this.model, spaces: this.phoneMoreSpaces(), inboxCount: this.placeCount('inbox'), todoCount: this.placeCount('todo'), hubName: this.model.profile.name, interactive: this.phoneMoreShown && this.phoneMoreDragFraction === 0, onSelectSpace: (kind: string): void => { this.phoneMoreShown = false; this.phoneMoreDragFraction = 0; this.openSpace(kind); }, onClose: (): void => { this.phoneMoreShown = false; this.phoneMoreDragFraction = 0; } }).translate({ x: computeMoreOverlayTranslateX(this.phoneMoreDragFraction > 0 ? this.phoneMoreDragFraction : (this.phoneMoreShown ? 1 : 0), this.phone.phoneWidth) }).animation(this.phoneMoreDragFraction === 0 ? Motion.state(this.environment.reduceMotion) : undefined).zIndex(2)
+        PhoneMoreOverlay({ model: this.model, spaces: this.arrangedSpaces('drawer'), inboxCount: this.placeCount('inbox'), todoCount: this.placeCount('todo'), hubName: this.model.profile.name, interactive: this.phoneMoreShown && this.phoneMoreDragFraction === 0, onSelectSpace: (kind: string): void => { this.phoneMoreShown = false; this.phoneMoreDragFraction = 0; this.openSpace(kind); }, onClose: (): void => { this.phoneMoreShown = false; this.phoneMoreDragFraction = 0; } }).translate({ x: computeMoreOverlayTranslateX(this.phoneMoreDragFraction > 0 ? this.phoneMoreDragFraction : (this.phoneMoreShown ? 1 : 0), this.phone.phoneWidth) }).animation(this.phoneMoreDragFraction === 0 ? Motion.state(this.environment.reduceMotion) : undefined).zIndex(2)
       }
       Column().width(0).height(0)
         .bindSheet(this.chatSearchShown && !this.startSearchInAgents, this.allChatsSheet(), {

@@ -644,35 +644,9 @@ export class PhoneBarOrder {
 
   equals(other: PhoneBarOrder | null | undefined): boolean {
     if (!other) return false;
-    if (this.messages !== other.messages || this.orderedAll.length !== other.orderedAll.length ||
-      this.available.size !== other.available.size) {
-      return false;
-    }
-    for (let i = 0; i < this.orderedAll.length; i++) {
-      if (this.orderedAll[i] !== other.orderedAll[i]) return false;
-    }
-    for (const id of this.available) {
-      if (!other.available.has(id)) return false;
-    }
-    return true;
-  }
-
-  sameSavedOrder(other: PhoneBarOrder | null | undefined): boolean {
-    if (!other) return false;
     if (this.messages !== other.messages || this.orderedAll.length !== other.orderedAll.length) return false;
     for (let i = 0; i < this.orderedAll.length; i++) {
       if (this.orderedAll[i] !== other.orderedAll[i]) return false;
-    }
-    return true;
-  }
-
-  sameVisibleOrder(other: PhoneBarOrder | null | undefined): boolean {
-    if (!other) return false;
-    const left = this.visible;
-    const right = other.visible;
-    if (left.length !== right.length) return false;
-    for (let i = 0; i < left.length; i++) {
-      if (left[i] !== right[i]) return false;
     }
     return true;
   }
@@ -836,29 +810,7 @@ export class PhoneBarEditorModel {
     const nextInitial = new PhoneBarOrder(input.savedOrder, available, input.messages);
     const scopeSwitched = !samePhoneChatScope(this.scopeRef, input.scope);
     if (scopeSwitched || !this.initialOrder.equals(nextInitial)) {
-      if (!scopeSwitched && this.isEditing && this.draftOrder && !this.liftedCardId &&
-        this.initialOrder.sameSavedOrder(nextInitial)) {
-        const draftUnchanged = this.draftOrder.equals(this.initialOrder);
-        if (draftUnchanged) {
-          if (this.adjustingCardId && !nextInitial.visible.includes(this.adjustingCardId)) {
-            this.resetDraft();
-          } else {
-            this.draftOrder = nextInitial.clone();
-          }
-        } else {
-          const rebasedDraft = new PhoneBarOrder(this.draftOrder.all, available, input.messages);
-          const sameInitialVisible = this.initialOrder.sameVisibleOrder(nextInitial);
-          const sameDraftVisible = this.draftOrder.sameVisibleOrder(rebasedDraft);
-          const adjustingStillVisible = !this.adjustingCardId || rebasedDraft.visible.includes(this.adjustingCardId);
-          if (sameInitialVisible && sameDraftVisible && adjustingStillVisible) {
-            this.draftOrder = rebasedDraft;
-          } else {
-            this.resetDraft();
-          }
-        }
-      } else {
-        this.resetDraft();
-      }
+      this.resetDraft();
     }
     this.scopeRef = input.scope;
     this.mainCards = input.main.slice();

@@ -1,5 +1,3 @@
-import { parseHiddenHubPages } from '../core/HubModules';
-import { arrangeHarmonyNavigationPages, readSidebarOmitted, readSidebarPages } from '../core/SidebarNavigation';
 import { Colors } from '../design/Colors';
 import { PhoneIconButton, PhoneStyle } from '../design/PhoneStyle';
 import { tr } from '../design/Strings';
@@ -7,7 +5,6 @@ import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { ClientModel, client } from '../models/ClientModel';
 import { ReviewCenterStore, reviewCenterStore } from '../models/ReviewCenterStore';
-import { Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { ReviewCenterPage } from './ReviewCenterPage';
@@ -97,19 +94,8 @@ export struct PhoneMoreOverlay {
     for (const key of this.spaces) {
       if (key && !out.includes(key)) out.push(key);
     }
-    const config = Wire.parse(this.model.sidebarConfig);
-    const reviewArranged = arrangeHarmonyNavigationPages(
-      ['review_center'],
-      readSidebarPages(config['pages']),
-      parseHiddenHubPages(this.model.sidebarConfig),
-      readSidebarOmitted(config['sidebar_omitted']),
-      [],
-      false
-    );
-    const reviewVisible =
-      reviewArranged.shownSpaces.includes('review_center') ||
-      reviewArranged.hiddenSpaces.includes('review_center');
-    if (this.model.isExternalReviewModuleAllowed() && !out.includes('review_center') && reviewVisible) {
+    if (this.model.isExternalReviewModuleAllowed() && !out.includes('review_center') &&
+      this.model.arrangedSidebarSpaces(['review_center']).includes('review_center')) {
       const settingsIndex = out.indexOf('settings');
       if (settingsIndex >= 0) out.splice(settingsIndex, 0, 'review_center');
       else out.push('review_center');

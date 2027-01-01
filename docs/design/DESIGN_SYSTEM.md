@@ -1742,8 +1742,9 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   history button and leading-edge swipe reveal the main conversation, pinned and recent conversations, search and New Chat
   on a full-width material layer. The conversation stays still. The title uses the assistant's identity on Main Chat and
   the chat title elsewhere. Prose uses the page, not a second box; pending decisions and work still have their own rows.
-  Chats and More bound a strip of up to four shortcuts. Agent and all available, non-omitted built-in and extension
-  pages remain reachable in More without requiring sidebar opt-in (`sidebar_enabled`) or a pinned shortcut (#50343).
+  Chats and More bound a strip of up to four shortcuts. On iPhone, Agent and all available, non-omitted built-in and
+  extension pages remain reachable in More without requiring sidebar opt-in (`sidebar_enabled`) or a pinned shortcut
+  (pages currently pinned to the strip are deduplicated from More; #50343).
   A custom strip is necessary here: a system tab bar would make its own overflow and cannot receive an interactive
   insertion preview across navigation stacks. More shares the chat field's inset and baseline. Hold a card until it
   lifts, move it to the strip, then release. Drag along the strip to reorder or back up to return a card. Edit also

@@ -217,7 +217,6 @@ const extLinks = await import('../entry/src/main/ets/core/ExtensionLinks.ts');
 const wireCompat = await import('../entry/src/main/ets/core/WireCompatibility.ts');
 const questionReads = await import('../entry/src/main/ets/core/QuestionReads.ts');
 const sidebarNav = await import('../entry/src/main/ets/core/SidebarNavigation.ts');
-const hubModules = await import('../entry/src/main/ets/core/HubModules.ts');
 const assistantSearch = await import('../entry/src/main/ets/core/AssistantSearch.ts');
 const tokenUsage = await import('../entry/src/main/ets/core/TokenUsage.ts');
 const { AgentLaunchChoices } = await import('../entry/src/main/ets/models/AgentLaunchChoices.ets');
@@ -226,7 +225,7 @@ const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.e
 const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
 const { PhoneSearchIndex } = await import('../entry/src/main/ets/models/PhoneChatSearch.ets');
 const { InboxWorkspace } = await import('../entry/src/main/ets/models/InboxWorkspace.ets');
-const { HubProfile, ResourceRow, ChatMessage, Wire } = await import('../entry/src/main/ets/models/Wire.ets');
+const { HubProfile, ResourceRow, ChatMessage } = await import('../entry/src/main/ets/models/Wire.ets');
 const { buildWidgetSnapshotFromModel, resolveWidgetTodayTokens } = await import('../entry/src/main/ets/platform/NativeFormSync.ets');
 const { HttpFailure } = await import('w26d-stub:client:../platform/HubTransport');
 
@@ -788,74 +787,39 @@ test('Sidebar-only pushes leave the active page, route gates and modules availab
     return source.slice(start, source.indexOf('\n  }', start) + 4);
   }
   const index = readEts('pages/Index.ets');
-  const methods = [
-    method(index, 'hiddenPagesChanged'),
-    method(index, 'gateSpaces'),
-    method(index, 'arrangedSpaces'),
-    method(index, 'phoneMoreSpaces'),
-    method(readEts('components/PhoneMoreOverlay.ets'), 'destinationKeys')
-  ];
-  const Shell = new Function(
-    'Wire', 'parseHiddenHubPages', 'arrangeHarmonyNavigationPages', 'readSidebarPages', 'readSidebarOmitted',
-    'return ' + stripTypeScriptTypes(`class Shell { ${methods.join('\n')} }`)
-  )(Wire, hubModules.parseHiddenHubPages, sidebarNav.arrangeHarmonyNavigationPages, sidebarNav.readSidebarPages, sidebarNav.readSidebarOmitted);
+  const methods = [method(index, 'hiddenPagesChanged'), method(index, 'arrangedSpaces'),
+    method(readEts('components/PhoneMoreOverlay.ets'), 'destinationKeys')];
+  const Shell = new Function('return ' + stripTypeScriptTypes(`class Shell { ${methods.join('\n')} }`))();
   const opened = [];
-  let merged = false;
   const shell = Object.assign(new Shell(), {
-    model, wide: () => true, mergedPhone: () => merged, applications: { visible: true }, openSpace: key => opened.push(key)
+    model, wide: () => true, applications: { visible: true }, openSpace: key => opened.push(key)
   });
   model.isExternalReviewModuleAllowed = () => true;
   // Without navigation_sidebar_visibility_v2 (legacy hub), built-in pages remain visible and recoverable.
   assert.ok(shell.arrangedSpaces('drawer').includes('overview'));
   assert.ok(shell.arrangedSpaces('wide').includes('settings'));
-  shell.spaces = shell.phoneMoreSpaces();
+  shell.spaces = shell.arrangedSpaces('drawer');
   assert.ok(shell.destinationKeys().includes('review_center'));
 
-  // With navigation_sidebar_visibility_v2, default-hidden built-in pages (including settings) stay out of sidebar
-  // (drawer/wide/rail), while phone right-edge More (separate & merged) stays independent of sidebar_enabled (#50343).
+  // With navigation_sidebar_visibility_v2, default-hidden built-in pages (including settings) stay out of sidebar/More lists while routes & modules stay available.
   model.features = ['modules', 'module.mail', 'module.recording', 'navigation_sidebar_visibility_v1', 'navigation_sidebar_visibility_v2'];
   for (const layout of ['drawer', 'wide', 'rail']) {
     assert.deepEqual(shell.arrangedSpaces(layout), []);
   }
-  shell.wide = () => false;
-  for (const isMerged of [false, true]) {
-    merged = isMerged;
-    shell.spaces = shell.phoneMoreSpaces();
-    const moreKeys = shell.destinationKeys();
-    assert.ok(moreKeys.includes('overview'), `phone More (${isMerged ? 'merged' : 'separate'}) includes overview when sidebar_enabled is empty`);
-    assert.ok(moreKeys.includes('inbox'), `phone More (${isMerged ? 'merged' : 'separate'}) includes inbox when sidebar_enabled is empty`);
-    assert.ok(moreKeys.includes('review_center'), `phone More (${isMerged ? 'merged' : 'separate'}) includes review_center when module is allowed and not omitted`);
-    assert.equal(moreKeys.includes('agents'), isMerged);
-    assert.equal(moreKeys.includes('projects'), isMerged);
-  }
-  merged = false;
-  shell.wide = () => true;
+  shell.spaces = shell.arrangedSpaces('drawer');
+  assert.deepEqual(shell.destinationKeys(), []);
   model.event(JSON.stringify({
     type: 'navigation',
     sidebar_enabled: ['home', 'inbox', 'todos', 'knowledge', 'settings', 'review-center'],
-    sidebar_omitted: ['inbox', 'todos', 'knowledge', 'settings', 'review-center']
+    sidebar_omitted: ['inbox', 'todos', 'knowledge', 'settings']
   }));
   for (const layout of ['drawer', 'wide', 'rail']) {
     const entries = shell.arrangedSpaces(layout);
     assert.ok(!entries.some(key => ['inbox', 'todo', 'knowledge', 'settings'].includes(key)));
     assert.ok(entries.includes('overview'));
   }
-  // Explicit sidebar_omitted still excludes entries (including review_center) from phone More.
-  shell.spaces = shell.phoneMoreSpaces();
-  const omittedMore = shell.destinationKeys();
-  assert.ok(!omittedMore.some(key => ['inbox', 'todo', 'knowledge', 'settings', 'review_center'].includes(key)));
-  assert.ok(omittedMore.includes('overview'));
-  // Restoring review-center makes it appear in phone More even without changing sidebar_enabled.
-  model.event(JSON.stringify({
-    type: 'navigation',
-    sidebar_omitted: ['inbox', 'todos', 'knowledge', 'settings']
-  }));
-  shell.spaces = shell.phoneMoreSpaces();
+  shell.spaces = shell.arrangedSpaces('drawer');
   assert.deepEqual(shell.destinationKeys(), [...shell.spaces, 'review_center']);
-  // When external-review module is unavailable, review_center stays excluded from phone More.
-  model.isExternalReviewModuleAllowed = () => false;
-  assert.ok(!shell.destinationKeys().includes('review_center'));
-  model.isExternalReviewModuleAllowed = () => true;
   for (const section of [2, 5, 6]) {
     model.section = section;
     shell.hiddenPagesChanged();
@@ -870,110 +834,9 @@ test('Sidebar-only pushes leave the active page, route gates and modules availab
   assert.ok(shell.arrangedSpaces('drawer').includes('knowledge'));
   assert.ok(shell.arrangedSpaces('wide').includes('settings'));
   assert.ok(shell.arrangedSpaces('rail').includes('settings'));
-  // When pages.hidden hides kb, real route gate model.knowledgePageVisible() turns false so neither More nor active route exposes it.
   model.applyNavigationConfig({ pages: { hidden: ['kb'] } });
-  assert.equal(model.knowledgePageVisible(), false);
-  assert.ok(!shell.phoneMoreSpaces().includes('knowledge'));
   shell.hiddenPagesChanged();
   assert.deepEqual(opened, ['persona']);
-});
-
-test('PhoneMoreOverlay keeps put-away review_center reachable once across separate and merged modes while honoring omission and module gates', () => {
-  const model = makeMockClient(() => ({}));
-  model.connected = true;
-  model.demo = false;
-  model.features = [
-    'modules',
-    'module.mail',
-    'module.recording',
-    'module.external-review',
-    'navigation_sidebar_visibility_v1',
-    'navigation_sidebar_visibility_v2'
-  ];
-  function method(source, name) {
-    const start = source.indexOf(`${name}(`);
-    assert.ok(start >= 0, name);
-    return source.slice(start, source.indexOf('\n  }', start) + 4);
-  }
-  const index = readEts('pages/Index.ets');
-  const methods = [
-    method(index, 'gateSpaces'),
-    method(index, 'arrangedSpaces'),
-    method(index, 'phoneMoreSpaces'),
-    method(readEts('components/PhoneMoreOverlay.ets'), 'destinationKeys')
-  ];
-  const Shell = new Function(
-    'Wire', 'parseHiddenHubPages', 'arrangeHarmonyNavigationPages', 'readSidebarPages', 'readSidebarOmitted',
-    'return ' + stripTypeScriptTypes(`class Shell { ${methods.join('\n')} }`)
-  )(Wire, hubModules.parseHiddenHubPages, sidebarNav.arrangeHarmonyNavigationPages, sidebarNav.readSidebarPages, sidebarNav.readSidebarOmitted);
-
-  let merged = false;
-  const shell = Object.assign(new Shell(), {
-    model, wide: () => false, mergedPhone: () => merged, applications: { visible: true }
-  });
-
-  // Positive: review-center & routines stowed into More (pages.hidden), both with empty and populated sidebar_enabled.
-  for (const sidebarEnabled of [[], ['review-center', 'routines']]) {
-    model.applyNavigationConfig({
-      pages: { order: [], shown: [], hidden: ['review-center', 'routines'] },
-      sidebar_enabled: sidebarEnabled,
-      sidebar_omitted: []
-    });
-    assert.equal(model.isExternalReviewModuleAllowed(), true);
-    for (const isMerged of [false, true]) {
-      merged = isMerged;
-      assert.deepEqual(shell.arrangedSpaces('drawer'), []);
-      shell.spaces = shell.phoneMoreSpaces();
-      const keys = shell.destinationKeys();
-      assert.ok(keys.includes('schedules'), `expected schedules in ${isMerged ? 'merged' : 'separate'} More`);
-      assert.equal(
-        keys.filter(k => k === 'review_center').length,
-        1,
-        `expected put-away review_center once in ${isMerged ? 'merged' : 'separate'} More (enabled=${JSON.stringify(sidebarEnabled)})`
-      );
-      // Even if review_center is already present in spaces, destinationKeys never duplicates it.
-      shell.spaces = [...shell.phoneMoreSpaces(), 'review_center'];
-      assert.equal(shell.destinationKeys().filter(k => k === 'review_center').length, 1);
-    }
-  }
-
-  // Negative 1: explicit sidebar_omitted removes review_center even when module is allowed and enabled.
-  model.event(JSON.stringify({
-    type: 'navigation',
-    pages: { order: [], shown: [], hidden: ['review-center', 'routines'] },
-    sidebar_enabled: ['review-center', 'routines'],
-    sidebar_omitted: ['review-center']
-  }));
-  for (const isMerged of [false, true]) {
-    merged = isMerged;
-    shell.spaces = shell.phoneMoreSpaces();
-    const keys = shell.destinationKeys();
-    assert.ok(keys.includes('schedules'));
-    assert.ok(!keys.includes('review_center'));
-  }
-
-  // Negative 2: module unavailable / disconnected / demo excludes review_center even when not omitted.
-  model.event(JSON.stringify({
-    type: 'navigation',
-    pages: { order: [], shown: [], hidden: ['review-center', 'routines'] },
-    sidebar_enabled: [],
-    sidebar_omitted: []
-  }));
-  for (const gateCase of [
-    { features: ['modules', 'navigation_sidebar_visibility_v1', 'navigation_sidebar_visibility_v2'], connected: true, demo: false },
-    { features: ['modules', 'module.external-review', 'navigation_sidebar_visibility_v1', 'navigation_sidebar_visibility_v2'], connected: false, demo: false },
-    { features: ['modules', 'module.external-review', 'navigation_sidebar_visibility_v1', 'navigation_sidebar_visibility_v2'], connected: true, demo: true }
-  ]) {
-    model.features = gateCase.features;
-    model.connected = gateCase.connected;
-    model.demo = gateCase.demo;
-    assert.equal(model.isExternalReviewModuleAllowed(), false);
-    for (const isMerged of [false, true]) {
-      merged = isMerged;
-      shell.spaces = shell.phoneMoreSpaces();
-      assert.ok(!shell.destinationKeys().includes('review_center'));
-    }
-  }
 });
 
 test('sidebar recovery and opt-in enable/disable are single authorized PATCHes, and reset writes empty visibility masks', async () => {
