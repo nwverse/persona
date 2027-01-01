@@ -1,4 +1,4 @@
-package db
+package pgstore
 
 import (
 	"context"
@@ -10,11 +10,16 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/nwverse/persona/server/internal/db"
 	wire "github.com/nwverse/persona/server/internal/nodegraphwire"
 )
 
 // CommitGraph checks the caller's snapshot and persists the transition and its outbox together.
-func (s *NodeGraphStore) CommitGraph(ctx context.Context, req wire.CommitRequest, now time.Time) (wire.CommitReceipt, error) {
+func (s *Store) CommitGraph(ctx context.Context, req wire.CommitRequest, now time.Time) (wire.CommitReceipt, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return wire.CommitReceipt{}, err
+	}
 	receipt := wire.CommitReceipt{ID: req.ID, CommittedAt: now}
 	if receipt.ID == "" {
 		receipt.ID = wire.CommitID(rand.Text())
@@ -24,7 +29,7 @@ func (s *NodeGraphStore) CommitGraph(ctx context.Context, req wire.CommitRequest
 		// Row locks alone cannot protect a check for a missing node or edge.
 		opts.IsoLevel = pgx.Serializable
 	}
-	err := pgx.BeginTxFunc(ctx, s.pool, opts, func(tx pgx.Tx) error {
+	err = db.BeginTxWithOptions(ctx, exec, opts, func(tx pgx.Tx) error {
 		if err := checkGraphVersions(ctx, tx, req); err != nil {
 			return err
 		}

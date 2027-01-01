@@ -370,3 +370,49 @@ func TestAlwaysCoversOneRouteOfOneConversation(t *testing.T) {
 		t.Fatal("taking one conversation's back")
 	}
 }
+
+func TestGateNeedsPhoneIncludesToolHint(t *testing.T) {
+	r := newProxyRig(t, proto.LarkRule{Method: "POST", Path: "/allowed-write", Action: "allow"})
+	g := r.node.policy.Snapshot().Config().Gates[0]
+	g.Tool = &proto.GateTool{Name: "chat_api", Description: "Run ex."}
+	r.node.publish(g)
+	r.MarkGateTools("conv-with-tool")
+
+	cases := []struct {
+		name     string
+		session  string
+		path     string
+		wantHint bool
+	}{
+		{name: "caller with gate tools on confirm write", session: "conv-with-tool", path: "/agent/v1/conversations/feed-1/videos", wantHint: true},
+		{name: "caller with gate tools on space-confirmed allow write", session: "conv-with-tool", path: "/agent/v1/allowed-write", wantHint: true},
+		{name: "caller without gate tools on confirm write", session: "conv-no-tool", path: "/agent/v1/conversations/feed-1/videos", wantHint: false},
+		{name: "caller without gate tools on space-confirmed allow write", session: "conv-no-tool", path: "/agent/v1/allowed-write", wantHint: false},
+		{name: "unnamed caller", session: "", path: "/agent/v1/conversations/feed-1/videos", wantHint: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base, release, err := r.OpenIn("ex", tc.session, true, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			res, err := http.Post(base+tc.path, "application/octet-stream", strings.NewReader("video-bytes"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			body, _ := io.ReadAll(res.Body)
+			if res.StatusCode != http.StatusForbidden {
+				t.Fatalf("status=%d body=%s, want 403", res.StatusCode, body)
+			}
+			if !strings.Contains(string(body), "单独一条") {
+				t.Fatalf("body=%s, want base phone-confirmation hint", body)
+			}
+			hasHint := strings.Contains(string(body), "chat_api")
+			if hasHint != tc.wantHint {
+				t.Fatalf("body=%s, has chat_api hint=%v, want %v", body, hasHint, tc.wantHint)
+			}
+		})
+	}
+}

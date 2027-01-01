@@ -155,15 +155,46 @@ func TestRunnerGateLeasesRestoreRemoteLatch(t *testing.T) {
 
 // The handover record holds an address as every node version wrote it.
 func TestLeaseInTheHandoverRecord(t *testing.T) {
-	const record = `[{"key":"k1","command":"ex","space":true},{"key":"k2","command":"ex","remote":true},{"key":"k3","command":"ol"}]`
+	const record = `[{"key":"k1","command":"ex","space":true},{"key":"k2","command":"ex","remote":true},{"key":"k3","command":"ol"},{"key":"k4","command":"ex","gate_tools":true}]`
 	var leases []Lease
 	if err := json.Unmarshal([]byte(record), &leases); err != nil {
 		t.Fatal(err)
 	}
-	if want := []Lease{{"k1", "ex", true, false}, {"k2", "ex", false, true}, {"k3", "ol", false, false}}; !slices.Equal(leases, want) {
+	if want := []Lease{
+		{"k1", "ex", true, false, false},
+		{"k2", "ex", false, true, false},
+		{"k3", "ol", false, false, false},
+		{"k4", "ex", false, false, true},
+	}; !slices.Equal(leases, want) {
 		t.Fatalf("read %+v", leases)
 	}
 	if out, err := json.Marshal(leases); err != nil || string(out) != record {
 		t.Fatalf("written %s, %v", out, err)
+	}
+}
+
+func TestRunnerGateLeasesRestoreGateToolsLatch(t *testing.T) {
+	p := new(Gates).Use()
+	t.Cleanup(p.Close)
+	p.MarkGateTools("conv-tools")
+	_, release, err := p.OpenIn("larkcmd", "conv-tools", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leases := p.LeasesOf("conv-tools")
+	if len(leases) != 1 || !leases[0].gateTools {
+		t.Fatalf("leases = %+v, want gateTools=true", leases)
+	}
+	release()
+
+	q := new(Gates).Use()
+	t.Cleanup(q.Close)
+	back, err := q.RestoreLeases("conv-tools", leases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer back()
+	if !q.HasGateTools("conv-tools") || q.HasGateTools("conv-other") {
+		t.Fatalf("restored HasGateTools: conv-tools=%v conv-other=%v", q.HasGateTools("conv-tools"), q.HasGateTools("conv-other"))
 	}
 }

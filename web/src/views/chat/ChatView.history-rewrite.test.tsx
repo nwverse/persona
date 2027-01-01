@@ -112,9 +112,10 @@ describe("ChatView history rewrite scroll preservation", () => {
     act(() => scroller.dispatchEvent(new Event("scroll")));
     expect(loadEarlier).not.toHaveBeenCalled();
 
-    // History token changes and transcript shrinks to the latest 2 turns; browser clamps scrollTop to 200 (< 300).
-    size = { scrollHeight: 1000, clientHeight: 800 };
-    top = 200;
+    // History token changes and transcript shrinks to the latest 2 turns; browser clamps scrollTop to 300
+    // (below the viewport-scaled prefetch reach of 600 but with safe scrollable headroom above the viewport).
+    size = { scrollHeight: 1100, clientHeight: 800 };
+    top = 300;
     Object.assign(transcript, {
       items: latestOnly,
       history: "agy:conv:rev2",
@@ -124,8 +125,8 @@ describe("ChatView history rewrite scroll preservation", () => {
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
     await act(async () => { await vi.advanceTimersByTimeAsync(100); });
 
-    // Must settle at the bottom (200 = scrollHeight - clientHeight) and NOT trigger loadEarlierNearTop().
-    expect(scroller.scrollTop).toBe(200);
+    // Must settle at the bottom (300 = scrollHeight - clientHeight) and NOT trigger loadEarlierNearTop().
+    expect(scroller.scrollTop).toBe(300);
     expect(loadEarlier).not.toHaveBeenCalled();
 
     // Once the user explicitly scrolls up near the top, loadEarlier works normally again.
@@ -219,7 +220,7 @@ describe("ChatView history rewrite scroll preservation", () => {
     expect(loadEarlier).not.toHaveBeenCalled();
   });
 
-  it("does not trigger cascading loadEarlier when a short rewritten page lands while following the bottom", async () => {
+  it("fills a short rewritten page once without cascading loadEarlier while following the bottom", async () => {
     size = { scrollHeight: 5000, clientHeight: 800 };
     const loadEarlier = vi.fn(() => Promise.resolve(undefined));
     Object.assign(transcript, {
@@ -249,7 +250,8 @@ describe("ChatView history rewrite scroll preservation", () => {
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
     await act(async () => { await vi.advanceTimersByTimeAsync(100); });
 
-    expect(loadEarlier).not.toHaveBeenCalled();
+    // The under-filled replacement auto-fills one older page; it never cascades into repeated paging.
+    expect(loadEarlier).toHaveBeenCalledOnce();
   });
 
   // The first page counts as a replacement when the main chat reads it again on learning how it folds its rounds, and
@@ -279,10 +281,13 @@ describe("ChatView history rewrite scroll preservation", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(100); });
     expect(loadEarlier).toHaveBeenCalledOnce();
 
-    // From here on another page is a rewrite. It says so by letting go of the last one first.
+    // From here on another page is a rewrite. It says so by letting go of the last one first. A filled rewrite
+    // arms the cascade guard and does not page.
     loadEarlier.mockClear();
     Object.assign(transcript, { anchored: false, replacing: true });
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    size = { scrollHeight: 1100, clientHeight: 800 };
+    top = 300;
     Object.assign(transcript, { items: [...latestOnly], history: "agy:conv:rev2", replaceEpoch: 2, anchored: true, replacing: false });
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
     await act(async () => { await vi.advanceTimersByTimeAsync(100); });
@@ -299,6 +304,8 @@ describe("ChatView history rewrite scroll preservation", () => {
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
     Object.assign(transcript, { anchored: false, replacing: true });
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    size = { scrollHeight: 1100, clientHeight: 800 };
+    top = 300;
     Object.assign(transcript, { items: latestOnly, history: "agy:conv:rev2", replaceEpoch: 1, anchored: true, replacing: false, hasMore: true });
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
     await act(async () => { await vi.advanceTimersByTimeAsync(100); });

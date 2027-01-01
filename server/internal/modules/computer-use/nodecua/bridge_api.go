@@ -67,22 +67,22 @@ func Cancel(ctx context.Context, params json.RawMessage) proto.Computer {
 }
 
 // Clipboard reads or sets the live screen's clipboard through the node core host.
-func Clipboard(ctx context.Context, params json.RawMessage) (any, error) {
+func Clipboard(ctx context.Context, params json.RawMessage) (proto.ComputerClipboardResult, error) {
 	return host.Clipboard(ctx, params)
 }
 
 // Cursor toggles the agent cursor overlay.
-func Cursor(ctx context.Context, params json.RawMessage) (any, error) {
+func Cursor(ctx context.Context, params json.RawMessage) (proto.ComputerCursorResult, error) {
 	return setCursor(ctx, params)
 }
 
 // NoLock sets the "do not auto-lock while on" hold through the node core host and reports its state.
-func NoLock(ctx context.Context, params json.RawMessage) (any, error) {
+func NoLock(ctx context.Context, params json.RawMessage) (proto.ComputerNoLockResult, error) {
 	var p struct {
 		On bool `json:"on"`
 	}
 	_ = json.Unmarshal(params, &p)
-	return map[string]any{"held": host.SetNoLock(p.On)}, nil
+	return proto.ComputerNoLockResult{Held: host.SetNoLock(p.On)}, nil
 }
 
 // Lock locks the screen through the node core host and returns the status for the selected backend.

@@ -301,7 +301,7 @@ func (s *Service) runFanoutWake(ctx context.Context, w schedule.DelayedWait, per
 
 // promoteFanoutWake moves what sender's due deferred wakes keep for target into target's queue (relay.Receiver.Wake).
 func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, now time.Time) relay.Woken {
-	woken := s.relays.PromoteDue(ctx, sender, target, now, s.relayRouteFor(ctx, sender))
+	woken := s.relays.PromoteDue(ctx, sender, target, now, s.relayRouteFor(ctx, sender), relay.SenderExempt(s.settings(ctx).Main, sender, s.isLeader(ctx, sender)))
 	if why := woken.Refused(); why != nil {
 		s.logf("deferred fanout wake %s -> %s refused by relay limits: %v", short(sender), short(target), why)
 	}

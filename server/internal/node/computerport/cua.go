@@ -4,8 +4,8 @@ package computerport
 // Its implementation lives in internal/modules/computer-use/nodecua; the node root routes the reserved "cua"
 // built-in slot (internal/node/builtin.go) through CuaBridge. A build without the module (persona_without_computer_use,
 // persona_core_only) or one the switch set off provides none, so the node lists no cua program in node.info and the
-// hub hides the CUA surfaces. Every signature uses the strong proto/wire types; no ComputerResult or wire struct is
-// degraded to map[string]any (the small nolock/cursor acknowledgements were always plain JSON objects).
+// hub hides the CUA surfaces. Every signature uses the strong proto/wire types; no ComputerResult, clipboard/cursor/
+// nolock acknowledgement or other wire struct is degraded to any or map[string]any.
 
 import (
 	"context"
@@ -37,7 +37,7 @@ type CuaHostBridge interface {
 	// ScreenSharing reports whether macOS Screen Sharing (RFB) answers on localhost:5900.
 	ScreenSharing(ctx context.Context) bool
 	AwakeOperated()
-	Clipboard(ctx context.Context, params json.RawMessage) (any, error)
+	Clipboard(ctx context.Context, params json.RawMessage) (proto.ComputerClipboardResult, error)
 	LockScreen(ctx context.Context) error
 	// SetNoLock turns the "do not auto-lock" hold on or off and reports whether the hold is currently active.
 	SetNoLock(on bool) bool
@@ -66,11 +66,11 @@ type CuaBridge interface {
 	// Cancel stops the running install/grant job and returns the status.
 	Cancel(ctx context.Context, params json.RawMessage) proto.Computer
 	// Clipboard reads or sets the live screen's clipboard.
-	Clipboard(ctx context.Context, params json.RawMessage) (any, error)
+	Clipboard(ctx context.Context, params json.RawMessage) (proto.ComputerClipboardResult, error)
 	// Cursor toggles the agent cursor overlay.
-	Cursor(ctx context.Context, params json.RawMessage) (any, error)
+	Cursor(ctx context.Context, params json.RawMessage) (proto.ComputerCursorResult, error)
 	// NoLock sets the "don't auto-lock while on" hold and reports its state.
-	NoLock(ctx context.Context, params json.RawMessage) (any, error)
+	NoLock(ctx context.Context, params json.RawMessage) (proto.ComputerNoLockResult, error)
 	// Lock locks the screen and returns the status.
 	Lock(ctx context.Context, params json.RawMessage) (proto.Computer, error)
 	// LCUCall runs one computer.call on the LCU backend directly, using elicit for its confirmation cards. It backs

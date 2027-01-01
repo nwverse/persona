@@ -37,9 +37,9 @@ func TestDevelopmentBackupBrowseRoutes(t *testing.T) {
 			u.Target = func() (string, error) { return filepath.Join(h.cfg.dir, "personad"), nil }
 			h.cfg.DatabaseURL = "fixture-private-connection"
 			const path = "data/Notes & Plans"
-			u.DevRun = func(_ context.Context, cfg *update.DevelopmentConfig, _, operation string, input map[string]any, result any, resume func(), report func(update.DevelopmentProgress)) error {
+			u.DevRun = func(_ context.Context, cfg *update.DevelopmentConfig, _, operation string, input map[string]any, result any, pause update.DevelopmentPause, report func(update.DevelopmentProgress)) error {
 				if operation != tc.operation || input["path"] != path || input["runtime"] != h.cfg.dir ||
-					resume != nil || report != nil || !cfg.Backup.Builtin {
+					pause != nil || report != nil || !cfg.Backup.Builtin {
 					t.Fatal("route passed an unexpected inspection request")
 				}
 				if tc.id != "" && input["backup_id"] != tc.id {
@@ -91,7 +91,7 @@ func TestDevelopmentBackupBrowseRoutesRequireCredentialsAndAvailableConfig(t *te
 			token string
 			want  int
 		}{{"", http.StatusUnauthorized}, {h.cfg.Token, http.StatusConflict}} {
-			u.DevRun = func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any, func(), func(update.DevelopmentProgress)) error {
+			u.DevRun = func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any, update.DevelopmentPause, func(update.DevelopmentProgress)) error {
 				t.Fatal("unauthorized or unconfigured request reached the helper")
 				return nil
 			}
@@ -131,7 +131,7 @@ func TestDevelopmentBackupBrowseRoutesRequireCredentialsAndAvailableConfig(t *te
 			t.Errorf("ambiguous or malformed query: %d: %s", w.Code, w.Body.String())
 		}
 	}
-	u.DevRun = func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any, func(), func(update.DevelopmentProgress)) error {
+	u.DevRun = func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any, update.DevelopmentPause, func(update.DevelopmentProgress)) error {
 		return errors.New("fixture-private-connection")
 	}
 	w = httptest.NewRecorder()
