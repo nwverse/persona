@@ -281,6 +281,7 @@ func TestPrepareStagesOnlyDeployedPlatforms(t *testing.T) {
 	}{
 		{name: "two platforms", computers: computers("darwin-arm64", "linux-amd64"), managers: managers(),
 			computer: []string{"darwin-arm64", "linux-amd64"}},
+		{name: "a Windows computer", computers: computers("windows-amd64"), managers: managers(), computer: []string{"windows-amd64"}},
 		{name: "a manager on a platform without computers", computers: computers("linux-amd64"), managers: managers("linux-arm64"),
 			computer: []string{"linux-amd64"}, manager: []string{"linux-arm64"}},
 		{name: "a manager on a platform without persona-manager", computers: computers("linux-amd64"), managers: managers("linux-arm64", "windows-amd64"),

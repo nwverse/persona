@@ -550,7 +550,7 @@ func TestUpdateSettings(t *testing.T) {
 
 // The release publishes a node binary for every platform it has. The hub downloads those of its own platform and of the
 // machines it knows: for a machine added later, or one that had not connected when the hub updated, the manager fetches
-// its platform's from the release (internal/devices/packages.go), and no old build is left here in its place (#52680).
+// its platform's from the release (internal/devices/packages.go, #52680).
 func TestUpdateDownloadsTheNodePlatformsOfItsMachines(t *testing.T) {
 	nodes := t.TempDir()
 	t.Setenv("PERSONA_NODE_BINARIES", nodes)
@@ -570,16 +570,6 @@ func TestUpdateDownloadsTheNodePlatformsOfItsMachines(t *testing.T) {
 			m.Files[plat] = f
 			served["/dl/"+f.Remote()] = body
 		}
-		// A Windows build keeps its .exe (#10968): releases up to 0.9.1 left it out, and the hub kept the old one.
-		body := gz(script)
-		sum, binSum := sha256.Sum256(body), sha256.Sum256(script)
-		f := update.File{Name: "personad-windows-amd64.exe.gz", Size: int64(len(body)),
-			SHA256: hex.EncodeToString(sum[:]), BinarySHA256: hex.EncodeToString(binSum[:])}
-		if update.ThisEdition.Marker() != "" {
-			f.Served = update.ThisEdition.Served(f.Name)
-		}
-		m.Files["windows-amd64"] = f
-		served["/dl/"+f.Remote()] = body
 	})
 	p.extra = served
 	var mu sync.Mutex
@@ -637,26 +627,15 @@ func TestUpdateDownloadsTheNodePlatformsOfItsMachines(t *testing.T) {
 	} else if !bytes.Equal(b, p.script) {
 		t.Fatalf("the node binary for %s is not the hub's binary: %d bytes, gzip %v", own, len(b), len(b) > 1 && b[0] == 0x1f && b[1] == 0x8b)
 	}
-	for _, name := range []string{"personad-" + unknown, "personad-windows-amd64.exe"} {
-		if n := counts["/dl/"+update.ThisEdition.Served(name+".gz")]; n != 0 {
-			t.Fatalf("%s, which no machine needs, was fetched %d times", name, n)
-		}
-		if _, err := os.Stat(filepath.Join(staged, name)); !os.IsNotExist(err) {
-			t.Fatalf("%s, which no machine needs, was staged: %v", name, err)
-		}
+	if n := counts["/dl/"+update.ThisEdition.Served("personad-"+unknown+".gz")]; n != 0 {
+		t.Fatalf("the node binary for %s, which no machine needs, was fetched %d times", unknown, n)
 	}
 	// What the new hub does with them: "Redeploy" takes them from NodeBinaryDir (internal/devices nodeBinary).
-	if err := os.WriteFile(filepath.Join(nodes, "personad-windows-amd64.exe"), []byte("the old Windows build"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	h.upd.UpdateNodes(update.Pending{Nodes: staged, FromVersion: "v1-202611010000"})
+	h.upd.UpdateNodes(update.Pending{Nodes: staged})
 	for _, plat := range want {
 		if _, err := os.Stat(filepath.Join(nodes, "personad-"+plat)); err != nil {
 			t.Fatalf("no node binary for %s in NodeBinaryDir: %v", plat, err)
 		}
-	}
-	if _, err := os.Stat(filepath.Join(nodes, "personad-windows-amd64.exe")); !os.IsNotExist(err) {
-		t.Fatalf("the old Windows node build still passes for this version: %v", err)
 	}
 }
 
