@@ -57,6 +57,7 @@ import (
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
@@ -260,13 +261,12 @@ type Node struct {
 	// workspaceStarts serializes concurrent exclusive task starts per normalized workspace directory (#21106).
 	workspaceStarts keyqueue.Queue
 
-	hosts    *host.Registry // the terminal hosts, by kind (hosts.go): the one of the machine's engine
-	eng      engineState    // which engine, and its change stream (engine.go)
-	owners   ownership      // which host owns a session seen live in two (ownership.go)
-	hstart   herdrStarter   // starting herdr's server when it is not running (herdrstart.go)
-	hinstall herdrInstaller // installing herdr when there is none (herdrinstall.go)
-	peer     *rpc.Peer
-	logger   *log.Logger
+	hosts  *host.Registry // the terminal hosts, by kind (hosts.go): the one of the machine's engine
+	eng    engineState    // which engine, and its change stream (engine.go)
+	owners ownership      // which host owns a session seen live in two (ownership.go)
+	termherdr.Server
+	peer   *rpc.Peer
+	logger *log.Logger
 	// missingPersonaMCP bounds the zero-Persona-tool startup rebuild fallback per conversation.
 	missingPersonaMCP mcpcatalog.MissingGuard
 	// ownerLines reports the lines written into this computer's Agent sessions to a manager that takes them, and finds
@@ -315,16 +315,16 @@ type Node struct {
 	assistantState assistantState
 	// session id -> last manager-attested categories (categories_env.go)
 
-	searchBook          transcriptindex.SearchBook[*searchSlot] // one sessions.search scan per node at a time
-	listingDrops        hooks.ListingDrops
-	sent                listpush.SentList       // the last sessions.changed as written, not written twice (resident/listpush)
-	inventory           listpush.Inventory      // published key, probe inventory and revisions (resident/listpush)
-	orcaHeads           orcaWorkerHeads         // transcripts that open with Orca's dispatch preamble (orcaworkers.go)
-	panePIDs            map[string]panePID      // pane -> its claude pid (machines without herdr's claude integration)
-	processSessions     map[string]string       // pane -> session its claude process last named (panes_bind.go)
+	searchBook   transcriptindex.SearchBook[*searchSlot] // one sessions.search scan per node at a time
+	listingDrops hooks.ListingDrops
+	sent         listpush.SentList  // the last sessions.changed as written, not written twice (resident/listpush)
+	inventory    listpush.Inventory // published key, probe inventory and revisions (resident/listpush)
+	orcaHeads    orcaWorkerHeads    // transcripts that open with Orca's dispatch preamble (orcaworkers.go)
+	panePIDs     map[string]panePID // pane -> its claude pid (machines without herdr's claude integration)
+
+	observations        scan.Processes
 	codexPanePIDs       map[string]codexPanePID // pane -> its running codex pid (codex_terminal_modes.go)
 	codexPanes          codexhome.PaneTracker   // codex pane appearances, restarts, and guessed rows
-	paneSeen            map[string]time.Time    // claude pane without a host session id -> first seen (zero: there when node started)
 	settings            modelpool.Settings      // the one mode/effort/model/confirmation ledger (modes.go)
 	ultracodeBook       ultracode.Book          // Claude Code's ultracode switch in each session (agentexec/claude/ultracode)
 	heldSends           claude.HeldSends        // messages outside Claudes held, by session
@@ -341,18 +341,17 @@ type Node struct {
 	dialogs             paneDialogs              // pane -> the dialog its last screen read showed (dialogstatus.go)
 	pluginKeeper        claude.PluginAskKeeper
 	pluginConfigDir     func(int) (string, bool)
-	pluginAsks          ccplugin.PaneAsks          // pane -> "Turn on the plugin …?" taken up there (claudeplugin_ask.go)
-	allowed             allowWatches               // session -> its pane, followed after an allow (allowwatch.go)
-	firstWait           sync.WaitGroup             // first messages being checked (sessionexec/terminal/first.go)
-	engLists            sync.WaitGroup             // new engines' session lists being built in the background (useEngine)
-	resumeWait          sync.WaitGroup             // herdr resume reports running in the background (herdrresume.go, hooksplugin.go)
-	lostFirst           termflow.LostPrompts       // session id -> why its first message did not go in (sessionexec/terminal/first.go)
-	workSent            termflow.Sent              // Cursor / agy pane -> when a message last went in (sessionexec/terminal/sent.go)
-	agyQueues           agy.QueueBook              // busy agy pane -> queued follow-up prompts and screen previews (agyqueue.go)
-	events              *herdrEvents               // herdr's event stream (herdrevents.go)
-	hostSig             map[string]*watcherSignals // change signals of the registered watcher hosts, by host kind (herdrevents.go)
-	claudeDirs          *machineops.ClaudeDirs     // Claude config directories, blocked Agent folders and process scan (machineops)
-	cfiles              claudeFiles                // every claude's sessions/<pid>.json as last parsed (claudefiles.go)
+	pluginAsks          ccplugin.PaneAsks      // pane -> "Turn on the plugin …?" taken up there (claudeplugin_ask.go)
+	allowed             allowWatches           // session -> its pane, followed after an allow (allowwatch.go)
+	firstWait           sync.WaitGroup         // first messages being checked (sessionexec/terminal/first.go)
+	engLists            sync.WaitGroup         // new engines' session lists being built in the background (useEngine)
+	resumeWait          sync.WaitGroup         // herdr resume reports running in the background (herdrresume.go, hooksplugin.go)
+	lostFirst           termflow.LostPrompts   // session id -> why its first message did not go in (sessionexec/terminal/first.go)
+	workSent            termflow.Sent          // Cursor / agy pane -> when a message last went in (sessionexec/terminal/sent.go)
+	agyQueues           agy.QueueBook          // busy agy pane -> queued follow-up prompts and screen previews (agyqueue.go)
+	events              *termherdr.Events      // herdr's event stream (termhost/herdr/events_run.go)
+	claudeDirs          *machineops.ClaudeDirs // Claude config directories, blocked Agent folders and process scan (machineops)
+	cfiles              claudeFiles            // every claude's sessions/<pid>.json as last parsed (claudefiles.go)
 	agySnapshots        *lru[string, *agyPaneSnapshot]
 	agySnapshotBytes    int64
 	agyReadLocks        [32]sync.Mutex // per-conversation striped lock for agyRead (agypane.go), decoupled from pushLock
@@ -513,12 +512,11 @@ type Node struct {
 	claudeV claudeVersionCache
 	// claudeNativeV belongs to the native Windows executable, independent of node.info's shell probe.
 	claudeNativeV claudeVersionCache
-	// engRep: the engines node.info said last, Orca's row as told since (orcaengine.go).
-	engRep engineReport
+	// engRep: the engines node.info said last, Orca's row as told since (termhost/orca/orcaengine.go).
+	engRep orca.EngineReport
 
 	// agentFilters: the extensions' filters of sessions kept out of the list (node.configure, agentfilters.go)
-	// herdrBlocked owns the blocked named-session list and remembered session IDs (termhost/herdr).
-	herdrBlocked termherdr.BlockedState
+	namedSessions scan.Sessions
 
 	restores    restoreMarks     // "back to the configured model" asked, until newer model evidence (model_restore.go)
 	hookFlights hookFlights      // hook calls in progress by session: their process waits on them (model_restore.go)
@@ -670,7 +668,7 @@ func New(version string, args ...any) (*Node, error) {
 		logger:  log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
 
 		panePIDs: map[string]panePID{},
-		events:   newHerdrEvents(),
+		events:   termherdr.NewEvents(),
 		// Only the opt-in out-of-process resident-upgrade E2E enables this: its
 		// isolated Codex fixture lives under the short /tmp root for socket length.
 		// Production keeps the temporary-home protection (#34815).
@@ -742,8 +740,8 @@ func New(version string, args ...any) (*Node, error) {
 	if n.uid, err = filelocal.LoadMachineUID(dir); err != nil {
 		n.logger.Printf("machine uid: %v", err) // the hubs then treat this computer as theirs alone
 	}
-	n.loadBlockedAgentDirs()     // before the first hook or replay: the hub tells them again once connected (agentdirs.go)
-	n.loadBlockedHerdrSessions() // before the first host scan or hook (herdrsessions.go)
+	n.loadBlockedAgentDirs()   // before the first hook or replay: the hub tells them again once connected (agentdirs.go)
+	n.blockedSessions().Load() // before the first host scan or hook (herdrsessions.go)
 	if n.dir != "" {
 		if err := n.foldGrants.BindFile(filepath.Join(n.dir, foldGrantsFile)); err != nil {
 			n.logger.Printf("fold grants: %v", err)
@@ -755,11 +753,12 @@ func New(version string, args ...any) (*Node, error) {
 	if newLinks := screenport.New(); newLinks != nil {
 		n.links.Set(newLinks(n.logger.Printf))
 	}
+	n.Server = termherdr.NewServer(n.logger)
 	n.state = newRecords()
 	n.bindCodex()
 	n.codexPool.Configure(proto.CodexConfig{})
 	n.hosts = host.NewRegistry(nodeHosts(proto.EngineHerdr, false, n.logger.Printf)...) // herdr until engine.use, botmux until the hub says
-	n.syncHerdrHostBlocked()
+	n.blockedSessions().Sync(n.hosts)
 	n.resetSignals()
 	go filelocal.SweepTerminalUploads(dir, time.Now()) // pasted files older than a week (upload_sweep.go)
 	if cacheDir, err := localpath.PrivateCacheDir("transcript-index"); err == nil {
@@ -920,8 +919,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	}
 
 	go n.watchClaudePlugin(ctx) // claudeplugin.go
-	n.engRep.extraKick = make(chan struct{}, 1)
-	go n.watchEngineReports(ctx) // orcaengine.go
+	n.engRep.Prepare()
+	go n.engRep.Watch(ctx, n.peer, currentOrca, extraProbes) // termhost/orca/orcaengine.go
 	n.codexPool.Connect(n.peer, n.state, n.execution())
 	go n.codexPool.Run(ctx, n.readyCh(), configWait, n.notifySessions)
 	var adopted []*nodeassistant.Process
@@ -2662,9 +2661,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]bool{"ok": true}, nil
 	case "panes.list": // the terminal browser: every workspace, tab and pane, agent or shell (panes.go)
 		n.configured()
-		res, err := n.listPanes(ctx)
+		res, err := n.browser().ListPanes(ctx, n.defaultKind)
 		if err == nil {
-			n.paneForegrounds(ctx, &res)
+			n.browser().PaneForegrounds(ctx, &res)
 		}
 		return res, err
 	case "panes.new": // an explicit "New terminal" from the browser: a shell tab in a workspace (panes.go)
@@ -2686,8 +2685,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "panes.close":
 		return ok(n.closePane(ctx, p.Pane))
 	case "panes.split":
-		return n.splitPane(ctx, p.Pane, p.Direction)
-	case "panes.agent": // "Run agent here…": a launcher's agent in a plain shell pane (panes_actions.go)
+		return n.browser().SplitPane(ctx, p.Pane, p.Direction)
+	case "panes.agent": // "Run agent here…": a launcher's agent in a plain shell pane (panes.go)
 		before := n.sessionsBefore(p.Visitor)
 		s, err := n.runAgentInPane(nodekit.WithVisitorIf(ctx, p.Visitor), p.Pane, p.Launcher)
 		if err != nil {
@@ -2698,15 +2697,15 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return map[string]any{"session_id": s.SessionID}, nil
 	case "panes.git":
-		dir, err := n.gitDirOf(ctx, p.Pane, p.WorkspaceID, p.Kind)
+		dir, err := n.browser().GitDirOf(ctx, p.Pane, p.WorkspaceID, spaceHostKind(p.Kind), n.defaultKind)
 		if err != nil {
 			return nil, err
 		}
-		return n.gitOp(ctx, dir, p.Op)
+		return scan.GitOp(ctx, paneRepository{gitopsService(n)}, dir, p.Op)
 	case "tabs.close":
-		return ok(n.closeTab(ctx, p.Kind, p.TabID))
+		return ok(n.browser().CloseTab(ctx, p.Kind, p.TabID, n.defaultKind))
 	case "tabs.rename":
-		return ok(n.renameTab(ctx, p.Kind, p.TabID, p.Label))
+		return ok(n.browser().RenameTab(ctx, p.Kind, p.TabID, p.Label, n.defaultKind))
 	case "terminal.unwatch":
 		n.terms.Unwatch(p.SessionID)
 		return ok(nil)
@@ -2856,7 +2855,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			limit = 80
 		}
 		annotate := func(page []proto.Item, afterSeq, live bool) []proto.Item { // live: may hold the running turn's rows
-			page = n.applyBotmuxTurns(ctx, p.SessionID, f, page, afterSeq)
+			page = n.botmux().Apply(ctx, p.SessionID, f, page, afterSeq)
 			n.toolViews.attach(p.SessionID, page, live, f)
 			n.ttft.annotate(p.SessionID, page, live)
 			return page
@@ -2884,7 +2883,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			reply := withSpan(map[string]any{"items": items(fold(page)), "has_more": more}, span, false)
 			if p.BeforeSeq == 0 {
 				if origin := f.LatestTurnOrigin().MapItems(func(its []proto.Item) []proto.Item {
-					return n.echoes.Tag(p.SessionID, transcriptindex.EchoInTranscript, n.applyBotmuxTurns(ctx, p.SessionID, f, its, false))
+					return n.echoes.Tag(p.SessionID, transcriptindex.EchoInTranscript, n.botmux().Apply(ctx, p.SessionID, f, its, false))
 				}); origin != nil {
 					reply["turn_origin"] = origin
 				}
@@ -2991,7 +2990,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return previewlocal.Servers(ctx, params)
 	case methodPreviewStart: // run one of them in a new terminal tab, after the user confirmed its command
 
-		return previewlocal.Start(ctx, params, panePrefix,
+		return previewlocal.Start(ctx, params, scan.PanePrefix,
 			func(ctx context.Context, kind, workspace, cwd, name string) (host.Launcher, *host.Created, error) {
 				return previewlocal.OpenTerminal(ctx, previewTerminalHost{n: n}, kind, workspace, cwd, name)
 			},
@@ -3209,7 +3208,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{"sent": true}, nil
 	case "workspace.close":
 		if p.Host == host.Orca {
-			return n.closeOrcaTaskSpace(ctx, p.TaskID, p.WorkspaceID)
+			return n.reclaimer().CloseOrcaTaskSpace(ctx, p.TaskID, p.WorkspaceID)
 		}
 		return n.closeTaskSpace(ctx, p.TaskID, p.WorkspaceID)
 	case "assistant.cache_clear":
@@ -3398,7 +3397,7 @@ func (n *Node) connectionInfo(ctx context.Context, deferVersion bool) proto.Node
 	host, _ := os.Hostname()
 	hv := n.herdrVersion(ctx)
 	canUpdate, updateReason := n.updater.Capability()
-	running, runningKnown := n.herdrRunning(ctx)
+	running, runningKnown := termherdr.Running(ctx, n.hosts)
 	before, reattached := n.runnerCounts()
 	capabilities := n.capabilities()
 	var version string
@@ -3432,7 +3431,7 @@ func (n *Node) connectionInfo(ctx context.Context, deferVersion bool) proto.Node
 		Version:            n.Version,
 		System:             n.systemInfo.Read(ctx),
 		Engine:             n.engine(),
-		Engines:            n.engRep.said(n.engines(ctx, hv)),
+		Engines:            n.engRep.Said(n.engines(ctx, hv)),
 		EngineHosts:        &choice, // this node takes sets in engine.use (the hub then sends it hosts and default)
 		MachineUID:         n.uid,
 		BuiltinPrograms:    builtinProgramsInfo(),
@@ -3446,16 +3445,6 @@ func (n *Node) connectionInfo(ctx context.Context, deferVersion bool) proto.Node
 		Handover:           n.handoverReport(),                      // runner_handover.go: reported with session_host_v1
 		Signing:            n.signing.Report(n.signingExecutable()), // darwin code-signing state for the signing-setup offer (#21415); nil off macOS
 	}
-}
-
-// herdrRunning says whether classic herdr's server answers on this machine, and whether the node can tell at all: a
-// machine driving Herdr App's herdr-core has no classic socket, so nothing is claimed about it (herdrstart.go).
-func (n *Node) herdrRunning(ctx context.Context) (running, known bool) {
-	h, ok := n.hosts.Get(host.Herdr).(*herdrHost)
-	if !ok || h.c == nil {
-		return false, false
-	}
-	return herdrProbe(ctx, h.c.Socket)
 }
 
 func claudeVersion(ctx context.Context) string {
@@ -3686,10 +3675,10 @@ func (n *Node) nodeConfigure(_ context.Context, params json.RawMessage) (any, er
 		// nil (an older hub) leaves it as it is, "" clears it.
 		ClaudeStartDir *string `json:"claude_start_dir"`
 		// HerdrAutostart: start herdr's server when it is not running (hub.json machines[].herdr_autostart,
-		// herdrstart.go); nil (an older hub) leaves it on.
+		// termhost/herdr/herdrstart.go); nil (an older hub) leaves it on.
 		HerdrAutostart *bool `json:"herdr_autostart"`
 		// HerdrAutoinstall: the node's own starts install herdr when there is none (hub.json
-		// machines[].herdr_autoinstall, herdrinstall.go); nil (an older hub) leaves it as it is (off).
+		// machines[].herdr_autoinstall, termhost/herdr/herdrinstall.go); nil (an older hub) leaves it as it is (off).
 		HerdrAutoinstall *bool `json:"herdr_autoinstall"`
 		// ClaudeGlobalHooks: report-only hooks in the default claude config directory's settings.json
 		// (hub.json machines[].claude_global_hooks, globalhooks.go); nil (an older hub) leaves them as they are.
@@ -3841,12 +3830,7 @@ func (n *Node) nodeConfigure(_ context.Context, params json.RawMessage) (any, er
 		scopedClaudeDir = &n.sessionScope.claude
 	}
 	n.launcherConfig().ApplyStartDirectory(c.ClaudeStartDir, scopedClaudeDir)
-	if c.HerdrAutostart != nil {
-		n.hstart.SetAutostart(*c.HerdrAutostart)
-	}
-	if c.HerdrAutoinstall != nil {
-		n.hinstall.SetAuto(*c.HerdrAutoinstall)
-	}
+	n.Server.Configure(c.HerdrAutostart, c.HerdrAutoinstall)
 	if c.ClaudeGlobalHooks != nil && n.sessionScope == nil {
 		def := n.claudeDirsOwner().DefaultDir()
 		ccplugin.ApplyGlobalHooks(*c.ClaudeGlobalHooks, claudePluginDirs(n.home, n.dir, def), def, n.bin, n.logf)

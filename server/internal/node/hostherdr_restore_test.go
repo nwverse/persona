@@ -165,7 +165,7 @@ func TestHerdrSendEvictsPaneAfterCodexFallbackPaste(t *testing.T) {
 			f.reply("session.snapshot", snapshot(nil, nil, []any{codex}, []any{codex}))
 			n.bindPaneSeen(cxPane, cxID, time.Now)
 			listSessions(t, n)
-			if a, ok := n.agent(cxID); !ok || a.PaneID != cxPane || !n.hasPane(cxPane) {
+			if a, ok := n.agent(cxID); !ok || a.PaneID != cxPane || !n.browser().HasPane(cxPane) {
 				t.Fatalf("initial Codex placement = %+v, %v", a, ok)
 			}
 
@@ -192,7 +192,7 @@ func TestHerdrSendEvictsPaneAfterCodexFallbackPaste(t *testing.T) {
 				want = append(want, call("pane.send_keys", map[string]any{"pane_id": cxPane, "keys": []string{"enter"}}))
 			}
 			assertTrace(t, f.trace("agent.prompt", "pane.send_text", "pane.send_keys"), want)
-			if _, ok := n.agent(cxID); ok || n.hasPane(cxPane) || boundTo(n, cxPane) != "" || n.readonlyReports.Make().Has(token) {
+			if _, ok := n.agent(cxID); ok || n.browser().HasPane(cxPane) || boundTo(n, cxPane) != "" || n.readonlyReports.Make().Has(token) {
 				t.Fatal("send left the missing Codex pane visible or bound")
 			}
 		})
@@ -232,13 +232,13 @@ func TestHerdrSendEvictsMissingPaneFromBusyNamedSession(t *testing.T) {
 	}
 	checkPlacement := func() {
 		t.Helper()
-		if _, ok := n.agent(sidA); ok || n.hasPane("@build:w1:p1") {
+		if _, ok := n.agent(sidA); ok || n.browser().HasPane("@build:w1:p1") {
 			t.Error("missing pane is still visible")
 		}
-		if a, ok := n.agent(sidB); !ok || a.PaneID != "@build:w1:p2" || !n.hasPane(a.PaneID) {
+		if a, ok := n.agent(sidB); !ok || a.PaneID != "@build:w1:p2" || !n.browser().HasPane(a.PaneID) {
 			t.Errorf("sibling pane was lost: %+v", a)
 		}
-		if a, ok := n.agent(sidC); !ok || a.PaneID != "@review:w1:p1" || !n.hasPane(a.PaneID) {
+		if a, ok := n.agent(sidC); !ok || a.PaneID != "@review:w1:p1" || !n.browser().HasPane(a.PaneID) {
 			t.Errorf("same bare pane ID in the other session was lost: %+v", a)
 		}
 	}
@@ -269,7 +269,7 @@ func TestHerdrPaneEvictionPreservesMigratedBinding(t *testing.T) {
 	if a, ok := n.agent(sidA); !ok || a.PaneID != moved.PaneID || n.panes.View().Session(moved.PaneID) != sidA {
 		t.Fatalf("eviction lost the migrated binding: %+v", a)
 	}
-	if n.hasPane(old.PaneID) || !n.hasPane(moved.PaneID) || n.panes.View().Session(old.PaneID) != "" {
+	if n.browser().HasPane(old.PaneID) || !n.browser().HasPane(moved.PaneID) || n.panes.View().Session(old.PaneID) != "" {
 		t.Fatal("eviction did not remove just the old pane")
 	}
 	cached, ok := build.LastLayout()

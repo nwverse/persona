@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/localport"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -40,7 +41,7 @@ import (
 func init() {
 	// The package's tests never start a real herdr: a node whose (fake) herdr is down would otherwise run
 	// `herdr server` on the machine running the tests. Tests of starting replace it (withLaunchHerdr).
-	launchHerdr = func(context.Context, string, string) (<-chan error, error) {
+	termherdr.LaunchProcess = func(context.Context, string, string) (<-chan error, error) {
 		return nil, errors.New("tests do not start a real herdr")
 	}
 	herdr.ReportSeq = func() int64 { return 7 } // traces compare reports whole

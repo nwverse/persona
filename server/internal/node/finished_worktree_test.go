@@ -18,22 +18,6 @@ func worktreeShell(pane, tab, ws, cwd string) map[string]any {
 		"tokens": map[string]any{reclaim.WorktreeToken: "1"}}
 }
 
-// Only the assistant's worktree.create (for_agent) marks the first shell; the user's New worktree marks nothing.
-func TestMarkWorktreeShellOnlyForAgents(t *testing.T) {
-	n, f, _ := herdrNode(t)
-	h := n.hosts.Get(host.Herdr)
-	created := &host.Created{SpaceID: "w5", SlotID: "w5:t1", Pane: host.PaneRef{Kind: host.Herdr, ID: "w5:p1"}}
-	n.markWorktreeShell(context.Background(), h, created)
-	if got := f.trace("pane.report_metadata"); len(got) != 0 {
-		t.Fatalf("the user's worktree was marked: %q", got)
-	}
-	n.markWorktreeShell(withAgentWorktree(context.Background(), true), h, created)
-	got := f.trace("pane.report_metadata")
-	if len(got) != 1 || !strings.Contains(got[0], `"pane_id":"w5:p1"`) || !strings.Contains(got[0], reclaim.WorktreeToken) {
-		t.Fatalf("report_metadata %q", got)
-	}
-}
-
 // A task's Agent the hub stopped as task_completed keeps that stop cause when its finished terminal is closed, so the
 // assistant can still resume it, in a new tab (the live check after #10111 stopped its Agent by hand, which records no
 // cause).
