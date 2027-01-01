@@ -80,6 +80,33 @@ func TestOwnerDMStartsAgyOnce(t *testing.T) {
 	}
 }
 
+func TestOwnerDMAgyExpandsReplyCwdOnTheSameMachine(t *testing.T) {
+	hub, posts := setupInboundFeishuHub("owner", nil)
+	h := &agyStartHost{Service: newTestService(t, hub)}
+	h.layer = New(h, given(h))
+	h.ch().devices = []assistantwire.Device{{ID: "box", Name: "Box", Online: true, Home: "/home/box"}}
+	h.ch().resolve = func(assistantwire.ChatTarget) (assistantwire.ChatResolved, error) {
+		return assistantwire.ChatResolved{Machine: "box", Session: proto.Session{SessionID: "current", Cwd: "~/work"}}, nil
+	}
+	spec := proto.ExecutionSpec{Runtime: "agy", Channel: proto.NativeChannel("agy")}
+	h.ch().catalog = func(assistantwire.ChatModelQuery) (assistantwire.ChatModelCatalog, error) {
+		return assistantwire.ChatModelCatalog{Choices: []proto.CombinationVerdict{{Spec: spec, Level: proto.CombinationAllowed}}}, nil
+	}
+	msg := FeishuMessage{Event: makeTextMessageRaw("p2p", "dm", "", "one", "owner", "/agy go")}
+	if err := h.layer.Message(t.Context(), msg); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.layer.Wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if h.starts != 1 || h.params["cwd"] != "/home/box/work" || h.params["session_id"] != nil {
+		t.Fatalf("starts=%d params=%+v", h.starts, h.params)
+	}
+	if len(*posts) != 1 || h.chans.st.Runs[0].SessionID != "fresh" {
+		t.Fatalf("posts=%v runs=%+v", *posts, h.chans.st.Runs)
+	}
+}
+
 func TestOwnerDMAgyRefusals(t *testing.T) {
 	spec := proto.ExecutionSpec{Runtime: "agy", Channel: proto.NativeChannel("agy")}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {

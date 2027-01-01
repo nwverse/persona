@@ -23,8 +23,14 @@ type commandChat struct {
 	devices       []assistantwire.Device
 	sessions      map[string][]proto.Session
 	catalog       assistantwire.ChatModelCatalog
+	catalogErr    error
 	switched      assistantwire.ChatModelSwitchResult
 	startErr      error
+	applyErr      error
+	applyModel    func(kind string, params map[string]any) error
+	applyKind     string
+	applyParams   map[string]any
+	applyCalls    int
 
 	target    assistantwire.ChatTarget
 	resolved  assistantwire.ChatResolved
@@ -67,6 +73,9 @@ func (c *commandChat) TasksOverview(context.Context) (cards []*Card, t []string)
 }
 func (c *commandChat) SessionModelCatalog(_ context.Context, q assistantwire.ChatModelQuery) (assistantwire.ChatModelCatalog, error) {
 	c.query = q
+	if c.catalogErr != nil {
+		return assistantwire.ChatModelCatalog{}, c.catalogErr
+	}
 	return c.catalog, nil
 }
 func (c *commandChat) SwitchSessionModel(_ context.Context, q assistantwire.ChatModelSwitchReq) (assistantwire.ChatModelSwitchResult, error) {
@@ -76,6 +85,15 @@ func (c *commandChat) SwitchSessionModel(_ context.Context, q assistantwire.Chat
 func (c *commandChat) StartAgent(_ context.Context, machine string, params map[string]any) (proto.Session, error) {
 	c.did, c.started = append(c.did, "start "+machine), params
 	return proto.Session{SessionID: "new", Cwd: "/work"}, c.startErr
+}
+func (c *commandChat) ApplyModel(_ context.Context, kind string, params map[string]any) error {
+	c.applyCalls++
+	c.applyKind, c.applyParams = kind, params
+	c.did = append(c.did, "apply")
+	if c.applyModel != nil {
+		return c.applyModel(kind, params)
+	}
+	return c.applyErr
 }
 
 func (c *commandChat) Target(context.Context) (assistantwire.ChatTarget, assistantwire.ChatResolved, error) {
