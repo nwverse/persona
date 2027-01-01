@@ -97,3 +97,25 @@ describe("a context block's text cannot close it (#3676)", () => {
     expect(parsedTwo.contexts[1].text).toBe("第二块");
   });
 });
+
+// Channel/bot attachment and unsupported-item suffixes are model-facing metadata. The hub wraps
+// them in the cross-client hidden skill-instructions kind, so they must not become Quote rows or
+// inflate the context count in the transcript (ma-review #52711 P2-2).
+describe("channel suffix metadata stays out of Quote rows", () => {
+  it("drops attachment and channel-meta blocks for bot and channel turns", () => {
+    const bot =
+      "Inspect alpha-gateway\n" +
+      '<persona-context kind="skill-instructions">Attachments (saved on this computer):\n/tmp/example-node/notes.txt</persona-context>';
+    const channel =
+      bot +
+      '\n<persona-context kind="skill-instructions">(WeChat also sent these items, which the bot cannot forward: a video)</persona-context>';
+
+    for (const raw of [bot, channel]) {
+      const parsed = parseUserText(raw);
+      expect(parsed.contexts).toHaveLength(0);
+      expect(parsed.text).toContain("Inspect alpha-gateway");
+      expect(parsed.text).not.toContain("notes.txt");
+      expect(parsed.text).not.toContain("cannot forward");
+    }
+  });
+});

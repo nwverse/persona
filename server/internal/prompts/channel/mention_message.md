@@ -30,11 +30,11 @@ This is a public turn. Do not reveal private context from other chats, sessions,
 </persona-context>
 {{end}}{{.Text}}{{if .Files}}{{if not (blank .Text)}}
 
-{{end}}<persona-context kind="attachments">
+{{end}}<persona-context kind="skill-instructions">
 {{if eq .Language "English"}}Attachments (saved on this computer):{{else if eq .Language "日本語"}}添付ファイル（このコンピューターに保存済み）：{{else}}附件（已存到这台电脑上）：{{end}}{{range .Files}}
 {{ctx .}}{{end}}
 </persona-context>{{end}}{{if .Unsupported}}{{if or (not (blank .Text)) .Files}}
 
-{{end}}<persona-context kind="channel-meta">
+{{end}}<persona-context kind="skill-instructions">
 （{{if eq .Language "English"}}{{ctx .Name}} also sent these, which the channel cannot forward: {{ctx (join .Unsupported ", ")}}{{else if eq .Language "日本語"}}{{ctx .Name}} でも以下が送信されましたが、チャンネル経由では渡せません：{{ctx (join .Unsupported "、")}}{{else}}{{ctx .Name}}里还发来了这些，机器人还不能转交：{{ctx (join .Unsupported "、")}}{{end}}）
 </persona-context>{{end}}

@@ -17,7 +17,7 @@ func TestMessageAttachmentAndUnsupportedSuffixesAreStructured(t *testing.T) {
 			Text:     question,
 			Files:    []string{filePath},
 		})
-		if !strings.Contains(rendered, `<persona-context kind="attachments">`) ||
+		if !strings.Contains(rendered, `<persona-context kind="skill-instructions">`) ||
 			!strings.Contains(rendered, "</persona-context>") {
 			t.Fatalf("attachment suffix is not wrapped in a context block:\n%s", rendered)
 		}
@@ -35,8 +35,8 @@ func TestMessageAttachmentAndUnsupportedSuffixesAreStructured(t *testing.T) {
 			Unsupported: []string{"a video"},
 		})
 		for _, marker := range []string{
-			`<persona-context kind="attachments">`,
-			`<persona-context kind="channel-meta">`,
+			`<persona-context kind="skill-instructions">`,
+			`<persona-context kind="skill-instructions">`,
 			"</persona-context>",
 		} {
 			if !strings.Contains(rendered, marker) {
@@ -59,8 +59,8 @@ func TestMessageAttachmentAndUnsupportedSuffixesAreStructured(t *testing.T) {
 				Unsupported: []string{"a video"},
 			})
 			for _, marker := range []string{
-				`<persona-context kind="attachments">`,
-				`<persona-context kind="channel-meta">`,
+				`<persona-context kind="skill-instructions">`,
+				`<persona-context kind="skill-instructions">`,
 				"</persona-context>",
 			} {
 				if !strings.Contains(rendered, marker) {
