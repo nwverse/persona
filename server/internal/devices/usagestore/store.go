@@ -1,4 +1,9 @@
-package db
+// Package usagestore persists token usage buckets, directory resolutions,
+// backfill progress, direction allocations, and session shards in PostgreSQL
+// over the domain-neutral db.Executor seam.
+//
+//persona:layer application
+package usagestore
 
 import (
 	"context"
@@ -8,10 +13,66 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/usagemeter"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+// Store owns PostgreSQL persistence for machine_usage, usage_dirs,
+// usage_backfill, and usage_session_shards without expanding *db.DB.
+type Store struct {
+	exec db.Executor
+}
+
+// New builds a Store over any db.Executor implementation.
+func New(exec db.Executor) *Store {
+	return &Store{exec: exec}
+}
+
+// NewFromDB wraps database through db.NewExecutor so every statement and
+// transaction uses the guarded pool, role bulkheads, and manager writer-lease
+// fence.
+func NewFromDB(database *db.DB) *Store {
+	return New(db.NewExecutor(database))
+}
+
+// StoreOf returns raw when it already exposes a *Store or, when raw is a
+// non-nil *db.DB (or wraps one), adapts it via NewFromDB. Returns nil when raw
+// cannot provide a usage store.
+func StoreOf(raw any) *Store {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case *Store:
+		return v
+	case *db.DB:
+		if v == nil {
+			return nil
+		}
+		return NewFromDB(v)
+	case db.SQLHandle:
+		return New(v)
+	case *db.SQLHandle:
+		if v == nil {
+			return nil
+		}
+		return New(v)
+	}
+	if p, ok := raw.(interface{ UsageStore() *Store }); ok {
+		return p.UsageStore()
+	}
+	return nil
+}
+
+func (s *Store) executor() (db.Executor, error) {
+	if s == nil || s.exec == nil {
+		return nil, db.ErrNilExecutor
+	}
+	return s.exec, nil
+}
 
 // ---- token usage by machine (docs/server/machines.md "Token usage") ----
 
@@ -46,9 +107,12 @@ const putUsageDirSQL = `INSERT INTO usage_dirs AS d (machine_id, dir, project, n
 	WHERE excluded.project <> 'temp' OR d.project = 'temp'`
 
 // AddUsage stores usage that has no local record to reconstruct on reconnect.
-func (d *DB) AddUsage(ctx context.Context, machine string, buckets []proto.UsageBucket) error {
-	ctx = Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
-	rejected, err := d.PutUsages(ctx, []UsageWrite{{Machine: machine, Buckets: buckets, Add: true}})
+func (s *Store) AddUsage(ctx context.Context, machine string, buckets []proto.UsageBucket) error {
+	if _, err := s.executor(); err != nil {
+		return err
+	}
+	ctx = db.Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
+	rejected, err := s.PutUsages(ctx, []UsageWrite{{Machine: wireids.MachineID(machine), Buckets: buckets, Add: true}})
 	if err == nil && len(rejected) > 0 {
 		return rejected[0]
 	}
@@ -56,8 +120,12 @@ func (d *DB) AddUsage(ctx context.Context, machine string, buckets []proto.Usage
 }
 
 // RecentRuntimeUsage restores the minute buckets the nodes cannot reconstruct.
-func (d *DB) RecentRuntimeUsage(ctx context.Context, from time.Time) (map[string][]proto.UsageBucket, error) {
-	rows, err := d.pool.Query(ctx, `SELECT machine_id, extract(epoch FROM ts)::bigint, model, launcher, agent, dir,
+func (s *Store) RecentRuntimeUsage(ctx context.Context, from time.Time) (map[string][]proto.UsageBucket, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := exec.Query(ctx, `SELECT machine_id, extract(epoch FROM ts)::bigint, model, launcher, agent, dir,
 		input, cache_write, cache_read, output, requests FROM machine_usage
 		WHERE step = 60 AND ts >= $1 AND agent <> ALL($2)`, from, append(usagemeter.FileAgents(), ""))
 	if err != nil {
@@ -77,26 +145,7 @@ func (d *DB) RecentRuntimeUsage(ctx context.Context, from time.Time) (map[string
 }
 
 // UsageWrite is one node's "usage" notification to store (PutUsage's arguments).
-type UsageWrite struct {
-	Machine     string
-	Buckets     []proto.UsageBucket
-	ReplaceFrom time.Time
-	Add         bool // runtime-only deltas, never reconstructed by a file scan
-	// Dirs: what the node resolved directories to (the notification's "dirs"), kept before the buckets.
-	Dirs []proto.UsageDir
-	// Directions is indexed like Buckets. An absent partition leaves the entire bucket not split.
-	Directions [][]devicewire.UsageAllocation
-	// SessionShards is indexed like Buckets. Each map is the node's local-session
-	// decomposition of that bucket (proto.UsageReportBucket.Sessions), persisted
-	// for task attribution. It is a split of the parent totals, never extra
-	// counts. Nil means the notification carried no session partition.
-	SessionShards []map[string]proto.UsageCounts
-	// OwnerLookup resolves a session's direction and role for per-session delta
-	// attribution during shard-aware replay. Nil disables shard delta replay.
-	OwnerLookup func(machine, session string, minute int64) devicewire.UsageOwner
-	// DeferOwnership preserves the last confirmed parts and shard checkpoint on a lookup error.
-	DeferOwnership bool
-}
+type UsageWrite = devicewire.UsageWrite
 
 const putUsageSessionShardSQL = `INSERT INTO usage_session_shards (machine_id, ts, model, launcher, agent, dir,
 		session_id, input, cache_write, cache_read, output, requests)
@@ -127,7 +176,7 @@ func queueUsage(b *pgx.Batch, w UsageWrite, prior usageSnapshot) {
 		if i < len(w.Directions) {
 			parts = w.Directions[i]
 		}
-		var shards map[string]proto.UsageCounts
+		var shards map[wireids.SessionID]proto.UsageCounts
 		if i < len(w.SessionShards) {
 			shards = w.SessionShards[i]
 		}
@@ -172,18 +221,25 @@ func queueUsage(b *pgx.Batch, w UsageWrite, prior usageSnapshot) {
 // replaceFrom set (the node's whole window, "full"), only the file-metered agents' minute rows and legacy
 // unknown-agent rows absent from the replacement are deleted. Runtime-only agents survive. Repeated file
 // records keep their previously attributed counts as long as they still fit the authoritative totals.
-func (d *DB) PutUsage(ctx context.Context, machine string, buckets []proto.UsageBucket, replaceFrom time.Time) error {
-	ctx = Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
-	_, err := d.PutUsages(ctx, []UsageWrite{{Machine: machine, Buckets: buckets, ReplaceFrom: replaceFrom}})
+func (s *Store) PutUsage(ctx context.Context, machine string, buckets []proto.UsageBucket, replaceFrom time.Time) error {
+	if _, err := s.executor(); err != nil {
+		return err
+	}
+	ctx = db.Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
+	_, err := s.PutUsages(ctx, []UsageWrite{{Machine: wireids.MachineID(machine), Buckets: buckets, ReplaceFrom: replaceFrom}})
 	return err
 }
 
 // PutUsages stores several writes as PutUsage does, in order, in one transaction: one commit, so one WAL flush,
 // instead of one a write. A write Postgres rejects costs only itself: rejected[i] is the error writes[i] got
-// (writeAll).
-func (d *DB) PutUsages(ctx context.Context, writes []UsageWrite) (rejected []error, err error) {
-	ctx = Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
-	return d.writeBatches(ctx, len(writes), func(tx pgx.Tx, start, end int) error {
+// (db.WriteBatches).
+func (s *Store) PutUsages(ctx context.Context, writes []UsageWrite) (rejected []error, err error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	ctx = db.Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
+	return db.WriteBatches(ctx, exec, len(writes), func(tx pgx.Tx, start, end int) error {
 		batch := writes[start:end]
 		prior, err := usageSnapshots(ctx, tx, batch)
 		if err != nil {
@@ -200,22 +256,26 @@ func (d *DB) PutUsages(ctx context.Context, writes []UsageWrite) (rejected []err
 // RollupUsage sums the minute rows before before (rounded down to ten minutes) into one row a machine, ten minutes,
 // model, launcher, agent and dir. Moving and summing is one statement, so a minute is rolled up once; a ten-minute row already
 // there (a node that sent an old minute again) is added to.
-func (d *DB) RollupUsage(ctx context.Context, before time.Time) (int64, error) {
-	ctx = Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
-	return d.rollupUsage(ctx, UsageMinuteStep, UsageRolledStep, before)
+func (s *Store) RollupUsage(ctx context.Context, before time.Time) (int64, error) {
+	ctx = db.Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
+	return s.rollupUsage(ctx, UsageMinuteStep, UsageRolledStep, before)
 }
 
 // RollupUsageHours sums the ten-minute rows before before (rounded down to the hour) into one row a machine, hour,
 // model, launcher, agent and dir, as RollupUsage does the minutes.
-func (d *DB) RollupUsageHours(ctx context.Context, before time.Time) (int64, error) {
-	ctx = Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
-	return d.rollupUsage(ctx, UsageRolledStep, UsageHourStep, before)
+func (s *Store) RollupUsageHours(ctx context.Context, before time.Time) (int64, error) {
+	ctx = db.Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
+	return s.rollupUsage(ctx, UsageRolledStep, UsageHourStep, before)
 }
 
 // rollupUsage moves the rows of step from before before (rounded down to step to) into rows of step to.
 // Literal step predicates for 60 and 600 ensure pgx generic plans match the partial indexes
 // machine_usage_minutes (WHERE step = 60) and machine_usage_rolled (WHERE step = 600).
-func (d *DB) rollupUsage(ctx context.Context, from, to int, before time.Time) (int64, error) {
+func (s *Store) rollupUsage(ctx context.Context, from, to int, before time.Time) (int64, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, err
+	}
 	cutoff := before.Truncate(time.Duration(to) * time.Second).Unix()
 	const tail = `
 		INSERT INTO machine_usage AS u (machine_id, ts, step, model, launcher, agent, dir, input, cache_write, cache_read,
@@ -240,7 +300,7 @@ func (d *DB) rollupUsage(ctx context.Context, from, to int, before time.Time) (i
 		query = `WITH moved AS (DELETE FROM machine_usage WHERE step = $3 AND ts < to_timestamp($1) RETURNING *)` + tail
 		args = []any{cutoff, to, from}
 	}
-	tag, err := d.pool.Exec(ctx, query, args...)
+	tag, err := exec.Exec(ctx, query, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -248,27 +308,35 @@ func (d *DB) rollupUsage(ctx context.Context, from, to int, before time.Time) (i
 }
 
 // PruneUsage deletes every row older than before.
-func (d *DB) PruneUsage(ctx context.Context, before time.Time) (int64, error) {
-	ctx = Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
-	tag, err := d.pool.Exec(ctx, `DELETE FROM machine_usage WHERE ts < to_timestamp($1)`, before.Unix())
+func (s *Store) PruneUsage(ctx context.Context, before time.Time) (int64, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, err
+	}
+	ctx = db.Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
+	tag, err := exec.Exec(ctx, `DELETE FROM machine_usage WHERE ts < to_timestamp($1)`, before.Unix())
 	if err != nil {
 		return 0, err
 	}
 	// Session shards are minute-only decomposition and follow the same retention.
-	if _, err := d.DeleteUsageSessionShardsBefore(ctx, before); err != nil {
+	if _, err := s.DeleteUsageSessionShardsBefore(ctx, before); err != nil {
 		return tag.RowsAffected(), err
 	}
 	return tag.RowsAffected(), nil
 }
 
 // UsageRow is one model and launcher's usage over a step (Minute: the step's start).
-type UsageRow = proto.UsageBucket
+type UsageRow = devicewire.UsageRow
 
 // UsageSeries sums a machine's rows from from (inclusive) to to over steps of step seconds (aligned to the Unix
 // epoch; a multiple of ten minutes, or of a minute under 27 hours), one row a step, model and launcher (every agent's
 // together), in time order.
-func (d *DB) UsageSeries(ctx context.Context, machine string, from, to time.Time, step int) ([]UsageRow, error) {
-	rows, err := d.pool.Query(ctx, `SELECT extract(epoch FROM date_bin(make_interval(secs => $4), ts, timestamptz 'epoch'))::bigint,
+func (s *Store) UsageSeries(ctx context.Context, machine string, from, to time.Time, step int) ([]UsageRow, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := exec.Query(ctx, `SELECT extract(epoch FROM date_bin(make_interval(secs => $4), ts, timestamptz 'epoch'))::bigint,
 			model, launcher, sum(input)::bigint, sum(cache_write)::bigint, sum(cache_read)::bigint, sum(output)::bigint, sum(requests)::bigint
 		FROM machine_usage WHERE machine_id = $1 AND ts >= to_timestamp($2) AND ts < to_timestamp($3)
 		GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`, machine, from.Unix(), to.Unix(), step)
@@ -289,37 +357,31 @@ func (d *DB) UsageSeries(ctx context.Context, machine string, from, to time.Time
 
 // UsageBy is how UsageSpans splits a span's tokens: every machine's and agent's together, or by machine, by agent or by
 // model.
-type UsageBy int
+type UsageBy = devicewire.UsageBy
 
 const (
-	UsageSum UsageBy = iota
-	UsageByMachine
-	UsageByAgent
-	UsageByModel
+	UsageSum       = devicewire.UsageSum
+	UsageByMachine = devicewire.UsageByMachine
+	UsageByAgent   = devicewire.UsageByAgent
+	UsageByModel   = devicewire.UsageByModel
 )
 
 // UsageSpan is the tokens of one span of UsageSpans' bounds: every machine's, or one machine's, agent's or model's.
-type UsageSpan struct {
-	Span       int    // bounds[Span] to bounds[Span+1]
-	Machine    string // UsageByMachine's; "" otherwise
-	Agent      string // UsageByAgent's ("" for the rows stored before agents were kept apart); "" otherwise
-	Model      string // UsageByModel's, as the Agent named it ("" when it named none); "" otherwise
-	Input      int64  // not from the cache
-	CacheWrite int64
-	CacheRead  int64
-	Output     int64
-	Requests   int
-}
+type UsageSpan = devicewire.UsageSpan
 
 // UsageSpans sums every machine's rows into the spans between bounds (in time order: a span is [bounds[i],
 // bounds[i+1])), all together or each machine's, agent's or model's apart (by); only the spans with rows, in order. A row counts in the
 // span its start is in: the days and hours of a zone the clock is not a whole hour from UTC in split the hour rows
 // at the hour (docs/server/machines.md "Token usage").
-func (d *DB) UsageSpans(ctx context.Context, bounds []time.Time, by UsageBy) ([]UsageSpan, error) {
+func (s *Store) UsageSpans(ctx context.Context, bounds []time.Time, by UsageBy) ([]UsageSpan, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	if len(bounds) < 2 {
 		return nil, nil
 	}
-	rows, err := d.pool.Query(ctx, `SELECT width_bucket(ts, $1::timestamptz[]) - 1,
+	rows, err := exec.Query(ctx, `SELECT width_bucket(ts, $1::timestamptz[]) - 1,
 			CASE WHEN $2::int = 1 THEN machine_id ELSE '' END, CASE WHEN $2::int = 2 THEN agent ELSE '' END,
 			CASE WHEN $2::int = 3 THEN model ELSE '' END,
 			sum(input)::bigint, sum(cache_write)::bigint, sum(cache_read)::bigint, sum(output)::bigint, sum(requests)::bigint
@@ -331,27 +393,28 @@ func (d *DB) UsageSpans(ctx context.Context, bounds []time.Time, by UsageBy) ([]
 	defer rows.Close()
 	var out []UsageSpan
 	for rows.Next() {
-		var s UsageSpan
+		var sp UsageSpan
 		var req int64
-		if err := rows.Scan(&s.Span, &s.Machine, &s.Agent, &s.Model, &s.Input, &s.CacheWrite, &s.CacheRead, &s.Output, &req); err != nil {
+		if err := rows.Scan(&sp.Span, &sp.Machine, &sp.Agent, &sp.Model, &sp.Input, &sp.CacheWrite, &sp.CacheRead, &sp.Output, &req); err != nil {
 			return nil, err
 		}
-		s.Requests = int(req)
-		out = append(out, s)
+		sp.Requests = int(req)
+		out = append(out, sp)
 	}
 	return out, rows.Err()
 }
 
 // UsageDirRow is one machine's latest resolution of one directory (usage_dirs; docs/server/machines.md "Token usage by
 // project").
-type UsageDirRow struct {
-	Machine string
-	proto.UsageDir
-}
+type UsageDirRow = devicewire.UsageDirRow
 
 // UsageDirs is every machine's resolution of its directories, by machine and directory.
-func (d *DB) UsageDirs(ctx context.Context) ([]UsageDirRow, error) {
-	rows, err := d.pool.Query(ctx, `SELECT machine_id, dir, project, name, host, place, worktree FROM usage_dirs
+func (s *Store) UsageDirs(ctx context.Context) ([]UsageDirRow, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := exec.Query(ctx, `SELECT machine_id, dir, project, name, host, place, worktree FROM usage_dirs
 		ORDER BY machine_id, dir`)
 	if err != nil {
 		return nil, err
@@ -369,8 +432,12 @@ func (d *DB) UsageDirs(ctx context.Context) ([]UsageDirRow, error) {
 }
 
 // PutUsageDirs keeps a node's latest resolution of each of the directories (a backfill's: usage_dirs).
-func (d *DB) PutUsageDirs(ctx context.Context, machine string, dirs []proto.UsageDir) error {
-	ctx = Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
+func (s *Store) PutUsageDirs(ctx context.Context, machine string, dirs []proto.UsageDir) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
+	ctx = db.Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
 	if len(dirs) == 0 {
 		return nil
 	}
@@ -378,28 +445,25 @@ func (d *DB) PutUsageDirs(ctx context.Context, machine string, dirs []proto.Usag
 	for _, x := range dirs {
 		b.Queue(putUsageDirSQL, machine, x.Dir, x.Project, x.Name, x.Host, x.Place, x.Worktree)
 	}
-	return d.pool.SendBatch(ctx, b).Close()
+	return exec.SendBatch(ctx, b).Close()
 }
 
 // UsageDirSpan is the tokens of one span of UsageDirSpans' bounds of one machine's directory, and with detail of one
 // agent, model and launcher there.
-type UsageDirSpan struct {
-	Span                         int // bounds[Span] to bounds[Span+1]
-	Machine, Dir                 string
-	Agent, Model, Launcher       string // UsageDirSpans' detail; "" otherwise
-	Input, CacheWrite, CacheRead int64
-	Output                       int64
-	Requests                     int
-}
+type UsageDirSpan = devicewire.UsageDirSpan
 
 // UsageDirSpans sums every machine's rows into the spans between bounds (in time order) by machine and directory, and
 // with detail by agent, model and launcher too; only the directories in dirs when it is not nil. A row counts in the
 // span its start is in, as in UsageSpans.
-func (d *DB) UsageDirSpans(ctx context.Context, bounds []time.Time, detail bool, dirs []string) ([]UsageDirSpan, error) {
+func (s *Store) UsageDirSpans(ctx context.Context, bounds []time.Time, detail bool, dirs []string) ([]UsageDirSpan, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	if len(bounds) < 2 {
 		return nil, nil
 	}
-	rows, err := d.pool.Query(ctx, `SELECT width_bucket(ts, $1::timestamptz[]) - 1, machine_id, dir,
+	rows, err := exec.Query(ctx, `SELECT width_bucket(ts, $1::timestamptz[]) - 1, machine_id, dir,
 			CASE WHEN $2::boolean THEN agent ELSE '' END, CASE WHEN $2::boolean THEN model ELSE '' END,
 			CASE WHEN $2::boolean THEN launcher ELSE '' END,
 			sum(input)::bigint, sum(cache_write)::bigint, sum(cache_read)::bigint, sum(output)::bigint, sum(requests)::bigint
@@ -411,24 +475,20 @@ func (d *DB) UsageDirSpans(ctx context.Context, bounds []time.Time, detail bool,
 	defer rows.Close()
 	var out []UsageDirSpan
 	for rows.Next() {
-		var s UsageDirSpan
+		var sp UsageDirSpan
 		var req int64
-		if err := rows.Scan(&s.Span, &s.Machine, &s.Dir, &s.Agent, &s.Model, &s.Launcher, &s.Input, &s.CacheWrite,
-			&s.CacheRead, &s.Output, &req); err != nil {
+		if err := rows.Scan(&sp.Span, &sp.Machine, &sp.Dir, &sp.Agent, &sp.Model, &sp.Launcher, &sp.Input, &sp.CacheWrite,
+			&sp.CacheRead, &sp.Output, &req); err != nil {
 			return nil, err
 		}
-		s.Requests = int(req)
-		out = append(out, s)
+		sp.Requests = int(req)
+		out = append(out, sp)
 	}
 	return out, rows.Err()
 }
 
 // UsageBackfill is how far a machine's backfill of an agent got (usage_backfill, docs/server/machines.md "Backfill").
-type UsageBackfill struct {
-	Through time.Time // the start of the last hour sent; zero: none yet
-	Done    time.Time // when the scan finished; zero: not yet
-	Hours   int       // hours stored
-}
+type UsageBackfill = devicewire.UsageBackfill
 
 // UsageMeteredBefore are the agents the nodes metered before the manager kept agents apart (#9984): the usage stored
 // then ("") may hold theirs, so an hour with it has theirs, and their backfill does not add to it.
@@ -464,10 +524,14 @@ func UsageBackfillRecordFor(agent string, zst bool) string {
 }
 
 // UsageBackfill is machine's backfill of agent so far (zero: never started), from its record (UsageBackfillRecord).
-func (d *DB) UsageBackfill(ctx context.Context, machine, agent string) (UsageBackfill, error) {
+func (s *Store) UsageBackfill(ctx context.Context, machine, agent string) (UsageBackfill, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return UsageBackfill{}, err
+	}
 	var b UsageBackfill
 	var through, done *time.Time
-	err := d.pool.QueryRow(ctx, `SELECT through, done_at, hours FROM usage_backfill WHERE machine_id = $1 AND agent = $2`,
+	err = exec.QueryRow(ctx, `SELECT through, done_at, hours FROM usage_backfill WHERE machine_id = $1 AND agent = $2`,
 		machine, UsageBackfillRecord(agent)).Scan(&through, &done, &b.Hours)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, nil
@@ -487,20 +551,24 @@ func (d *DB) UsageBackfill(ctx context.Context, machine, agent string) (UsageBac
 // was metered then (UsageMeteredBefore), before it: the live meter's count stays and a backfill sent again adds
 // nothing; through (the last hour sent) and done move the agents' records on. One transaction; stored is the hours
 // added, an hour counted once a record.
-func (d *DB) PutUsageBackfill(ctx context.Context, machine string, agents []string, buckets []proto.UsageBucket, through time.Time, done bool) (stored int, err error) {
-	return d.putUsageBackfill(ctx, machine, agents, buckets, through, done, false)
+func (s *Store) PutUsageBackfill(ctx context.Context, machine string, agents []string, buckets []proto.UsageBucket, through time.Time, done bool) (stored int, err error) {
+	return s.putUsageBackfill(ctx, machine, agents, buckets, through, done, false)
 }
 
 // PutUsageBackfillZst is PutUsageBackfill for a node that decompresses .jsonl.zst transcripts: zst-capable agents
 // advance their "<agent>:zst" progress records (and also advance their legacy "<agent>" records' through/done_at so a
 // temporary rollback to an older node does not re-scan), while storing rows under the canonical agent name and
 // preserving legacy agent=” and existing same-hour rows without doubling.
-func (d *DB) PutUsageBackfillZst(ctx context.Context, machine string, agents []string, buckets []proto.UsageBucket, through time.Time, done bool) (stored int, err error) {
-	return d.putUsageBackfill(ctx, machine, agents, buckets, through, done, true)
+func (s *Store) PutUsageBackfillZst(ctx context.Context, machine string, agents []string, buckets []proto.UsageBucket, through time.Time, done bool) (stored int, err error) {
+	return s.putUsageBackfill(ctx, machine, agents, buckets, through, done, true)
 }
 
-func (d *DB) putUsageBackfill(ctx context.Context, machine string, agents []string, buckets []proto.UsageBucket, through time.Time, done, zst bool) (stored int, err error) {
-	ctx = Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
+func (s *Store) putUsageBackfill(ctx context.Context, machine string, agents []string, buckets []proto.UsageBucket, through time.Time, done, zst bool) (stored int, err error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, err
+	}
+	ctx = db.Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
 	n := len(buckets)
 	hours, models, launchers, names, dirs := make([]int64, n), make([]string, n), make([]string, n), make([]string, n), make([]string, n)
 	in, cw, cr, out, req := make([]int64, n), make([]int64, n), make([]int64, n), make([]int64, n), make([]int64, n)
@@ -528,7 +596,7 @@ func (d *DB) putUsageBackfill(ctx context.Context, machine string, agents []stri
 	}
 	slices.Sort(recordKeys)
 	slices.Sort(legacySync)
-	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.Transaction(ctx, func(tx pgx.Tx) error {
 		if n > 0 {
 			// had: the machine's hours and the agents with a row in them, as the statement starts (its own rows are
 			// not in it).

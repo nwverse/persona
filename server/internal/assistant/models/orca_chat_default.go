@@ -72,7 +72,7 @@ func (c *Component) orcaChatFor(ctx context.Context, m assistantwire.Device, own
 		return orcaChatRoute{}, false
 	}
 	provider := str("launcher")
-	if provider != "claude" && provider != "codex" || !c.host.OrcaChatStarts(ctx, m.ID) {
+	if provider != "claude" && provider != "codex" || !c.orcaChatStarts(ctx, m.ID) {
 		return orcaChatRoute{}, false
 	}
 	if slices.ContainsFunc(c.StoredLaunchers(ctx), func(l StoredLauncher) bool { return l.Name == provider }) {
