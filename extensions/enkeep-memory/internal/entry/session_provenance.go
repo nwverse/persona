@@ -292,9 +292,7 @@ func ResolveEvidenceSessionProvenance(ev Evidence, hint SessionQuoteHint) Eviden
 	if speaker == norm.UnverifiedSpeaker {
 		return EvidenceSessionProvenance{Unverified: true}
 	}
-	if strings.TrimSpace(hint.StickyBy) == ReasonRevokedUnverifiedLegacy || IsNonOwnerOrUnverifiedSpeaker(speaker) {
-		return EvidenceSessionProvenance{Unverified: true}
-	}
+	revoked := strings.TrimSpace(hint.StickyBy) == ReasonRevokedUnverifiedLegacy
 	evClass := ev.SessionClass
 	if !evClass.Valid() {
 		evClass = ""
@@ -303,7 +301,8 @@ func ResolveEvidenceSessionProvenance(ev Evidence, hint SessionQuoteHint) Eviden
 	ownerRow := ev.Who == WhoSelf && strings.EqualFold(strings.TrimSpace(ev.Role), "user") &&
 		!ev.Reported && ev.Authority != AuthReportedByOther && ev.Authority != AuthAIInferred
 	ownClass := evClass == SessionDirectHuman || evClass == SessionCodingAgent
-	overrideDispatch := ownerRow && ownClass && (hint.SessionClass == SessionDispatchedTask || hint.SessionClass == SessionMetaDev)
+	overrideDispatch := ownerRow && ownClass && !IsNonOwnerOrUnverifiedSpeaker(speaker) && !revoked &&
+		(hint.SessionClass == SessionDispatchedTask || hint.SessionClass == SessionMetaDev)
 	if isPersonaDispatchedHint(hint) || ev.Authority == AuthAutomatedDispatch ||
 		isManagedSessionClass(evClass) || (isManagedSessionClass(hint.SessionClass) && !overrideDispatch) {
 		cls := hint.SessionClass
@@ -317,6 +316,9 @@ func ResolveEvidenceSessionProvenance(ev Evidence, hint SessionQuoteHint) Eviden
 			cls = SessionDispatchedTask
 		}
 		return EvidenceSessionProvenance{Class: cls, Managed: true}
+	}
+	if revoked || IsNonOwnerOrUnverifiedSpeaker(speaker) {
+		return EvidenceSessionProvenance{Unverified: true}
 	}
 	// Only the evidence row's own class can fill the effective class. Session hints remain
 	// exclusion signals above, but must not promote an old row whose own class is empty.

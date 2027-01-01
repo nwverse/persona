@@ -71,27 +71,36 @@ func TestScheduledAndProgramSpeakerShareEveryReadersVeto(t *testing.T) {
 		Authority: AuthDirectSelfCorrection, SessionClass: SessionDirectHuman, Quote: "Verify the primary source.",
 	}
 	for name, tc := range map[string]struct {
-		ev   Evidence
-		hint SessionQuoteHint
+		speaker string
+		hint    SessionQuoteHint
+		managed bool
 	}{
-		"scheduled": {ev: ev, hint: SessionQuoteHint{SessionClass: SessionScheduled}},
-		"persona":   {ev: func() Evidence { e := ev; e.Speaker = "Persona"; return e }()},
-		"relay":     {ev: func() Evidence { e := ev; e.Speaker = "转达待核"; return e }()},
+		"scheduled":          {hint: SessionQuoteHint{SessionClass: SessionScheduled}, managed: true},
+		"dispatched program": {speaker: "Persona", hint: SessionQuoteHint{SessionClass: SessionDispatchedTask}, managed: true},
+		"scheduled program":  {speaker: "助手", hint: SessionQuoteHint{SessionClass: SessionScheduled}, managed: true},
+		"revoked dispatched": {speaker: "Persona", hint: SessionQuoteHint{SessionClass: SessionDispatchedTask, StickyBy: ReasonRevokedUnverifiedLegacy}, managed: true},
+		"direct program":     {speaker: "Persona"},
+		"revoked coding":     {hint: SessionQuoteHint{SessionClass: SessionCodingAgent, StickyBy: ReasonRevokedUnverifiedLegacy}},
 	} {
-		p := ResolveEvidenceSessionProvenance(tc.ev, tc.hint)
-		if !p.Managed && !p.Unverified {
-			t.Fatalf("%s did not veto: %+v", name, p)
+		row := ev
+		row.Speaker = tc.speaker
+		p := ResolveEvidenceSessionProvenance(row, tc.hint)
+		if p.Managed != tc.managed {
+			t.Fatalf("%s provenance = %+v, want Managed=%v", name, p, tc.managed)
 		}
-		if got := ClassifyOwnerQuote(tc.ev, tc.hint, ProfileStrict); got == OwnerQuoteDirect {
+		if got := IsAutomatedOwnerQuote(row, tc.hint, ProfileDefault); got != tc.managed {
+			t.Fatalf("%s IsAutomatedOwnerQuote = %v, want %v", name, got, tc.managed)
+		}
+		if got := ClassifyOwnerQuote(row, tc.hint, ProfileStrict); got == OwnerQuoteDirect {
 			t.Fatalf("%s owner class = direct", name)
 		}
-		if ch := ChannelOfWithHint(tc.ev, UnitMeta{}, tc.hint); ch != ChannelDerived {
+		if ch := ChannelOfWithHint(row, UnitMeta{}, tc.hint); ch != ChannelDerived {
 			t.Fatalf("%s channel = %q, want derived", name, ch)
 		}
-		if scene := SceneTypeOfEvidenceWithHint(tc.ev, tc.hint); scene != "" {
+		if scene := SceneTypeOfEvidenceWithHint(row, tc.hint); scene != "" {
 			t.Fatalf("%s scene = %q, want empty", name, scene)
 		}
-		if !IsUntrustedAgentEvidenceWithHint(tc.ev, tc.hint) {
+		if !IsUntrustedAgentEvidenceWithHint(row, tc.hint) {
 			t.Fatalf("%s must stay untrusted", name)
 		}
 	}
