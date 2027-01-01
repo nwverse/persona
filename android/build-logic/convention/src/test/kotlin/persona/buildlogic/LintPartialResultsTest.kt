@@ -72,8 +72,11 @@ class LintPartialResultsTest {
             mode: LintMode,
             checkDeps: Boolean,
             withDynamicFeature: Boolean = false,
+            runInProcess: Boolean = false,
         ): AndroidLintTask = project.tasks.register(name, AndroidLintTask::class.java) {
             lintMode.set(mode)
+            lintTool.runInProcess.set(runInProcess)
+            lintTool.runInProcess.disallowChanges()
             projectInputs.lintOptions.checkDependencies.set(checkDeps)
             partialResults.from(ownDir)
             nestedComponentPartialResults.from(nestedDir)
@@ -87,6 +90,7 @@ class LintPartialResultsTest {
 
         val reportingDefault = registerTask("lintReportDefault", LintMode.REPORTING, checkDeps = false)
         UpstreamLintPartialResultsDecoupler.decoupleReport(reportingDefault)
+        assertTrue(reportingDefault.lintTool.runInProcess.get())
         assertTrue(reportingDefault.dependencyPartialResults.files.isEmpty())
         assertEquals(setOf(ownDir), reportingDefault.partialResults.files)
         assertEquals(setOf(nestedDir), reportingDefault.nestedComponentPartialResults.files)
@@ -94,6 +98,7 @@ class LintPartialResultsTest {
 
         val reportingWithCheckDeps = registerTask("lintReportCheckDeps", LintMode.REPORTING, checkDeps = true)
         UpstreamLintPartialResultsDecoupler.decoupleReport(reportingWithCheckDeps)
+        assertTrue(reportingWithCheckDeps.lintTool.runInProcess.get())
         assertEquals(setOf(depDir), reportingWithCheckDeps.dependencyPartialResults.files)
 
         val reportingWithDynamicFeature = registerTask(
@@ -103,10 +108,12 @@ class LintPartialResultsTest {
             withDynamicFeature = true,
         )
         UpstreamLintPartialResultsDecoupler.decoupleReport(reportingWithDynamicFeature)
+        assertTrue(reportingWithDynamicFeature.lintTool.runInProcess.get())
         assertEquals(setOf(depDir), reportingWithDynamicFeature.dependencyPartialResults.files)
 
         val baselineUpdate = registerTask("lintUpdateBaseline", LintMode.UPDATE_BASELINE, checkDeps = false)
         UpstreamLintPartialResultsDecoupler.decoupleReport(baselineUpdate)
+        assertFalse(baselineUpdate.lintTool.runInProcess.get())
         assertEquals(setOf(depDir), baselineUpdate.dependencyPartialResults.files)
     }
 }

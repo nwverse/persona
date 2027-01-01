@@ -44,13 +44,15 @@ jobs:
       desktop: ${{ steps.paths.outputs.desktop }}
       scripts: ${{ steps.paths.outputs.scripts }}
     steps:
-      # Minimal treeless shallow sparse checkout: only /scripts/ci/ and /scripts/mock/mock_domains.py (~213 files)
-      # are checked out initially. paths.py --fetch-base fetches only the comparison base on demand, and lazily
-      # expands sparse-checkout to /web/ and /schema/ only when an auto-selected PR touches paths outside web/.
+      # Shallow non-cone sparse checkout without --filter=tree:0: only /scripts/ci/ and
+      # /scripts/mock/mock_domains.py (~213 files) are checked out initially. Omitting --filter=tree:0
+      # avoids Git 2.56 promisor local-link repacking against the runner's local alternates mirror
+      # (~22-36s on PR merge commits -> ~1-2s), while still fetching only depth=2 plus any missing
+      # comparison base on demand via paths.py --fetch-base (and expanding sparse-checkout to /web/
+      # and /schema/ from local alternates only when an auto-selected PR touches paths outside web/).
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-          filter: tree:0
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /scripts/ci/

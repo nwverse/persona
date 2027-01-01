@@ -869,9 +869,10 @@ class ManualWorkflowTests(unittest.TestCase):
         self.assertEqual(imported, {'json', 'os', 'sys'}, 'a shallow sparse checkout has no history or sibling files')
 
     def test_history_checkouts_fetch_file_contents_only_at_the_tip(self):
-        # Path selection uses a shallow depth-2 treeless sparse checkout + targeted base fetch;
-        # guards uses a shallow depth-20 checkout + targeted base/range fetch;
-        # scripts shards use a shallow depth-20 blobless checkout + targeted origin/main merge-base fetch
+        # Path selection uses a shallow depth-2 non-promisor sparse checkout + targeted base fetch
+        # (omitting --filter=tree:0 avoids Git 2.56 promisor local-link repacking against the runner's
+        # local alternates mirror); guards uses a shallow depth-20 checkout + targeted base/range fetch;
+        # scripts shards use a shallow depth-20 checkout + targeted origin/main merge-base fetch
         # (never pulling all remote branches or tags).
         root = Path(__file__).resolve().parents[2]
         ci = yaml.load((root / '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
@@ -879,7 +880,7 @@ class ManualWorkflowTests(unittest.TestCase):
 
         changes_checkout = next(step for step in ci['changes']['steps'] if step.get('uses') == 'actions/checkout@v4')
         self.assertEqual(changes_checkout['with']['fetch-depth'], '2')
-        self.assertEqual(changes_checkout['with']['filter'], 'tree:0')
+        self.assertNotIn('filter', changes_checkout['with'])
         self.assertEqual(changes_checkout['with']['sparse-checkout-cone-mode'], 'false')
         self.assertEqual(changes_checkout['with']['persist-credentials'], 'false')
         self.assertEqual(
