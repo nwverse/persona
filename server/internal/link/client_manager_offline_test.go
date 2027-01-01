@@ -260,29 +260,32 @@ func TestPlannedOutageCloseRefusedUsesOrdinaryBackoff(t *testing.T) {
 }
 
 func TestStreamDialRetryableClassification(t *testing.T) {
+	retry5s := 5 * time.Second
+	retry10s := 10 * time.Second
 	for _, tc := range []struct {
-		name string
-		err  error
-		he   *httpError
-		want bool
+		name      string
+		err       error
+		he        *httpError
+		want      bool
+		wantRetry time.Duration
 	}{
-		{"timeout", context.DeadlineExceeded, nil, true},
-		{"network reset", &net.OpError{Err: io.EOF}, nil, true},
-		{"http 503", nil, &httpError{status: http.StatusServiceUnavailable}, true},
-		{"http 429", nil, &httpError{status: http.StatusTooManyRequests}, true},
-		{"http 401", nil, &httpError{status: http.StatusUnauthorized}, false},
-		{"http 404", nil, &httpError{status: http.StatusNotFound}, false},
-		{"pin", errPin, nil, false},
-		{"certificate", &tls.CertificateVerificationError{}, nil, false},
-		{"url-wrapped proxy rejection", &url.Error{Op: "Get", URL: "https://proxy.example", Err: &proxyError{status: http.StatusProxyAuthRequired, key: "proxy"}}, nil, false},
+		{"timeout", context.DeadlineExceeded, nil, true, 0},
+		{"network reset", &net.OpError{Err: io.EOF}, nil, true, 0},
+		{"http 503", nil, &httpError{status: http.StatusServiceUnavailable, retry: retry5s}, true, retry5s},
+		{"http 429", nil, &httpError{status: http.StatusTooManyRequests, retry: retry10s}, true, retry10s},
+		{"http 401", nil, &httpError{status: http.StatusUnauthorized}, false, 0},
+		{"http 404 with retry hint", nil, &httpError{status: http.StatusNotFound, retry: time.Hour}, false, 0},
+		{"pin", errPin, nil, false, 0},
+		{"certificate", &tls.CertificateVerificationError{}, nil, false, 0},
+		{"url-wrapped proxy rejection", &url.Error{Op: "Get", URL: "https://proxy.example", Err: &proxyError{status: http.StatusProxyAuthRequired, key: "proxy"}}, nil, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, retryAfter := streamDialRetryable(tc.err, tc.he)
 			if got != tc.want {
 				t.Fatalf("streamDialRetryable(%v, %+v) = %v, want %v", tc.err, tc.he, got, tc.want)
 			}
-			if tc.he != nil && tc.he.status == http.StatusTooManyRequests && retryAfter != 0 {
-				t.Fatalf("Retry-After = %s, want the HTTP retry hint", retryAfter)
+			if retryAfter != tc.wantRetry {
+				t.Fatalf("Retry-After = %s, want %s", retryAfter, tc.wantRetry)
 			}
 		})
 	}

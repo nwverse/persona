@@ -97,10 +97,9 @@ type mgrLink struct {
 
 // linkStream is a stream Persona Link opened, or why it could not. done closes when the manager is through with it.
 type linkStream struct {
-	conn      *websocket.Conn
-	done      chan struct{}
-	err       error
-	retryWait time.Duration
+	conn *websocket.Conn
+	done chan struct{}
+	err  error
 }
 
 // linkSet is every live link.
@@ -223,7 +222,7 @@ func (d *Devices) acceptLink(conn *websocket.Conn, a devicewire.Accept) {
 			if msg.Retryable || transientLinkStreamError(msg.Error) {
 				err = &linkStreamOpenError{err: err, retryAfter: retryWait}
 			}
-			l.deliver(msg.ID, linkStream{err: err, retryWait: retryWait})
+			l.deliver(msg.ID, linkStream{err: err})
 		case "rename":
 			go d.linkRename(l, msg)
 		case "presence":
