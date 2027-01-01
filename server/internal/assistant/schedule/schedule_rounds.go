@@ -326,6 +326,19 @@ func (c *Component) TrustedOwnerScheduleRound(ctx context.Context, machine, sess
 	return round, true
 }
 
+// UnattendedRunConversation reports whether a scheduled task started session for its runs and the owner did not write its
+// current turn. Work handed out there makes it a side supervisor, a role that would start its later plans whatever they
+// had read, so without the owner only TrustedOwnerScheduleRound starts them, whatever woke the conversation. The origin
+// record also names a conversation its task has let go of; records that cannot be read count as a run.
+func (c *Component) UnattendedRunConversation(ctx context.Context, session string, turn TurnProvenance) bool {
+	if turn == TurnInteractive {
+		return false
+	}
+	origins, known := c.todoBook.TaskOrigins(ctx)
+	origin := origins[session]
+	return !known || origin != nil && origin.IsTask()
+}
+
 // scheduledTurn: the latest turn in items began with a scheduled/automated prompt (no owner's message started it).
 func scheduledTurn(items []proto.Item) bool {
 	_, turn := splitLastTurn(items)

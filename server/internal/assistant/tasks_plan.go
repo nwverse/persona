@@ -725,7 +725,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			}
 		}
 	}
-	unattendedRun := scope == nil && s.unattendedRunConversation(ctx, sessionID, turnProv)
+	unattendedRun := scope == nil && s.supervisionRoleOf(ctx, sessionID) == supervisionrole.RoleSide() && s.schedule().UnattendedRunConversation(ctx, sessionID, turnProv)
 	orchestrates := scope == nil && !unattendedRun && s.planSupervisorOrchestrates(ctx, machine, sessionID, a.Tasks)
 	var redact, confirmOutbound bool
 	var space string
@@ -1578,16 +1578,6 @@ func (s *Service) checkRetryPermissions(ctx context.Context, t PlanTask) error {
 }
 
 func (t *PlanTask) checkRole(byLeader bool) error { return planproposal.CheckRole(t.Role, byLeader) }
-
-// unattendedRunConversation: a scheduled task started this conversation for its runs, and the owner did not write this
-// turn. Handing out work makes it a supervisor, which would start its later plans whatever they had read, so without the
-// owner it goes by the schedule's own rule alone (TrustedOwnerScheduleRound), whatever woke it. The origin record also
-// names a conversation its task has let go of; one that cannot be read counts. Main, leads and background are not side.
-func (s *Service) unattendedRunConversation(ctx context.Context, sessionID string, turn schedule.TurnProvenance) bool {
-	o, known := s.origins().Of(ctx, sessionID)
-	return turn != schedule.TurnInteractive && (!known || o.Is(conversationhistory.OriginTask)) &&
-		s.supervisionRoleOf(ctx, sessionID) == supervisionrole.RoleSide()
-}
 
 // planSupervisorOrchestrates requires a supervision role and a ceiling covering every task.
 func (s *Service) planSupervisorOrchestrates(ctx context.Context, machine, sessionID string, tasks []PlanTask) bool {
