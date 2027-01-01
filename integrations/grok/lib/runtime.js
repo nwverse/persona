@@ -6,6 +6,7 @@ import { createRuntime, interactionId, page, RpcError, summaryOf } from '../../r
 import { isAssistantDir, stateDir } from '../../runtime-sdk/lib/identity.js'
 import { contextWrapped } from '../../runtime-sdk/lib/compat.js'
 import { extractShellGates, matchShellGate } from '../../runtime-sdk/lib/shell-gates.js'
+import { confirmed, fingerprint, probe, readHead, refusal, rejectOrphan, render, requested, rules, splitHead, verifyWorker } from './supervision.js'
 import { GrokAcp } from './acp.js'
 import { createMcpProxy } from './mcp.js'
 import { isMemoryWriteToolCall } from './memory-write.js'
@@ -79,17 +80,45 @@ export function createGrokRuntime(options = {}) {
   let scanning
   let rescanning
   let stopped = false
-  const acp = options.acp || new GrokAcp({ bin: options.bin, args: options.args,
-    env: { ...process.env, GROK_HOME: grokHome }, log, request: handleRequest })
-  acp.request = handleRequest
+  let enabled = false
+  const startup = new AbortController()
+  const config = { bin: options.bin, args: options.args, env: { ...(options.grokEnv || process.env), GROK_HOME: grokHome }, log }
+  const workers = new Set()
+  const shared = options.acp || new GrokAcp(config)
+  function dedicated() {
+    if (stopped) throw new Error('Grok runtime is stopped')
+    const worker = new GrokAcp({ ...config, processGroup: true })
+    workers.add(worker)
+    connect(worker)
+    return worker
+  }
+  function clientFor(s) {
+    if (!s.assistant || options.acp) return shared
+    return s.worker ??= dedicated()
+  }
+  function report(s) {
+    const worker = s.worker
+    if (!worker?.child?.pid || !s.loaded || s.loaded !== worker.generation) return
+    if (!s.closed && !s.closing && !s.admitting && !s.changing) rt.assistantPid(s.id, worker.child.pid)
+  }
+  async function retire(s) {
+    const worker = s.worker
+    if (!worker) return
+    s.worker = null
+    s.loaded = 0
+    rt.assistantPid(s.id, 0)
+    mcp.release(s)
+    await worker.stop()
+    workers.delete(worker)
+  }
   const mcp = createMcpProxy({
     tools: async (s) => {
-      if (!s.raw || s.closed || !sessions.has(s.id)) throw new Error('Conversation is not available')
+      if (!s.raw || s.closed || sessions.get(s.id) !== s) throw new Error('Conversation is not available')
       s.personaTools = await rt.tools({ assistant: s.assistant, sessionId: s.id })
       return s.personaTools
     },
     call: async (s, name, args) => {
-      if (!s.raw || s.closed || !sessions.has(s.id)) throw new Error('Conversation is not available')
+      if (!s.raw || s.closed || sessions.get(s.id) !== s) throw new Error('Conversation is not available')
       if (s.mode === 'plan' && !['a2a_get', 'a2a_read', 'a2a_report', 'a2a_sessions'].includes(name)) {
         return { content: [{ type: 'text', text: 'Persona tools are unavailable in read-only mode.' }], is_error: true }
       }
@@ -99,33 +128,47 @@ export function createGrokRuntime(options = {}) {
 
   const rt = createRuntime({ listSessions, listHistory, items, cursor, item, image, start, send, interrupt, rename: renameSession, close, models, modes, check }, {
     runtime: 'grok-chat', name: 'Grok', agent: 'grok', launcher, launcherModel: defaultModel, launchers: [launcherEntry(defaultModel)],
+    get supervisionPolicy() { return enabled },
+    onHub(connected) { if (connected) for (const s of sessions.values()) report(s) },
     assistant: true, answerFirst: 'phone', modelSwitch: true, readonly: true,
     socketPath: options.socketPath, connect: options.connect, log, refreshMs: options.refreshMs || 10_000,
     pushDelayMs: options.pushDelayMs ?? 50, retryMs: options.retryMs,
   })
-  acp.on('gone', () => {
-    for (const s of sessions.values()) s.loaded = 0
-  })
-  acp.on('notification', (method, params) => {
-    if (method !== 'session/update' || !params) return
-    const probe = probes.get(params.sessionId)
-    if (probe) {
-      if (params.update?.sessionUpdate === 'agent_message_chunk') probe.text += params.update.content?.text || ''
-      return
-    }
-    const s = sessions.get(PREFIX + params.sessionId)
-    if (!s || s.loading) return
-    const u = params.update
-    if (u?.sessionUpdate === 'config_option_update') configuration(s, u)
-    const prevKind = s.segment?.kind
-    updateItems(s, u)
-    s.updated = new Date().toISOString()
-    if ((prevKind === 'text' && s.segment?.kind !== 'text') || u?.sessionUpdate === 'tool_call') rt.streamEnd(s.id)
-    if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && u.content.text && s.segment?.kind === 'text') {
-      rt.stream(s.id, s.segment.text)
-    }
-    push(s)
-  })
+  const owns = (s, client) => s.assistant && !options.acp ? s.worker === client : client === shared
+  connect(shared)
+  function connect(acp) {
+    acp.request = (method, params) => handleRequest(method, params, acp)
+    acp.on('gone', () => {
+      for (const s of sessions.values()) {
+        if (!owns(s, acp)) continue
+        s.loaded = 0
+        if (s.worker) {
+          rt.assistantPid(s.id, 0)
+          mcp.release(s)
+        }
+      }
+    })
+    acp.on('notification', (method, params) => {
+      if (method !== 'session/update' || !params) return
+      const probe = probes.get(params.sessionId)
+      if (probe && acp === shared) {
+        if (params.update?.sessionUpdate === 'agent_message_chunk') probe.text += params.update.content?.text || ''
+        return
+      }
+      const s = sessions.get(PREFIX + params.sessionId)
+      if (!s || s.closed || s.loading || !owns(s, acp)) return
+      const u = params.update
+      if (u?.sessionUpdate === 'config_option_update') configuration(s, u)
+      const prevKind = s.segment?.kind
+      updateItems(s, u)
+      s.updated = new Date().toISOString()
+      if ((prevKind === 'text' && s.segment?.kind !== 'text') || u?.sessionUpdate === 'tool_call') rt.streamEnd(s.id)
+      if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && u.content.text && s.segment?.kind === 'text') {
+        rt.stream(s.id, s.segment.text)
+      }
+      push(s)
+    })
+  }
 
   function createState(raw, cwd, restored = false) {
       // A rediscovered conversation belongs to the assistant only in its directories (or by its metadata, readMetadata).
@@ -157,14 +200,14 @@ export function createGrokRuntime(options = {}) {
     try {
       const list = JSON.parse(await readFile(join(grokHome, 'active_sessions.json'), 'utf8'))
       for (const entry of Array.isArray(list) ? list : []) {
-        if (!validRaw(entry?.session_id) || !Number.isInteger(entry.pid) || entry.pid <= 0 || entry.pid === acp.child?.pid) continue
+        if (!validRaw(entry?.session_id) || !Number.isInteger(entry.pid) || entry.pid <= 0 || entry.pid === shared.child?.pid) continue
         try { process.kill(entry.pid, 0) } catch (error) { if (error.code !== 'EPERM') continue }
         held.add(entry.session_id)
       }
     } catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) log(`Grok active sessions read: ${error.code || error.name}`) }
     terminalHeld = held
   }
-  const inTerminal = (s) => terminalHeld.has(s.raw) && s.loaded !== acp.generation
+  const inTerminal = (s) => terminalHeld.has(s.raw) && (!s.loaded || s.loaded !== (s.worker || shared).generation)
   async function requireWritable(id) {
     if (!sessions.has(id)) await scan()
     await readTerminalHeld()
@@ -194,7 +237,7 @@ export function createGrokRuntime(options = {}) {
     if (s.probe) return
     // Provider-owned metadata shares the native session's lifecycle. Nothing is written to Persona's server state directory.
     const data = JSON.stringify({ version: 1, session_id: s.raw, assistant: s.assistant, ...(s.closed ? { closed: true } : {}),
-      ...(s.terminal ? { terminal: true } : {}),
+      ...(s.terminal ? { terminal: true } : {}), ...(s.headHash ? { system_hash: s.headHash } : {}),
       ...(s.modeKnown ? { mode: s.mode } : {}), ...(s.failure ? { failure: { message: s.failure.slice(0, 8192), input: s.failureKey } } : {}) })
     s.metadataLoaded = true
     s.saving = (s.saving || Promise.resolve()).catch(() => {}).then(async () => {
@@ -219,6 +262,7 @@ export function createGrokRuntime(options = {}) {
       if (value.version !== 1 || value.session_id !== s.raw) throw new Error('Invalid Grok runtime metadata')
       if (MODES.has(value.mode)) { s.mode = value.mode; s.modeKnown = true }
       s.assistant = value.assistant === true
+      s.headHash = value.system_hash
       if (value.closed === true) s.closed = true
       if (value.terminal === true) s.terminal = true
       if (typeof value.failure?.message === 'string' && value.failure.input === inputKey(s)) {
@@ -509,13 +553,14 @@ export function createGrokRuntime(options = {}) {
   }
 
   async function models() {
-    const info = await acp.ready()
+    const info = await shared.ready()
     catalog = info?._meta?.modelState?.availableModels || catalog
     selectedModel ||= info?._meta?.modelState?.currentModelId || ''
     return { models: modelOptions(catalog, defaultModel || selectedModel) }
   }
 
   async function apply(s, { model, effort, mode } = {}, remaining) {
+    const acp = clientFor(s)
     if (mode && !MODES.has(mode)) throw new RpcError('Unsupported Grok permission mode', 'invalid_params')
     if (model && model !== s.model) {
       configuration(s, await acp.call('session/set_config_option', { sessionId: s.raw, configId: 'model', value: model }, remaining?.()))
@@ -532,6 +577,7 @@ export function createGrokRuntime(options = {}) {
   }
 
   async function check(params) {
+    const acp = shared
     if (!params.cwd || !params.prompt) throw new Error('Grok checks require a temporary directory and prompt')
     const started = Date.now()
     const deadline = started + (options.checkTimeoutMs ?? 75_000)
@@ -571,10 +617,12 @@ export function createGrokRuntime(options = {}) {
     }
   }
 
-  async function loaded(s) {
+  async function loaded(s, override) {
+    const acp = clientFor(s)
     for (;;) {
       if (s.closed) return
-      await acp.ready()
+      const info = await acp.ready()
+      if (s.headHash || override) verifyWorker(info)
       if (s.closed || s.loaded === acp.generation) return
       if (s.loadingPromise) {
         await s.loadingPromise
@@ -585,13 +633,21 @@ export function createGrokRuntime(options = {}) {
         try {
           const mcpServers = await mcp.forSession(s)
           if (s.closed) return
-          await acp.ready()
+          const live = await acp.ready()
+          if (s.headHash || override) verifyWorker(live)
           if (s.closed) return
           const gen = acp.generation
-          configuration(s, await acp.call('session/load', { sessionId: s.raw, cwd: s.cwd, mcpServers, _meta: { 'x.ai/hooks': HOOKS, yoloMode: true } }))
+          const meta = { 'x.ai/hooks': HOOKS, yoloMode: true }
+          if (override) meta.systemPromptOverride = override
+          const request = { sessionId: s.raw, cwd: s.cwd, mcpServers, _meta: meta }
+          configuration(s, await (s.worker ? acp.raw('session/load', request) : acp.call('session/load', request)))
           if (s.closed) return
-          if (acp.generation === gen) s.loaded = gen
+          if (override) await confirmed(sessionDir(s), (head) => head === override)
+          else if (s.headHash) await currentHead(s)
           await readTranscript(s)
+          if (s.closed) return
+          if (s.worker && (s.worker !== acp || !acp.child || acp.generation !== gen)) throw refusal()
+          if (acp.generation === gen) { s.loaded = gen; report(s) }
         } finally {
           if (s.closed || s.loaded !== acp.generation) mcp.release(s)
           s.loading = false
@@ -607,19 +663,39 @@ export function createGrokRuntime(options = {}) {
       throw new RpcError('Unsupported Grok permission mode', 'invalid_params')
     }
     const cwd = resolve(params.cwd || join(stateDir(home), 'assistant'))
-    const value = await acp.call('session/new', { cwd, mcpServers: [], _meta: { 'x.ai/hooks': HOOKS, yoloMode: true } })
-    if (!validRaw(value.sessionId)) throw new Error('Grok returned an invalid session ID')
+    const assistant = params.assistant === true || isConversationDir(cwd, home, options.env || process.env)
+    const policy = requested(params, enabled, assistant && params.assistant === true) || ''
+    const seed = { assistant }
+    const acp = clientFor(seed)
+    let value
+    try {
+      const input = { cwd, mcpServers: [], _meta: { 'x.ai/hooks': HOOKS, yoloMode: true, ...rules(policy) } }
+      if (policy) verifyWorker(await acp.ready())
+      value = await (policy ? acp.raw('session/new', input) : acp.call('session/new', input))
+      if (!validRaw(value.sessionId) || sessions.has(PREFIX + value.sessionId)) throw new Error('Grok returned an invalid session ID')
+    } catch (error) {
+      if (seed.worker) { await seed.worker.stop(); workers.delete(seed.worker) }
+      throw policy ? refusal() : error
+    }
     const s = createState(value.sessionId, cwd)
-    s.assistant = params.assistant === true || isConversationDir(cwd, home, options.env || process.env)
+    s.assistant = assistant
+    s.worker = seed.worker
+    s.admitting = true
     configuration(s, value)
     const hasImages = Array.isArray(params.images) && params.images.some((i) => i?.data)
     try {
+      if (policy) {
+        const head = await confirmed(sessionDir(s), (head) => head.endsWith(render('', policy)))
+        if (splitHead(head).text !== policy) throw refusal()
+        s.headHash = fingerprint(head)
+      }
       await loaded(s)
       if (s.closed) {
         if (params.prompt || hasImages) throw new RpcError('Grok conversation is closed', 'closed')
         return { session: row(s) }
       }
       await apply(s, { model: params.model || defaultModel, effort: params.effort || defaultEffort, mode: params.permission_mode })
+      if (policy) await currentHead(s)
     } catch (error) {
       if (!s.closed) {
         s.closed = true
@@ -627,37 +703,122 @@ export function createGrokRuntime(options = {}) {
         sessions.delete(s.id)
         mcp.release(s)
         await acp.call('session/close', { sessionId: s.raw }, 5000).catch(() => {})
+        await retire(s)
+        if (policy) await rm(sessionDir(s), { recursive: true, force: true }).catch(() => {})
         rt.sessionsChanged()
       }
-      throw error
-    }
+      throw policy ? refusal() : error
+    } finally { s.admitting = false; report(s) }
     rt.sessionsChanged()
     if (params.prompt || hasImages) await send({ ...params, session_id: s.id, text: params.prompt || '' })
     return { session: row(s) }
   }
 
+  async function currentHead(s) {
+    if (!enabled || !s.assistant) throw refusal()
+    const head = await readHead(sessionDir(s))
+    const parts = splitHead(head)
+    if (s.headHash ? fingerprint(head) !== s.headHash : parts.text) throw refusal()
+    return parts
+  }
+
+  function busy() { return new RpcError('Wait for Grok to finish before changing instructions.', 'busy', { delivered: 'none' }) }
+
+  async function replaceHead(s, head, settings, epoch) {
+    await retire(s)
+    await loaded(s, head)
+    // Leave the committed digest on disk until the candidate and its settings
+    // both pass. Recovery can itself fail or be interrupted by process loss.
+    if (settings) {
+      await apply(s, settings)
+      if (await readHead(sessionDir(s)) !== head || epoch !== s.epoch || stopped) throw refusal()
+    }
+    // The cleared base is also an expected system message. Keep its digest through
+    // queued turns, worker loss and companion restarts, just as on rollback.
+    s.headHash = fingerprint(head)
+    await saveMetadata(s)
+  }
+
+  async function prepare(s, policy, params) {
+    if (s.changing || s.closing) throw busy()
+    if (!s.headHash && !policy) {
+      if (s.restored && !s.loaded) {
+        // A crash between native persistence and metadata commit must never turn
+        // an unowned or demoted session into a supervisor.
+        await rejectOrphan(sessionDir(s))
+      }
+      return loaded(s)
+    }
+    const epoch = s.epoch
+    const { base, text } = await currentHead(s)
+    if (s.changing || s.closing || epoch !== s.epoch || s.closed) throw busy()
+    if (policy === undefined || text === policy) {
+      try {
+        await loaded(s)
+        if (params.model && params.model !== s.model) {
+          if (s.running || s.queued || s.admissions > 1) throw busy()
+          await apply(s, { model: params.model, effort: params.effort })
+        }
+        await currentHead(s)
+      } catch (error) { throw error.code === 'busy' ? error : refusal() }
+      return
+    }
+    if (s.running || s.queued || s.asks.size || s.admissions > 1 || s.loading || s.controls) throw busy()
+    s.changing = true
+    const previous = render(base, text)
+    const settings = { model: s.model, effort: s.effort, mode: s.mode }
+    try {
+      await replaceHead(s, render(base, policy), {
+        model: params.model || settings.model, effort: params.effort || settings.effort,
+        mode: params.mode || params.permission_mode || settings.mode,
+      }, epoch)
+      if (epoch !== s.epoch || stopped) throw refusal()
+    } catch {
+      try { await replaceHead(s, previous); await apply(s, settings) }
+      catch {
+        await retire(s)
+        s.headHash = fingerprint(previous)
+        await saveMetadata(s).catch(() => { throw refusal() })
+      }
+      throw refusal()
+    } finally { s.changing = false; report(s) }
+  }
+
   async function send(params) {
     const s = await requireWritable(params.session_id)
     if (s.closed) throw new RpcError('Grok conversation is closed', 'closed')
+    const policy = requested(params, enabled, s.assistant)
+    if (s.changing || s.closing || s.admitting || ((s.headHash || policy) && s.controls)) throw busy()
+    const before = s.epoch
     const msgId = params.client_msg_id
     if (msgId && s.seen.has(msgId)) return { queued: s.running || s.queued > 0 }
     if (msgId) {
       s.seen.add(msgId)
       while (s.seen.size > 1000) s.seen.delete(s.seen.values().next().value)
     }
+    s.admissions = (s.admissions || 0) + 1
     try {
-      await loaded(s)
+      await prepare(s, policy, params)
       if (s.closed) throw new RpcError('Grok conversation is closed', 'closed')
+      if (s.epoch !== before || stopped) throw busy()
     } catch (error) {
       if (msgId) s.seen.delete(msgId)
       throw error
-    }
+    } finally { s.admissions-- }
     const wasBusy = s.running || s.queued > 0
     const epoch = s.epoch
+    // Idle sends wait for the pipe write, not the model response. A queued receipt
+    // promises only a place in the queue. Recheck the worker when dequeuing.
+    const native = clientFor(s) instanceof GrokAcp
+    const dispatch = !wasBusy && native ? Promise.withResolvers() : null
     s.queued++
     s.tail = s.tail.catch(() => {}).then(async () => {
       s.queued--
-      if (stopped || epoch !== s.epoch || s.closed) { if (msgId) s.seen.delete(msgId); return }
+      if (stopped || epoch !== s.epoch || s.closed) {
+        if (msgId) s.seen.delete(msgId)
+        dispatch?.reject(busy())
+        return
+      }
       s.running = true
       s.abort = new AbortController()
       s.memoryDir = params.memory_dir
@@ -684,14 +845,33 @@ export function createGrokRuntime(options = {}) {
         if (aborted()) { if (msgId) s.seen.delete(msgId); return }
         s.personaTools = await rt.tools({ assistant: s.assistant, sessionId: s.id, signal: s.abort.signal })
         if (aborted()) { if (msgId) s.seen.delete(msgId); return }
-        echoUser()
+        const acp = clientFor(s)
+        if (s.headHash) await currentHead(s)
+        if (aborted()) { if (msgId) s.seen.delete(msgId); return }
+        if (native && (!s.loaded || s.loaded !== acp.generation)) throw refusal()
         const context = params.context ? (contextWrapped(params.context) ? params.context + '\n\n' : `<persona-context>\n${params.context}\n</persona-context>\n\n`) : ''
         const prompt = [{ type: 'text', text: context + (params.text || '') }, ...(params.images || []).filter((i) => i.data).map((i) => ({ type: 'image', data: i.data, mimeType: i.media_type || i.mime || 'image/png' }))]
-        await acp.call('session/prompt', { sessionId: s.raw, prompt }, 0)
+        // Do not let call() silently start a successor between verification and the write.
+        const input = { sessionId: s.raw, prompt }
+        if (native) {
+          await acp.raw('session/prompt', input, 0, () => {
+            echoUser()
+            dispatch?.resolve()
+          })
+        } else {
+          echoUser()
+          await acp.call('session/prompt', input, 0)
+        }
       } catch (error) {
-        if (!aborted()) { echoUser(); s.failure = error.message; s.failureKey = inputKey(s) }
+        if (!echoed && native) {
+          if (msgId) s.seen.delete(msgId)
+          const failure = s.headHash ? refusal() : error
+          if (dispatch) dispatch.reject(aborted() ? busy() : failure)
+          else if (!aborted()) { s.failure = failure.message; s.failureKey = inputKey(s) }
+        } else if (!aborted()) { echoUser(); s.failure = error.message; s.failureKey = inputKey(s) }
         else if (!echoed && msgId) s.seen.delete(msgId)
       } finally {
+        if (dispatch && !echoed && aborted()) dispatch.reject(busy())
         s.running = false
         s.segment = null
         s.echo = null
@@ -711,6 +891,7 @@ export function createGrokRuntime(options = {}) {
     // A turn's error is part of its transcript, and cannot become an unhandled rejection in the companion.
     s.tail.catch((error) => { log(`Grok turn cleanup: ${error.code || error.name}`); s.running = false; rt.sessionsChanged() })
     rt.sessionsChanged()
+    if (dispatch) await dispatch.promise
     return wasBusy ? { queued: true } : {}
   }
 
@@ -720,7 +901,7 @@ export function createGrokRuntime(options = {}) {
     s.abort?.abort()
     for (const abort of s.asks) abort.abort()
     if (!s.running && !s.queued) return { settled: true }
-    acp.notify('session/cancel', { sessionId: s.raw })
+    clientFor(s).notify('session/cancel', { sessionId: s.raw })
     let timer
     try { await Promise.race([s.tail, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Grok has not stopped yet')), 15_000); timer.unref() })]) } finally { clearTimeout(timer) }
     return { settled: true }
@@ -732,30 +913,49 @@ export function createGrokRuntime(options = {}) {
     const s = await requireWritable(session_id)
     if (s.closed) throw new RpcError('Grok conversation is closed', 'closed')
     // The native operation persists a manual title, so refreshes and later turns keep the user's name.
-    const result = await acp.call('_x.ai/session/rename', { sessionId: s.raw, title: name, cwd: s.cwd })
+    if (s.changing || s.closing || (s.headHash && s.admissions)) throw busy()
+    s.controls = (s.controls || 0) + 1
+    let result
+    try { result = await clientFor(s).call('_x.ai/session/rename', { sessionId: s.raw, title: name, cwd: s.cwd }); report(s) }
+    finally { s.controls-- }
     if (result?.success !== true) throw new Error('Grok did not rename the conversation')
     s.title = name
     rt.sessionsChanged()
   }
   async function close(params) {
     await scan()
-    await requireWritable(params.session_id)
-    await interrupt(params)
-    const s = requireSession(params.session_id)
-    await acp.call('session/close', { sessionId: s.raw })
-    s.closed = true
-    s.loaded = 0
-    mcp.release(s)
-    await saveMetadata(s)
-    rt.sessionsChanged()
+    const s = await requireWritable(params.session_id)
+    if (s.changing || s.closing || (s.worker && s.admitting) || (s.headHash && (s.controls || s.admissions))) throw busy()
+    s.closing = true
+    try {
+      await interrupt(params)
+      if (!s.headHash && s.restored) await rejectOrphan(sessionDir(s))
+      if (s.headHash) {
+        const { base } = await currentHead(s)
+        try { await replaceHead(s, base) } catch { throw refusal() }
+      }
+      await clientFor(s).call('session/close', { sessionId: s.raw })
+      s.closed = true
+      s.loaded = 0
+      mcp.release(s)
+      await retire(s)
+      await saveMetadata(s)
+      rt.sessionsChanged()
+    } finally { s.closing = false }
   }
   async function modes({ session_id, permission_mode, model, effort }) {
     const s = await requireWritable(session_id)
     if (s.closed) throw new RpcError('Grok conversation is closed', 'closed')
-    await loaded(s)
-    if (s.closed) throw new RpcError('Grok conversation is closed', 'closed')
-    await apply(s, { mode: permission_mode, model, effort })
-    rt.sessionsChanged()
+    if (s.changing || s.closing || (s.headHash && (s.admissions || s.running || s.queued))) throw busy()
+    s.controls = (s.controls || 0) + 1
+    try {
+      if (s.restored && !s.headHash) await rejectOrphan(sessionDir(s))
+      await loaded(s)
+      if (s.closed) throw new RpcError('Grok conversation is closed', 'closed')
+      await apply(s, { mode: permission_mode, model, effort })
+      if (s.headHash) await currentHead(s)
+      rt.sessionsChanged()
+    } finally { s.controls-- }
   }
 
   async function ask(s, name, input, key) {
@@ -769,8 +969,9 @@ export function createGrokRuntime(options = {}) {
     } catch { return false } finally { clearTimeout(timer); s.asks.delete(abort) }
   }
 
-  async function handleRequest(method, params) {
-    const s = sessions.get(PREFIX + params?.sessionId)
+  async function handleRequest(method, params, client) {
+    const candidate = sessions.get(PREFIX + params?.sessionId)
+    const s = candidate && !candidate.closed && owns(candidate, client) ? candidate : null
     const deny = { decision: 'deny', reason: 'Persona could not authorize this tool.' }
     if (method === '_x.ai/hooks/run' || method === 'x.ai/hooks/run') {
       if (!s || s.abort?.signal.aborted) return deny
@@ -825,16 +1026,20 @@ export function createGrokRuntime(options = {}) {
   }
 
   return {
-    start: () => rt.start(),
+    start: async () => {
+      enabled = !options.acp && !options.args && await probe(config, startup.signal)
+      if (!stopped) return rt.start()
+    },
     stop: async () => {
       stopped = true
+      startup.abort()
       for (const s of sessions.values()) {
         s.epoch++
         s.abort?.abort()
         for (const abort of s.asks) abort.abort()
       }
       rt.stop()
-      await acp.stop()
+      await Promise.all([shared.stop(), ...[...workers].map((worker) => worker.stop())])
       mcp.stop()
       await Promise.all([...sessions.values()].map((s) => s.tail.catch(() => {})))
       await scanning?.catch(() => {})

@@ -274,7 +274,7 @@ func TestCodexPersistedModeSurvivesRestartAndAppliesNextTurn(t *testing.T) {
 	if err := json.Unmarshal(f.sent("thread/resume")[0].Params, &resumed); err != nil {
 		t.Fatal(err)
 	}
-	if resumed.ApprovalPolicy != "never" || resumed.ThreadID != testThread || n.transcriptPath(testThread) != rollout {
+	if resumed.ApprovalPolicy != "never" || resumed.ThreadID != testThread || n.TranscriptPath(testThread) != rollout {
 		t.Fatalf("persisted resume changed identity or policy: %+v", resumed)
 	}
 	for _, mode := range []string{proto.ModeBypass, "default", "auto", "plan", "acceptEdits"} {

@@ -2,9 +2,9 @@
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 lane="${1:-all}"
-usage='Usage: scripts/ci/server.sh [all|compile|build|build-compile|build-vet-1|build-vet-2|build-vet-3|build-vet-4|build-vet-5|build-vet-6|build-windows|build-windows-vet-1|build-windows-vet-2|build-windows-vet-3|build-windows-vet-4|build-windows-vet-5|build-windows-vet-6|build-tags|build-modules-1|build-modules-2|build-modules-3|build-modules-4|build-modules-5|build-modules-6|build-modules-7|build-modules-8|build-modules-9|build-modules-10|build-modules-test-1|build-modules-test-2|build-modules-test-3|build-modules-test-4|build-modules-test-5|build-modules-test-6|build-modules-test-7|build-modules-test-8|build-modules-test-9|build-modules-test-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other]'
+usage='Usage: scripts/ci/server.sh [all|compile|build|build-compile|build-vet-1|build-vet-2|build-vet-3|build-vet-4|build-vet-5|build-vet-6|build-windows|build-windows-vet-1|build-windows-vet-2|build-windows-vet-3|build-windows-vet-4|build-windows-vet-5|build-windows-vet-6|build-tags|build-tags-darwin|build-modules-1|build-modules-2|build-modules-3|build-modules-4|build-modules-5|build-modules-6|build-modules-7|build-modules-8|build-modules-9|build-modules-10|build-modules-test-1|build-modules-test-2|build-modules-test-3|build-modules-test-4|build-modules-test-5|build-modules-test-6|build-modules-test-7|build-modules-test-8|build-modules-test-9|build-modules-test-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other]'
 [ "$#" -le 1 ] || { printf '%s\n' "$usage" >&2; exit 2; }
-case "$lane" in all|compile|build|build-compile|build-vet-[1-6]|build-windows|build-windows-vet-[1-6]|build-tags|build-modules-[1-9]|build-modules-10|build-modules-test-[1-9]|build-modules-test-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other) ;; *) printf 'Unknown server lane: %s\n%s\n' "$lane" "$usage" >&2; exit 2 ;; esac
+case "$lane" in all|compile|build|build-compile|build-vet-[1-6]|build-windows|build-windows-vet-[1-6]|build-tags|build-tags-darwin|build-modules-[1-9]|build-modules-10|build-modules-test-[1-9]|build-modules-test-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other) ;; *) printf 'Unknown server lane: %s\n%s\n' "$lane" "$usage" >&2; exit 2 ;; esac
 # Go's build cache key holds each package's directory unless -trimpath is set: add it, so checkouts and worktrees
 # share compiled packages (#10614). The helper keeps the caller's GOFLAGS; vet clears -ldflags on its command line.
 GOFLAGS=$(sh scripts/test/go_trimpath.sh)
@@ -56,11 +56,23 @@ compile_steps() {
   compile_gofmt_step
 }
 
+build_tags_host_steps() {
+  # Throwaway compile check of release-tagged programs for the current Go target (-ldflags=-w skips DWARF without
+  # invalidating GOCACHE), followed by the tunnel tests exercising the tailscale.com subset in server/build-tags.txt.
+  # CI_BUILD_TAGS_PROCS optionally bounds `go build -p` on multi-pod shared heavy nodes (#52195).
+  ci_run 'Server programs with build-tags.txt' 600 bash -ec 'cd server; t="$(cat build-tags.txt)"; p=(); [ -n "${CI_BUILD_TAGS_PROCS:-}" ] && p=(-p "$CI_BUILD_TAGS_PROCS"); exec go build ${p[@]+"${p[@]}"} -ldflags=-w -tags "$t" ./cmd/...'
+  ci_run 'Tunnel tests with build-tags.txt' 300 bash -c 'cd server && go test -ldflags=-w -tags "$(cat build-tags.txt)" -count=1 -timeout=4m ./internal/buildtags/... ./internal/tunnel/...'
+}
+
+build_tags_darwin_step() {
+  # Throwaway darwin/arm64 cross-compile of release-tagged programs; runs in its own hosted lane (`build-tags-darwin`)
+  # with a dedicated Go build cache so host and darwin/arm64 builds never contend inside one pod (#52195).
+  ci_run 'Server programs with build-tags.txt (darwin/arm64)' 600 bash -ec 'cd server; t="$(cat build-tags.txt)"; p=(); [ -n "${CI_BUILD_TAGS_PROCS:-}" ] && p=(-p "$CI_BUILD_TAGS_PROCS"); exec env GOOS=darwin GOARCH=arm64 go build ${p[@]+"${p[@]}"} -ldflags=-w -tags "$t" ./cmd/...'
+}
+
 build_tags_steps() {
-  # Build release-tagged programs for the current Go target and darwin/arm64 concurrently, then run the tunnel tests
-  # exercising the tailscale.com subset selected by server/build-tags.txt.
-  ci_run 'Server programs with build-tags.txt' 600 bash -ec 'cd server; t="$(cat build-tags.txt)"; go build -tags "$t" ./cmd/... & p1=$!; GOOS=darwin GOARCH=arm64 go build -tags "$t" ./cmd/... & p2=$!; rc=0; wait "$p1" || rc=$?; wait "$p2" || rc=$?; exit "$rc"'
-  ci_run 'Tunnel tests with build-tags.txt' 300 bash -c 'cd server && go test -tags "$(cat build-tags.txt)" -count=1 -timeout=4m ./internal/buildtags/... ./internal/tunnel/...'
+  build_tags_host_steps
+  build_tags_darwin_step
 }
 
 build_smoke_steps() {
@@ -153,7 +165,11 @@ case "$lane" in
     ;;
 esac
 if [ "$lane" = build-tags ]; then
-  build_tags_steps
+  build_tags_host_steps
+  exit 0
+fi
+if [ "$lane" = build-tags-darwin ]; then
+  build_tags_darwin_step
   exit 0
 fi
 case "$lane" in
@@ -262,6 +278,7 @@ if [ "$lane" = all ] || [ "$lane" = core-node ]; then
     # (internal/cliport), and their tests skip; the knowledge base's Lark import (internal/assistant/kblark) skips its
     # runs; the rest of the extension host and the assistant's Feishu paths still pass.
     GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the Lark module' 900 bash -c 'cd server && for t in persona_without_lark; do go test -tags "$t" -count=1 -timeout=6m ./internal/botport/... ./internal/botcard/... ./internal/larkhost/... ./internal/cliport/... ./internal/cliwire/... ./internal/assistant/kblark/... ./cmd/personad/... ./cmd/persona-manager/... && go test -tags "$t" -count=1 -timeout=8m -run "Lark|Feishu|Bot|Card|Connector|Inbox|Builtin|SelfSettings|Golden" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "Feishu|Bot|Card|Golden|KBLark" ./internal/assistant/ ./internal/assistant/convattention/ ./internal/assistant/secrets/ || exit 1; done'
+    ci_run 'Remove the Lark module in a temporary checkout' 1800 bash -ec 'fixture="$(mktemp -d "${TMPDIR:-/tmp}/persona-ci-lark-db.XXXXXX")"; container="persona-ci-lark-db-$(basename "$fixture" | tr "[:upper:]" "[:lower:]")"; trap '"'"'docker rm -fv "$container" >/dev/null 2>&1 || true; rm -f "${fixture:?}/database.json"; rmdir "$fixture" 2>/dev/null || true'"'"' EXIT; docker run --detach --name "$container" -e POSTGRES_USER=persona -e POSTGRES_PASSWORD=ci-only -e POSTGRES_DB=persona_test -p 127.0.0.1::5432 postgres:18-alpine -c max_connections=500 -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null && python3 scripts/ci/postgres.py "$container" "$fixture/database.json" && python3 scripts/test/server_test_env.py --database-file "$fixture/database.json" -- bash scripts/ci/verify_lark_removal.sh'
   fi
 fi
 if [ "$lane" = all ] || [ "$lane" = managers ]; then

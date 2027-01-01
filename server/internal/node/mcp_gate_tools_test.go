@@ -93,12 +93,12 @@ func TestCompactDiscussionSocketOwnership(t *testing.T) {
 	stop()
 	swap(t, &hookPeerPID, func(net.Conn) (int, error) { return 0, localrpc.ErrNoPeer })
 	path, _ = hookSocketPath(t, n)
-	n.receipts.Save(proto.Interaction{ID: "card", SessionID: sid, CanAttachReceipt: true}, proto.Resolution{AttachReceipt: true, AnsweredBy: proto.AnsweredByAssistant, ReceiptMessage: "receipt"}, sid, "key")
+	n.toolGate.Receipts().Save(proto.Interaction{ID: "card", SessionID: sid, CanAttachReceipt: true}, proto.Resolution{AttachReceipt: true, AnsweredBy: proto.AnsweredByAssistant, ReceiptMessage: "receipt"}, sid, "key")
 	if call("PreCompact", os.Getpid()) != nil || call("SessionStart", os.Getpid()) != nil {
 		t.Fatal("unverified caller received recovery")
 	}
 	waitFor(t, "compact start report", func() bool { return len(events.all()) == 1 })
-	if events.all()[0]["session_id"] != sid || n.receipts.Result("PostToolUse", sid, "", "key") != nil {
+	if events.all()[0]["session_id"] != sid || n.toolGate.Receipts().Result("PostToolUse", sid, "", "key") != nil {
 		t.Fatal("session boundary swallowed")
 	}
 }

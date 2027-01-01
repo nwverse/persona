@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/collabport"
 	"github.com/nwverse/persona/server/internal/collabwire"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -75,7 +76,7 @@ func (h *Manager) collabLarkCommitPost(b collabLarkBinding, purpose, text string
 	if api == nil || !ok || current.ID != b.ID {
 		return false
 	}
-	key := feishuReplyUUIDIn(b.RootID, "c", b.ID+":"+purpose, b.inThread())
+	key := botguard.ReplyUUID(b.RootID, "c", b.ID+":"+purpose, b.inThread())
 	if id, err := api.Reply(ctx, b.RootID, botcard.TypeText, botcard.TextContent(text), key, b.inThread()); err != nil || strings.TrimSpace(id) == "" {
 		h.logf("collab: Feishu reply for group %s was not confirmed: %v", b.GroupID, err)
 		return false

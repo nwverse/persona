@@ -149,7 +149,7 @@ func TestCenterRemovesAMembersComputer(t *testing.T) {
 
 func TestCompromisedNodeRevocationHubGuards(t *testing.T) {
 	h := renameHub(t)
-	h.devices.entries = append(h.devices.entries, MachineConfig{ID: "rev-link", Name: "Rev Link", Kind: kindLink}, MachineConfig{ID: "rev-ssh", Name: "RevSSH", Kind: kindSSH, SSHHost: "rev-ssh.local"})
+	h.reg().SetConfigEntries(append(h.reg().StagedEntries(), MachineConfig{ID: "rev-link", Name: "Rev Link", Kind: kindLink}, MachineConfig{ID: "rev-ssh", Name: "RevSSH", Kind: kindSSH, SSHHost: "rev-ssh.local"}))
 	h.trust.revocations.Add(machineremove.RevocationRecord{MachineID: "rev-link", MachineUID: "uid-rev", RevokedBy: "center"})
 	h.trust.revocations.Add(machineremove.RevocationRecord{MachineID: "rev-ssh", RevokedBy: "admin"})
 
@@ -171,7 +171,7 @@ func TestCompromisedNodeRevocationHubGuards(t *testing.T) {
 	h.peerComponent().SetRunning(false)
 
 	// 2. [P0 #2] devicesConfigFor skips revoked machines so ShareAuthorities omits them and real PG share_machine_authorities stays retired.
-	if _, ok := h.devicesConfigFor(h.devicesOwner()).ShareAuthorities["rev-link"]; ok {
+	if _, ok := h.reg().ConfigForManager(h.devicesOwner()).ShareAuthorities["rev-link"]; ok {
 		t.Fatal("devicesConfigFor exposed ShareAuthorities for revoked machine")
 	}
 	if dsn := strings.TrimSpace(os.Getenv("PERSONA_TEST_DATABASE_URL")); dsn != "" {
@@ -185,7 +185,7 @@ func TestCompromisedNodeRevocationHubGuards(t *testing.T) {
 		h.store = pgDB
 		_, err = machineremove.RevokeMachine(t.Context(), revokePort{h}, "rev-link", "uid-rev", "compromised", "admin", "admin")
 		meshNoError(t, err)
-		if cfg2 := h.devicesConfigFor(mgrID); cfg2.ShareAuthorities["rev-link"].Generation != "" {
+		if cfg2 := h.reg().ConfigForManager(mgrID); cfg2.ShareAuthorities["rev-link"].Generation != "" {
 			t.Fatalf("devicesConfigFor exposed ShareAuthorities after PG revoke: %+v", cfg2.ShareAuthorities["rev-link"])
 		}
 		if err := pgDB.VerifyShareAuthority(t.Context(), mgrID, route.Authority); err == nil {
@@ -232,7 +232,9 @@ func TestCompromisedNodeRevocationHubGuards(t *testing.T) {
 
 	// 4. [Pass 2 P0/P1] Revoked machines excluded from Assistant listing/calls, sessions/start, start-options, and share delegation.
 	revM := newMachine(h, MachineConfig{ID: "rev-link", Kind: kindLink})
-	h.machines, h.byID["rev-link"], h.devices.absorbed = append(h.machines, revM), revM, map[string]string{"rev-abs": "rev-link"}
+	h.reg().AddMachines(revM)
+	h.reg().PutMachine("rev-link", revM)
+	h.reg().SetAbsorbed(map[string]string{"rev-abs": "rev-link"})
 	h.trust.revocations.Add(machineremove.RevocationRecord{MachineID: "rev-abs"})
 	if ids := h.machineIDs(); slices.Contains(ids, "rev-link") || slices.Contains(ids, "rev-abs") {
 		t.Fatalf("machineIDs leaked revoked machine: %v", ids)

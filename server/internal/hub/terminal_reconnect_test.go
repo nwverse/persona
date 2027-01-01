@@ -62,9 +62,9 @@ func hangingWatch(t *testing.T) (watch func() (any, error), asked chan struct{})
 }
 
 func termMachine() (*Hub, *Machine) {
-	h := &Hub{byID: map[string]*Machine{}, logger: log.New(io.Discard, "", 0)}
+	h := withHubRoster(&Hub{logger: log.New(io.Discard, "", 0)}, map[string]*Machine{}, nil)
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "m1"})
-	h.byID["m1"] = m
+	h.reg().PutMachine("m1", m)
 	return h, m
 }
 

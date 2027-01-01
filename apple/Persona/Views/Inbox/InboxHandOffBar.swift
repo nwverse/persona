@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// What Hand to AI can be asked in one tap: the chip's short title and the ask it sends after the item.

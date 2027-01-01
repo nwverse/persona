@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -398,7 +399,7 @@ func TestEngineSwitchToAgyStopsWhenTheFirstMessageIsUnconfirmed(t *testing.T) {
 				}
 				return
 			}
-			if code, data := refusalOf(t, err); code != "" || data["delivered"] != deliveredUnknown {
+			if code, data := refusalOf(t, err); code != "" || data["delivered"] != sessionexec.DeliveredUnknown {
 				t.Fatalf("answered %q %v (%v), want delivered unknown", code, data, err)
 			}
 			if got := cmds(); len(got) != 1 || !strings.Contains(got[0], "--conversation "+agySwitchConv) || len(promptsTo(f)) != 1 {

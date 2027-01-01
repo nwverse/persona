@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/osproc"
+
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 )
 
@@ -20,11 +22,11 @@ func TestProcessExecPathLinux(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := doctor.ProcessExecPath(os.Getpid())
+	got, err := osproc.ProcessExecPath(os.Getpid())
 	if err != nil || got != want {
 		t.Fatalf("got %q (%v), want %q", got, err, want)
 	}
-	if got, err := doctor.ProcessExecPath(-1); err == nil || got != "" {
+	if got, err := osproc.ProcessExecPath(-1); err == nil || got != "" {
 		t.Fatalf("invalid pid returned %q (%v)", got, err)
 	}
 }

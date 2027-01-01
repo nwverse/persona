@@ -9,6 +9,8 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,11 +18,11 @@ import (
 // A claimed session id alone is insufficient: the socket must descend from the
 // live process that owns that session. Unsupported/ambiguous runtimes state none.
 func (n *Node) sourcePermission(c net.Conn, session, name string, args json.RawMessage) proto.SourcePermission {
-	pid, err := peerPID(c)
+	pid, err := localrpc.PeerPID(c)
 	if err != nil {
 		return proto.SourcePermission{}
 	}
-	return n.sourcePermissionIn(lineage(pid, parentPID), session, name, args)
+	return n.sourcePermissionIn(toolgate.Lineage(pid, parentPID), session, name, args)
 }
 
 func (n *Node) sourcePermissionIn(pids []int, session, name string, args json.RawMessage) proto.SourcePermission {
@@ -39,7 +41,7 @@ func (n *Node) sourcePermissionWith(pids []int, parent func(int) (int, error), s
 			live[c.pid] = c
 		}
 	}
-	roots := n.localAssistantRoots()
+	roots := n.assistantCallers().LocalAssistantRoots()
 	for _, pid := range pids {
 		// A direct lookup sees custom profiles that the global scan may miss.
 		if c, ok := n.liveClaudeForPID(pid); ok {
@@ -67,7 +69,7 @@ func (n *Node) sourcePermissionWith(pids []int, parent func(int) (int, error), s
 						return "", "", false, false
 					}
 					witness, ok := n.cli(w.host.agent()).(workerWitness)
-					if !ok || !runtimeWorkerLineageValid(w, parent) || !n.runtimeWorkerBoundToSession(w.host, w.session) {
+					if !ok || !w.identity().Valid(parent) || !n.assistantCallers().RuntimeWorkerBoundToSession(w.host, w.session) {
 						return "", "", false, false
 					}
 					return witness.workerMode(w.host, w.session)

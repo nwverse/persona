@@ -212,7 +212,7 @@ func TestFSWatchReportRecreationDoesNotLetOldUnionLandLast(t *testing.T) {
 			f.hub.applyDeviceStatesFrom(devicesOwner, devicewire.States{Machines: []devicewire.State{{
 				Machine: proto.Machine{ID: "m1", Name: "m1"}, Connected: false,
 			}}})
-			fresh := f.hub.localMachine("m1")
+			fresh := f.hub.reg().MachineByID("m1")
 			if fresh == nil || fresh == old {
 				t.Fatalf("the report did not recreate the machine: old %p new %p", old, fresh)
 			}
@@ -250,7 +250,7 @@ func TestFSWatchRecreationAfterOldCallReturnsRestoresEmptySet(t *testing.T) {
 	f.hub.applyDeviceStatesFrom(devicesOwner, devicewire.States{Machines: []devicewire.State{{
 		Machine: proto.Machine{ID: "m1", Name: "m1"}, Connected: false,
 	}}})
-	second := f.hub.localMachine("m1")
+	second := f.hub.reg().MachineByID("m1")
 	second.peer, second.online = old.peer, true
 	f.watch(t, "/new")
 	for {
@@ -263,7 +263,7 @@ func TestFSWatchRecreationAfterOldCallReturnsRestoresEmptySet(t *testing.T) {
 	f.hub.applyDeviceStatesFrom(devicesOwner, devicewire.States{Machines: []devicewire.State{{
 		Machine: proto.Machine{ID: "m1", Name: "m1"}, Connected: false,
 	}}})
-	third := f.hub.localMachine("m1")
+	third := f.hub.reg().MachineByID("m1")
 	if third == nil || third == second {
 		t.Fatal("the third generation did not replace the second")
 	}

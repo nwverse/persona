@@ -12,7 +12,7 @@ import (
 func TestSessionCurrentSummaryAcrossListShapes(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	m.sessions = []proto.Session{{
 		MachineID: "demo",
 		SessionID: "working",

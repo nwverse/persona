@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -37,7 +39,7 @@ func TestRuntimeAssistantSourcePermission(t *testing.T) {
 		}
 		return 0, os.ErrNotExist
 	}
-	line := lineage(300, parent) // personad mcp under the conversation's worker under the runtime
+	line := toolgate.Lineage(300, parent) // personad mcp under the conversation's worker under the runtime
 	args := json.RawMessage(`{"session_id":"s1","text":"go on"}`)
 	class := func(session, tool string, pids []int) string {
 		t.Helper()
@@ -68,7 +70,7 @@ func TestRuntimeAssistantSourcePermission(t *testing.T) {
 	if got := class(id, "todo_create", line); got != "" {
 		t.Errorf("a tool without source permission: %q", got)
 	}
-	if got := class(id, "agent_send", lineage(400, parent)); got != "" {
+	if got := class(id, "agent_send", toolgate.Lineage(400, parent)); got != "" {
 		t.Errorf("a line with no worker: %q", got)
 	}
 	n.setRuntimeModeAck(id, n.runtimes.add(nil), proto.ModeBypass)
@@ -189,7 +191,7 @@ func TestReadonlyEffortEditClearsAckAndPendingPlan(t *testing.T) {
 			h.notePendingPlanMode(id, proto.ModeBypass, nil)
 			setRuntimeAnswer(runtime, func(string, json.RawMessage) (any, error) { return map[string]any{"permission_mode": reply}, nil })
 			_, err := nodeCall(t, n, "session.modes", map[string]any{"session_id": id, "effort": "high"})
-			if refused := rpcCode(err) == proto.CodeModesUnsupported; refused != (reply == proto.ModeBypass) || !refused && err != nil || len(runtime.got("session.modes")) != 1 {
+			if refused := runtimeextras.RPCCode(err) == proto.CodeModesUnsupported; refused != (reply == proto.ModeBypass) || !refused && err != nil || len(runtime.got("session.modes")) != 1 {
 				t.Fatalf("assistant=%v reply=%s: %v", assistant, reply, err)
 			}
 			_, pending := h.takePendingPlanMode(id)

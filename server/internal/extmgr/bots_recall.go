@@ -6,8 +6,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 )
 
-type botMessageRef = botguard.MessageRef
-
 // The client pointer identifies the active connection generation. Header AppID
 // is optional in older events, but when supplied must agree with that source.
 // Message references themselves remain stable across same-app refreshes.
@@ -15,14 +13,8 @@ func (b *botHub) acceptBotEventLocked(api botport.Client, appID string) bool {
 	return api != nil && b.set.Enabled && b.link.Client() == api && (appID == "" || appID == api.AppID())
 }
 
-// Credentials may be refreshed without changing the bot. Keep the identity
-// stable across those reconnects, while separating apps and API domains.
-func botMessageReference(api botport.Client, owner, chat, id string) botMessageRef {
-	return botguard.NewMessageRef(api, owner, chat, id)
-}
-
 type botQueuedMessage struct {
-	ref      botMessageRef
+	ref      botguard.MessageRef
 	recalled bool
 	handed   bool
 }
@@ -30,7 +22,7 @@ type botQueuedMessage struct {
 // Unknown DM recalls still reach the assistant (they may precede delivery),
 // but a known message from another context must not use that fallback: the
 // assistant's recall payload carries only the message id.
-func (b *botHub) messageInOtherContextLocked(ref botMessageRef) bool {
+func (b *botHub) messageInOtherContextLocked(ref botguard.MessageRef) bool {
 	return botguard.MessageInOtherContext(b.queuedMessages, ref) || botguard.MessageInOtherContext(b.recentMessages, ref)
 }
 
@@ -43,10 +35,10 @@ func (b *botHub) queueMessageLocked(ev botcard.MessageEvent) *botQueuedMessage {
 		!botguard.ShouldQueueOwnerMessage(ev, b.link.Info().OpenID, botChatAllowed(b.set, msg.ChatID), msg.ChatType != "p2p" && b.set.groupChatBlocked(msg.ChatID)) {
 		return nil
 	}
-	ref := botMessageReference(b.link.Client(), b.set.Owner.OpenID, msg.ChatID, msg.MessageID)
+	ref := botguard.NewMessageRef(b.link.Client(), b.set.Owner.OpenID, msg.ChatID, msg.MessageID)
 	queued := &botQueuedMessage{ref: ref}
 	if b.queuedMessages == nil {
-		b.queuedMessages = make(map[botMessageRef]*botQueuedMessage)
+		b.queuedMessages = make(map[botguard.MessageRef]*botQueuedMessage)
 	}
 	b.queuedMessages[ref] = queued
 	return queued
@@ -58,7 +50,7 @@ func (b *botHub) allowPostAwaitLocked(queued *botQueuedMessage, orig botport.Cli
 		ownerID = b.set.Owner.OpenID
 	}
 	if queued == nil {
-		return botguard.PostAwaitAllowed(false, false, false, botMessageRef{}, b.link.Client(), orig, ownerID, chatID, messageID)
+		return botguard.PostAwaitAllowed(false, false, false, botguard.MessageRef{}, b.link.Client(), orig, ownerID, chatID, messageID)
 	}
 	return botguard.PostAwaitAllowed(true, queued.recalled, b.recentMessages[queued.ref] == botMessageCanceled, queued.ref, b.link.Client(), orig, ownerID, chatID, messageID)
 }
@@ -69,8 +61,8 @@ func (h *Manager) beginBotHandoff(api botport.Client, ev botcard.MessageEvent, i
 	b := &h.bots
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	ref := botMessageReference(api, ev.Sender.SenderID.OpenID, ev.Message.ChatID, ev.Message.MessageID)
-	if b.link.Client() == nil || b.set.Owner == nil || ref != botMessageReference(h.bots.link.Client(), b.set.Owner.OpenID, ev.Message.ChatID, ev.Message.MessageID) || b.recentMessages[ref] == botMessageCanceled {
+	ref := botguard.NewMessageRef(api, ev.Sender.SenderID.OpenID, ev.Message.ChatID, ev.Message.MessageID)
+	if b.link.Client() == nil || b.set.Owner == nil || ref != botguard.NewMessageRef(h.bots.link.Client(), b.set.Owner.OpenID, ev.Message.ChatID, ev.Message.MessageID) || b.recentMessages[ref] == botMessageCanceled {
 		return false
 	}
 	if queued := b.queuedMessages[ref]; queued != nil {
@@ -98,12 +90,12 @@ const (
 	botMessageHandedGroup
 )
 
-func (b *botHub) rememberBotMessageSourceLocked(ref botMessageRef, state botMessageState) {
+func (b *botHub) rememberBotMessageSourceLocked(ref botguard.MessageRef, state botMessageState) {
 	if previous := b.recentMessages[ref]; state == botMessageCanceled && (previous == botMessageHandedDM || previous == botMessageHandedGroup) {
 		return // canceling a duplicate cannot undo the original message's handoff
 	}
 	if b.recentMessages == nil {
-		b.recentMessages = make(map[botMessageRef]botMessageState)
+		b.recentMessages = make(map[botguard.MessageRef]botMessageState)
 	}
 	if _, exists := b.recentMessages[ref]; !exists {
 		b.recentMessageOrder = append(b.recentMessageOrder, ref)

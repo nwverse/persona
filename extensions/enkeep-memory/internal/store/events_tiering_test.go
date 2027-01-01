@@ -466,6 +466,7 @@ func TestCompactStateTieringTransparencyAndScrub(t *testing.T) {
 	st.S.Rejections = []Rejection{
 		{Key: "d-recent", Day: "2026-11-25", Claim: "recent rejection"},
 		{Key: "d-old", Day: "2026-10-01", Claim: "old lark rejection"},
+		{Key: "wd-old", Code: RejectionWrongLineageBlock, Day: "2026-10-01", Source: "synthetic"},
 	}
 
 	// Digs: keep all non-skip + <=30d skip; archive >30d skip.
@@ -532,6 +533,9 @@ func TestCompactStateTieringTransparencyAndScrub(t *testing.T) {
 	}
 	if rep.LiveEntriesBefore != 1 || rep.LiveEntriesAfter != 1 || rep.ColdEntriesArchived != 2 || rep.ItemsMoved != 1 {
 		t.Fatalf("unexpected compact report: %+v", rep)
+	}
+	if len(st.S.Rejections) != 2 || st.S.Rejections[1].Key != "wd-old" {
+		t.Fatalf("wrong-lineage drop must remain hot for deduplication: %+v", st.S.Rejections)
 	}
 	// Second compaction must be idempotent (0 newly archived records).
 	rep2, err := st.CompactState("2026-11-30", false)

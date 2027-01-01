@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// A launcher's /model list with the IDs typed before (#1644): reading it, and Forget (`DELETE …/models/custom`): the row
 /// goes at once and comes back where it was when the hub says no.

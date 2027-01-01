@@ -31,7 +31,7 @@ func TestQuestionPersistenceFailureKeepsCardForRetry(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			ft, st, ix, p := questionPersistenceFixture(t, time.Hour)
 			st.failInsert, st.failFinish, st.skipFinish = failure == "insert", failure == "finish", failure == "no update"
-			ft.s.record(ix) // initial insert may fail too
+			ft.s.Record(ix) // initial insert may fail too
 			if err := ft.s.resolve(ix.ID, proto.Resolution{Cancel: true}); err == nil {
 				t.Fatal("failed durability acknowledged")
 			}
@@ -60,7 +60,7 @@ func TestQuestionPersistenceFailureKeepsCardForRetry(t *testing.T) {
 
 func TestQuestionPersistenceHTTPFailureDoesNotAcknowledge(t *testing.T) {
 	ft, st, ix, _ := questionPersistenceFixture(t, time.Hour)
-	ft.s.record(ix)
+	ft.s.Record(ix)
 	st.failFinish = true
 	h := ft.s.fleetHandler(http.NotFoundHandler())
 	request := func() *httptest.ResponseRecorder {
@@ -84,7 +84,7 @@ func TestQuestionPersistenceHTTPFailureDoesNotAcknowledge(t *testing.T) {
 
 func TestQuestionPersistenceExpiryFailureRemainsRetryable(t *testing.T) {
 	ft, st, ix, p := questionPersistenceFixture(t, -time.Second)
-	ft.s.record(ix)
+	ft.s.Record(ix)
 	entered, release := make(chan struct{}), make(chan struct{})
 	st.entered, st.release, st.failFinish = entered, release, true
 	result := make(chan error, 1)
@@ -117,7 +117,7 @@ func TestQuestionPersistenceDisconnectAndConcurrentResolve(t *testing.T) {
 	for _, fail := range []bool{true, false} {
 		t.Run(map[bool]string{true: "failed", false: "saved"}[fail], func(t *testing.T) {
 			ft, st, ix, p := questionPersistenceFixture(t, time.Hour)
-			ft.s.record(ix)
+			ft.s.Record(ix)
 			entered, release := make(chan struct{}), make(chan struct{})
 			st.entered, st.release, st.failFinish = entered, release, fail
 			first := make(chan error, 1)

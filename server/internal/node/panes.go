@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -39,7 +41,7 @@ func (n *Node) terminalPane(ctx context.Context, id string) (string, error) {
 	if pane, ok := strings.CutPrefix(id, panePrefix); ok {
 		return n.shellPane(ctx, pane)
 	}
-	pane, err := n.paneFor(ctx, id)
+	pane, err := n.terminalRoutes().PaneFor(ctx, id)
 	if err != nil {
 		if p, ok := n.reclaimer().KeptPane(id); ok { // a stopped agent's terminal: the shell it left (stopped.go, #4754)
 			return p.PaneID, nil
@@ -202,7 +204,7 @@ func (n *Node) plainShellLocked(v panes.View, p host.Agent, sessionOf map[string
 func (n *Node) paneAbilities(h host.Host) *proto.PaneAbilities {
 	_, organizes := h.(host.Organizer)
 	return &proto.PaneAbilities{Rename: organizes, ClosePane: organizes, Split: canSplit(h), CloseTab: canCloseTab(h),
-		Git: drivesScreen(h), RunHere: n.runsHere(h), HomeSpace: keepsHomeSpace(h)}
+		Git: termflow.DrivesScreen(h), RunHere: n.runsHere(h), HomeSpace: keepsHomeSpace(h)}
 }
 
 // runsHere is what runAgentInPane asks of the host before it looks at the pane: a start goes through the default
@@ -285,7 +287,7 @@ func (n *Node) shellFolder(dir string) (string, error) {
 	if strings.TrimSpace(dir) == "" {
 		return "", nil
 	}
-	_, real, err := n.resolveDir(dir, "")
+	_, real, err := n.pathGuard().ResolveDir(dir, "")
 	if err != nil {
 		return "", err
 	}
@@ -355,7 +357,7 @@ func (n *Node) openSpace(ctx context.Context, kind, dir, label string, userShell
 		}
 		if created != nil && created.SlotID != "" {
 			var taken map[string]bool
-			if _, ok := launch.(*herdrCoreHost); ok {
+			if _, ok := launch.(*termherdr.CoreHost); ok {
 				taken = n.tabLabels(ctx, launch, created.SpaceID) // CreateSpace can reuse an app space by its folder
 			}
 			_ = renameSlot(ctx, launch, created.SlotID, tabLabel(label, taken))

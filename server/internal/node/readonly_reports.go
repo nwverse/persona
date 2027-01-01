@@ -42,12 +42,15 @@ func (n *Node) sweepingGrants(resolved readonlyreport.CodexSessions) panes.Grant
 }
 
 func (n *Node) codexPublicForPane(pane, raw string) string {
-	return readonlyreport.CodexPanePublicID(pane, raw, n.codices == nil, n.legacyCodexHome(), n.home, n.codexPaneHome, func(id string) (string, string, bool) { src, ok := n.codexSource(id); return src.home, src.thread, ok }, n.codexPublicID, n.codexRolloutHomes, func(home, raw string) bool { return rolloutPath(home, raw) != "" })
+	return readonlyreport.CodexPanePublicID(pane, raw, n.codexPool == nil, n.legacyCodexHome(), n.home, n.codexPaneHome, func(id string) (string, string, bool) {
+		src, ok := n.codexPool.Source(id)
+		return src.Home(), src.Thread(), ok
+	}, n.codexPool.PublicID, n.codexRolloutHomes, func(home, raw string) bool { return rolloutPath(home, raw) != "" })
 }
 
 // codexSessionOf is the public ID of the session a Codex row runs. It locks the Codex registry and may look for files.
 func (n *Node) codexSessionOf(id string, a host.Agent) string {
-	return readonlyreport.ResolveCodexSession(id, a, func(pub, raw string) bool { src, ok := n.codexSource(pub); return ok && src.thread == raw }, n.codexPublicForPane)
+	return readonlyreport.ResolveCodexSession(id, a, func(pub, raw string) bool { src, ok := n.codexPool.Source(pub); return ok && src.Thread() == raw }, n.codexPublicForPane)
 }
 
 // resolveCodexRows resolves the rows a sweep or a check is about to judge grants by, before the panes' lock is taken. rows
@@ -126,7 +129,7 @@ func (n *Node) readonlyReportRPC(ctx context.Context, req sockRequest) any {
 			func(ctx context.Context, input json.RawMessage, session string, guest bool) (assistantwire.MCPToolsReply, error) {
 				params := localext.Query(input, session, false, guest)
 				params.ToolSet = assistantwire.ReadonlyReportsToolSet
-				return n.discoverMCP(ctx, params)
+				return n.catalog().Discover(ctx, params)
 			},
 			func(session string) bool { return n.guests(nil).Tools(session) != nil },
 			func(ctx context.Context, session, pane, opID string, args json.RawMessage, guest bool) any {

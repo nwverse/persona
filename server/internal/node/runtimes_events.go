@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -31,7 +32,7 @@ func (n *Node) modelQueuePane(id, pane, agent string) bool {
 		return false
 	}
 	h, _ := n.hosts.Pane(pane)
-	return h != nil && drivesScreen(h)
+	return h != nil && termflow.DrivesScreen(h)
 }
 
 // ModelQueue is owned by the node's Claude terminal path. Runtime rows keep the

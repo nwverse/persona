@@ -304,10 +304,10 @@ func TestPermissionCardEditableTextBoundsAndSafeCardFallback(t *testing.T) {
 		ix := syntheticOutboundPermission(botKey, []proto.SenderOption{
 			{Key: botKey, Label: "Team Bot", Identity: proto.OutboundIdentityBot},
 		})
-		ix.EditableText = strings.Repeat("长", maxEditInputRunes+50)
+		ix.EditableText = strings.Repeat("长", botcard.MaxEditInputRunes+50)
 		js, root := parseCardMap(t, interactionCard(i18n.ZhHans, ix, view))
 		if findFormElementByName(root, "permission", "edited_text") != nil {
-			t.Fatalf("edited_text input must be omitted when EditableText exceeds %d runes", maxEditInputRunes)
+			t.Fatalf("edited_text input must be omitted when EditableText exceeds %d runes", botcard.MaxEditInputRunes)
 		}
 		if strings.Contains(js, i18n.T(i18n.ZhHans, "assistant-feishu_cards.edit_text_too_long_in_card")) {
 			t.Fatalf("the edit-too-long note must not appear when the card blocks approval: %s", js)
@@ -324,14 +324,14 @@ func TestPermissionCardEditableTextBoundsAndSafeCardFallback(t *testing.T) {
 		ix := syntheticOutboundPermission(botKey, []proto.SenderOption{
 			{Key: botKey, Label: "Team Bot", Identity: proto.OutboundIdentityBot},
 		})
-		body := strings.Repeat("c", maxEditInputRunes+1)
+		body := strings.Repeat("c", botcard.MaxEditInputRunes+1)
 		ix.EditableText = body
 		ix.MessagePreview = &proto.ApprovalMessagePreview{
 			Channel: "message_send", Body: body, OriginalRunes: len([]rune(body)),
 		}
 		js, root := parseCardMap(t, interactionCard(i18n.En, ix, view))
 		if findFormElementByName(root, "permission", "edited_text") != nil {
-			t.Fatalf("edited_text input must stay omitted over %d runes: %s", maxEditInputRunes, js)
+			t.Fatalf("edited_text input must stay omitted over %d runes: %s", botcard.MaxEditInputRunes, js)
 		}
 		if !strings.Contains(js, i18n.T(i18n.En, "assistant-feishu_cards.edit_text_too_long_in_card")) {
 			t.Fatalf("complete preview must still show the edit-too-long note: %s", js)
@@ -646,7 +646,7 @@ func TestPermissionCardActionsSenderEditDenyAndLocalizedToasts(t *testing.T) {
 		longIx := syntheticOutboundPermission(botKey, []proto.SenderOption{
 			{Key: botKey, Label: "Team Bot", Identity: proto.OutboundIdentityBot},
 		})
-		longIx.EditableText = strings.Repeat("长", maxEditInputRunes+50)
+		longIx.EditableText = strings.Repeat("长", botcard.MaxEditInputRunes+50)
 		sLong, cLong := setupCardActionTest(t, i18n.ZhHans, longIx)
 		evLong := makeCardActionEvent(t,
 			map[string]any{"a": "ix", "id": longIx.ID, "allow": "1"},

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 func TestHTTPForwardedSource(t *testing.T) {
@@ -74,7 +75,7 @@ func TestHTTPForwardedPasswordLogin(t *testing.T) {
 func TestHTTPForwardedAdminDenied(t *testing.T) {
 	h, _, admin, client := passwordTestHub(t)
 	// Even an explicit public admin scope and a valid local admin cookie cannot open it through an HTTP proxy.
-	setAdmin(h, AdminConfig{Access: accessAny})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 	client.remote, client.tls, client.cookie = "127.0.0.1:1234", false, admin.cookie
 	for _, claimed := range []string{"198.51.100.23", "127.0.0.1", "unknown"} {
 		client.header = http.Header{"X-Forwarded-For": {claimed}, "Authorization": {"Bearer " + h.cfg.Token}}

@@ -368,6 +368,7 @@ func TestControlBatchHaltsOnProtectedApp(t *testing.T) {
 	// A pid-only target with no resolver is fail-closed, and a resolved protected pid is refused.
 	svc2 := newControlService()
 	svc2.protectedTarget = func(app string, _, _ int) bool { return app == "System Settings" }
+	svc2.resolveAppByPID = nil
 	res2, err := svc2.Control(context.Background(), proto.PersonaControlRequest{
 		Op: "batch", PID: 4242, Batch: &batch,
 	})
@@ -751,4 +752,355 @@ func TestPersonaNativeBackendSelectionAndStatus(t *testing.T) {
 		t.Fatalf("Call auto tree = %+v err=%v", res, err)
 	}
 	controlSvc.dropSession()
+}
+
+func TestResolveAppByPIDFromValidMissingAndInvalid(t *testing.T) {
+	calls := 0
+	lookup := func(pid int) (string, string, bool) {
+		calls++
+		switch pid {
+		case 4242:
+			return "  TextEdit  ", "  com.apple.TextEdit  ", true
+		case 4343:
+			return "", "com.example.BundleOnly", true
+		default:
+			return "", "", false
+		}
+	}
+	if app, bundle := resolveAppByPIDFrom(4242, lookup); app != "TextEdit" || bundle != "com.apple.TextEdit" {
+		t.Fatalf("valid pid = %q %q", app, bundle)
+	}
+	if app, bundle := resolveAppByPIDFrom(4343, lookup); app != "com.example.BundleOnly" || bundle != "com.example.BundleOnly" {
+		t.Fatalf("bundle-only pid = %q %q", app, bundle)
+	}
+	if app, bundle := resolveAppByPIDFrom(9999, lookup); app != "" || bundle != "" {
+		t.Fatalf("missing pid = %q %q, want fail-closed empty", app, bundle)
+	}
+	before := calls
+	for _, pid := range []int{0, -1, -4242} {
+		if app, bundle := resolveAppByPIDFrom(pid, lookup); app != "" || bundle != "" {
+			t.Fatalf("non-positive pid %d = %q %q, want empty", pid, app, bundle)
+		}
+	}
+	if calls != before { // non-positive pids must not reach lookup
+		t.Fatalf("non-positive pid reached lookup: calls %d -> %d", before, calls)
+	}
+	if app, bundle := resolveAppByPIDFrom(4242, nil); app != "" || bundle != "" {
+		t.Fatalf("nil lookup = %q %q, want fail-closed empty", app, bundle)
+	}
+}
+
+func TestDefaultResolveAppByPIDWiringAndFailClosedTree(t *testing.T) {
+	old := lookupRunningAppByPID
+	t.Cleanup(func() { lookupRunningAppByPID = old })
+	lookupRunningAppByPID = func(pid int) (string, string, bool) {
+		switch pid {
+		case 4242:
+			return "TextEdit", "com.apple.TextEdit", true
+		case 4343:
+			return "Settings", "com.apple.systempreferences", true
+		default:
+			return "", "", false
+		}
+	}
+	svc := newControlService()
+	if svc.resolveAppByPID == nil {
+		t.Fatal("newControlService did not wire the default pid resolver")
+	}
+	if app, bundle := svc.resolveAppByPID(4242); app != "TextEdit" || bundle != "com.apple.TextEdit" {
+		t.Fatalf("wired resolver = %q %q", app, bundle)
+	}
+
+	// Dead pid fails closed before dialing the helper.
+	SetControlDialer(nil)
+	dead, err := svc.Control(context.Background(), proto.PersonaControlRequest{Op: "tree", PID: 9999})
+	if err != nil || dead.OK || dead.Code != controlCodeProtected {
+		t.Fatalf("dead pid tree = %+v err=%v", dead, err)
+	}
+	// Non-positive pid is rejected without resolution.
+	invalid, err := svc.Control(context.Background(), proto.PersonaControlRequest{Op: "tree", PID: -7})
+	if err != nil || invalid.OK || invalid.Code != controlCodeProtected {
+		t.Fatalf("invalid pid tree = %+v err=%v", invalid, err)
+	}
+	// Resolved bundle identity protects an app whose display name alone is not canonical.
+	svc.protectedTarget = func(app string, _, _ int) bool { return app == "com.apple.systempreferences" }
+	protected, err := svc.Control(context.Background(), proto.PersonaControlRequest{Op: "tree", PID: 4343})
+	if err != nil || protected.OK || protected.Code != controlCodeProtected {
+		t.Fatalf("protected resolved bundle tree = %+v err=%v", protected, err)
+	}
+}
+
+func TestResolveAppByPIDValidTreeReachesHelper(t *testing.T) {
+	oldLookup, oldDial := lookupRunningAppByPID, currentControlDialer()
+	t.Cleanup(func() {
+		lookupRunningAppByPID = oldLookup
+		SetControlDialer(oldDial)
+	})
+	lookupRunningAppByPID = func(pid int) (string, string, bool) {
+		if pid == 4242 {
+			return "TextEdit", "com.apple.TextEdit", true
+		}
+		return "", "", false
+	}
+	h := &batchFakeHelper{tree: batchTestTree()}
+	SetControlDialer(controlDialerFunc(func(context.Context) (net.Conn, error) {
+		server, client := net.Pipe()
+		go h.serve(server)
+		return client, nil
+	}))
+	svc := newControlService()
+	svc.protectedTarget = func(string, int, int) bool { return false }
+	res, err := svc.Control(context.Background(), proto.PersonaControlRequest{Op: "tree", PID: 4242})
+	if err != nil || !res.OK || res.Tree == nil {
+		t.Fatalf("valid pid tree = %+v err=%v", res, err)
+	}
+}
+
+func TestResolveAppByWindowIDFromValidMissingAndInvalid(t *testing.T) {
+	calls := 0
+	lookup := func(windowID int) (string, string, bool) {
+		calls++
+		switch windowID {
+		case 7070:
+			return "  TextEdit  ", "  com.apple.TextEdit  ", true
+		case 7071:
+			return "", "com.example.BundleOnly", true
+		default:
+			return "", "", false
+		}
+	}
+	if app, bundle := resolveAppByWindowIDFrom(7070, lookup); app != "TextEdit" || bundle != "com.apple.TextEdit" {
+		t.Fatalf("valid window = %q %q", app, bundle)
+	}
+	if app, bundle := resolveAppByWindowIDFrom(7071, lookup); app != "com.example.BundleOnly" || bundle != "com.example.BundleOnly" {
+		t.Fatalf("bundle-only window = %q %q", app, bundle)
+	}
+	if app, bundle := resolveAppByWindowIDFrom(9999, lookup); app != "" || bundle != "" {
+		t.Fatalf("missing window = %q %q, want fail-closed empty", app, bundle)
+	}
+	before := calls
+	for _, windowID := range []int{0, -1, -7070} {
+		if app, bundle := resolveAppByWindowIDFrom(windowID, lookup); app != "" || bundle != "" {
+			t.Fatalf("non-positive window %d = %q %q, want empty", windowID, app, bundle)
+		}
+	}
+	if calls != before {
+		t.Fatalf("non-positive window reached lookup: calls %d -> %d", before, calls)
+	}
+	if app, bundle := resolveAppByWindowIDFrom(7070, nil); app != "" || bundle != "" {
+		t.Fatalf("nil lookup = %q %q, want fail-closed empty", app, bundle)
+	}
+}
+
+func TestWindowOnlyTargetProtectedAndFailClosed(t *testing.T) {
+	oldDial := currentControlDialer()
+	SetControlDialer(nil)
+	t.Cleanup(func() { SetControlDialer(oldDial) })
+
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{
+			{Kind: proto.ControlBatchKindFind, Ref: "e:1"},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "click", Ref: "e:1"}},
+		},
+	}
+	requests := func() []proto.PersonaControlRequest {
+		return []proto.PersonaControlRequest{
+			{Op: "open_lease", Session: "s", WindowID: 4242, ApprovalRevision: 1},
+			{Op: "tree", Session: "s", WindowID: 4242},
+			{Op: "act", Session: "s", WindowID: 4242, Action: &proto.PersonaControlAction{Op: "click", Ref: "e:1"}},
+			{Op: "batch", Session: "s", WindowID: 4242, Batch: &batch},
+		}
+	}
+
+	oldLookup := lookupRunningAppByWindowID
+	t.Cleanup(func() { lookupRunningAppByWindowID = oldLookup })
+	lookupRunningAppByWindowID = func(windowID int) (string, string, bool) {
+		if windowID == 4242 {
+			return "TextEdit", "com.apple.TextEdit", true
+		}
+		return "", "", false
+	}
+	wired := newControlService()
+	if wired.resolveAppByWindowID == nil {
+		t.Fatal("newControlService did not wire the default window resolver")
+	}
+	if app, bundle := wired.resolveAppByWindowID(4242); app != "TextEdit" || bundle != "com.apple.TextEdit" {
+		t.Fatalf("wired window resolver = %q %q", app, bundle)
+	}
+	if dead, err := wired.Control(context.Background(), proto.PersonaControlRequest{Op: "tree", WindowID: 9999}); err != nil ||
+		dead.OK || dead.Code != controlCodeProtected || !strings.Contains(dead.Reason, "target window could not be resolved") {
+		t.Fatalf("dead window-only tree = %+v err=%v", dead, err)
+	}
+
+	// An unresolved window-only target is fail-closed for every path, matching pid-only behavior.
+	svc := newControlService()
+	svc.resolveAppByWindowID = nil
+	for _, req := range requests() {
+		res, err := svc.Control(context.Background(), req)
+		if err != nil || res.OK || res.Code != controlCodeProtected || !strings.Contains(res.Reason, "target window could not be resolved") {
+			t.Fatalf("unresolved window-only %s = %+v err=%v", req.Op, res, err)
+		}
+	}
+
+	// A resolved protected window-only target is refused even when only the bundle id matches.
+	svc.resolveAppByWindowID = func(windowID int) (string, string) {
+		if windowID == 4242 {
+			return "System Settings", "com.apple.systempreferences"
+		}
+		return "", ""
+	}
+	svc.protectedTarget = func(app string, _, _ int) bool { return app == "com.apple.systempreferences" }
+	for _, req := range requests() {
+		res, err := svc.Control(context.Background(), req)
+		if err != nil || res.OK || res.Code != controlCodeProtected {
+			t.Fatalf("protected window-only %s = %+v err=%v", req.Op, res, err)
+		}
+		if req.Op != "open_lease" && !strings.Contains(res.Reason, "protected app") {
+			t.Fatalf("protected window-only %s reason = %q", req.Op, res.Reason)
+		}
+	}
+}
+
+func TestResolveAppByWindowIDValidTreeReachesHelper(t *testing.T) {
+	h := &batchFakeHelper{tree: batchTestTree()}
+	svc := newBatchTestService(t, h)
+	svc.resolveAppByWindowID = func(windowID int) (string, string) {
+		if windowID == 4242 {
+			return "TextEdit", "com.apple.TextEdit"
+		}
+		return "", ""
+	}
+	res, err := svc.Control(context.Background(), proto.PersonaControlRequest{Op: "tree", Session: "s", WindowID: 4242})
+	if err != nil || !res.OK || res.Tree == nil {
+		t.Fatalf("valid window-only tree = %+v err=%v", res, err)
+	}
+}
+
+func TestMixedAppAndIDTargetsCannotBypassProtectedChecks(t *testing.T) {
+	oldDial := currentControlDialer()
+	SetControlDialer(nil)
+	t.Cleanup(func() { SetControlDialer(oldDial) })
+
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{
+			{Kind: proto.ControlBatchKindAssert, Assertion: "exists", Ref: "e:1"},
+		},
+	}
+	makeReq := func(op, app string, pid, window int) proto.PersonaControlRequest {
+		req := proto.PersonaControlRequest{Op: op, Session: "s", App: app, PID: pid, WindowID: window}
+		switch op {
+		case "open_lease":
+			req.ApprovalRevision = 1
+		case "act":
+			req.Action = &proto.PersonaControlAction{Op: "click", Ref: "e:1"}
+		case "batch":
+			b := batch
+			req.Batch = &b
+		}
+		return req
+	}
+	ops := []string{"open_lease", "tree", "act", "batch"}
+	notes := func(int) (string, string) { return "Notes", "com.apple.Notes" }
+	mail := func(int) (string, string) { return "Mail", "com.apple.mail" }
+	protected := func(int) (string, string) { return "System Settings", "com.apple.systempreferences" }
+	unresolved := func(int) (string, string) { return "", "" }
+
+	cases := []struct {
+		name           string
+		app            string
+		pid, window    int
+		pidResolver    func(int) (string, string)
+		windowResolver func(int) (string, string)
+	}{
+		{"benign app + protected window_id", "Notes", 0, 4242, nil, protected},
+		{"benign app + protected pid", "Notes", 101, 0, protected, nil},
+		{"benign app + mismatched pid identity", "Notes", 101, 0, mail, nil},
+		{"benign app + mismatched window identity", "Notes", 0, 4242, nil, mail},
+		{"benign app + mismatched pid/window pair", "Notes", 101, 4242, notes, mail},
+		{"benign app + unresolved pid", "Notes", 101, 0, unresolved, nil},
+		{"benign app + unresolved window_id", "Notes", 0, 4242, nil, unresolved},
+		{"protected app + matching resolved window_id", "System Settings", 0, 4242, nil, protected},
+		{"protected app + matching resolved pid", "System Settings", 101, 0, protected, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newControlService()
+			svc.resolveAppByPID = tc.pidResolver
+			svc.resolveAppByWindowID = tc.windowResolver
+			for _, op := range ops {
+				res, err := svc.Control(context.Background(), makeReq(op, tc.app, tc.pid, tc.window))
+				if err != nil || res.OK || res.Code != controlCodeProtected {
+					t.Fatalf("%s %s = %+v err=%v", tc.name, op, res, err)
+				}
+			}
+		})
+	}
+}
+
+func TestMatchingAppAndValidIDsAreAllowed(t *testing.T) {
+	resolver := func(id int) (string, string) {
+		if id == 42 || id == 4242 {
+			return "TextEdit", "com.apple.TextEdit"
+		}
+		return "", ""
+	}
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{{Kind: proto.ControlBatchKindAssert, Assertion: "exists", Ref: "e:1"}},
+	}
+
+	t.Run("open_lease", func(t *testing.T) {
+		h := &batchFakeHelper{tree: batchTestTree()}
+		svc := newBatchTestService(t, h)
+		svc.resolveAppByPID, svc.resolveAppByWindowID = resolver, resolver
+		res, err := svc.Control(context.Background(), proto.PersonaControlRequest{
+			Op: "open_lease", Session: "s", App: "TextEdit", PID: 42, WindowID: 4242, ApprovalRevision: 1,
+		})
+		if err != nil || !res.OK {
+			t.Fatalf("open_lease with matching app and ids = %+v err=%v", res, err)
+		}
+	})
+
+	t.Run("tree", func(t *testing.T) {
+		h := &batchFakeHelper{tree: batchTestTree()}
+		svc := newBatchTestService(t, h)
+		svc.resolveAppByPID, svc.resolveAppByWindowID = resolver, resolver
+		res, err := svc.Control(context.Background(), proto.PersonaControlRequest{
+			Op: "tree", Session: "s", App: "TextEdit", PID: 42, WindowID: 4242,
+		})
+		if err != nil || !res.OK || res.Tree == nil {
+			t.Fatalf("tree with matching app and ids = %+v err=%v", res, err)
+		}
+	})
+
+	t.Run("act", func(t *testing.T) {
+		h := &batchFakeHelper{tree: batchTestTree()}
+		svc := newBatchTestService(t, h)
+		svc.resolveAppByPID, svc.resolveAppByWindowID = resolver, resolver
+		openBatchLease(t, svc, "TextEdit", 1)
+		res, err := svc.Control(context.Background(), proto.PersonaControlRequest{
+			Op: "act", Session: "s", App: "TextEdit", PID: 42, WindowID: 4242, TreeRevision: 7,
+			Action: &proto.PersonaControlAction{Op: "click", Ref: "e:1"},
+		})
+		if err != nil || !res.OK {
+			t.Fatalf("act with matching app and ids = %+v err=%v", res, err)
+		}
+	})
+
+	t.Run("batch", func(t *testing.T) {
+		h := &batchFakeHelper{tree: batchTestTree()}
+		svc := newBatchTestService(t, h)
+		svc.resolveAppByPID, svc.resolveAppByWindowID = resolver, resolver
+		openBatchLease(t, svc, "TextEdit", 1)
+		b := batch
+		res, err := svc.Control(context.Background(), proto.PersonaControlRequest{
+			Op: "batch", Session: "s", App: "TextEdit", PID: 42, WindowID: 4242,
+			ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, Batch: &b,
+		})
+		if err != nil || !res.OK || res.Batch == nil || !res.Batch.OK {
+			t.Fatalf("batch with matching app and ids = %+v err=%v", res, err)
+		}
+	})
 }

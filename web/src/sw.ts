@@ -226,7 +226,7 @@ async function asset(event: FetchEvent): Promise<Response> {
       const cache = await openCache(ASSET_CACHE);
       await cache.put(req, copy);
       await trim(cache);
-    } else if (r.status === 404) {
+    } else if (!r.redirected && (r.status === 404 || r.status === 410)) {
       await dropShellIfMissingAsset(await openCache(SHELL_CACHE), path, assetsIn);
     }
   }).catch(() => {}).finally(() => {

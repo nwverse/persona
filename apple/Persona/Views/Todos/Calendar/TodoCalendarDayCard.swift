@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// A day of the month as a card from the bottom (#21698): on a phone, a tap on a day of the Stacked or Compact month

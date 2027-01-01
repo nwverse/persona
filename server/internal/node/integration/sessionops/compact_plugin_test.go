@@ -388,6 +388,83 @@ func TestHandoffFromAPlugin(t *testing.T) {
 	}
 }
 
+func TestHandoffSummaryOnlySkipsPluginPage(t *testing.T) {
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
+	plugin := newCompacts(t)
+	plugin.answer(func(method string, _ json.RawMessage) (any, error) {
+		if method == "session.items" {
+			return nil, &rpc.Error{Code: "page_unavailable", Message: "the item page is unavailable"}
+		}
+		return nil, nil
+	})
+	if got := plugin.handoff(map[string]any{"summary_only": true}); got.Summary != "" || len(got.Recent) != 0 {
+		t.Fatalf("handoff without a checkpoint = %+v", got)
+	}
+	path := writeAgyLog(t, agytranscript.TranscriptPath, checkpoint("Local checkpoint"))
+	got := plugin.handoff(map[string]any{"summary_only": true, "include_reference": true, "skip_background": true})
+	if got.Summary != "Local checkpoint" || len(got.Recent) != 0 || got.NativeSessionID != compactsNative || got.TranscriptPath != path {
+		t.Fatalf("checkpoint handoff = %+v", got)
+	}
+	ref := plugin.handoff(map[string]any{"summary_only": true, "reference_only": true})
+	if ref.Summary != "" || len(ref.Recent) != 0 || ref.NativeSessionID != compactsNative || ref.TranscriptPath != path {
+		t.Fatalf("reference handoff = %+v", ref)
+	}
+	if pages := plugin.agy.asked("session.items"); len(pages) != 0 {
+		t.Fatalf("unexpected page reads for summary and reference: %s", pages)
+	}
+	if full := plugin.ask(handoffAssistant, plugin.id, map[string]any{"summary_only": false}); full.code != "page_unavailable" {
+		t.Fatalf("full handoff lost the page failure: %+v", full)
+	}
+}
+
+func TestHandoffSummaryOnlyStillRequiresTheRuntime(t *testing.T) {
+	node := startNode(t, nil)
+	node.configure()
+	plugin, id := node.assistantOn("acme", true, func(string) (any, error) {
+		return map[string]any{"ok": true}, nil
+	})
+	plugin.conn.Close()
+	node.untilRow("the plugin left the list", id, func(row proto.Session) bool { return row.SessionID == "" })
+	if got := node.ask(handoffAssistant, id, map[string]any{"summary_only": true}); got.code != "runtime_away" {
+		t.Fatalf("handoff with the runtime away = %+v", got)
+	}
+}
+
+func TestHandoffSummaryOnlyDistinguishesMissingAndUnreadableHistory(t *testing.T) {
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
+	plugin := newCompacts(t)
+	plugin.hasItems(proto.Item{Seq: 1, Kind: proto.KindText, Role: "user", Text: "Recent question"})
+	params := map[string]any{"summary_only": true}
+	path := writeAgyLog(t, agytranscript.TranscriptPath, `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Recent question"}`+"\n")
+	if got := plugin.handoff(params); got.Summary != "" || len(got.Recent) != 0 {
+		t.Fatalf("history without a checkpoint = %+v", got)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := plugin.handoff(params); got.Summary != "" || len(got.Recent) != 0 {
+		t.Fatalf("missing exports = %+v", got)
+	}
+	checkUnreadable := func() {
+		t.Helper()
+		if got := plugin.ask(handoffAssistant, plugin.id, params); got.result != "" || got.message != "could not read the local compaction summary" {
+			t.Fatalf("unreadable history must fail the summary read: %+v", got)
+		}
+	}
+	writeAgyLog(t, agytranscript.FullTranscriptPath, "not JSON\n")
+	checkUnreadable()
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	checkUnreadable()
+	if pages := plugin.agy.asked("session.items"); len(pages) != 0 {
+		t.Fatalf("summary reads requested plugin pages: %s", pages)
+	}
+	if got := plugin.handoff(nil); got.Summary != "" || len(got.Recent) != 1 || got.Recent[0].Text != "Recent question" {
+		t.Fatalf("full handoff lost the runtime messages: %+v", got)
+	}
+}
+
 // writeAgyLog writes a file of the conversation's Antigravity log and returns its path.
 func writeAgyLog(t *testing.T, name, lines string) string {
 	t.Helper()

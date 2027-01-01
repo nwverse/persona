@@ -39,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/botlink"
+	"github.com/nwverse/persona/server/internal/extmgr/cookiesync"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
 	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
@@ -135,7 +136,9 @@ type Options struct {
 	HubRemote   bool
 	// Assistant asks the assistant in this process what the hub used to ask it over the bus (same methods and
 	// params: channels.receive, feishu.message, inbox.collected, kb.*…); nil: none here (tests).
-	Assistant func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
+	Assistant       func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
+	ChannelTransfer func(context.Context, func(context.Context) error) error
+	ChannelCatchUp  func(context.Context)
 	// DispatchCollabTurn is an in-process port. No extension or model may issue a permit.
 	DispatchCollabTurn func(context.Context, collabwire.TurnDispatchRequest, func(context.Context) error) (collabwire.TurnDispatchOutput, error)
 	// AssistantEvent tells the assistant an event the hub used to send it (feishu.owner).
@@ -243,7 +246,7 @@ type Manager struct {
 	// browserBackends: pluggable BrowserBackend registry for extension browser.machines / browser.run (#12866).
 	browserBackends browserRegistry
 	// cookieSync: ephemeral in-memory AES-256-GCM relay for cross-machine browser cookie sync (browser_cookies_sync.go).
-	cookieSync cookieSyncVault
+	cookieSync cookiesync.Vault
 	// iphoneTurns: one iphone_do at a time per iPhone, across conversations (iphone.go, iphoneTurn).
 	iphoneTurns sync.Map
 	// iphoneFollowup: bounded follow-up status refreshes while a paired iPhone is "connecting" (iphone.go).

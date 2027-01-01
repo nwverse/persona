@@ -1004,7 +1004,7 @@ func TestCCPluginPermissionDedupWithHookDecidedAndOutsideAskAndDesktopPersonOnly
 
 	// Another PermissionRequest hook already decided this tool call (hookdecided.go): no card created.
 	bashInput, _ := json.Marshal(map[string]any{"command": "echo bypass"})
-	n.decided.Decide(hookInput{
+	n.toolGate.Authorizer().Decide(hookInput{
 		HookEventName: "PermissionRequest",
 		SessionID:     sidA,
 		ToolName:      "Bash",

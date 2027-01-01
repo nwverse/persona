@@ -53,7 +53,7 @@ func filingRequest(h *inboxHub, bulk bool, ids ...string) bool {
 	for i, id := range ids {
 		targets[i].ID = id
 	}
-	res := h.Service.setInboxDoneBulk(context.Background(), targets, true, time.Now())
+	res := h.Service.setInboxBulk(context.Background(), bulkDone, targets, nil, time.Time{}, time.Now())
 	return len(res.Failed) > 0
 }
 
@@ -193,7 +193,7 @@ func TestInboxBulkFilingPartialSuccessDeliversOnlyCommittedRows(t *testing.T) {
 			t.Errorf("delivery preceded the complete durable closure of %s: %s, %v", id, st.rows[id], err)
 		}
 	}
-	res := h.Service.setInboxDoneBulk(context.Background(), []inboxBulkTarget{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "a"}}, true, time.Now())
+	res := h.Service.setInboxBulk(context.Background(), bulkDone, []inboxBulkTarget{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "a"}}, nil, time.Time{}, time.Now())
 	if !slices.Equal(res.Failed, []string{"b"}) || len(res.Changed) != 2 || res.Changed[0].ID != "a" || res.Changed[1].ID != "c" {
 		t.Fatalf("partial filing result: %+v", res)
 	}
@@ -215,7 +215,7 @@ func TestInboxBulkFilingPartialSuccessDeliversOnlyCommittedRows(t *testing.T) {
 	}
 	// Retrying the same bulk operation leaves the successes alone and closes only the recovered failed row.
 	st.fail = nil
-	res = h.Service.setInboxDoneBulk(context.Background(), []inboxBulkTarget{{ID: "a"}, {ID: "b"}, {ID: "c"}}, true, time.Now())
+	res = h.Service.setInboxBulk(context.Background(), bulkDone, []inboxBulkTarget{{ID: "a"}, {ID: "b"}, {ID: "c"}}, nil, time.Time{}, time.Now())
 	h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(items[1]))
 	if len(res.Failed) != 0 || len(res.Changed) != 1 || res.Changed[0].ID != "b" || len(h.f.sentToAgents()) != 3 {
 		t.Fatalf("retry did not close only b once: %+v, %q", res, h.f.sentToAgents())

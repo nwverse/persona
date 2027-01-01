@@ -26,8 +26,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"io"
 	"net"
 	"net/http"
@@ -41,9 +39,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -798,8 +798,8 @@ func (l *daemonLink) toDaemon(ctx context.Context, method string, params json.Ra
 	if err := l.dp.Call(runtimeextras.PropagateRuntimeTrace(cctx), method, p, &out); err != nil {
 		// A send handed over goes to another runtime that answers for the session (Node.handOver): never out of the
 		// daemon's corner. It is refused here instead, with nothing sent.
-		if rpcCode(err) == runtimeHandover {
-			return nil, refusal("not_running", fmt.Sprintf("daemon %s did not take the message; nothing was sent", l.cfg.ID), nil)
+		if runtimeextras.RPCCode(err) == runtimeHandover {
+			return nil, sessionexec.Refusal("not_running", fmt.Sprintf("daemon %s did not take the message; nothing was sent", l.cfg.ID), nil)
 		}
 		return nil, err
 	}

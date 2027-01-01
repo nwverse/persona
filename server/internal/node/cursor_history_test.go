@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
 )
@@ -203,7 +204,7 @@ func TestCursorHistoryCalls(t *testing.T) {
 	if err != nil || !strings.Contains(string(raw), "first answer") {
 		t.Fatalf("item: %s %v", raw, err)
 	}
-	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "hello"}); err == nil || rpcCode(err) != "unsupported" {
+	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "hello"}); err == nil || runtimeextras.RPCCode(err) != "unsupported" {
 		t.Fatalf("a send is refused: %v", err)
 	}
 

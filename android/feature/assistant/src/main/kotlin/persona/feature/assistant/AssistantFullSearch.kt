@@ -68,6 +68,7 @@ import persona.core.designsystem.rowTitleStart
 import persona.core.designsystem.text
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.navigation.MessageJumps
+import persona.core.data.ProjectionAdapters
 import persona.core.domain.sort.AgentQuery
 import persona.core.domain.sort.admits
 import persona.core.domain.sort.displayTitle
@@ -143,13 +144,15 @@ internal fun mergeUnifiedAgentSearchRows(
     val trimmed = query.trim()
     val filter = AgentQuery.parse(query)
     if (trimmed.isEmpty()) {
-        return localAgents.asSequence().distinctBy { it.key }
+        val recent = localAgents.asSequence().distinctBy { it.key }
             .filter { !it.assistant && !it.isSubagent && !it.archived }
             .map { it to it.updated }
             .sortedByDescending { it.second }
             .take(limit)
             .map { it.first }
             .toList()
+        if (ProjectionAdapters.enabled) ProjectionAdapters.search(query, localAgents, emptySet(), agentMachines, pinnedAgents, now, recent, limit)
+        return recent
     }
     val covered = remote?.coveredNamespaces.orEmpty()
     val remoteRows = remote?.sessions.orEmpty().filter { !it.assistant && !it.isSubagent }
@@ -163,6 +166,7 @@ internal fun mergeUnifiedAgentSearchRows(
         .sortedByDescending { it.second }
         .map { it.first }
         .toList()
+    if (ProjectionAdapters.enabled) ProjectionAdapters.search(query, localAgents, covered, agentMachines, pinnedAgents, now, localFallback, Int.MAX_VALUE)
     return (remoteRows + localFallback).distinctBy { it.key }.take(limit)
 }
 

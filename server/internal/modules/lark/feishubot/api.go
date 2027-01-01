@@ -193,10 +193,11 @@ func isPermanentTokenError(err error) bool {
 	return false
 }
 
-// retryableTokenError reports whether a token-fetch error is transient and safe to retry in Resource.
-// Monthly quota exhaustion (99991403) is handled separately so it trips the quota pause immediately.
+// retryableTokenError reports whether a token-fetch error is transient and safe to retry.
+// Permanent credential failures and monthly quota exhaustion (99991403) always fail fast,
+// even when wrapped in a transient HTTP status.
 func retryableTokenError(ctx context.Context, err error) bool {
-	if err == nil || ctx.Err() != nil || isPermanentTokenError(err) {
+	if err == nil || ctx.Err() != nil || isPermanentTokenError(err) || errorCode(err) == botcodec.CodeMonthlyQuotaExceeded {
 		return false
 	}
 	var final finalTokenError
@@ -204,11 +205,20 @@ func retryableTokenError(ctx context.Context, err error) bool {
 		return false
 	}
 	var apiErr *APIError
-	if errors.As(err, &apiErr) {
+	hasAPI := errors.As(err, &apiErr)
+	if hasAPI {
 		c := apiErr.Code
-		return c == 0 || c == codeRateLimited || c == codeOpRateLimited || c == http.StatusTooManyRequests || (c >= http.StatusInternalServerError && c < 600)
+		if c == 0 || c == codeRateLimited || c == codeOpRateLimited || c == codePlatformInternalError ||
+			c == http.StatusTooManyRequests || (c >= http.StatusInternalServerError && c < 600) {
+			return true
+		}
 	}
-	return true
+	var httpErr *HTTPStatusError
+	if errors.As(err, &httpErr) {
+		s := httpErr.HTTPStatus()
+		return s == http.StatusTooManyRequests || s >= http.StatusInternalServerError
+	}
+	return !hasAPI
 }
 
 // fetchTenantToken performs HTTP outside the cache lock using the refreshing caller's context.
@@ -241,9 +251,19 @@ func (c *Client) fetchTenantToken(ctx context.Context) (string, time.Time, error
 		Expire int    `json:"expire"`
 	}
 	if err := decodeBoundedJSON(resp.Body, controlResponseLimit, &out); err != nil {
-		return "", time.Time{}, fmt.Errorf("feishu token: HTTP %d: %w", resp.StatusCode, err)
+		return "", time.Time{}, NewHTTPStatusError("token", resp.StatusCode, err)
 	}
-	if out.Code != 0 || out.Token == "" {
+	if out.Code != 0 {
+		apiErr := &APIError{Op: "token", Code: out.Code, Msg: out.Msg}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
+			return "", time.Time{}, NewHTTPStatusError("token", resp.StatusCode, apiErr)
+		}
+		return "", time.Time{}, apiErr
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return "", time.Time{}, NewHTTPStatusError("token", resp.StatusCode, nil)
+	}
+	if out.Token == "" {
 		return "", time.Time{}, &APIError{Op: "token", Code: out.Code, Msg: out.Msg}
 	}
 	return out.Token, time.Now().Add(time.Duration(max(out.Expire-300, 60)) * time.Second), nil
@@ -304,13 +324,14 @@ func (e *MissingRealtimeEndpointError) Error() string {
 func (e *MissingRealtimeEndpointError) ResponseKeys() []string { return e.keys }
 
 const (
-	codeRateLimited      = botcodec.CodeRateLimited      // the open platform's rate-limit body code
-	codeOpRateLimited    = 230429                        // operation-level frequency-limit body code
-	codeChatRateLimited  = botcodec.CodeChatRateLimited  // 5 messages a second into one chat or to one user; also a message updated too often
-	codeMessageBeingSent = botcodec.CodeMessageBeingSent // message is still being sent; idempotent POST with uuid may retry
-	chatLimitWindow      = time.Second                   // 230020's window: a retry waits at least this long
-	callMaxAttempts      = 3                             // includes the first attempt; callSleep is swapped in tests, so no t.Parallel here
-	callMaxRetryWait     = 60 * time.Second              // a server-requested wait longer than this ends the retries instead of hanging on it
+	codeRateLimited           = botcodec.CodeRateLimited      // the open platform's rate-limit body code
+	codeOpRateLimited         = 230429                        // operation-level frequency-limit body code
+	codePlatformInternalError = 99991500                      // transient platform-internal error body code
+	codeChatRateLimited       = botcodec.CodeChatRateLimited  // 5 messages a second into one chat or to one user; also a message updated too often
+	codeMessageBeingSent      = botcodec.CodeMessageBeingSent // message is still being sent; idempotent POST with uuid may retry
+	chatLimitWindow           = time.Second                   // 230020's window: a retry waits at least this long
+	callMaxAttempts           = 3                             // includes the first attempt; callSleep is swapped in tests, so no t.Parallel here
+	callMaxRetryWait          = 60 * time.Second              // a server-requested wait longer than this ends the retries instead of hanging on it
 )
 
 var (
@@ -368,12 +389,8 @@ func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, boo
 				c.recordQuotaRefusal()
 				return err
 			}
-			var final finalTokenError
-			if errors.As(err, &final) && final.FinalToken() {
-				return err // asking the token source again in a moment cannot change its answer
-			}
-			if isPermanentTokenError(err) {
-				return err // permanent app credential or status failure; retrying cannot fix it
+			if !retryableTokenError(ctx, err) {
+				return err
 			}
 			// Idempotent endpoint and unsent body: keep forcedFresh on failure so a forced fetch retries, never replays the stale token.
 			lastErr = err

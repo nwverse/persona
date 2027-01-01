@@ -28,7 +28,7 @@ func TestAStartWhoseTabIsKeptIsRemediedFirst(t *testing.T) {
 	waitFor(t, "the supervision message", func() bool { return len(f.notices()) == 1 })
 	n := f.notices()[0]
 	for _, want := range []string{"Agent 没开起来，它的启动标签在电脑上保留到", "停在一个提问上「[oh-my-zsh] Would you like to update? [Y/n]」",
-		"| Last login:", "还能重试 3 次", "signal=failed"} {
+		"| Last login:", "signal=failed"} {
 		if !strings.Contains(n, want) {
 			t.Errorf("message lacks %q:\n%s", want, n)
 		}
@@ -185,20 +185,45 @@ func TestRemedyExpiresWithItsTab(t *testing.T) {
 	}
 }
 
-// Three retries at most: a fourth is refused, and a failure after the third is not remedied again.
-func TestRemedyRetriesAreCapped(t *testing.T) {
+// The automatic remedy stays bounded after the cap; explicit retries are no longer refused by the count.
+func TestRemedyAutomaticBudgetStopsBeginRemedy(t *testing.T) {
 	s, f := newQuietService(t)
 	ctx := context.Background()
 	todo, p := remedyingTask(t, s, f, keptRefusal(proto.CodeShellWaiting))
-	requireSupervisionOK(t, s.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Start.Attempt = startRemedyRetries }))
-	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "再试一次"})
-	if _, err := s.runTool(ctx, "server", "conv1", "task_retry", raw); err == nil || !strings.Contains(err.Error(), "3 times") {
-		t.Fatalf("a fourth retry: %v", err)
-	}
+	requireSupervisionOK(t, s.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Start.Attempt = 9; pt.Start.AutoAttempt = startRemedyRetries }))
 	loaded, _ := s.loadPlan(ctx, p.ID)
 	if s.beginRemedy(ctx, p.ID, 0, loaded.Tasks[0], keptRefusal(proto.CodeShellWaiting), proto.CodeShellWaiting,
 		map[string]string{"pane": "w1:p2", "kept_until": time.Now().Add(time.Minute).UTC().Format(time.RFC3339)}, "x") {
-		t.Fatal("remedied after the last retry")
+		t.Fatal("automatic remedy still armed after the retry budget")
+	}
+	// The explicit task_retry tool is not blocked by the attempt count.
+	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "再试一次"})
+	if _, err := s.runTool(ctx, "server", "conv1", "task_retry", raw); err != nil && strings.Contains(err.Error(), "already started again") {
+		t.Fatalf("explicit retry was capped by the automatic budget: %v", err)
+	}
+}
+
+// After many explicit retries the remedy is still open: a new plan cannot take the to-do, but task_retry remains
+// available and resets the automatic budget for the next failure.
+func TestRemedyAfterManyExplicitRetriesStillHeldByPlanAndRetryable(t *testing.T) {
+	s, f := newQuietService(t)
+	ctx := context.Background()
+	todo, p := remedyingTask(t, s, f, keptRefusal(proto.CodeShellWaiting))
+	requireSupervisionOK(t, s.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) {
+		pt.Start.Attempt = 9
+		pt.Start.AutoAttempt = 0
+		pt.Start.Until = time.Now().Add(time.Minute).UTC()
+	}))
+	if err := s.heldByStart(ctx, todoNow(s, todo.ID), false); err == nil || !strings.Contains(err.Error(), "use task_retry") {
+		t.Fatalf("heldByStart = %v, want the open remedy to point at task_retry", err)
+	}
+	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "再试一次"})
+	if _, err := s.runTool(ctx, "server", "conv1", "task_retry", raw); err != nil {
+		t.Fatalf("task_retry must remain available after more than three explicit retries: %v", err)
+	}
+	r := remedyState(t, s, p.ID)
+	if r.Attempt != 10 || r.AutoAttempt != 0 {
+		t.Fatalf("Attempt=%d AutoAttempt=%d, want 10 and reset 0", r.Attempt, r.AutoAttempt)
 	}
 }
 

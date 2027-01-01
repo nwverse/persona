@@ -75,7 +75,7 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 	})
 	prompt = s.withRoleInstruction(sctx, agent, prompt, pick)
 	if ownerOK {
-		prompt = s.withTodoAgentNotes(sctx, m, last.Cwd, t.ID, planTask, prompt)
+		prompt = s.withTodoAgentNotes(sctx, m, last.Cwd, t.ID, planTask, &t, prompt)
 	}
 	params := map[string]any{"cwd": last.Cwd, "tab_name": t.Title, "prompt": prompt}
 	taskapp.ApplyReplyImagesToParams(ctx, params, text, decisionTextMax)

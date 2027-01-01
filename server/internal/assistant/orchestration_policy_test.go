@@ -103,44 +103,30 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 			s.briefsOptional = false
 			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "orchestration_policy", policy) })
 
-			// Writable without role and without done_when.
+			// Writable without done_when dispatches in both policies, with an open-acceptance advisory.
 			raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
-				"title": "Fix nil pointer", "prompt": "Fix crash in handler", "machine": "box", "cwd": "/code/app",
+				"title": "Fix nil pointer", "prompt": "Fix crash in handler", "role": "worker", "machine": "box", "cwd": "/code/app",
 			}}})
 			res, err := s.toolTaskPlan(ctx, "conv1", raw)
-			if policy == permissions.OrchestrationGuided {
-				if err == nil {
-					t.Fatalf("guided allowed missing role/done_when: %s", res)
-				}
-			} else {
-				if err != nil {
-					t.Fatalf("model_led refused missing role/done_when: %v", err)
-				}
-				if !strings.Contains(res, "without done_when criteria") {
-					t.Fatalf("model_led missing open-acceptance advisory: %s", res)
-				}
+			if err != nil {
+				t.Fatalf("%s refused missing done_when: %v", policy, err)
+			}
+			if !strings.Contains(res, "without done_when criteria") {
+				t.Fatalf("%s missing open-acceptance advisory: %s", policy, res)
 			}
 
-			// Read-only without goal and without role.
+			// Read-only without goal: the goal defaults to the title in both policies.
 			roRaw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
-				"title": "Inspect latency spike", "prompt": "Check p99 trace", "machine": "box", "cwd": "/code/app", "readonly": true,
+				"title": "Inspect latency spike", "prompt": "Check p99 trace", "role": "worker", "machine": "box", "cwd": "/code/app", "readonly": true,
 			}}})
-			roRes, roErr := s.toolTaskPlan(ctx, "conv1", roRaw)
-			if policy == permissions.OrchestrationGuided {
-				if roErr == nil {
-					t.Fatalf("guided allowed readonly without goal: %s", roRes)
-				}
-			} else if roErr != nil {
-				t.Fatalf("model_led refused readonly without goal: %v", roErr)
+			if roRes, roErr := s.toolTaskPlan(ctx, "conv1", roRaw); roErr != nil {
+				t.Fatalf("%s refused readonly without goal: %v %s", policy, roErr, roRes)
 			}
 
-			// Continues without continues_why.
+			// Continues without continues_why defaults to a generic reason in both policies.
 			t1 := &PlanTask{Continues: "todo_prev", ContinuesWhy: ""}
-			if _, err := briefRequiredForPolicy(t1, false); err == nil {
-				t.Fatal("guided allowed continues without continues_why")
-			}
-			if _, err := briefRequiredForPolicy(t1, true); err != nil || t1.ContinuesWhy != "continuation" {
-				t.Fatalf("model_led continues default failed: err=%v why=%q", err, t1.ContinuesWhy)
+			if _, err := briefRequiredForPolicy(t1); err != nil || t1.ContinuesWhy != "continuation" {
+				t.Fatalf("%s continues default failed: err=%v why=%q", policy, err, t1.ContinuesWhy)
 			}
 		}
 	})
@@ -205,18 +191,13 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 				Role:     "worker",
 				DoneWhen: []string{"comments addressed"},
 			}}
-			warnings, dupErr := s.checkPlanRepositoryDuplicatesForPolicy(ctx, tasks, policy == permissions.OrchestrationAutonomous)
-			if policy == permissions.OrchestrationGuided {
-				if dupErr == nil {
-					t.Fatalf("guided allowed duplicate repo link without distinct_from")
-				}
-			} else {
-				if dupErr != nil {
-					t.Fatalf("model_led refused duplicate repo link: %v", dupErr)
-				}
-				if len(warnings) != 1 || !strings.Contains(warnings[0], link) || len(tasks[0].RepositoryDuplicateWarnings) != 1 {
-					t.Fatalf("model_led missing duplicate link advisory/brief metadata: warnings=%v task=%+v", warnings, tasks[0].RepositoryDuplicateWarnings)
-				}
+			warnings, dupErr := s.checkPlanRepositoryDuplicateWarnings(ctx, tasks, nil)
+			// Sharing a repository link is advisory under both orchestration policies; it never refuses.
+			if dupErr != nil {
+				t.Fatalf("duplicate repo link refused under %s: %v", policy, dupErr)
+			}
+			if len(warnings) != 1 || !strings.Contains(warnings[0], link) || len(tasks[0].RepositoryDuplicateWarnings) != 1 {
+				t.Fatalf("%s missing duplicate link advisory/brief metadata: warnings=%v task=%+v", policy, warnings, tasks[0].RepositoryDuplicateWarnings)
 			}
 			raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 				"title":          "Follow up on " + link,
@@ -228,17 +209,11 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 				"user_requested": true,
 			}}})
 			res, err := s.toolTaskPlan(ctx, "conv1", raw)
-			if policy == permissions.OrchestrationGuided {
-				if err == nil {
-					t.Fatalf("guided toolTaskPlan allowed duplicate repo link: %s", res)
-				}
-			} else {
-				if err != nil {
-					t.Fatalf("model_led toolTaskPlan refused duplicate repo link: %v", err)
-				}
-				if !strings.Contains(res, "Advisory:") || !strings.Contains(res, link) {
-					t.Fatalf("model_led toolTaskPlan missing duplicate link advisory: %s", res)
-				}
+			if err != nil {
+				t.Fatalf("%s toolTaskPlan refused duplicate repo link: %v", policy, err)
+			}
+			if !strings.Contains(res, "Advisory:") || !strings.Contains(res, link) {
+				t.Fatalf("%s toolTaskPlan missing duplicate link advisory: %s", policy, res)
 			}
 		}
 	})
@@ -438,20 +413,6 @@ func TestOrchestrationPolicyClassAHardGuardrailsMatrix(t *testing.T) {
 			if !strings.Contains(res, "needs the user's Start") || len(f.started()) != 0 {
 				t.Fatalf("A1 violated: owner_step=%s auto-started! res=%s starts=%d", step, res, len(f.started()))
 			}
-		}
-	})
-
-	t.Run("A2_scopeRisk_still_refused", func(t *testing.T) {
-		s, _, todo := newSupervisedService(t)
-		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
-		scopeArgs, _ := json.Marshal(map[string]any{
-			"todo_id":   todo.ID,
-			"change":    "Merge the PR and delete the old branch",
-			"why":       "Finish cleanup",
-			"done_when": []string{"PR merged to main and old branch deleted"},
-		})
-		if _, err := s.toolTaskScope(ctx, "server", "conv1", scopeArgs); err == nil || !strings.Contains(err.Error(), "only the owner may allow") {
-			t.Fatalf("A2 violated: scopeRisk was not refused in model_led: %v", err)
 		}
 	})
 

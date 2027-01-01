@@ -2,6 +2,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 
 	"bytes"
 	"context"
@@ -190,8 +191,8 @@ func TestAttachCarriesBackgroundScans(t *testing.T) {
 			n, err := New("test")
 			if err == nil {
 				testSetScan(n, func() map[int]claude.ProcEnv { return nil })
-				n.codices.scan = func() []codexProcess { return nil }
-				n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+				setProcesses(n, func() []codexdiscovery.Process { return nil })
+				setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
 				mu.Lock()
 				nodes = append(nodes, n)
 				mu.Unlock()

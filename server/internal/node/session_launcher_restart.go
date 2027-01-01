@@ -5,7 +5,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -61,7 +64,7 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 		var err error
 		l, err = n.managed.Ready(pctx, name, n)
 		if err != nil {
-			return false, refusal(notDelivered, err.Error(), nil)
+			return false, sessionexec.Refusal(termflow.NotDelivered, err.Error(), nil)
 		}
 	}
 	config, changed := revision.Change(l, name)
@@ -81,36 +84,36 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 	a := site.Agent()
 	cwd := n.switchCwd(id, a)
 	if cwd == "" {
-		return false, refusal(notDelivered, "Cannot find the conversation's folder to resume it with updated provider settings.", nil)
+		return false, sessionexec.Refusal(termflow.NotDelivered, "Cannot find the conversation's folder to resume it with updated provider settings.", nil)
 	}
 	execution := n.ranExecution(id, st.LaunchRestore())
 	if _, _, err := n.checkSwitchLauncher(pctx, id, name, execution.Model); err != nil {
 		return false, switchflow.AsSwitchError(err, switchflow.SwitchUnsupported)
 	}
 	if err := n.refreshHosts(pctx, site.Host()); err != nil {
-		return false, refusal(notDelivered, "Cannot verify that the terminal is idle to apply updated provider settings.", nil)
+		return false, sessionexec.Refusal(termflow.NotDelivered, "Cannot verify that the terminal is idle to apply updated provider settings.", nil)
 	}
 	current, live := n.agent(id)
 	if !live || current.PaneID != pane || a.PaneID != pane {
-		return false, refusal(notDelivered, "The conversation moved before the updated provider settings could be applied.", nil)
+		return false, sessionexec.Refusal(termflow.NotDelivered, "The conversation moved before the updated provider settings could be applied.", nil)
 	}
 	if current.AgentStatus != proto.StatusIdle && current.AgentStatus != proto.StatusDone || n.switchActivity(id) != "" {
 		return false, nil
 	}
 	if p, s := n.managedLauncherProcess(id); p != pid || s != start {
-		return false, refusal(notDelivered, "The Claude process changed before the updated provider settings could be applied. Send the message again.", nil)
+		return false, sessionexec.Refusal(termflow.NotDelivered, "The Claude process changed before the updated provider settings could be applied. Send the message again.", nil)
 	}
-	if err := n.checkPaneFor(pctx, pane, "claude", sendOpts{readBox: true}); err != nil {
+	if err := n.terminalInput().Check(pctx, pane, n.cli("claude"), inputwire.SendOptions{ReadBox: true}); err != nil {
 		return false, err
 	}
 	if err := pctx.Err(); err != nil {
-		return false, refusal(notDelivered, err.Error(), nil)
+		return false, sessionexec.Refusal(termflow.NotDelivered, err.Error(), nil)
 	}
 	// A revision arriving during preparation will be checked on the next send if the process remains the same.
 	if !launchers.Current(&n.managed, name, config) {
-		return false, refusal(notDelivered, "The provider settings changed again. Send the message again to use the latest settings.", nil)
+		return false, sessionexec.Refusal(termflow.NotDelivered, "The provider settings changed again. Send the message again to use the latest settings.", nil)
 	}
-	r := n.resumeWith(id, sendOpts{})
+	r := n.resumeWith(id, inputwire.SendOptions{})
 	row := proto.Session{SessionID: id, Cwd: cwd, Launcher: name, Agent: "claude", Status: proto.StatusIdle,
 		Starting: true, StartedByPersona: had, UpdatedAt: time.Now().UTC(), WorkspaceID: a.WorkspaceID}
 	row.SetPendingChanges(n.switching().Pending(id), nil)
@@ -133,11 +136,11 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 	}
 	sctx = context.WithValue(sctx, managedRestartKey{}, true)
 	if _, err := n.start(sctx, cwd, name, "", id, a.WorkspaceID, r.mode, r.effort, "", "", "claude", execution); err != nil {
-		return false, refusal(notDelivered, "Claude Code could not resume with the updated provider settings. Check its terminal or use Resume on its terminal page.", nil)
+		return false, sessionexec.Refusal(termflow.NotDelivered, "Claude Code could not resume with the updated provider settings. Check its terminal or use Resume on its terminal page.", nil)
 	}
 	n.logf("session %s: resumed on launcher %s with updated settings", id, name)
 	if err := ctx.Err(); err != nil {
-		return false, refusal(notDelivered, err.Error(), nil)
+		return false, sessionexec.Refusal(termflow.NotDelivered, err.Error(), nil)
 	}
 	return true, nil
 }

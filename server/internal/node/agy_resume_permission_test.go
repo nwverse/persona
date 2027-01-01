@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -59,7 +60,7 @@ func TestAgyBackfillResumePreservesPermissionMode(t *testing.T) {
 				return len(f.trace("pane.report_agent_session")) > 0
 			})
 
-			wantCmd := withHerdrAgent(resumeHerdrAgent(agyAgent), "agy --model "+model+" --effort "+effort+tc.wantFlag+" --conversation "+convID)
+			wantCmd := classic.WithHerdrAgent(resumeHerdrAgent(agyAgent), "agy --model "+model+" --effort "+effort+tc.wantFlag+" --conversation "+convID)
 			wantArgv := inAgentEnv(n.dir, wantCmd, dquote)
 			got := f.trace("pane.report_agent_session")
 			if len(got) != 1 {

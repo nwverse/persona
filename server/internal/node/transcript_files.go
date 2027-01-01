@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
@@ -75,30 +76,30 @@ func (n *Node) readReason(id, missing string) string {
 // sessionStopCheck runs only on an explicit native session.info probe. A transcript or retained launch identifies the session.
 func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.SessionStopCheck, error) {
 	out := devicewire.SessionStopCheck{SessionID: wireids.SessionID(id)}
-	if n.state == nil || n.codices == nil || n.hosts == nil {
+	if n.state == nil || n.codexPool == nil || n.hosts == nil {
 		return out, nil
 	}
 	var history *proto.Session
 	var missing bool
 	if !n.execution().ObserveIdle(ctx, id, func(ctx context.Context) bool {
 		st, saved := n.state.Get(id)
-		path := n.transcriptPath(id)
-		src, registered := n.codexSource(id)
+		path := n.TranscriptPath(id)
+		src, registered := n.codexPool.Source(id)
 		if !registered {
-			src = codexSource{home: n.legacyCodexHome(), thread: id}
+			src = codexdaemon.NewSource(n.legacyCodexHome(), id, "")
 		}
-		if !rolloutUUID(src.thread) || src.home == "" || !n.codices.matchesSourceID(id, src) {
+		if !rolloutUUID(src.Thread()) || src.Home() == "" || !n.codexPool.MatchesSourceID(id, src) {
 			return false
 		}
 		missing = !saved && !registered && path == ""
 		if path != "" {
-			if rolloutID(path) == "" || rolloutThreadID(src.home, path) != src.thread {
+			if rolloutID(path) == "" || rolloutThreadID(src.Home(), path) != src.Thread() {
 				return false
 			}
 		} else if _, codex := n.codexArgv(st.Launcher()); !missing && (st.StartedAt().IsZero() || !codex) {
 			return false
 		}
-		archived := path != "" && codexPathArchived(src.home, path, nil)
+		archived := path != "" && codexPathArchived(src.Home(), path, nil)
 		if !n.stopInventoryClear(ctx, id, archived) {
 			return false
 		}
@@ -159,7 +160,7 @@ func (n *Node) knownSession(id string) bool {
 	if _, live := n.agent(id); live {
 		return true
 	}
-	if _, known := n.codexSource(id); known {
+	if _, known := n.codexPool.Source(id); known {
 		return true
 	}
 	_, known := n.state.Get(id)
@@ -208,10 +209,10 @@ func (b *startsBegun) within(id string, d time.Duration) bool {
 // codexLoaded: a ready Codex app-server of this machine has session id's thread loaded (codexOwner), with or without
 // a rollout yet.
 func (n *Node) codexLoaded(id string) bool {
-	if n.codices == nil {
+	if n.codexPool == nil {
 		return false
 	}
-	_, _, err := n.codexOwner(id)
+	_, _, err := n.codexPool.Owner(id)
 	return err == nil
 }
 
@@ -237,7 +238,7 @@ func (n *Node) recordsLoaded() bool {
 // (resumed under another profile or copied to another project: the new writes go to the new copy, the old one stays):
 // the newest is the one. A known path, reported by a hook or found here, is looked for again after half a minute, and
 // stays a candidate: a hook may name a file outside the directories searched.
-func (n *Node) transcriptPath(id string) string { return n.transcriptPathIn(id, nil) }
+func (n *Node) TranscriptPath(id string) string { return n.transcriptPathIn(id, nil) }
 
 // transcriptPathIn is transcriptPath with filesystem lookups shared by the list pass (nil: look up here).
 func (n *Node) transcriptPathIn(id string, pass *listRound) string {
@@ -270,24 +271,24 @@ func (n *Node) findOwnTranscriptPath(id string, pass *listRound) string {
 	if n.codexBlockedIn(id, pass.codexFacts()) {
 		return ""
 	}
-	if src, ok := n.codexSource(id); ok && !n.ownedAssistantSource(id) {
-		if src.path != "" && !pass.codexFacts().rolloutReadReady(src.home) {
+	if src, ok := n.codexPool.Source(id); ok && !n.ownedAssistantSource(id) {
+		if src.Path() != "" && !pass.codexFacts().rolloutReadReady(src.Home()) {
 			return ""
 		}
 		if p := n.codexAppHistoryPath(src, pass.rolloutFacts()); p != "" {
 			return p
 		}
-		if src.path != "" {
-			if resolved, err := resolveCodexRolloutPath(src.path, pass.files()); err == nil {
-				if resolved != src.path {
-					n.cacheCodexSourcePath(id, src.path, resolved)
+		if src.Path() != "" {
+			if resolved, err := resolveCodexRolloutPath(src.Path(), pass.files()); err == nil {
+				if resolved != src.Path() {
+					n.codexPool.CacheSourcePath(id, src.Path(), resolved)
 				}
 				return resolved
 			}
 		}
-		if p := rolloutPathIn(src.home, src.thread, pass.rolloutFacts()); p != "" {
-			if p != src.path {
-				n.cacheCodexSourcePath(id, src.path, p)
+		if p := rolloutPathIn(src.Home(), src.Thread(), pass.rolloutFacts()); p != "" {
+			if p != src.Path() {
+				n.codexPool.CacheSourcePath(id, src.Path(), p)
 			}
 			return p
 		}
@@ -405,7 +406,7 @@ func (n *Node) file(id string) (*transcript.File, error) {
 
 func (n *Node) exportFile(id string) (*transcript.File, error) {
 	unsupported := func() error {
-		return refusal(proto.CodeNodeOutdated, "The transcript is a database history projection.", nil)
+		return sessionexec.Refusal(proto.CodeNodeOutdated, "The transcript is a database history projection.", nil)
 	}
 	if _, _, projected := n.codexAppHistoryChat(id); projected {
 		return nil, unsupported()
@@ -446,7 +447,7 @@ func (n *Node) transcriptFile(id string) (*transcript.File, error) {
 			return nil, err
 		}
 	} else {
-		p := n.transcriptPath(id)
+		p := n.TranscriptPath(id)
 		if p == "" {
 			return nil, noTranscript{id}
 		}
@@ -493,7 +494,7 @@ func (n *Node) warmTranscripts(ctx context.Context) {
 // copied when its working directory moved). The session list's rev and updated_at read that file, so the items must
 // too (#1423). Relocate to another inode starts over. moved says it pointed the transcript elsewhere.
 func (n *Node) followCopy(id string, f *transcript.File) (moved bool) {
-	if p := n.transcriptPath(id); p != "" && p != f.Where() {
+	if p := n.TranscriptPath(id); p != "" && p != f.Where() {
 		f.Relocate(p)
 		return true
 	}

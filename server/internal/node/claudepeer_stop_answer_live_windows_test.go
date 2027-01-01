@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -52,7 +53,7 @@ func TestClaudeOutsideStopAnswerLiveWindows(t *testing.T) {
 	t.Logf("claude %s", strings.TrimSpace(string(version)))
 
 	n, _, home := herdrNode(t)
-	home = longPath(home)
+	home = localpath.LongPath(home)
 	n.home = home
 	config := filepath.Join(home, ".claude")
 	work := filepath.Join(home, "work")
