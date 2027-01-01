@@ -20,6 +20,24 @@ fn bare(name: &str) -> &str {
             return tool;
         }
     }
+    // CanonicalMCPToolName also accepts a runtime registration hash, but not another server's suffix.
+    let scoped = |s: &str| (8..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let candidate = name.trim();
+    let candidate = candidate.strip_prefix("default_api:").unwrap_or(candidate);
+    if let Some(rest) = candidate.strip_prefix("mcp_persona_") {
+        return rest
+            .split_once('_')
+            .filter(|(scope, _)| scoped(scope))
+            .map_or(rest, |(_, tool)| tool);
+    }
+    if let Some((server, tool)) = candidate
+        .strip_prefix("mcp(")
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| s.split_once('/'))
+        && (server == "persona" || server.strip_prefix("persona_").is_some_and(scoped))
+    {
+        return tool;
+    }
     name
 }
 
@@ -141,7 +159,11 @@ impl<'a> Call<'a> {
     }
 
     fn review(&self, body: &str, facts: &mut Evidence) {
-        let receipt = strict_receipt(body).unwrap_or_default();
+        // An explicit escalation is positive evidence even when another receipt key is repeated.
+        // Proof of an internal close is stricter: never let a duplicate grant permission to hide it.
+        let strict = strict_receipt(body);
+        let ambiguous = strict.is_none();
+        let receipt = strict.unwrap_or_else(|| serde_json::from_str(body).unwrap_or_default());
         let escalated = receipt["needs_user"] == true
             || receipt["owner_action"] == true
             || receipt["verdict"] == "needs_user"
@@ -158,7 +180,7 @@ impl<'a> Call<'a> {
                 if !matches!(self.input["user_check"], Value::Bool(_) | Value::Null) {
                     facts.block(Lock::Unknown);
                 }
-                facts.promoted_or_failed |= receipt["background"] != true || !no_error(&receipt);
+                facts.promoted_or_failed |= ambiguous || receipt["background"] != true || !no_error(&receipt);
             }
             Some("parked" | "rework") if !escalated => (),
             Some("needs_user" | "parked" | "rework") => facts.block(Lock::Pending),

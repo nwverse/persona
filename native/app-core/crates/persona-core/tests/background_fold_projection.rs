@@ -530,6 +530,47 @@ fn a_silent_finish_needs_an_unambiguous_internal_review_receipt_to_retire_noise(
 }
 
 #[test]
+fn review_escalation_survives_ambiguous_background_evidence() {
+    // A duplicate key cannot prove a quiet finish. It must not erase an explicit owner request either.
+    for (tool, verdict, receipt) in [
+        (
+            "mcp__persona__task_review",
+            "rework",
+            r#"{"x":1,"x":2,"needs_user":true}"#,
+        ),
+        (
+            "mcp__persona__task_review",
+            "parked",
+            r#"{"x":1,"x":2,"owner_action":true}"#,
+        ),
+        ("mcp_persona_01234567_task_review", "needs_user", "{}"),
+        ("mcp_persona_task_review", "needs_user", "{}"),
+        ("default_api:mcp(persona/task_review)", "needs_user", "{}"),
+    ] {
+        let input = round(
+            "supervision",
+            vec![call("a", tool, json!({"verdict":verdict})), result("a", receipt, false)],
+        );
+        let decision: Value = serde_json::from_str(&project_json(&input.to_string()).unwrap()).unwrap();
+        assert_eq!(decision, json!({"folds":false,"lock":"pending"}), "{input}");
+    }
+    for other in [
+        "mcp_persona_a2a_task_review",
+        "mcp__other__task_review",
+        "mcp(other/task_review)",
+    ] {
+        let input = round(
+            "patrol",
+            vec![
+                call("a", other, json!({"verdict":"needs_user"})),
+                result("a", "{}", false),
+            ],
+        );
+        check(&input, verdict(None, None));
+    }
+}
+
+#[test]
 fn only_exact_legacy_escalations_or_strict_internal_receipts_fold() {
     // The settled Go reader and Web's strictInternalEscalate accept both historical sentences.
     // Web's ordinary raw chat reader uses only the looser JSON background flag instead.
