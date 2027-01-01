@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
@@ -944,7 +945,7 @@ func TestServiceDeliverPendingBackoffStopsTightRetryLoopAndResetsOnExplicitRetry
 		// handPass fetches config at pass start, deliverNotes fetches fresh config, startInboxAgents fetches fresh config.
 		passDone := hub.configCalls >= configsBeforePass2+3
 		hub.mu.Unlock()
-		return row.Handling != nil && row.Handling.State == assistant.HandlingFailed && sent && passDone
+		return row.Handling != nil && row.Handling.State == record.HandlingFailed && sent && passDone
 	})
 	hub.mu.Lock()
 	hub.sendErr = nil
@@ -1230,7 +1231,7 @@ func TestServiceSweepInboxAgentsDeadSessionDetachesInsteadOfNoDraft(t *testing.T
 
 		waitUntil(t, 5*time.Second, "settled idle session fails with no_draft", func() bool {
 			it := readStoredInboxItem(t, st, itemID)
-			return it.Handling != nil && it.Handling.State == assistant.HandlingFailed
+			return it.Handling != nil && it.Handling.State == record.HandlingFailed
 		})
 
 		it := readStoredInboxItem(t, st, itemID)
@@ -1684,7 +1685,7 @@ func TestServiceDeadSessionRecoveryBackoffCapAndRetainsLost(t *testing.T) {
 			a := readStoredInboxItem(t, st, backoffID)
 			b := readStoredInboxItem(t, st, capID)
 			return a.Agent != nil && a.Agent.SessionID == "" && a.Agent.State == record.AgentQueued &&
-				b.Handling != nil && b.Handling.State == assistant.HandlingFailed
+				b.Handling != nil && b.Handling.State == record.HandlingFailed
 		})
 
 		hub.mu.Lock()
@@ -2118,16 +2119,16 @@ func TestShouldRejectSuggestForPendingNewMessages(t *testing.T) {
 		hasPendingNew     bool
 		want              bool
 	}{
-		{"no_pending_conclusion_done", assistant.SuggestConclusion, "done", false, false, false},
+		{"no_pending_conclusion_done", record.SuggestConclusion, "done", false, false, false},
 		{"no_pending_reply_under_policy", record.SuggestReply, "", true, false, false},
-		{"pending_conclusion_done_no_policy", assistant.SuggestConclusion, "done", false, true, true},
-		{"pending_conclusion_done_with_policy", assistant.SuggestConclusion, "done", true, true, true},
-		{"pending_conclusion_fyi_allowed", assistant.SuggestConclusion, "fyi", true, true, false},
+		{"pending_conclusion_done_no_policy", record.SuggestConclusion, "done", false, true, true},
+		{"pending_conclusion_done_with_policy", record.SuggestConclusion, "done", true, true, true},
+		{"pending_conclusion_fyi_allowed", record.SuggestConclusion, "fyi", true, true, false},
 		{"pending_reply_with_policy_rejected", record.SuggestReply, "", true, true, true},
 		{"pending_reply_without_policy_allowed", record.SuggestReply, "", false, true, false},
-		{"pending_agent_with_policy_rejected", assistant.SuggestAgent, "", true, true, true},
-		{"pending_agent_without_policy_allowed", assistant.SuggestAgent, "", false, true, false},
-		{"pending_todo_with_policy_allowed", assistant.SuggestTodo, "", true, true, false},
+		{"pending_agent_with_policy_rejected", record.SuggestAgent, "", true, true, true},
+		{"pending_agent_without_policy_allowed", record.SuggestAgent, "", false, true, false},
+		{"pending_todo_with_policy_allowed", record.SuggestTodo, "", true, true, false},
 		{"pending_recap_only_allowed", "", "", true, true, false},
 	}
 	for _, tc := range cases {
@@ -2389,7 +2390,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 
 		// T+32s: Turn 1 (which has not seen the debounced NoteNewMessages) tries to mark done -> MUST be rejected!
 		argsStale, _ := json.Marshal(map[string]any{
-			"kind":            assistant.SuggestConclusion,
+			"kind":            record.SuggestConclusion,
 			"outcome":         "done",
 			"text":            "Settled before seeing new message",
 			"recap":           "Closing early",
@@ -2431,7 +2432,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 
 		// Now concluding with the fresh processing_turn succeeds and leaves a clean closed item.
 		argsFresh, _ := json.Marshal(map[string]any{
-			"kind":            assistant.SuggestConclusion,
+			"kind":            record.SuggestConclusion,
 			"outcome":         "done",
 			"text":            "Handled after reading new message",
 			"recap":           "Settled cleanly",
@@ -2516,7 +2517,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 		})
 
 		argsDone, _ := json.Marshal(map[string]any{
-			"kind":            assistant.SuggestConclusion,
+			"kind":            record.SuggestConclusion,
 			"outcome":         "done",
 			"text":            "Completed",
 			"recap":           "All done",
@@ -2592,7 +2593,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 			"title": "FYI confirm", "last": "m3", "triaged_at": "m3", "tier": record.TierFYI,
 			"started_at": now.Add(-time.Hour), "updated_at": now.Add(-time.Minute),
 			"suggest_seq": 1,
-			"suggestion":  map[string]any{"version": 1, "kind": assistant.SuggestConclusion, "text": "FYI only", "at": now},
+			"suggestion":  map[string]any{"version": 1, "kind": record.SuggestConclusion, "text": "FYI only", "at": now},
 			"handling":    map[string]any{"owner": record.HandlingOwner, "state": record.HandlingDone, "machine_id": "server", "session_id": "s-fyi", "since": now},
 			"agent": map[string]any{
 				"state": record.AgentSkipped, "machine_id": "server", "session_id": "s-fyi", "of": "m3",
@@ -2804,7 +2805,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 
 		// Close cleanly via conclusion(done).
 		argsDone, _ := json.Marshal(map[string]any{
-			"kind": assistant.SuggestConclusion, "outcome": "done",
+			"kind": record.SuggestConclusion, "outcome": "done",
 			"text": "Resolved first round", "recap": "Closed", "processing_turn": "turn-before-done",
 		})
 		if res := svc.Tool(ctx, assistant.ToolCall{
@@ -2834,7 +2835,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 
 		// Submitting a new suggestion with the fresh processing_turn succeeds.
 		argsTodo, _ := json.Marshal(map[string]any{
-			"kind": assistant.SuggestTodo, "text": "Handle reopened follow-up",
+			"kind": record.SuggestTodo, "text": "Handle reopened follow-up",
 			"recap": "Reopened by new message", "processing_turn": freshTurn,
 		})
 		if res := svc.Tool(ctx, assistant.ToolCall{
@@ -2843,7 +2844,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 			t.Fatalf("inbox_suggest on reopened item failed: %+v", res)
 		}
 		reopened := readStoredInboxItem(t, st, itemID)
-		if reopened.DoneAt != nil || reopened.Suggestion == nil || reopened.Suggestion.Kind != assistant.SuggestTodo {
+		if reopened.DoneAt != nil || reopened.Suggestion == nil || reopened.Suggestion.Kind != record.SuggestTodo {
 			t.Fatalf("unexpected reopened item state: done_at=%v sug=%+v", reopened.DoneAt, reopened.Suggestion)
 		}
 	})
@@ -2962,7 +2963,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 		st.mu.Unlock()
 
 		argsDone, _ := json.Marshal(map[string]any{
-			"kind":            assistant.SuggestConclusion,
+			"kind":            record.SuggestConclusion,
 			"outcome":         "done",
 			"text":            "Settled before concurrent new message",
 			"recap":           "Closing",

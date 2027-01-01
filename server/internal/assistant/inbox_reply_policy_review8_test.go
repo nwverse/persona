@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -217,8 +218,8 @@ func TestInboxReplyPolicyReportedProgressCannotEvictRewriteAuthorizationLegacySc
 		t.Fatal(err)
 	}
 	h.Service.inbox.Hold()
-	for i := 0; i < chainMax; i++ {
-		h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: ChainReported, Detail: "synthetic-progress-" + strconv.Itoa(i)})
+	for i := 0; i < record.ChainMax; i++ {
+		h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: record.ChainReported, Detail: "synthetic-progress-" + strconv.Itoa(i)})
 	}
 	h.Service.inbox.Release()
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"Changed replacement after rewrite instruction eviction"}`); !errors.Is(err, record.ErrReplyPolicyDenied) {
@@ -388,7 +389,7 @@ func TestInboxReplyPolicyOmittedSourcesNonLarkCoverAllStagesLegacySchema(t *test
 		it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 		g := finalReviewInstallMirror(h, it, "Authorized non-Lark mirror before the source list changes")
 		entered := make(chan struct{})
-		once := newInboxReply(func() { close(entered) })
+		once := inboxsend.NewLease(func() { close(entered) })
 		once.Lock()
 		unlocked := false
 		defer func() {
@@ -396,7 +397,7 @@ func TestInboxReplyPolicyOmittedSourcesNonLarkCoverAllStagesLegacySchema(t *test
 				once.Unlock()
 			}
 		}()
-		h.Service.inbox.replies.Store(it.ID, once)
+		h.Service.inbox.leases.Store(it.ID, once)
 		result := make(chan error, 1)
 		go func() {
 			_, err := h.Service.replyInboxChecked(t.Context(), it.ID, g.Text, recoveryFreshID, false, nil, nil)
@@ -656,8 +657,8 @@ func TestInboxReplyPolicyReportedProgressCannotEvictRewriteAuthorization(t *test
 		t.Fatal(err)
 	}
 	h.Service.inbox.Hold()
-	for i := 0; i < chainMax; i++ {
-		h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: ChainReported, Detail: "synthetic-progress-" + strconv.Itoa(i)})
+	for i := 0; i < record.ChainMax; i++ {
+		h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: record.ChainReported, Detail: "synthetic-progress-" + strconv.Itoa(i)})
 	}
 	h.Service.inbox.Release()
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"Changed replacement after rewrite instruction eviction"}`); !replyPolicyDenied(err) {
@@ -737,7 +738,7 @@ func TestInboxReplyPolicyOmittedSourcesNonLarkCoverAllStages(t *testing.T) {
 		g := finalReviewInstallMirror(h, it, "Authorized non-Lark mirror before the source list changes")
 		h.in.setModel(fakeModel(t, `{"category":"ordinary_coordination"}`))
 		entered := make(chan struct{})
-		once := newInboxReply(func() { close(entered) })
+		once := inboxsend.NewLease(func() { close(entered) })
 		once.Lock()
 		unlocked := false
 		defer func() {
@@ -745,7 +746,7 @@ func TestInboxReplyPolicyOmittedSourcesNonLarkCoverAllStages(t *testing.T) {
 				once.Unlock()
 			}
 		}()
-		h.Service.inbox.replies.Store(it.ID, once)
+		h.Service.inbox.leases.Store(it.ID, once)
 		result := make(chan error, 1)
 		go func() {
 			_, err := h.Service.replyInboxChecked(t.Context(), it.ID, g.Text, recoveryFreshID, false, nil, nil)

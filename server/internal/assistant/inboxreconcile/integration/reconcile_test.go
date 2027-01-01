@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -711,7 +712,7 @@ func TestInboxReconcileFailedSaveRestoresFollow(t *testing.T) {
 		Last:      "1",
 		StartedAt: updatedAt,
 		UpdatedAt: updatedAt,
-		Follow: &assistant.InboxFollow{
+		Follow: &assistantwire.InboxFollow{
 			Who:     "CI",
 			CheckAt: &checkAt,
 			Due:     true,
