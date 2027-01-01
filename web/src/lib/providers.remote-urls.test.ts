@@ -169,6 +169,15 @@ describe("remote_base_url and machine_base_urls form state & payload", () => {
     // Turning off hub_relay on PUT sends explicit "off".
     const turnedOff = providerBody({ ...formFromView(withRelay), hub_relay: "off" }, withRelay, false, true, true);
     expect(turnedOff.hub_relay).toBe("off");
+
+    // Unsupported direct APIs (chat / responses) never emit hub_relay and do not treat hub_relay as an effective remote path.
+    for (const api of ["chat", "responses"] as const) {
+      const unsupported = ready({ kind: "api", api, hub_relay: "all" });
+      expect(providerBody(unsupported, null, false, true, true)).not.toHaveProperty("hub_relay");
+    }
+    // Direct Messages API remains eligible.
+    const msgApi = ready({ kind: "api", api: "messages", hub_relay: "all" });
+    expect(providerBody(msgApi, null, false, true, true).hub_relay).toBe("all");
   });
 });
 

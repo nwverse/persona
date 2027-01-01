@@ -71,6 +71,7 @@ type modelRelayHost struct {
 	dialedTotal  atomic.Int64
 	refusedTotal atomic.Int64
 	activeCount  atomic.Int64
+	serveCount   atomic.Int64
 }
 
 type modelRelayKey struct {
@@ -370,29 +371,54 @@ func (m *Machine) onModelRelayDial(ctx context.Context, params json.RawMessage) 
 	muxSide, httpSide := newHalfClosePipe()
 	d.modelRelay.dialedTotal.Add(1)
 
-	onMuxClose := func() {
+	var srv *http.Server
+	var ln *singleConnListener
+	var closing atomic.Bool
+	closeRelay := func() {
+		// Use atomic CAS instead of sync.Once so re-entrant calls from srv.Close() -> trackedHTTP.Close()
+		// return immediately without deadlocking.
+		if !closing.CompareAndSwap(false, true) {
+			return
+		}
 		d.modelRelay.release(sess)
 		streamCancel()
+		if ln != nil {
+			_ = ln.Close()
+		}
+		if srv != nil {
+			_ = srv.Close()
+		}
 	}
-	trackedMuxSide := &modelRelayTrackedConn{
-		HalfCloseConn: muxSide,
-		onClose:       onMuxClose,
-	}
-	mux.StartHalfClose(streamID, trackedMuxSide, true)
 
+	trackedHTTP := &modelRelayTrackedNetConn{
+		Conn:    httpSide,
+		onClose: closeRelay,
+	}
+	ln = newSingleConnListener(trackedHTTP)
 	rp := newModelRelayReverseProxy(targetURL, rt)
-	srv := &http.Server{
+	srv = &http.Server{
 		Handler:           rp,
 		ReadHeaderTimeout: 30 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return streamCtx },
 	}
-	ln := newSingleConnListener(httpSide)
+
+	// Ensure external session cuts (disconnect, revoke, manager shutdown) that cancel streamCtx also unblock
+	// singleConnListener.Accept and close srv so the Serve goroutine always exits promptly.
+	stopWatch := context.AfterFunc(streamCtx, closeRelay)
+
+	trackedMuxSide := &modelRelayTrackedConn{
+		HalfCloseConn: muxSide,
+		onClose:       closeRelay,
+	}
+	mux.StartHalfClose(streamID, trackedMuxSide, true)
+
+	d.modelRelay.serveCount.Add(1)
 	go func() {
 		defer func() {
-			_ = srv.Close()
+			stopWatch()
+			closeRelay()
 			_ = httpSide.Close()
-			d.modelRelay.release(sess)
-			streamCancel()
+			d.modelRelay.serveCount.Add(-1)
 		}()
 		_ = srv.Serve(ln)
 	}()
@@ -575,6 +601,19 @@ type modelRelayTrackedConn struct {
 
 func (c *modelRelayTrackedConn) Close() error {
 	err := c.HalfCloseConn.Close()
+	c.once.Do(c.onClose)
+	return err
+}
+
+// modelRelayTrackedNetConn runs onClose once when http.Server finishes serving and closes the pipe connection.
+type modelRelayTrackedNetConn struct {
+	net.Conn
+	onClose func()
+	once    sync.Once
+}
+
+func (c *modelRelayTrackedNetConn) Close() error {
+	err := c.Conn.Close()
 	c.once.Do(c.onClose)
 	return err
 }

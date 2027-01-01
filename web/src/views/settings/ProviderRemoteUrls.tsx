@@ -8,6 +8,7 @@ import {
   machineBaseUrlProblems,
   needsLoopbackRemoteHint,
   remoteBaseUrlProblem,
+  supportsHubRelay,
   type HubRelayMode,
   type MachineBaseUrlRow,
   type ProviderForm,
@@ -82,7 +83,7 @@ export function ProviderRemoteUrls({
         onToggle={onToggle}
         badge={open ? undefined : configured ? t("settings-providerwizard.remote_urls_configured") : t("settings-providerwizard.remote_urls_optional")}
       >
-        {hubRelayOn && (
+        {hubRelayOn && supportsHubRelay(f) && (
           <div className="flex min-w-0 flex-col gap-1.5 rounded-card bg-surface p-3 shadow-btn" data-provider-field="hub_relay">
             <label className="flex cursor-pointer items-start gap-2.5">
               <input

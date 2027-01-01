@@ -82,16 +82,38 @@ func rewriteRelayEnv(raw, relayURL string) string {
 			continue
 		}
 		rest := strings.TrimPrefix(trimmed, "export ")
-		k, _, ok := strings.Cut(rest, "=")
+		k, v, ok := strings.Cut(rest, "=")
 		if !ok {
 			continue
 		}
 		k = strings.TrimSpace(k)
 		if slices.Contains(relayBaseEnvKeys, k) {
 			lines[i] = k + "=" + relayURL
+		} else if k == "NO_PROXY" || k == "no_proxy" {
+			lines[i] = k + "=" + mergeRelayLoopbackNoProxy(parseRelayEnvValue(v))
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// parseRelayEnvValue extracts the unquoted assignment value from one provider env line, matching modelswitch.envLine.
+func parseRelayEnvValue(v string) string {
+	rest := strings.TrimLeft(v, " \t")
+	if rest != v && strings.HasPrefix(rest, "#") {
+		return ""
+	}
+	v = rest
+	if v != "" && (v[0] == '"' || v[0] == '\'') {
+		if end := strings.IndexByte(v[1:], v[0]); end >= 0 {
+			return v[1 : end+1]
+		}
+	}
+	for _, sep := range []string{" #", "\t#"} {
+		if i := strings.Index(v, sep); i >= 0 {
+			v = v[:i]
+		}
+	}
+	return strings.TrimSpace(v)
 }
 
 // NewManagedLaunchers builds an empty owner.

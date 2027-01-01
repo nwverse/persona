@@ -499,23 +499,34 @@ export function isLoopbackBaseUrl(raw: string): boolean {
   return false;
 }
 
-/** Whether the form has any configured remote URL, per-computer override row, or hub relay enabled. */
+/** Launchers and Messages direct API providers can use hub-relayed model gateways; Responses/Chat direct APIs cannot. */
+export function supportsHubRelay(f: Pick<ProviderForm, "kind" | "api">): boolean {
+  return f.kind !== "api" || !f.api || f.api === "messages";
+}
+
+/** Whether the form has any configured remote URL, per-computer override row, or supported hub relay enabled. */
 export function hasConfiguredRemoteBaseUrls(
-  f: Pick<ProviderForm, "remote_base_url" | "machine_base_urls"> & Partial<Pick<ProviderForm, "hub_relay">>,
+  f: Pick<ProviderForm, "remote_base_url" | "machine_base_urls"> & Partial<Pick<ProviderForm, "kind" | "api" | "hub_relay">>,
 ): boolean {
+  const relayOn =
+    (f.kind === undefined || supportsHubRelay({ kind: f.kind, api: f.api ?? "messages" })) &&
+    (f.hub_relay === "all" || f.hub_relay === "selected");
   return (
     !!f.remote_base_url.trim() ||
     f.machine_base_urls.some((row) => !!row.machine_id.trim() || !!row.url.trim()) ||
-    (f.hub_relay === "all" || f.hub_relay === "selected")
+    relayOn
   );
 }
 
-/** Whether the form provides at least one usable cross-computer path (remote_base_url, complete machine row, or hub relay). */
+/** Whether the form provides at least one usable cross-computer path (remote_base_url, complete machine row, or supported hub relay). */
 export function hasEffectiveRemoteBaseUrls(
-  f: Pick<ProviderForm, "remote_base_url" | "machine_base_urls"> & Partial<Pick<ProviderForm, "hub_relay" | "hub_relay_machines">>,
+  f: Pick<ProviderForm, "remote_base_url" | "machine_base_urls"> &
+    Partial<Pick<ProviderForm, "kind" | "api" | "hub_relay" | "hub_relay_machines">>,
 ): boolean {
+  const relayAllowed = f.kind === undefined || supportsHubRelay({ kind: f.kind, api: f.api ?? "messages" });
   const relayReady =
-    f.hub_relay === "all" || (f.hub_relay === "selected" && (f.hub_relay_machines ?? []).some((m) => !!m.trim()));
+    relayAllowed &&
+    (f.hub_relay === "all" || (f.hub_relay === "selected" && (f.hub_relay_machines ?? []).some((m) => !!m.trim())));
   return (
     relayReady ||
     !!f.remote_base_url.trim() ||
@@ -921,7 +932,7 @@ export function providerBody(
       body.machine_base_urls = nextMachineUrls;
     }
   }
-  if (hubRelayOn) {
+  if (hubRelayOn && supportsHubRelay(f)) {
     const nextMode: HubRelayMode = f.hub_relay === "all" || f.hub_relay === "selected" ? f.hub_relay : "off";
     const prevMode: HubRelayMode = old?.hub_relay === "all" || old?.hub_relay === "selected" ? old.hub_relay : "off";
     const nextMachines = nextMode === "selected" ? f.hub_relay_machines.map((m) => m.trim()).filter(Boolean) : [];

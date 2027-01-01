@@ -508,3 +508,50 @@ func TestModelRelaySecurityBoundaries(t *testing.T) {
 		t.Fatalf("pending machine dial = %v, want %s", err, nodeproto.ModelRelayCodePending)
 	}
 }
+
+// Regression test for P1 leak: when relay streams finish (either via Connection: close or link disconnect),
+// singleConnListener and http.Server must close promptly so Serve goroutines exit and activeCount/serveCount drop to 0.
+func TestModelRelayServeLoopClosesCleanlyWithoutLeak(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Connection", "close")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"done":true}`))
+	}))
+	defer upstream.Close()
+
+	rig := newModelRelayRig(t, func(_ context.Context, _, _ string) (ModelRelayTarget, error) {
+		return NewModelRelayTarget(upstream.URL, "", ""), nil
+	}, nil)
+	base := rig.proxy.RouteURL("leak_check_gw")
+
+	client := &http.Client{
+		Transport: &http.Transport{DisableKeepAlives: true},
+		Timeout:   5 * time.Second,
+	}
+	for range 5 {
+		req, err := http.NewRequest(http.MethodPost, base+"/v1/messages", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Close = true
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+	}
+
+	// Unbind closes idle pooled connections on the node proxy so the underlying model-* stream closes cleanly;
+	// verify all manager-side Serve goroutines and active sessions drain to 0 (no listener/server goroutine leak).
+	rig.proxy.Unbind(rig.conn)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if rig.devs.modelRelay.serveCount.Load() == 0 && rig.devs.modelRelay.activeCount.Load() == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("relay Serve loop leaked after stream close: serveCount=%d activeCount=%d",
+		rig.devs.modelRelay.serveCount.Load(), rig.devs.modelRelay.activeCount.Load())
+}

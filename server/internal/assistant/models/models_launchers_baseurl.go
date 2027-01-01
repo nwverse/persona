@@ -44,9 +44,22 @@ func (l StoredLauncher) hubRelay() string {
 	}
 }
 
+// supportsHubRelay reports whether provider l is on a managed delivery path that implements hub relay
+// (launchers and direct Messages API providers, matching NodeLaunchersFor and ResolveModelRelayTarget;
+// excludes Local launchers, Fallback composites, and direct non-Messages API providers such as chat/responses).
+func supportsHubRelay(l StoredLauncher) bool {
+	if l.Local || l.Kind == proto.KindFallback {
+		return false
+	}
+	if l.Kind == "api" && !MessagesAPI(l.API) {
+		return false
+	}
+	return true
+}
+
 // hubRelayEnabledFor reports whether provider l is configured to relay requests for machine through the hub.
 func (c *Component) hubRelayEnabledFor(l StoredLauncher, machine string) bool {
-	if l.Local || l.Kind == proto.KindFallback {
+	if !supportsHubRelay(l) {
 		return false
 	}
 	switch l.HubRelay {
@@ -68,9 +81,23 @@ func (c *Component) modelRelayNodeAnnounced(machine string) bool {
 	return ok && nodes.NodeAnnounced(machine, nodeproto.ModelRelay)
 }
 
+// runtimeBaseEnvName returns the single gateway Base URL environment variable read by provider l's runtime,
+// matching server/internal/node/machineops/launchers/managed.go ManagedEnv.
+func runtimeBaseEnvName(l StoredLauncher) string {
+	switch l.AgentType() {
+	case "codex":
+		return "OPENAI_BASE_URL"
+	case "agy":
+		return "GOOGLE_GEMINI_BASE_URL"
+	default:
+		return "ANTHROPIC_BASE_URL"
+	}
+}
+
 // HubUpstreamBaseURL returns the authoritative Base URL the manager itself dials when relaying provider l for a remote
-// computer: the hub's own MachineBaseURLs entry if present, otherwise the provider's effective stored Base URL (including
-// any loopback ANTHROPIC_BASE_URL / channel env override).
+// computer: the hub's own MachineBaseURLs entry if present, otherwise provider l's effective Base URL honoring the last
+// assignment of l's own runtime env variable (including non-loopback overrides, with blank restoring the stored/channel
+// Base URL for channel aliases).
 func (c *Component) HubUpstreamBaseURL(ctx context.Context, l StoredLauncher) string {
 	if len(l.MachineBaseURLs) != 0 {
 		if hub := c.hubMachine(ctx); hub != "" {
@@ -82,28 +109,20 @@ func (c *Component) HubUpstreamBaseURL(ctx context.Context, l StoredLauncher) st
 		}
 	}
 	stored := l.LaunchBaseURL()
-	effective := stored
 	if l.EnvSealed != "" {
 		if env, err := c.OpenKey(l.EnvSealed); err == nil {
-			for _, name := range baseEnvNames(l.ChannelAlias) {
-				base, ok := EnvValue(env, name)
-				if !ok {
-					continue
+			if base, ok := EnvValue(env, runtimeBaseEnvName(l)); ok {
+				base = strings.TrimSpace(base)
+				if base != "" {
+					return launchBase(l, base)
 				}
-				if l.ChannelAlias != "" && strings.TrimSpace(base) == "" {
-					if strings.TrimSpace(stored) != "" {
-						effective = stored
-					}
-					continue
-				}
-				if l.ChannelAlias == "" || loopbackBase(base) {
-					effective = base
-					break
+				if l.ChannelAlias == "" {
+					return ""
 				}
 			}
 		}
 	}
-	return effective
+	return stored
 }
 
 // loopbackBase: base is an http(s) address whose host is this computer's own (localhost, 127.0.0.0/8, ::1).

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/devices"
@@ -161,19 +162,25 @@ func TestExecutionChannelHubRelayAliasesAndFold(t *testing.T) {
 		t.Fatalf("ChannelView = %+v", chView)
 	}
 
-	for _, aliasName := range []string{"hubch-claude", "hubch-codex"} {
-		alias, ok := s.ManagedNamed(ctx, aliasName)
+	for _, tc := range []struct {
+		alias string
+		want  string
+	}{
+		{alias: "hubch-claude", want: "http://127.0.0.1:18080"},
+		{alias: "hubch-codex", want: "http://127.0.0.1:18080/v1"},
+	} {
+		alias, ok := s.ManagedNamed(ctx, tc.alias)
 		if !ok {
-			t.Fatalf("missing channel alias %q", aliasName)
+			t.Fatalf("missing channel alias %q", tc.alias)
 		}
 		if alias.HubRelay != proto.HubRelayAll {
-			t.Fatalf("alias %s HubRelay = %q, want all", aliasName, alias.HubRelay)
+			t.Fatalf("alias %s HubRelay = %q, want all", tc.alias, alias.HubRelay)
 		}
 		if reason := s.ScopeReason(alias, "mac"); reason != "" {
-			t.Fatalf("alias %s ScopeReason(mac) = %q, want empty", aliasName, reason)
+			t.Fatalf("alias %s ScopeReason(mac) = %q, want empty", tc.alias, reason)
 		}
-		if target, err := s.ResolveModelRelayTarget(ctx, "mac", aliasName); err != nil || target.UpstreamURL() != "http://127.0.0.1:18080" {
-			t.Fatalf("alias %s ResolveModelRelayTarget = %+v, err=%v", aliasName, target, err)
+		if target, err := s.ResolveModelRelayTarget(ctx, "mac", tc.alias); err != nil || target.UpstreamURL() != tc.want {
+			t.Fatalf("alias %s ResolveModelRelayTarget = %+v, err=%v, want %q", tc.alias, target, err, tc.want)
 		}
 	}
 
@@ -194,4 +201,120 @@ func TestExecutionChannelHubRelayAliasesAndFold(t *testing.T) {
 		t.Fatalf("selected without machines = %v, want errHubRelayEmpty", err)
 	}
 	_ = devices.NewModelRelayTarget
+}
+
+// Regression test for P1 channel alias upstream resolution:
+//   - each alias resolves its own runtime env var (ANTHROPIC_BASE_URL for Claude, OPENAI_BASE_URL for Codex,
+//     GOOGLE_GEMINI_BASE_URL for agy), never picking another runtime's loopback override;
+//   - non-loopback env overrides are honored (last assignment wins);
+//   - blank final assignment on a channel alias falls back to the stored/endpoint Base URL.
+func TestHubUpstreamBaseURLPerAliasEnvResolution(t *testing.T) {
+	s, _ := hubRelayService(t, map[string][]string{"mac": {nodeproto.ModelRelay}})
+	ctx := context.Background()
+
+	modeAll := proto.HubRelayAll
+	envText := strings.Join([]string{
+		"ANTHROPIC_BASE_URL=http://127.0.0.1:19001",
+		"ANTHROPIC_BASE_URL=https://claude-override.example.com/gw/v1",
+		"OPENAI_BASE_URL=http://127.0.0.1:19002/v1",
+		"GOOGLE_GEMINI_BASE_URL=https://gemini-override.example.com",
+	}, "\n")
+	err := s.SaveChannel(ctx, proto.ChannelConfig{
+		Name:     "multich",
+		BaseURL:  "http://127.0.0.1:18080",
+		APIKey:   "sk-multich-0000",
+		Env:      &envText,
+		HubRelay: &modeAll,
+		Endpoints: []proto.ChannelEndpoint{
+			{Protocol: proto.ProtocolAnthropicMessages},
+			{Protocol: proto.ProtocolOpenAIResponses},
+			{Protocol: proto.ProtocolGeminiNative},
+		},
+		Models: []proto.ChannelModel{{Canonical: "m1"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("SaveChannel: %v", err)
+	}
+
+	// Claude alias must get its own last non-loopback ANTHROPIC_BASE_URL (normalized without trailing /v1),
+	// NOT Codex's loopback OPENAI_BASE_URL and NOT the stored channel URL.
+	if target, err := s.ResolveModelRelayTarget(ctx, "mac", "multich-claude"); err != nil || target.UpstreamURL() != "https://claude-override.example.com/gw" {
+		t.Fatalf("multich-claude target = %+v err=%v, want https://claude-override.example.com/gw", target, err)
+	}
+	// Codex alias must get its own OPENAI_BASE_URL, NOT Claude's ANTHROPIC_BASE_URL.
+	if target, err := s.ResolveModelRelayTarget(ctx, "mac", "multich-codex"); err != nil || target.UpstreamURL() != "http://127.0.0.1:19002/v1" {
+		t.Fatalf("multich-codex target = %+v err=%v, want http://127.0.0.1:19002/v1", target, err)
+	}
+	// Antigravity alias must get its own GOOGLE_GEMINI_BASE_URL.
+	if target, err := s.ResolveModelRelayTarget(ctx, "mac", "multich-agy"); err != nil || target.UpstreamURL() != "https://gemini-override.example.com" {
+		t.Fatalf("multich-agy target = %+v err=%v, want https://gemini-override.example.com", target, err)
+	}
+
+	// Blank final assignment on a channel alias restores the stored/endpoint URL rather than picking another runtime's env.
+	blankEnv := "ANTHROPIC_BASE_URL=http://127.0.0.1:19001\nANTHROPIC_BASE_URL=\nOPENAI_BASE_URL=http://127.0.0.1:19002/v1"
+	if err := s.SaveChannel(ctx, proto.ChannelConfig{
+		Name:     "blankch",
+		BaseURL:  "http://127.0.0.1:18081",
+		APIKey:   "sk-blankch-0000",
+		Env:      &blankEnv,
+		HubRelay: &modeAll,
+		Endpoints: []proto.ChannelEndpoint{
+			{Protocol: proto.ProtocolAnthropicMessages},
+			{Protocol: proto.ProtocolOpenAIResponses},
+		},
+		Models: []proto.ChannelModel{{Canonical: "m1"}},
+	}, nil); err != nil {
+		t.Fatalf("SaveChannel blankch: %v", err)
+	}
+	if target, err := s.ResolveModelRelayTarget(ctx, "mac", "blankch-claude"); err != nil || target.UpstreamURL() != "http://127.0.0.1:18081" {
+		t.Fatalf("blankch-claude target = %+v err=%v, want http://127.0.0.1:18081", target, err)
+	}
+}
+
+// Regression test for P2: direct API providers with api=chat or api=responses are not delivered to nodes and must
+// never enter hub relay eligibility, so directBase with via_machine keeps failing closed with err_scope_loopback.
+func TestHubRelayExcludesUnsupportedDirectAPIs(t *testing.T) {
+	s, _ := hubRelayService(t, map[string][]string{"mac": {nodeproto.ModelRelay}})
+	ctx := context.Background()
+
+	for _, api := range []string{"chat", "responses"} {
+		l := StoredLauncher{
+			ManagedLauncher: proto.ManagedLauncher{
+				Kind:    "api",
+				API:     api,
+				Name:    "direct_" + api,
+				BaseURL: "http://127.0.0.1:8088",
+				Model:   "m1",
+			},
+			HubRelay:   proto.HubRelayAll,
+			ViaMachine: "mac",
+		}
+		if s.hubRelayEnabledFor(l, "mac") {
+			t.Fatalf("kind=api api=%s must not be hub-relay eligible", api)
+		}
+		if reason := s.ScopeReason(l, "mac"); reason != "err_scope_loopback" {
+			t.Fatalf("kind=api api=%s ScopeReason(mac) = %q, want err_scope_loopback", api, reason)
+		}
+		if _, err := s.directBase(ctx, l, "mac"); err == nil {
+			t.Fatalf("kind=api api=%s directBase(mac) unexpectedly succeeded for loopback gateway", api)
+		}
+	}
+
+	// Direct Messages API remains supported for hub relay.
+	msgAPI := StoredLauncher{
+		ManagedLauncher: proto.ManagedLauncher{
+			Kind:    "api",
+			API:     "messages",
+			Name:    "direct_messages",
+			BaseURL: "http://127.0.0.1:8088",
+			Model:   "m1",
+		},
+		HubRelay: proto.HubRelayAll,
+	}
+	if !s.hubRelayEnabledFor(msgAPI, "mac") {
+		t.Fatal("kind=api api=messages must remain hub-relay eligible")
+	}
+	if reason := s.ScopeReason(msgAPI, "mac"); reason != "" {
+		t.Fatalf("kind=api api=messages ScopeReason(mac) = %q, want empty", reason)
+	}
 }

@@ -111,3 +111,66 @@ func TestManagedLaunchersModelRelayRewrite(t *testing.T) {
 		t.Fatalf("direct_claude BaseURL was unexpectedly altered: %q", dir.BaseURL)
 	}
 }
+
+// Regression test for P2: when a relayed provider's saved Env defines restrictive NO_PROXY / no_proxy
+// (which apply after l.NoProxy and mirror to both spellings), loopback bypass hosts must be merged into
+// those env assignments so node-local HTTP_PROXY/HTTPS_PROXY cannot hijack 127.0.0.1 relay traffic.
+func TestManagedLaunchersModelRelayMergesEnvNoProxy(t *testing.T) {
+	proxy := netdiag.NewModelRelayProxy(nil)
+	t.Cleanup(func() { _ = proxy.Close() })
+
+	m := machineops.NewManagedLaunchers()
+	m.SetModelRelay(proxy)
+
+	m.SetManaged([]proto.ManagedLauncher{
+		{
+			Name:        "relayed_env_noproxy",
+			Agent:       "claude",
+			BaseURL:     "http://127.0.0.1:8088",
+			APIKey:      "sk-claude-noproxy",
+			Model:       "m1",
+			Env:         "NO_PROXY=\"corp.example.com\"\nexport no_proxy=internal.example.com # keep bypass\nHTTP_PROXY=http://10.0.0.1:3128",
+			RelayViaHub: true,
+		},
+		{
+			Name:        "relayed_codex_single_noproxy",
+			Agent:       "codex",
+			BaseURL:     "http://127.0.0.1:8089/v1",
+			APIKey:      "sk-codex-noproxy",
+			Model:       "gpt-test",
+			Env:         "NO_PROXY=only.example.com",
+			RelayViaHub: true,
+		},
+	})
+
+	cl, ok := m.Launcher("relayed_env_noproxy")
+	if !ok {
+		t.Fatal("missing relayed_env_noproxy")
+	}
+	clEnv := ManagedEnv(cl)
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		got := codexstart.EnvValue(clEnv, key)
+		if !strings.Contains(got, "127.0.0.1") || !strings.Contains(got, "localhost") || !strings.Contains(got, "::1") {
+			t.Fatalf("claude %s = %q, want loopback bypasses merged", key, got)
+		}
+	}
+	if got := codexstart.EnvValue(clEnv, "NO_PROXY"); !strings.Contains(got, "corp.example.com") {
+		t.Fatalf("claude NO_PROXY = %q, lost original entry", got)
+	}
+	if got := codexstart.EnvValue(clEnv, "no_proxy"); !strings.Contains(got, "internal.example.com") {
+		t.Fatalf("claude no_proxy = %q, lost original entry", got)
+	}
+
+	// Single-spelling NO_PROXY in provider env mirrors to no_proxy and both must keep loopback bypasses.
+	cx, ok := m.Launcher("relayed_codex_single_noproxy")
+	if !ok {
+		t.Fatal("missing relayed_codex_single_noproxy")
+	}
+	cxEnv := ManagedEnv(cx)
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		got := codexstart.EnvValue(cxEnv, key)
+		if !strings.Contains(got, "127.0.0.1") || !strings.Contains(got, "only.example.com") {
+			t.Fatalf("codex %s = %q, want both loopback and only.example.com", key, got)
+		}
+	}
+}
