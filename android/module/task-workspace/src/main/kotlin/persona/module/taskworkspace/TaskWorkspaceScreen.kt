@@ -18,6 +18,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import persona.core.contracts.generated.CoreTaskPhase
+import persona.core.contracts.generated.TaskSummary
 import persona.core.contracts.generated.TodoBoardSectionKey
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
@@ -190,24 +191,10 @@ internal fun TaskWorkspaceContent(
         } ?: LinkedHashMap()
     }
     // Resolve linked-task titles and status from the current workspace projection only; OKR state
-    // never stores titles, so deleted/unauthorized tasks fall back to a short-ID placeholder.
+    // never stores titles. Unhydrated board entries (raw ID fallback) fail closed to a placeholder
+    // instead of rendering a clickable id, and deleted/unauthorized tasks are absent.
     val okrTaskResolver: (String) -> OkrLinkedTask? = remember(openCardsById, state.taskSummaries) {
-        val cards = openCardsById
-        val summaries = state.taskSummaries
-        { taskId ->
-            val card = cards[taskId]
-            val summary = summaries[taskId]
-            val title = card?.title?.takeIf { it.isNotBlank() }
-                ?: summary?.title?.raw?.trim()?.takeIf { it.isNotEmpty() }
-            if (title == null) {
-                null
-            } else {
-                val status = card?.let { bucketStatus(it.bucket) }
-                    ?: summary?.let { phaseStatus(it.phase) }
-                    ?: Status.Unknown
-                OkrLinkedTask(id = taskId, title = title, status = status)
-            }
-        }
+        { taskId -> resolveOkrLinkedTask(taskId, openCardsById, state.taskSummaries) }
     }
     val directionOptions = remember(state.effectiveBoard, state.directions) {
         TaskWorkspaceProjection.buildDirectionOptions(state.effectiveBoard, state.directions)
@@ -539,6 +526,29 @@ internal fun phaseStatus(phase: CoreTaskPhase): Status = when (phase) {
     CoreTaskPhase.Idle -> Status.Idle
     CoreTaskPhase.Done, CoreTaskPhase.Cancelled -> Status.Muted
     is CoreTaskPhase.Unknown -> Status.Unknown
+}
+
+/**
+ * Resolves a linked KR task from the current workspace projection. A board entry whose title was
+ * not hydrated (`hasResolvedTitle == false`, title is only the raw id) does not qualify; the caller
+ * then renders the non-interactive short-ID placeholder instead of a clickable raw id.
+ */
+internal fun resolveOkrLinkedTask(
+    taskId: String,
+    cards: Map<String, WorkspaceTaskCard>,
+    summaries: Map<String, TaskSummary>,
+): OkrLinkedTask? {
+    val card = cards[taskId]
+    val summary = summaries[taskId]
+    val title = if (card?.hasResolvedTitle == true) {
+        card.title.takeIf { it.isNotBlank() }
+    } else {
+        summary?.title?.raw?.trim()?.takeIf { it.isNotEmpty() }
+    } ?: return null
+    val status = card?.let { bucketStatus(it.bucket) }
+        ?: summary?.let { phaseStatus(it.phase) }
+        ?: Status.Unknown
+    return OkrLinkedTask(id = taskId, title = title, status = status)
 }
 
 private fun readGroupingPref(context: Context): WorkspaceGrouping {

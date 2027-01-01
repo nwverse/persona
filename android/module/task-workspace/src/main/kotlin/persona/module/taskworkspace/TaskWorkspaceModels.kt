@@ -832,8 +832,10 @@ class TaskWorkspaceModel(
 
             _state.update { prev ->
                 val loadedBoard = (boardResult as? TaskWorkspaceOutcome.Loaded)?.value
+                // The active-task fetch is authoritative for this refresh: replace rather than
+                // merge so a task that closed or left the scope loses its stale title/phase.
                 val nextSummaries = if (tasksResult is TaskWorkspaceOutcome.Loaded) {
-                    prev.taskSummaries + tasksResult.value.tasks.associateBy { it.id.raw }
+                    tasksResult.value.tasks.associateBy { it.id.raw }
                 } else {
                     prev.taskSummaries
                 }
@@ -989,6 +991,9 @@ class TaskWorkspaceModel(
         if (_state.value.scopeKey != scopeId) return
         val seq = okrRequestSeq.incrementAndGet()
         overviewSeq.incrementAndGet()
+        // Abort any in-flight notes/points pages from the previous snapshot generation: their
+        // per-key tokens no longer match, so a late page cannot merge into the refreshed snapshot.
+        detailSeqByKey.clear()
         val sameDirection = _state.value.okr.directionId == cleanDir
         val hasPrevious = sameDirection && _state.value.okr.snapshot != null
         _state.update { prev ->

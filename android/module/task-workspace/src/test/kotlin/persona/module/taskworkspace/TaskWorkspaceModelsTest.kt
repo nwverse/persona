@@ -669,6 +669,78 @@ class TaskWorkspaceModelsTest {
         assertEquals("acct_b\u0000mgr_2", modelB.state.value.scopeKey)
         assertNotEquals(modelA.state.value.scopeKey, modelB.state.value.scopeKey)
     }
+
+    @Test
+    fun linkedTaskResolverFailsClosedForUnhydratedBoardEntries() {
+        val hydrated = WorkspaceTaskCard(
+            id = "t1", title = "Known title", hasResolvedTitle = true,
+            bucket = TodoBoardSectionKey.InProgress,
+        )
+        val unhydrated = WorkspaceTaskCard(
+            id = "t2", title = "t2", hasResolvedTitle = false,
+            bucket = TodoBoardSectionKey.InProgress,
+        )
+        val cards = mapOf("t1" to hydrated, "t2" to unhydrated)
+        val summaries = mapOf("t1" to summary("t1", "Known title"))
+
+        assertEquals("Known title", resolveOkrLinkedTask("t1", cards, summaries)?.title)
+        // Raw-id fallback must not be presented as a clickable task.
+        assertNull(resolveOkrLinkedTask("t2", cards, emptyMap()))
+        // A summary alone is enough even without a board card.
+        assertEquals("Known title", resolveOkrLinkedTask("t1", emptyMap(), summaries)?.title)
+        assertNull(resolveOkrLinkedTask("missing", cards, summaries))
+    }
+
+    @Test
+    fun taskSummariesAreReplacedByAuthoritativeActiveRefresh() = runTest {
+        val first = TaskList(
+            tasks = listOf(summary("t1", "First title")),
+            counts = TaskListCounts(open = 1, closed = 0, needsYou = 0),
+        )
+        val fake = FakeTaskWorkspaceApi(openTasks = first)
+        val model = TaskWorkspaceModel(api = fake)
+
+        model.loadAll(active = true)
+        assertEquals("First title", model.state.value.taskSummaries["t1"]?.title?.raw)
+
+        // The active-only refresh omits the now-closed task; the stale title must be pruned.
+        fake.openTasks = TaskList(
+            tasks = emptyList(),
+            counts = TaskListCounts(open = 0, closed = 0, needsYou = 0),
+        )
+        model.loadAll(active = true)
+        assertNull(model.state.value.taskSummaries["t1"])
+    }
+
+    @Test
+    fun staleNotesPageIsDiscardedAfterSnapshotRefresh() = runTest {
+        val gate = CompletableDeferred<OkrNotePageWire>()
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ -> snapshotWire(dir) },
+            notesPage = { _, _, _, _ -> gate.await() },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        val pageJob = async { model.loadMoreKrNotes("kr_1") }
+        testScheduler.runCurrent()
+
+        // A snapshot refresh starts a new generation and invalidates the in-flight page token.
+        model.loadDirectionOkr("dir_1")
+        gate.complete(
+            OkrNotePageWire(
+                items = listOf(
+                    OkrProgressNoteWire(id = "late_1", krId = "kr_1", text = "stale generation"),
+                ),
+                nextCursor = null,
+            ),
+        )
+        pageJob.join()
+
+        val ids = model.state.value.okr.notesFor("kr_1").map { it.id }
+        assertEquals(listOf("n_1", "n_2"), ids)
+        assertTrue("stale page must not merge", "late_1" !in ids)
+    }
 }
 
 internal class FakeTaskWorkspaceApi(
@@ -681,6 +753,10 @@ internal class FakeTaskWorkspaceApi(
     var overview: (suspend (String?) -> OkrOverviewResponseWire)? = null,
     var okrFailure: Throwable? = null,
     var overviewFailure: Throwable? = null,
+    var openTasks: TaskList = TaskList(
+        tasks = emptyList(),
+        counts = TaskListCounts(open = 0, closed = 0, needsYou = 0),
+    ),
 ) : TaskWorkspaceApi {
     override suspend fun getBoard(query: WorkspaceBoardQuery, manager: String?): TodoBoardProjection {
         boardError?.let { throw it }
@@ -699,8 +775,7 @@ internal class FakeTaskWorkspaceApi(
     override suspend fun getRepositories(manager: String?): WorkspaceRepositoriesResponse =
         WorkspaceRepositoriesResponse()
 
-    override suspend fun getOpenTasks(limit: Int, manager: String?): TaskList =
-        TaskList(tasks = emptyList(), counts = TaskListCounts(open = 0, closed = 0, needsYou = 0))
+    override suspend fun getOpenTasks(limit: Int, manager: String?): TaskList = openTasks
 
     override suspend fun reorganize(request: WorkspaceReorganizeRequest, manager: String?): WorkspaceReorganizeResult {
         reorganizeError?.let { throw it }
