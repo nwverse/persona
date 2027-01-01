@@ -1431,6 +1431,49 @@ and the original bytes of kept views. It also checks the original expectations a
 which shares the model reference parser. It requires different binaries and counts successful generated requests
 per projection so that two broken adapters cannot pass by rejecting every input.
 
+### Paired results for the twelve new projections (#52526)
+
+The initial profile on `a158e6458247` ranked eight cases above 20 µs at p50; the other four were below 9 µs.
+For the paired experiment both trees include the later tool-name implementation and its default features. A is
+`d0955a90b4b4` plus just that benchmark commit. B is `6c174d07b607`. The same 95 Cargo artifacts matched on
+profiles, features and targets. Both builds used Rust 1.98.0 on Linux x86_64 (Xeon Platinum 8457C, ext4), fat LTO,
+one codegen unit, the same directory and the same lockfile. The experiment ran the saved executables on logical
+CPU 55, in the order above, without a concurrent build or profiler. All 739,584 raw timings are included. Values
+are **A → B** per iteration; positive reductions mean faster. The last column counts pairs with a lower B median.
+
+| Case | p50 (µs) | p50 reduction | p99 (µs) | Alloc calls | Requested bytes | Lower p50 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `side_fold.512+128` | 226.299 → 161.370 | +28.7% | 394.831 → 258.829 | 2,552 → 1,005 | 376,410 → 290,370 | 6/6 |
+| `fold_changes.96` | 176.155 → 116.826 | +33.7% | 272.341 → 175.962 | 825 → 60 | 192,712 → 9,726 | 6/6 |
+| `background_fold.514` | 99.491 → 63.182 | +36.5% | 184.281 → 94.501 | 118 → 10 | 27,632 → 18,720 | 6/6 |
+| `counts_views.8x8` | 81.424 → 56.847 | +30.2% | 114.869 → 97.822 | 1,241 → 207 | 74,689 → 66,872 | 6/6 |
+| `deep_links.parse78` | 80.768 → 70.030 | +13.3% | 126.462 → 135.514 | 874 → 350 | 34,461 → 17,531 | 6/6 |
+| `model_names.corpus164` | 75.289 → 44.441 | +41.0% | 123.991 → 85.552 | 1,583 → 660 | 34,385 → 10,274 | 6/6 |
+| `fold_sources.68` | 62.636 → 7.733 | +87.7% | 129.877 → 12.809 | 422 → 50 | 11,664 → 4,890 | 6/6 |
+| `file_kinds.paths426` | 19.708 → 18.771 | +4.8% | 28.990 → 28.488 | 423 → 0 | 1,510 → 0 | 6/6 |
+| `link_routing.urls50` | 8.927 → 8.530 | +4.4% | 17.228 → 14.696 | 0 → 0 | 0 → 0 | 6/6 |
+| `token_count.labels52` | 3.419 → 3.366 | +1.6% | 5.877 → 6.065 | 52 → 52 | 504 → 504 | 5/6 |
+| `card_actions.corpus37` | 1.404 → 1.367 | +2.6% | 1.540 → 1.949 | 36 → 36 | 6,614 → 6,614 | 6/6 |
+| `permission_title.corpus16` | 0.518 → 0.522 | -0.8% | 0.554 → 0.558 | 0 → 0 | 0 → 0 | 3/6 |
+
+All eight edited workloads had lower medians in every pair (48/48) and fewer requests and bytes. The other
+38 rows were unchanged in both allocation columns. Side placements borrow IDs and reuse edge slots; background
+rounds keep seen IDs but drop settled call details. Changes reuse line tables and the Myers frontier, preserving
+the original limits before removing equal ends. Sources stop only after every retained page has a title and the
+list is full. That happens early in this workload; a late title can still require every search. Deep links and
+count views borrow unescaped fields. Model labels append words directly. Short ASCII suffixes use the stack;
+Unicode and long suffixes retain the original lowercase path.
+
+**Limits.** Seven optimized p99s fell. The deep-link p99 rose 7.2% despite six lower medians and 524 fewer
+requests per batch. Of the four unmodified new workloads, permission titles rose at p50 and p99, and card actions
+and token count rose at p99. Of the 34 earlier controls, 19 rose at p50 (range: 6.7% faster to 4.3% slower) and
+20 at p99 (largest rise: 41.4% for `triage.retries256`). `triage.groups256`, both Inbox rows, `chat_search.context`
+and `turns.append` were slower at p50 in every pair. These shared-host results do not isolate the reason for
+control drift or predict device latency. The PR linked to #52526 lists every control.
+
+The C differential (seed 52526) matched all 16,652 outputs, including 948 original inputs, 222 empty buffers and
+1,569 nonempty URL refusals. The twelve domains account for 15,586 comparisons; the rest cover session search.
+
 ### Before and after (#51759)
 
 Linux x86_64, Xeon Platinum 8260, Rust 1.98.0, release (fat LTO, one codegen unit). A is benchmark-only
