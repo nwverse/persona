@@ -434,7 +434,7 @@ func (h *Host) AdoptPane(ctx context.Context, pane host.PaneRef, cwd string) err
 
 // windowsDirectoryCommand changes directory to dir in PowerShell before running command.
 func windowsDirectoryCommand(dir, command string) string {
-	return "Set-Location -LiteralPath '" + strings.ReplaceAll(dir, "'", "''") + "'; " + command
+	return "Set-Location -LiteralPath " + osproc.PowerShellQuote(dir) + "; " + command
 }
 
 // Launchable: Run would still take a command in pane, a terminal this host made whose one launch is unused.

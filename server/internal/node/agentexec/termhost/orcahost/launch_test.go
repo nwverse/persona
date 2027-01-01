@@ -378,3 +378,12 @@ func TestOrcaLaunchShellNormalizesWindowsPowerShell(t *testing.T) {
 		}
 	})
 }
+
+func TestWindowsDirectoryCommandEscapesUnicodeQuotes(t *testing.T) {
+	dir := `C:\work\it's ‘a’ ‚b‛`
+	got := windowsDirectoryCommand(dir, "claude")
+	want := `Set-Location -LiteralPath 'C:\work\it''s ‘‘a’’ ‚‚b‛‛'; claude`
+	if got != want {
+		t.Fatalf("windowsDirectoryCommand(%q) = %q, want %q", dir, got, want)
+	}
+}
