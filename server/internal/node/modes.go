@@ -489,8 +489,8 @@ func (n *Node) updateModesWithInput(ctx context.Context, id, mode, effort string
 		return err
 	}
 	// A Codex thread on its app-server takes Codex's efforts, checked against its model (codex_effort.go).
-	if c, t, ok := n.codexEffortThreadCtx(ctx, id); ok {
-		wait, err := n.setCodexSettings(ctx, id, c, t, "", mode, effort)
+	if c, t, ok := n.codexPool.EffortThreadCtx(ctx, id); ok {
+		wait, err := n.codexPool.SetSettings(ctx, id, c, t, "", mode, effort)
 		if err == nil && !wait {
 			e.markChanged()
 		}

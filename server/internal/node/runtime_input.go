@@ -276,7 +276,7 @@ func (n *Node) runtimeInputAnswer(ctx context.Context, session, id string, r pro
 		}
 		n.runtimes.mu.Unlock()
 	}()
-	if n.sessionBlocked(session, w.card.Cwd) {
+	if n.Blocked(session, w.card.Cwd) {
 		return changedInputPrompt()
 	}
 	if r.Dismiss || r.Allow == nil || !*r.Allow {

@@ -27,7 +27,7 @@ func TestAssistantHistoryIncludesArchivedCodexAssistant(t *testing.T) {
 	if err := os.Chtimes(path, old, old); err != nil {
 		t.Fatal(err)
 	}
-	n.registerCodex(n.codexHome(), id, path)
+	n.codexPool.Register(n.codexHome(), id, path)
 	recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd, Launcher: "codex"})
 	archDir := filepath.Join(n.codexHome(), "archived_sessions")
 	if err := os.MkdirAll(archDir, 0o700); err != nil {
@@ -37,7 +37,7 @@ func TestAssistantHistoryIncludesArchivedCodexAssistant(t *testing.T) {
 	if err := os.Rename(path, archPath); err != nil {
 		t.Fatal(err)
 	}
-	n.registerCodex(n.codexHome(), id, archPath)
+	n.codexPool.Register(n.codexHome(), id, archPath)
 	if err := os.Chtimes(archPath, old, old); err != nil {
 		t.Fatal(err)
 	}

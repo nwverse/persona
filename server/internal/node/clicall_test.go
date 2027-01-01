@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"io"
 	"log"
 	"net"
@@ -443,8 +445,8 @@ func TestCLICallAgentToolsGoAsThePaneAgent(t *testing.T) {
 func TestCLICallAgentToolsRefuseUnknownCallers(t *testing.T) {
 	n, _ := runtimeNode(t)
 	thread := "10000000-0000-0000-0000-000000000001"
-	n.codices = newCodexRegistry()
-	n.codices.threads["c0de-10000000000000000000000000000001"] = codexSource{thread: thread, home: "/profiles/codex"}
+	resetCodexPool(n)
+	fixtureSource(n.codexPool, "c0de-10000000000000000000000000000001", codexdaemon.NewSource("/profiles/codex", thread, ""))
 	seedLiveAgents(n, map[string]host.Agent{"sess-live": {PaneID: "w1:p1"}})
 	peer := n.peer
 	n.peer = nil
@@ -494,9 +496,9 @@ func TestCLICallAgentToolsRefuseUnknownCallers(t *testing.T) {
 func TestCLICallAgentToolsFollowTheCodexThread(t *testing.T) {
 	n, hub := runtimeNode(t)
 	thread := "10000000-0000-0000-0000-000000000001"
-	public := "c0de-10000000000000000000000000000001"
-	n.codices = newCodexRegistry()
-	n.codices.threads[public] = codexSource{thread: thread, home: "/profiles/codex"}
+	public := codexhome.SourceID("/profiles/codex", thread, "")
+	resetCodexPool(n)
+	fixtureSource(n.codexPool, public, codexdaemon.NewSource("/profiles/codex", thread, ""))
 	n.panes = boundPanes(map[string]string{"w1:p1": "another-agent"})
 	ask := mcpRelay(t, n, hub)
 	for _, name := range []string{"todo_decisions", "task_plan", "task_review"} {
@@ -511,9 +513,9 @@ func TestCLICallAgentToolsFollowTheCodexThread(t *testing.T) {
 func TestTaskSpawnCodexCallerDoesNotUseAStalePane(t *testing.T) {
 	n, hub := runtimeNode(t)
 	thread := "10000000-0000-0000-0000-000000000001"
-	public := "c0de-10000000000000000000000000000001"
-	n.codices = newCodexRegistry()
-	n.codices.threads[public] = codexSource{thread: thread, home: "/profiles/codex"}
+	public := codexhome.SourceID("/profiles/codex", thread, "")
+	resetCodexPool(n)
+	fixtureSource(n.codexPool, public, codexdaemon.NewSource("/profiles/codex", thread, ""))
 	n.panes = boundPanes(map[string]string{"w1:p1": "another-agent"})
 	ask := mcpRelay(t, n, hub)
 	call := map[string]any{"kind": "cli.call", "name": "task_spawn", "args": map[string]any{"title": "Check", "prompt": "Check"},
@@ -533,7 +535,7 @@ func TestTaskSpawnCodexCallerDoesNotUseAStalePane(t *testing.T) {
 			t.Fatalf("unknown Codex thread fell back to another pane: %+v", res)
 		}
 	}
-	n.codices.threads["another-home"] = codexSource{thread: thread, home: "/other/codex"}
+	fixtureSource(n.codexPool, "another-home", codexdaemon.NewSource("/other/codex", thread, ""))
 	if got := n.taskCodexCaller(thread); got != "" {
 		t.Fatalf("ambiguous raw thread chose %q", got)
 	}
@@ -1184,8 +1186,8 @@ func TestCLIWorkerKnowledgeRefusal(t *testing.T) {
 	n, _ := runtimeNode(t)
 	c, _ := dialLocalUnixPair(t)
 	const thread = "01a22c63-aaaa-7aaa-8aaa-aaaaaaaaaaaa"
-	n.codices = newCodexRegistry()
-	n.codices.threads[thread] = codexSource{thread: thread}
+	resetCodexPool(n)
+	fixtureSource(n.codexPool, thread, codexdaemon.NewSource(n.codexHome(), thread, ""))
 	orig := paneEnvOfPID
 	t.Cleanup(func() { paneEnvOfPID = orig })
 	known := false

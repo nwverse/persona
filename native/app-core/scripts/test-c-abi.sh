@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Compile an independent C client against the exact release library and check its dynamic C exports (#8560, #8912).
 # The client replays the unchanged spec fixtures through every pure C projection: sort's empty_list, Needs You (18),
-# Assistant entries (64 snapshots + 13 grouped trays), session search (32 shared arrays + 2 Web regressions), Inbox (65), answer and
+# Assistant entries (64 snapshots + 13 grouped trays), triage (75 decisions + 14 lists + 3 related-key sets),
+# session search (32 shared arrays + 2 Web regressions), Inbox (65), answer and
 # display_answer (15 + 9 cases), stream_chunks (21), stream_repair (80 complete objects, #9241),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
@@ -28,7 +29,7 @@ mkdir -p "$OUT"
   -I"$WORK/crates/persona-core-ffi/include" "$WORK/tests/c_abi_smoke.c" \
   -L"$WORK/target/release" -Wl,-rpath,"$WORK/target/release" -lpersona_core -o "$OUT/c_abi_smoke"
 "$OUT/c_abi_smoke" "$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
-  "$WORK/tests/session_search_manifest.json" "$WORK/tests/inbox_manifest.json"
+  "$WORK/tests/session_search_manifest.json" "$WORK/tests/inbox_manifest.json" "$WORK/tests/triage_manifest.json"
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()

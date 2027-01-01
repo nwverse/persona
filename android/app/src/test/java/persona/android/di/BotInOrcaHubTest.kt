@@ -116,6 +116,8 @@ class BotInOrcaHubTest {
         @Volatile var bare = false
         /** Reading the chat fails for a reason of its own. */
         @Volatile var broken = false
+        /** The folder of the second chat alone is blocked, not the bot's: the hub neither lists it nor serves its row while true. */
+        @Volatile var farBlocked = false
         val asked = CopyOnWriteArrayList<String>()
         private val sockets = CopyOnWriteArrayList<WebSocket>()
         private val bot get() = """{"id":"b-1","name":"Helper","home":true${if (blocked) ""","blocked":true""" else ""}}"""
@@ -138,7 +140,8 @@ class BotInOrcaHubTest {
                     val path = request.requestUrl!!.encodedPath
                     if ("/sessions/studio/" in path || "/interactions" in path) asked += "${request.method} $path"
                     if (far && request.requestUrl!!.queryParameter("session_id") == "far")
-                        return json("""{"sessions":[{"machine_id":"studio","session_id":"far","title":"Handover list","status":"idle","state":"idle","bot":{"id":"b-1","name":"Helper"}}]}""")
+                        return if (farBlocked) json("""{"sessions":[]}""")
+                        else json("""{"sessions":[{"machine_id":"studio","session_id":"far","title":"Handover list","status":"idle","state":"idle","bot":{"id":"b-1","name":"Helper"}}]}""")
                     return when (path) {
                         "/api/v1/health" -> json("""{"ok":true,"hub_id":"$id"}""")
                         "/api/v1/ws" -> MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
@@ -157,7 +160,7 @@ class BotInOrcaHubTest {
                         "/api/v1/agents/sessions" -> json("""{"sessions":[${if (off) "" else row}]}""")
                         "/api/v1/agents/sessions/bot_a:endpoint" -> json("""{"session":$row}""")
                         "/api/v1/sessions/studio/home/items" -> if (broken) MockResponse().setResponseCode(503) else if (blocked) refusal else json("""{"items":[{"id":"i-1","kind":"text","role":"assistant","text":"The plan is ready.","seq":1}],"has_more":false}""")
-                        "/api/v1/agents/sessions/bot_a:endpoint/chats" -> if (blocked) refusal else json("""{"machineId":"studio","botId":"b-1","chats":[{"chatId":"c-1","sessionId":"far"}]}""")
+                        "/api/v1/agents/sessions/bot_a:endpoint/chats" -> if (blocked) refusal else json("""{"machineId":"studio","botId":"b-1","chats":[${if (farBlocked) "" else """{"chatId":"c-1","sessionId":"far"}"""}]}""")
                         "/api/v1/sessions/studio/far/messages", "/api/v1/sessions/studio/home/messages" -> if (blocked) refusal else json("""{"ok":true,"delivered":"yes"}""")
                         "/api/v1/interactions/ix-1/resolve" -> if (blocked) refusal else json("{}")
                         else -> MockResponse().setResponseCode(404)
@@ -341,6 +344,7 @@ class BotInOrcaHubTest {
         val words = CopyOnWriteArrayList<String>()
         val watching = CoroutineScope(Dispatchers.IO).launch { bots.orcaOnly.collect { if (it.holds(theirs, SessionBot("b-1", "Helper"))) words += "$it" } }
         try {
+            work.farBlocked = true
             work.push("""{"type":"interaction","interaction":{"id":"ix-2","machine_id":"studio","session_id":"far","kind":"question","created_at":"2030-01-01T00:00:00Z","terminal_only":true,
                 "answer_in":"orca","questions":[{"question":"Answer it in Orca.","options":[]}],"bot":{"id":"b-1","name":"Helper","blocked":true}}}""")
             until("that chat is held") { bots.orcaOnly.first() == OrcaOnly(chats = setOf(far)) }
@@ -354,6 +358,7 @@ class BotInOrcaHubTest {
             assertEquals(false to "home", row().let { it.blocked to it.sessionId })
             assertEquals(OrcaOnly(chats = setOf(far)), bots.orcaOnly.first())
             // The rule is lifted: the list of sessions has changed, and the hub has the chat's row.
+            work.farBlocked = false
             work.push("""{"type":"sessions_list","revision":"r-2"}""")
             until("it is offered again") { bots.orcaOnly.first().isEmpty }
         } finally { watching.cancel() }

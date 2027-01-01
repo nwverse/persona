@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use crate::ids_wire::{ConversationID, InteractionID, MachineID, SessionID, TodoID};
+pub(super) use crate::todo::{ReviewState, SessionKey as Key};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,23 +65,11 @@ impl Time {
     }
 }
 
-#[derive(Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(super) struct Key {
-    pub machine_id: MachineID,
-    pub session_id: SessionID,
-}
-
 pub(super) type Pair<'a> = (&'a MachineID, &'a SessionID);
 
 impl Key {
     pub fn pair(&self) -> Pair<'_> {
         (&self.machine_id, &self.session_id)
-    }
-
-    fn valid(&self) -> bool {
-        !self.machine_id.as_str().trim().is_empty()
-            && !self.machine_id.as_str().contains('/')
-            && !self.session_id.as_str().trim().is_empty()
     }
 }
 
@@ -288,20 +277,6 @@ pub(super) struct Parked {}
 #[derive(Debug, Deserialize)]
 pub(super) struct Progress {
     pub at: Option<Time>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum ReviewState {
-    PendingReview,
-    NeedsUser,
-    Accepted,
-    Cancelled,
-    Parked,
-    UserCheck,
-    #[default]
-    #[serde(other)]
-    Unknown,
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// The agents the Agents list shows, top to bottom, as a plain function of what it is built from (#2213): ↑ / ↓ on the
 /// Mac open the next one from it. It follows the list's own sections (`ChatsView`): Pinned, then the grouping, a folded

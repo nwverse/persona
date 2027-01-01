@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import PersonaWire
 
 /// What runs a system call's conversation (#9290): the voice for a call to Persona, the urgent call's turns for an
 /// urgent call. `PersonaCalls` drives it from the call's machine; it reports back through `events`.

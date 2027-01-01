@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -103,7 +105,7 @@ func (n *Node) knownLauncher(ctx context.Context, name string) bool {
 		return offered
 	}
 	if isCodexAppLauncher(name) {
-		_, offered := n.withCodexAppLauncher(nil)
+		_, offered := codexdesktop.OfferLauncher(nil, n.sessionScope != nil, n.codexHome(), codexAppCLI)
 		return offered
 	}
 	if n.modelCatalogRuntime(name) != nil || shellLauncherNames()[name] {

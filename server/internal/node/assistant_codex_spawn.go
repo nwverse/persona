@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -60,7 +62,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if err := execution.check(agent); err != nil {
 		return nil, err
 	}
-	var source codexSource
+	var source codexdaemon.Source
 	if agent == "codex" && (resume || id != "") {
 		if !resume {
 			return nil, errCodexAssistantThreadUnresolved
@@ -118,8 +120,8 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		args = agentexec.VisitorCodexArgs(n.bin, n.dir, firstNonEmpty(visitorID, id, key), true)
 	}
 	cmd := n.codexAssistantCommand(shell, launcher, args, resume)
-	if source.home != "" {
-		cmd.Env = identity.Environment(cmd.Env, "CODEX_HOME="+source.home)
+	if source.Home() != "" {
+		cmd.Env = identity.Environment(cmd.Env, "CODEX_HOME="+source.Home())
 	}
 	cmd.Dir = root
 	gateEnv, releaseGates, nameGates := n.assistantLarkEnvNamed(cwd, id) // its addresses at the gate proxy go with the process
@@ -164,7 +166,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		processExecution.Execution, processExecution.opening, runner,
 		assistantCodexStart{n: n, id: id, root: root, resume: resume, spare: spare, main: execution.IsMain, startup: startup, timing: timing, proc: &proc}).
 		Resumes(resume).Holds(releaseGates).AsAppServer(agentexec.CodexLink{Key: key, VisitorID: agentexec.VisitorID(visitorID), MemDir: memDir,
-		ResumeHome: source.home, ResumeThread: source.thread, ResumePath: source.path}, nameGates))
+		ResumeHome: source.Home(), ResumeThread: source.Thread(), ResumePath: source.Path()}, nameGates))
 	started = p != nil
 	if err != nil {
 		return nil, err

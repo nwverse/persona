@@ -4,6 +4,7 @@ package node
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"testing"
@@ -31,52 +32,52 @@ func TestCodexDaemonPaneActiveOverCompletedHistory(t *testing.T) {
 			if err := os.Chtimes(path, old, old); err != nil {
 				t.Fatal(err)
 			}
-			n.registerCodex(n.codexHome(), remoteRaw, path)
+			n.codexPool.Register(n.codexHome(), remoteRaw, path)
 			a := n.panes.View().Agent(remoteRaw)
 			a.AgentStatus = hostStatus
 			seedLiveAgent(n, remoteRaw, a)
 			if !n.codexTurnOverIn(remoteRaw, time.Now(), nil) {
 				t.Fatal("fixture must have stale completed history")
 			}
-			f.mu.Lock()
-			f.active = true
-			f.mu.Unlock()
-			if err := c.refresh(); err != nil {
+			f.Mu.Lock()
+			f.Active = true
+			f.Mu.Unlock()
+			if err := fixtureRefresh(c); err != nil {
 				t.Fatal(err)
 			}
 			joinPane(t, n)
-			if threadOf(c, remoteRaw).turn != "" {
+			if threadOf(c, remoteRaw).Turn() != "" {
 				t.Fatal("late join must have no observed turn ID")
 			}
 			if got := paneRow(t, n, remoteRaw).Status; got != proto.StatusWorking {
 				t.Fatalf("active read with completed history: %s", got)
 			}
 			for _, flag := range []string{"waitingOnApproval", "waitingOnUserInput"} {
-				f.mu.Lock()
-				f.response = func(method string, _ map[string]any) (any, bool) {
+				f.Mu.Lock()
+				f.Response = func(method string, _ map[string]any) (any, bool) {
 					return map[string]any{"thread": map[string]any{"id": remoteRaw,
 						"status": map[string]any{"type": "active", "activeFlags": []string{flag}}}}, method == "thread/read"
 				}
-				f.mu.Unlock()
-				if err := c.refresh(); err != nil {
+				f.Mu.Unlock()
+				if err := fixtureRefresh(c); err != nil {
 					t.Fatal(err)
 				}
-				if threadOf(c, remoteRaw).status != proto.StatusBlocked || n.codexTurnOverIn(remoteRaw, time.Now(), nil) {
+				if threadOf(c, remoteRaw).Status() != proto.StatusBlocked || n.codexTurnOverIn(remoteRaw, time.Now(), nil) {
 					t.Fatalf("%s was treated as completed history", flag)
 				}
 			}
-			f.mu.Lock()
-			f.response = nil
-			f.mu.Unlock()
-			f.push(map[string]any{"method": "turn/started", "params": map[string]any{
+			f.Mu.Lock()
+			f.Response = nil
+			f.Mu.Unlock()
+			f.Push(map[string]any{"method": "turn/started", "params": map[string]any{
 				"threadId": remoteRaw, "turn": map[string]any{"id": "current-turn"}}})
-			waitFor(t, "the current turn", func() bool { return threadOf(c, remoteRaw).turn == "current-turn" })
+			waitFor(t, "the current turn", func() bool { return threadOf(c, remoteRaw).Turn() == "current-turn" })
 			if got := paneRow(t, n, remoteRaw).Status; got != proto.StatusWorking {
 				t.Fatalf("started turn with completed history: %s", got)
 			}
-			f.mu.Lock()
-			f.active = false
-			f.mu.Unlock()
+			f.Mu.Lock()
+			f.Active = false
+			f.Mu.Unlock()
 			endTurn(t, f, c)
 			want := hostStatus
 			if want == proto.StatusWorking {
@@ -133,9 +134,9 @@ func TestCodexDaemonPaneIsWorkingWhileItsTurnRuns(t *testing.T) {
 			joinPane(t, n)
 			status := func() string { return paneRow(t, n, remoteRaw).Status }
 			active := func(on bool) { // what the app-server's own read says from now on
-				f.mu.Lock()
-				f.active = on
-				f.mu.Unlock()
+				f.Mu.Lock()
+				f.Active = on
+				f.Mu.Unlock()
 			}
 			if got := status(); got != hostStatus {
 				t.Fatalf("no turn yet: %s, want host status %s", got, hostStatus)
@@ -159,7 +160,7 @@ func TestCodexDaemonPaneIsWorkingWhileItsTurnRuns(t *testing.T) {
 			}
 
 			active(true)
-			f.push(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": remoteRaw, "turn": map[string]any{"id": "turn-2"}}})
+			f.Push(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": remoteRaw, "turn": map[string]any{"id": "turn-2"}}})
 			waitFor(t, "working from turn/started", func() bool { return status() == proto.StatusWorking })
 			active(false)
 			endTurn(t, f, c)
@@ -191,13 +192,14 @@ func TestCodexStaleBlockedClearedByActiveRollout(t *testing.T) {
 
 	sh := &screenHost{bareHost: bareHost{kind: host.Herdr}, screen: "› \n"}
 	n := &Node{
-		home:    dir,
-		hosts:   host.NewRegistry(sh),
-		state:   &record.Store{},
-		codices: newCodexRegistry(),
-		panes:   panes.SeededForTest(nil, map[string]host.Agent{sid: {Agent: "codex", PaneID: "w2:p4", Cwd: dir, AgentStatus: proto.StatusBlocked, Attention: "waiting"}}, nil),
+		home:      dir,
+		hosts:     host.NewRegistry(sh),
+		state:     &record.Store{},
+		codexPool: codexdaemon.NewRegistry(),
+		panes:     panes.SeededForTest(nil, map[string]host.Agent{sid: {Agent: "codex", PaneID: "w2:p4", Cwd: dir, AgentStatus: proto.StatusBlocked, Attention: "waiting"}}, nil),
 	}
 
+	n.bindCodex()
 	n.localTranscripts.Paths().Replace(map[string]string{sid: rollout}, nil)
 	n.localTranscripts.Paths().ReplaceTimestamps(map[string]time.Time{sid: now})
 	// Within the 10s grace window after blocked began, keep StatusBlocked so real prompts are not masked.
@@ -278,16 +280,17 @@ func TestCodexVisibleApprovalWithQuestionHistoryAndActivityKeepsBlocked(t *testi
 	approvalScreen := "  Would you like to run the following command?\n\n  $ powershell -Command Get-ChildItem\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n"
 	sh := &screenHost{bareHost: bareHost{kind: host.Herdr}, screen: approvalScreen}
 	n := &Node{
-		home:    dir,
-		hosts:   host.NewRegistry(sh),
-		state:   &record.Store{},
-		codices: newCodexRegistry(),
-		panes:   panes.SeededForTest(nil, map[string]host.Agent{sid: {Agent: "codex", PaneID: "w2:p4", Cwd: dir, AgentStatus: proto.StatusBlocked, Attention: "waiting"}}, nil),
+		home:      dir,
+		hosts:     host.NewRegistry(sh),
+		state:     &record.Store{},
+		codexPool: codexdaemon.NewRegistry(),
+		panes:     panes.SeededForTest(nil, map[string]host.Agent{sid: {Agent: "codex", PaneID: "w2:p4", Cwd: dir, AgentStatus: proto.StatusBlocked, Attention: "waiting"}}, nil),
 		blockedAt: map[string]time.Time{
 			sid: now.Add(-25 * time.Second),
 		},
 	}
 
+	n.bindCodex()
 	n.localTranscripts.Paths().Replace(map[string]string{sid: rollout}, nil)
 	n.localTranscripts.Paths().ReplaceTimestamps(map[string]time.Time{sid: now})
 	// Visible TUI approval must keep StatusBlocked even with newer open-turn rollout activity after blockedAt.
