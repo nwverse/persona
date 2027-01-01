@@ -92,13 +92,13 @@ func TestRapidPlanStepsTranslation(t *testing.T) {
 				}
 				useLookup(map[string]any{}, proto.PersonaControlAction{Op: tool, Button: button, Modifiers: mods}, true)
 			case "type_text":
-				action := proto.PersonaControlAction{Op: "fill"}
+				action := proto.PersonaControlAction{Op: "fill", FillMode: proto.ControlFillModeTypeText}
 				text := rapid.SampledFrom([]string{"hello", " value ", "line"}).Draw(rt, "text")
 				args["text"] = text
 				action.Text = text
 				useLookup(map[string]any{}, action, false)
 			case "set_value":
-				action := proto.PersonaControlAction{Op: "fill"}
+				action := proto.PersonaControlAction{Op: "fill", FillMode: proto.ControlFillModeSetValue}
 				value := rapid.SampledFrom([]string{"v1", "notes"}).Draw(rt, "value")
 				args["value"] = value
 				action.Text = value

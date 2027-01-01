@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -30,7 +31,7 @@ func Resolve(configured, tool string, capable Capability, detected func() *proto
 	case "tree":
 		controlCapable = controlCapable && capable(nodeproto.PersonaControlTreeV1)
 	case "batch":
-		controlCapable = controlCapable && capable(nodeproto.PersonaBatchV1)
+		controlCapable = controlCapable && capable(nodeproto.PersonaBatchV1) && capable(nodeproto.PersonaNativeWriteV2)
 	}
 	detectedBackend := ""
 	if c := detected(); c != nil {
@@ -218,4 +219,135 @@ func StepActions(steps json.RawMessage) []string {
 func JSString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+// cuaWindow is one of Cua Driver's list_windows.
+type cuaWindow struct {
+	WindowID int    `json:"window_id"`
+	PID      int    `json:"pid"`
+	AppName  string `json:"app_name"`
+	Title    string `json:"title"`
+	Bounds   struct {
+		Width  float64 `json:"width"`
+		Height float64 `json:"height"`
+	} `json:"bounds"`
+	Layer          int  `json:"layer"`
+	ZIndex         *int `json:"z_index"` // null: the stacking is not known
+	OnScreen       bool `json:"is_on_screen"`
+	OnCurrentSpace bool `json:"on_current_space"`
+}
+
+// CuaWindow is an exported alias over cuaWindow to keep the library's exported-record count at zero.
+type CuaWindow = cuaWindow
+
+func (w cuaWindow) Titled() bool { return strings.TrimSpace(w.Title) != "" }
+
+func (w cuaWindow) Z() int {
+	if w.ZIndex == nil {
+		return -1
+	}
+	return *w.ZIndex
+}
+
+// cuaWindows reads list_windows' answer; ok false when it is not one.
+func CuaWindows(raw json.RawMessage) (windows []CuaWindow, ok bool) {
+	var out struct {
+		Windows *[]CuaWindow `json:"windows"`
+	}
+	if json.Unmarshal(raw, &out) != nil || out.Windows == nil {
+		return nil, false
+	}
+	return *out.Windows, true
+}
+
+// betterWindow: a is the window to take over b, of one process: titled, on the current Space, on screen, in front.
+func BetterWindow(a, b cuaWindow) bool {
+	switch {
+	case a.Titled() != b.Titled():
+		return a.Titled()
+	case a.OnCurrentSpace != b.OnCurrentSpace:
+		return a.OnCurrentSpace
+	case a.OnScreen != b.OnScreen:
+		return a.OnScreen
+	}
+	return a.Z() > b.Z()
+}
+
+// windowCandidate is one process's best window, as the model is shown it when it must choose.
+type windowCandidate struct {
+	PID          int    `json:"pid"`
+	WindowID     int    `json:"window_id"`
+	App          string `json:"app"`
+	Title        string `json:"title"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	CurrentSpace bool   `json:"on_current_space"`
+}
+
+// WindowCandidate is an exported alias over windowCandidate.
+type WindowCandidate = windowCandidate
+
+// windowPick is the window chosen of an app: one (PID, WindowID), or Candidates when more than one process is left.
+// Processes is how many processes of the app have an ordinary window.
+type windowPick struct {
+	PID, WindowID int
+	Processes     int
+	Candidates    []windowCandidate
+}
+
+// WindowPick is an exported alias over windowPick.
+type WindowPick = windowPick
+
+// pickWindow chooses app's window among windows (list_windows filtered by app or pid). active says whether a process
+// is the app that is active now; it is asked only when processes are left to choose between.
+func PickWindow(windows []CuaWindow, app string, active func(pid int) bool) WindowPick {
+	exact := false
+	for _, w := range windows {
+		exact = exact || strings.EqualFold(w.AppName, app)
+	}
+	best := map[int]cuaWindow{}
+	for _, w := range windows {
+		if w.Layer != 0 || w.WindowID == 0 || exact && !strings.EqualFold(w.AppName, app) {
+			continue // a menu, panel or overlay; an app whose name only contains app's when one has it whole
+		}
+		if b, ok := best[w.PID]; !ok || BetterWindow(w, b) {
+			best[w.PID] = w
+		}
+	}
+	left := make([]cuaWindow, 0, len(best))
+	for _, w := range best {
+		left = append(left, w)
+	}
+	pick := WindowPick{Processes: len(left)}
+	keep := func(ok func(cuaWindow) bool) {
+		var kept []cuaWindow
+		for _, w := range left {
+			if ok(w) {
+				kept = append(kept, w)
+			}
+		}
+		if len(kept) > 0 {
+			left = kept
+		}
+	}
+	if len(left) > 1 {
+		keep(cuaWindow.Titled)
+		keep(func(w cuaWindow) bool { return w.OnCurrentSpace })
+	}
+	if len(left) > 1 && active != nil {
+		keep(func(w cuaWindow) bool { return active(w.PID) })
+	}
+	switch len(left) {
+	case 0:
+		return pick
+	case 1:
+		pick.PID, pick.WindowID = left[0].PID, left[0].WindowID
+		return pick
+	}
+	sort.Slice(left, func(i, j int) bool { return left[i].PID < left[j].PID })
+	for _, w := range left {
+		pick.Candidates = append(pick.Candidates, windowCandidate{PID: w.PID, WindowID: w.WindowID, App: w.AppName, Title: w.Title,
+			Width: int(w.Bounds.Width), Height: int(w.Bounds.Height), CurrentSpace: w.OnCurrentSpace})
+	}
+	return pick
 }

@@ -21,6 +21,8 @@ import persona.core.contracts.api.PeopleLookupApi
 import persona.core.contracts.api.PeopleLookupCard
 import persona.core.contracts.api.PeopleLookupFeature
 import persona.core.contracts.api.PeopleLookupPersonID
+import persona.core.contracts.api.PeopleLookupPrefix
+import persona.core.contracts.api.PeopleLookupProviderState
 import persona.core.contracts.api.PeopleLookupState
 import persona.core.contracts.api.PeopleLookupUserID
 import persona.core.contracts.api.ResolvedPerson
@@ -50,13 +52,19 @@ class PeopleLookupRepositoryTest {
     private class FakePeopleLookupApi : PeopleLookupApi {
         var stateCalls = 0
         var available = true
+        var supportsSourcelessUri = false
+        var providers: List<PeopleLookupProviderState> = emptyList()
         var failResolve = false
         val resolveBatches = mutableListOf<List<String>>()
         val directory = mutableMapOf<String, ResolvedPerson>()
 
         override suspend fun state(): PeopleLookupState {
             stateCalls++
-            return PeopleLookupState(available = available)
+            return PeopleLookupState(
+                available = available,
+                supportsSourcelessUri = supportsSourcelessUri,
+                providers = providers,
+            )
         }
 
         override suspend fun resolve(queries: List<String>, source: String?): List<ResolvedPerson> {
@@ -210,5 +218,72 @@ class PeopleLookupRepositoryTest {
         assertNull(repo.resolved("alice"))
         assertNull(repo.resolved("ghost"))
         assertEquals(revBeforeChanged + 1L, repo.revision.value)
+    }
+
+    @Test fun prefetchesAndPublishesProviderDeclaredPrefixesAndClearsOnReset() = runTest {
+        val conn = FakeHubConnection(initialFeatures = listOf(PeopleLookupFeature))
+        val api = FakePeopleLookupApi().apply {
+            providers = listOf(
+                PeopleLookupProviderState(
+                    extension = ExtensionID("custom-dir"),
+                    contribution = ExtensionPeopleLookupContributionID("corp"),
+                    name = "Corp Directory",
+                    prefixes = listOf("Dir", "corp", "bad prefix!"),
+                ),
+            )
+        }
+        val repo = PeopleLookupRepository("hub/1", api, conn, backgroundScope, now = { testScheduler.currentTime })
+
+        assertEquals(emptySet<PeopleLookupPrefix>(), repo.prefixes())
+        val rev0 = repo.revision.value
+
+        repo.prefetchState()
+        runCurrent()
+
+        assertEquals(1, api.stateCalls)
+        assertEquals(
+            setOf(PeopleLookupPrefix.parse("dir"), PeopleLookupPrefix.parse("corp")),
+            repo.prefixes(),
+        )
+        assertEquals(rev0 + 1L, repo.revision.value)
+
+        // Second prefetch within TTL reuses cached state.
+        repo.prefetchState()
+        runCurrent()
+        assertEquals(1, api.stateCalls)
+
+        // people_lookup_changed clears prefixes and increments revision.
+        conn.events.tryEmit(PeopleLookupChangedEvent)
+        runCurrent()
+        assertEquals(emptySet<PeopleLookupPrefix>(), repo.prefixes())
+        assertEquals(rev0 + 2L, repo.revision.value)
+    }
+
+    @Test fun fallsBackToBareIdForSourcelessUriOnOlderHubAndPreservesUriOnNewerHub() = runTest {
+        val conn = FakeHubConnection(initialFeatures = listOf(PeopleLookupFeature))
+        val api = FakePeopleLookupApi().apply {
+            supportsSourcelessUri = false
+            directory["alice"] = person("alice", "Alice Legacy")
+            directory["persona://person/alice"] = person("persona://person/alice", "Alice Modern")
+        }
+        val repo = PeopleLookupRepository("hub/1", api, conn, backgroundScope, now = { testScheduler.currentTime })
+
+        // Older hub (supportsSourcelessUri=false): sends bare "alice", stores hit under "persona://person/alice".
+        repo.ask(listOf("persona://person/alice"))
+        advanceTimeBy(PeopleLookupRepository.DEBOUNCE_MS + 10)
+        runCurrent()
+        assertEquals(listOf(listOf("alice")), api.resolveBatches)
+        assertEquals("Alice Legacy", repo.resolved("persona://person/alice")?.name)
+        assertEquals("persona://person/alice", repo.resolved("persona://person/alice")?.query)
+
+        // Newer hub (supportsSourcelessUri=true): sends full "persona://person/alice" verbatim.
+        api.resolveBatches.clear()
+        api.supportsSourcelessUri = true
+        repo.reset()
+        repo.ask(listOf("persona://person/alice"))
+        advanceTimeBy(PeopleLookupRepository.DEBOUNCE_MS + 10)
+        runCurrent()
+        assertEquals(listOf(listOf("persona://person/alice")), api.resolveBatches)
+        assertEquals("Alice Modern", repo.resolved("persona://person/alice")?.name)
     }
 }

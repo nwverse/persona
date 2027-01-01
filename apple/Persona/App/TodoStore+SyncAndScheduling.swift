@@ -260,6 +260,10 @@ extension TodoStore {
     func landPrepared(_ prepared: PreparedLanding, counts newCounts: TodoCounts?) {
         let before = (todosRevision, viewsRevision)
         if let derived = prepared.derived {
+            if hasConversationExtras {
+                hasConversationExtras = false
+                conversationRefresh &+= 1
+            }
             applyingPreparedLanding = true
             todos = prepared.rows
             applyingPreparedLanding = false

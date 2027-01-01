@@ -49,6 +49,10 @@ export function hostDeepLinks(input) {
   return project(12, 'deep_links', input);
 }
 
+export function hostCardActions(input) {
+  return project(12, 'card_actions', input);
+}
+
 function project(command, kind, input) {
   if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the host projection');
   const payload = Buffer.from(JSON.stringify({kind, input: JSON.parse(input)}));

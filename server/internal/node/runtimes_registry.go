@@ -66,7 +66,8 @@ type runtimeRegistry struct {
 	unlisted map[string]runtimereg.Unlisted
 	// away: runtime id -> the rows of its last list whose conversation is a Claude transcript here, listed as not
 	// running for a while after it left (runtimeaway.go).
-	away map[string]runtimereg.Away
+	away       map[string]runtimereg.Away
+	codexHomes runtimereg.CodexHomeRetention
 	// forkLines caches each Claude transcript's fork lineage by path (runtimeunlisted.go).
 	forkLines *runtimereg.ForkLineCache
 	// rejoins: when the runtime socket opened and when each built-in companion the node relaunches last left, to tell

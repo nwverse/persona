@@ -55,6 +55,11 @@ struct TaskDetailSheet: View {
         .confirmTaskRemoval($removing)
         .tabActiveTask(id: todoID.flatMap { store.todos[$0] } != nil) {
             guard let todo = todoID.flatMap({ store.todos[$0] }) else { return }
+            if AssistantActionBar.usesConversationTasks, todo.corePhase != nil, todo.agents.isEmpty,
+               todo.effectiveDoneAt(view: store.views[todo.id]) != nil {
+                // Core summaries do not carry Agent sessions. Fetch only the task the owner opened.
+                _ = try? await TodoStore.shared.openTodoDetail(todo.id)
+            }
             await store.loadStartRemedy(todo)
         }
         .detailPresentation(isPresented: $showTodoDetail) {
@@ -391,7 +396,8 @@ struct TaskBoardSheet: View {
         model: AppModel = .shared
     ) -> (rows: [(todo: TodoItem, state: TaskState)], agents: [DockAgent]) {
         let shown = model.assistantShown(for: key, itemManager: itemManager)
-        let rows = store.tasks(of: conversation, shown: shown).map { (todo: $0, state: store.state($0)) }
+        let rows = store.tasks(of: conversation, shown: shown, group: key?.group ?? model.hub?.group ?? "")
+            .map { (todo: $0, state: store.state($0)) }
         let agents = store.agents(of: conversation, shown: shown, model: model)
         return (rows, agents)
     }

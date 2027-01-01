@@ -77,12 +77,13 @@ def parse_lark_person_query(raw):
     low = s.lower()
     if low.startswith("persona://person/"):
         rest = s[len("persona://person/"):]
-        if "/" not in rest:
-            return ""
-        prefix, ident = rest.split("/", 1)
-        if prefix.lower() not in _PREFIXES:
-            return ""
-        s = ident.strip()
+        if "/" in rest:
+            prefix, ident = rest.split("/", 1)
+            if prefix.lower() not in _PREFIXES:
+                return ""
+            s = ident.strip()
+        else:
+            s = rest.strip()
     elif ":" in s and not s.startswith("@"):
         prefix, ident = s.split(":", 1)
         if prefix.lower() not in _PREFIXES:

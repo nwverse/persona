@@ -21,6 +21,8 @@ type batchFakeHelper struct {
 	seen              []proto.PersonaControlRequest
 	tree              *proto.PersonaControlTree
 	treeCode          string
+	screen            *proto.PersonaControlScreen
+	screenSeq         []*proto.PersonaControlScreen
 	actCodes          []string
 	actCalls          int
 	blockActRemaining int
@@ -44,6 +46,16 @@ func (h *batchFakeHelper) serve(conn net.Conn) {
 				result.LeaseEpoch = req.MinEpoch
 			} else {
 				result.LeaseEpoch = 1
+			}
+		case "screen":
+			switch {
+			case len(h.screenSeq) > 0:
+				result.Screen = h.screenSeq[0]
+				h.screenSeq = h.screenSeq[1:]
+			case h.screen != nil:
+				result.Screen = h.screen
+			default:
+				result.Screen = &proto.PersonaControlScreen{Apps: []proto.PersonaControlScreenApp{}, Windows: []proto.PersonaControlScreenWindow{}}
 			}
 		case "tree":
 			if h.treeCode != "" {
@@ -521,7 +533,7 @@ func TestControlBatchFindFillByIDConsumesSecretOnce(t *testing.T) {
 		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
 		Steps: []proto.ControlBatchStep{
 			{Kind: proto.ControlBatchKindFind, ID: "pw", Query: "Name", Role: "AXTextField", TimeoutMS: 1000},
-			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw"}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw", FillMode: proto.ControlFillModeSecret}},
 		},
 	}
 	req := proto.PersonaControlRequest{
@@ -594,8 +606,8 @@ func TestControlBatchDuplicateFillReuseFailsClosed(t *testing.T) {
 		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
 		Steps: []proto.ControlBatchStep{
 			{Kind: proto.ControlBatchKindFind, ID: "pw", Query: "Name", Role: "AXTextField", TimeoutMS: 1000},
-			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw"}},
-			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw"}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw", FillMode: proto.ControlFillModeSecret}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw", FillMode: proto.ControlFillModeSecret}},
 		},
 	}
 	sec := &proto.ComputerSecretFill{
@@ -636,7 +648,7 @@ func TestControlBatchMissingOrMismatchedSecretTicketFailsClosed(t *testing.T) {
 		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
 		Steps: []proto.ControlBatchStep{
 			{Kind: proto.ControlBatchKindFind, ID: "pw", Query: "Name", Role: "AXTextField", TimeoutMS: 1000},
-			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw"}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw", FillMode: proto.ControlFillModeSecret}},
 		},
 	}
 	req := proto.PersonaControlRequest{
@@ -1101,6 +1113,104 @@ func TestMatchingAppAndValidIDsAreAllowed(t *testing.T) {
 		})
 		if err != nil || !res.OK || res.Batch == nil || !res.Batch.OK {
 			t.Fatalf("batch with matching app and ids = %+v err=%v", res, err)
+		}
+	})
+}
+
+func TestControlBatchFillModesAndEmptySetValue(t *testing.T) {
+	h := &batchFakeHelper{tree: batchTestTree()}
+	svc := newBatchTestService(t, h)
+	openBatchLease(t, svc, "TextEdit", 1)
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{
+			{Kind: proto.ControlBatchKindFind, ID: "name", Query: "Name", Role: "AXTextField", TimeoutMS: 1000},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$name", FillMode: proto.ControlFillModeSetValue}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "e:2", Text: "typed", FillMode: proto.ControlFillModeTypeText}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "e:2", Text: "replaced", FillMode: proto.ControlFillModeSetValue}},
+		},
+	}
+	res, err := svc.Control(context.Background(), proto.PersonaControlRequest{
+		Op: "batch", Session: "s", App: "TextEdit", Batch: &batch,
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7,
+	})
+	if err != nil || !res.OK || res.Batch == nil || !res.Batch.OK || res.Batch.Executed != 4 {
+		t.Fatalf("batch = %+v err=%v", res, err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var fills []proto.PersonaControlAction
+	for _, seen := range h.seen {
+		if seen.Op == "act" && seen.Action != nil && seen.Action.Op == "fill" {
+			fills = append(fills, *seen.Action)
+		}
+	}
+	if len(fills) != 3 {
+		t.Fatalf("fill actions = %+v", fills)
+	}
+	if fills[0].Ref != "e:2" || fills[0].FillMode != proto.ControlFillModeSetValue || fills[0].Text != "" {
+		t.Fatalf("empty set_value action = %+v", fills[0])
+	}
+	if fills[1].Ref != "e:2" || fills[1].FillMode != proto.ControlFillModeTypeText || fills[1].Text != "typed" {
+		t.Fatalf("type_text action = %+v", fills[1])
+	}
+	if fills[2].Ref != "e:2" || fills[2].FillMode != proto.ControlFillModeSetValue || fills[2].Text != "replaced" {
+		t.Fatalf("set_value action = %+v", fills[2])
+	}
+}
+
+func TestControlBatchProtectedScreenBlocksFrontmostAndMidBatch(t *testing.T) {
+	settings := &proto.PersonaControlScreen{
+		Apps: []proto.PersonaControlScreenApp{
+			{Name: "TextEdit", Bundle: "com.apple.TextEdit", PID: 42, Running: true},
+			{Name: "System Settings", Bundle: "com.apple.systempreferences", PID: 7, Running: true, Active: true},
+		},
+		Windows: []proto.PersonaControlScreenWindow{},
+	}
+	benign := &proto.PersonaControlScreen{Apps: []proto.PersonaControlScreenApp{}, Windows: []proto.PersonaControlScreenWindow{}}
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "click", Ref: "e:1"}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "click", Ref: "e:2"}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "click", Ref: "e:1"}},
+		},
+	}
+	t.Run("frontmost protected app initially", func(t *testing.T) {
+		h := &batchFakeHelper{tree: batchTestTree(), screen: settings}
+		svc := newBatchTestService(t, h)
+		openBatchLease(t, svc, "TextEdit", 1)
+		res, err := svc.Control(context.Background(), proto.PersonaControlRequest{Op: "batch", Session: "s", App: "TextEdit", Batch: &batch})
+		if err != nil || res.OK || res.Code != controlCodeProtected || res.Batch == nil || !res.Batch.Halted {
+			t.Fatalf("batch = %+v err=%v", res, err)
+		}
+		if res.Batch.Steps[0].Code != controlCodeProtected || res.Batch.Steps[1].Status != proto.ControlBatchStatusSkipped {
+			t.Fatalf("receipts = %+v", res.Batch.Steps)
+		}
+		h.mu.Lock()
+		acts := h.actCalls
+		h.mu.Unlock()
+		if acts != 0 {
+			t.Fatalf("frontmost protected screen still ran %d act(s)", acts)
+		}
+	})
+	t.Run("protected UI appears mid-batch", func(t *testing.T) {
+		h := &batchFakeHelper{tree: batchTestTree(), screenSeq: []*proto.PersonaControlScreen{benign, settings}}
+		svc := newBatchTestService(t, h)
+		openBatchLease(t, svc, "TextEdit", 1)
+		res, err := svc.Control(context.Background(), proto.PersonaControlRequest{Op: "batch", Session: "s", App: "TextEdit", Batch: &batch})
+		if err != nil || res.OK || res.Code != controlCodeProtected || res.Batch == nil || !res.Batch.Halted {
+			t.Fatalf("batch = %+v err=%v", res, err)
+		}
+		if res.Batch.Steps[0].Status != proto.ControlBatchStatusOK || res.Batch.Steps[1].Code != controlCodeProtected ||
+			res.Batch.Steps[2].Status != proto.ControlBatchStatusSkipped {
+			t.Fatalf("receipts = %+v", res.Batch.Steps)
+		}
+		h.mu.Lock()
+		acts := h.actCalls
+		h.mu.Unlock()
+		if acts != 1 {
+			t.Fatalf("mid-batch protected screen ran %d acts, want 1", acts)
 		}
 	})
 }

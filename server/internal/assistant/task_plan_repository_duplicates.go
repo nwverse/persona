@@ -171,46 +171,10 @@ func (s *Service) checkPlanRepositoryDuplicateWarnings(ctx context.Context, task
 }
 
 func (s *Service) scanPlanRepositoryDuplicates(ctx context.Context, tasks []PlanTask, skip map[int]bool) ([]string, error) {
-	var warnings []string
-	var openTodos []Todo
-	var linked []dispatchmatch.LinkedRepoTodo
-	loaded := false
-	for i := range tasks {
+	return todobook.RepositoryWarnings(len(tasks), skip, func(i int) todobook.RepositoryTask {
 		t := &tasks[i]
-		if (skip != nil && skip[i]) || t.Skipped {
-			continue
-		}
-		refs, err := planRepositoryReferences(*t)
-		if err != nil {
-			// URL validation stays a hard input boundary even though link overlap is advisory.
-			return nil, fmt.Errorf("task %d: %w", i+1, err)
-		}
-		if strings.TrimSpace(t.Continues) != "" || t.ReuseTodo != "" || len(refs) == 0 {
-			continue
-		}
-		if !loaded {
-			openTodos = s.todos.openWork(true)
-			for _, todo := range openTodos {
-				links, err := s.savedPlanRepositoryLinks(ctx, todo.ID)
-				if err != nil {
-					s.logf("dispatch reuse: repository links unavailable for %s: %v", todo.ID, err)
-					continue
-				}
-				linked = append(linked, dispatchmatch.NewLinkedRepoTodo(todo.ID, todo.Title, links))
-			}
-			loaded = true
-		}
-		conflicts, _, _ := dispatchmatch.MatchRepositoryDuplicates(linked, refs)
-		if len(conflicts) == 0 {
-			continue
-		}
-		warning := dispatchmatch.FormatRepositoryDuplicateWarning(i+1, t.Title, conflicts)
-		if !slices.Contains(t.RepositoryDuplicateWarnings, warning) {
-			t.RepositoryDuplicateWarnings = append(t.RepositoryDuplicateWarnings, warning)
-		}
-		warnings = append(warnings, warning)
-	}
-	return warnings, nil
+		return todobook.NewRepositoryTask(t.Title, t.Continues, t.ReuseTodo, t.Skipped, &t.RepositoryDuplicateWarnings)
+	}, func(i int) (map[string]bool, error) { return planRepositoryReferences(tasks[i]) }, func() []Todo { return s.todos.openWork(true) }, func(id string) ([]string, error) { return s.savedPlanRepositoryLinks(ctx, id) }, s.logf)
 }
 
 func (s *Service) savedPlanRepositoryLinks(ctx context.Context, id string) ([]string, error) {

@@ -40,7 +40,7 @@ import { bareSessionLabel, conversationPrefix, sessionTarget, type SessionTarget
 import { hasMath } from "./markdown-syntax";
 import { loadSerifFontFaces } from "./font-faces";
 import { usePathLinks } from "../lib/path-presence";
-import { usePeopleLookup } from "../lib/people-lookup";
+import { usePeopleLookup, usePeopleLookupPrefixes } from "../lib/people-lookup";
 import { extractMarkdownPersonCandidates, parsePersonaPersonHref } from "../lib/person-refs";
 import { PersonPill } from "./PersonPill";
 import { StreamChunk } from "./stream/Chunk";
@@ -1285,17 +1285,19 @@ function RichMarkdown({ text, pictureText, small, compact, mid, sid, cwd, stream
     ? textPaths(settled).filter((path) => !path.startsWith("/") || !sessionTarget(linkRoute(path)))
     : [], [mainThreadMarkdown, settled, mid, sharePreview]);
   const { linkable, key, stat } = usePathLinks(sharePreview ? undefined : mid, cwd, paths);
+  const peopleLookupEnabled = mainThreadMarkdown && !sharePreview && !outward && !streaming;
+  const peoplePrefixes = usePeopleLookupPrefixes(peopleLookupEnabled);
   const peopleCandidates = useMemo(
-    () => (mainThreadMarkdown && !sharePreview && !outward && !streaming ? extractMarkdownPersonCandidates(text) : EMPTY_STRINGS),
-    [mainThreadMarkdown, sharePreview, outward, streaming, text],
+    () => (peopleLookupEnabled ? extractMarkdownPersonCandidates(text, peoplePrefixes) : EMPTY_STRINGS),
+    [peopleLookupEnabled, text, peoplePrefixes],
   );
   const { resolvedQueries: resolvedPeople } = usePeopleLookup(
-    mainThreadMarkdown && !sharePreview && !outward && !streaming,
+    peopleLookupEnabled,
     peopleCandidates,
   );
   const personPlugin = useMemo(
-    () => (resolvedPeople.length > 0 ? [rehypePersonPills((q) => resolvedPeople.includes(q))] : EMPTY_PLUGINS),
-    [resolvedPeople],
+    () => (resolvedPeople.length > 0 ? [rehypePersonPills((q) => resolvedPeople.includes(q), peoplePrefixes)] : EMPTY_PLUGINS),
+    [resolvedPeople, peoplePrefixes],
   );
   // Code is highlighted by its blocks (CodeBlock), or with the switch off by rehype-highlight over the whole reply.
   const fenced = useMemo(() => hasLanguageFence(text), [text]);
@@ -1365,7 +1367,7 @@ function RichMarkdown({ text, pictureText, small, compact, mid, sid, cwd, stream
       >
         {chunks ? (
           chunks.map((c, index) => (
-            <StreamChunk key={c.start} start={c.start} content={c.content} remarkPlugins={remarkPlugins} rehypePlugins={pluginsWith} links={links} people={resolvedPeople} components={components} urlTransform={urlTransform} fade={wordFade} plain={Boolean(wordFade && !streaming)} wholeDocument={chunks.length === 1} streaming={Boolean(streaming)} sealed={index < chunks.length - 1} pendingCard={index === chunks.length - 1 ? pendingCard : undefined} />
+            <StreamChunk key={c.start} start={c.start} content={c.content} remarkPlugins={remarkPlugins} rehypePlugins={pluginsWith} links={links} people={resolvedPeople} peoplePrefixes={peoplePrefixes} components={components} urlTransform={urlTransform} fade={wordFade} plain={Boolean(wordFade && !streaming)} wholeDocument={chunks.length === 1} streaming={Boolean(streaming)} sealed={index < chunks.length - 1} pendingCard={index === chunks.length - 1 ? pendingCard : undefined} />
           ))
         ) : cacheOn ? (
           <FinishedMarkdown
@@ -1455,11 +1457,13 @@ function FinishedMarkdown({
   // until the new compile lands, and a text change drops it at once.
   const lastTreeRef = useRef<{ text: string; tree: RenderRoot } | null>(null);
   if (lastTreeRef.current && lastTreeRef.current.text !== text) lastTreeRef.current = null;
-  const prepKey = markdownPrepKey(text, lineBreaks, sharePreview);
+  const peopleLookupEnabled = !sharePreview && !outward;
+  const peoplePrefixes = usePeopleLookupPrefixes(peopleLookupEnabled);
+  const prepKey = markdownPrepKey(text, lineBreaks, sharePreview, peoplePrefixes);
   let prepared = getPreparedMarkdown(prepKey);
   let fallbackPrepared: ReturnType<typeof prepareMarkdown> | undefined;
   if (!worker && !prepared) {
-    fallbackPrepared = prepareMarkdown(text, { lineBreaks, sharePreview });
+    fallbackPrepared = prepareMarkdown(text, { lineBreaks, sharePreview, peoplePrefixes });
     prepared = rememberPreparedMarkdown(prepKey, { paths: fallbackPrepared.paths, people: fallbackPrepared.people, hasMath: fallbackPrepared.hasMath });
   }
   const paths = useMemo(() => {
@@ -1468,7 +1472,7 @@ function FinishedMarkdown({
   }, [sharePreview, mid, prepared]);
   const { linkable, key, stat } = usePathLinks(sharePreview ? undefined : mid, cwd, paths);
   const peopleCandidates = useMemo(() => (sharePreview || outward || !prepared ? [] : prepared.people ?? []), [sharePreview, outward, prepared]);
-  const { key: peopleKey, resolvedQueries: resolvedPeople } = usePeopleLookup(!sharePreview && !outward, peopleCandidates);
+  const { key: peopleKey, resolvedQueries: resolvedPeople } = usePeopleLookup(peopleLookupEnabled, peopleCandidates);
   // The worker runs KaTeX itself (katex: auto); the fallback waits for the main-thread rehype-katex plugin as before.
   const hasMathHere = Boolean(prepared?.hasMath);
   const katexPlugin = useMath(!worker && hasMathHere);
@@ -1476,7 +1480,8 @@ function FinishedMarkdown({
   const linkablePaths = useMemo(() => (key ? paths.filter((path) => linkable(path)) : []), [key, paths, linkable]);
   const shortenPaths = useMemo(() => (key ? paths.filter((path) => stat(path)?.kind === "file") : []), [key, paths, stat]);
   const imagesMode: "" | "web" | "local" = imagesPlugin ? (mid ? "local" : "web") : "";
-  const pluginKey = `${sharePreview ? "sharePreview" : ""}|${lineBreaks ? "lineBreaks" : ""}|${outward ? "outward" : ""}|${openFile ? "file" : ""}|${worker ? "katex:auto" : katexPlugin ? "katex" : ""}|${highlightPlugin ? "highlight" : ""}|${imagesMode ? (mid ? "images:local" : "images") : ""}|${wantsAgentEmbed ? "agent-embed" : ""}|${mid && ro ? "ro" : ""}|${key}|${peopleKey}${over ? over.key : ""}`;
+  const peoplePrefixesKey = peoplePrefixes.join(",");
+  const pluginKey = `${sharePreview ? "sharePreview" : ""}|${lineBreaks ? "lineBreaks" : ""}|${outward ? "outward" : ""}|${openFile ? "file" : ""}|${worker ? "katex:auto" : katexPlugin ? "katex" : ""}|${highlightPlugin ? "highlight" : ""}|${imagesMode ? (mid ? "images:local" : "images") : ""}|${wantsAgentEmbed ? "agent-embed" : ""}|${mid && ro ? "ro" : ""}|${key}|${peoplePrefixesKey}|${peopleKey}${over ? over.key : ""}`;
   const compileKey = markdownKey(text, pluginKey, sharePreview ? undefined : mid, sharePreview ? undefined : cwd);
   const cachedTree = getCompiledMarkdown(compileKey);
   const [asyncState, setAsyncState] = useState<{ key: string; tree: RenderRoot } | null>(null);
@@ -1492,6 +1497,7 @@ function FinishedMarkdown({
     linkable: linkablePaths,
     shorten: shortenPaths,
     people: resolvedPeople,
+    peoplePrefixes: peoplePrefixes.length ? [...peoplePrefixes] : undefined,
   });
   const finalize = (tree: RenderRoot): RenderRoot => (over ? applyOverrideRehype(tree, over.rehype, text) : tree);
   let syncTree: RenderRoot | undefined;

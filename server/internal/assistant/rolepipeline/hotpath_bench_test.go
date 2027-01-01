@@ -90,7 +90,7 @@ func BenchmarkDecide(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			doc := *p
-			dec, err := Decide(&doc, receipt, benchTime.Add(time.Minute))
+			dec, err := decideClean(&doc, receipt, benchTime.Add(time.Minute))
 			if err != nil || !dec.Accepted || doc.Current != 1 {
 				b.Fatalf("Decide = %+v, %v, current=%d", dec, err, doc.Current)
 			}
@@ -99,12 +99,12 @@ func BenchmarkDecide(b *testing.B) {
 
 	b.Run("review/rework", func(b *testing.B) {
 		p := benchPipeline(b, false)
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+		if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 			StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "artifacts/findings.md", Summary: "found it",
 		}, benchTime); err != nil {
 			b.Fatal(err)
 		}
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+		if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 			StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: benchHead, Summary: "fixed the retry counter",
 		}, benchTime); err != nil {
 			b.Fatal(err)
@@ -119,7 +119,7 @@ func BenchmarkDecide(b *testing.B) {
 			doc := *p
 			doc.Attempts = p.Attempts[:len(p.Attempts):len(p.Attempts)]
 			doc.Reworks = p.Reworks[:len(p.Reworks):len(p.Reworks)]
-			dec, err := Decide(&doc, receipt, benchTime.Add(time.Minute))
+			dec, err := decideClean(&doc, receipt, benchTime.Add(time.Minute))
 			if err != nil || !dec.Accepted || !dec.Rework || doc.Current != 1 || doc.ReworkRounds != wantRounds {
 				b.Fatalf("Decide = %+v, %v, current=%d rounds=%d", dec, err, doc.Current, doc.ReworkRounds)
 			}
@@ -128,7 +128,7 @@ func BenchmarkDecide(b *testing.B) {
 
 	b.Run("parallel/seat", func(b *testing.B) {
 		p := benchPipeline(b, true)
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+		if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 			StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: benchHead, Summary: "fixed the retry counter",
 		}, benchTime); err != nil {
 			b.Fatal(err)
@@ -147,7 +147,7 @@ func BenchmarkDecide(b *testing.B) {
 			doc := *p
 			doc.Stages = stages
 			doc.Attempts = p.Attempts[:len(p.Attempts):len(p.Attempts)]
-			dec, err := Decide(&doc, receipt, benchTime.Add(time.Minute))
+			dec, err := decideClean(&doc, receipt, benchTime.Add(time.Minute))
 			if err != nil || !dec.Accepted || !dec.Waiting {
 				b.Fatalf("Decide = %+v, %v", dec, err)
 			}
@@ -157,19 +157,19 @@ func BenchmarkDecide(b *testing.B) {
 
 func BenchmarkSummary(b *testing.B) {
 	linear := benchPipeline(b, false)
-	if _, err := Decide(linear, assistantwire.RolePipelineReceipt{
+	if _, err := decideClean(linear, assistantwire.RolePipelineReceipt{
 		StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "artifacts/findings.md", Summary: "found it",
 	}, benchTime); err != nil {
 		b.Fatal(err)
 	}
-	if _, err := Decide(linear, assistantwire.RolePipelineReceipt{
+	if _, err := decideClean(linear, assistantwire.RolePipelineReceipt{
 		StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: benchHead, Summary: "fixed the retry counter",
 	}, benchTime); err != nil {
 		b.Fatal(err)
 	}
 	linear.StageSessions = []assistantwire.RolePipelineStageSession{{StageIndex: 2, MachineID: "box", SessionID: "review"}}
 	parallel := benchPipeline(b, true)
-	if _, err := Decide(parallel, assistantwire.RolePipelineReceipt{
+	if _, err := decideClean(parallel, assistantwire.RolePipelineReceipt{
 		StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: benchHead, Summary: "fixed the retry counter",
 	}, benchTime); err != nil {
 		b.Fatal(err)
@@ -235,17 +235,17 @@ func BenchmarkStageMessage(b *testing.B) {
 	notes := strings.Repeat("The retry counter must reset after a successful attempt. ", 40)
 	b.Run("linear/rework", func(b *testing.B) {
 		p := benchPipeline(b, false)
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+		if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 			StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "artifacts/findings.md", Summary: "found it",
 		}, benchTime); err != nil {
 			b.Fatal(err)
 		}
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+		if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 			StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: benchHead, Summary: "fixed the retry counter",
 		}, benchTime); err != nil {
 			b.Fatal(err)
 		}
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+		if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 			StageIndex: 2, Kind: assistantwire.RoleReceiptDone, Head: benchHead, Verdict: assistantwire.RoleVerdictChanges,
 			Findings: []string{"the error path still leaks", "missing regression test"},
 		}, benchTime); err != nil {
@@ -261,7 +261,7 @@ func BenchmarkStageMessage(b *testing.B) {
 	})
 	b.Run("parallel/seat", func(b *testing.B) {
 		p := benchPipeline(b, true)
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+		if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 			StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: benchHead, Summary: "fixed the retry counter",
 		}, benchTime); err != nil {
 			b.Fatal(err)
