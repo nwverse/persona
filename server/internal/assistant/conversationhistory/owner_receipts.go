@@ -57,12 +57,13 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 	return out
 }
 
-// LoadOwnerReceipts loads persisted write-once owner receipts for conversation (machine, session), including any
-// logical conversation segments and machine aliases known to opts. Errors or unsupported stores fail closed.
-func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, session string) OwnerReceipts {
+// LoadOwnerReceiptRows loads the persisted receipt rows for a conversation read,
+// including any logical conversation segments and machine aliases known to opts.
+// Errors or unsupported stores fail closed with the rows collected so far.
+func (o Options) LoadOwnerReceiptRows(ctx context.Context, store any, machine, session string) []db.AssistantShareReceipt {
 	rs, ok := store.(OwnerReceiptStore)
 	if !ok || rs == nil || machine == "" || session == "" {
-		return OwnerReceipts{}
+		return nil
 	}
 	type key struct{ machine, session string }
 	seen := map[key]bool{}
@@ -99,7 +100,13 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 			}
 		}
 	}
-	return NewOwnerReceipts(rows)
+	return rows
+}
+
+// LoadOwnerReceipts loads persisted write-once owner receipts for conversation (machine, session), including any
+// logical conversation segments and machine aliases known to opts. Errors or unsupported stores fail closed.
+func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, session string) OwnerReceipts {
+	return NewOwnerReceipts(o.LoadOwnerReceiptRows(ctx, store, machine, session))
 }
 
 // Matches reports whether it is corroborated by a durable write-once owner receipt.

@@ -155,6 +155,13 @@ func ownerReceiptText(rows []db.AssistantShareReceipt, clientMsgID string, first
 	return ""
 }
 
+// ownerReceiptRows loads receipts across the turn segment, its logical root and
+// the machine aliases that share the conversation. Ordinary app sends record
+// under the public logical ids, so the physical segment alone can miss them.
+type ownerReceiptRows interface {
+	OwnerReceiptRows(ctx context.Context, machine, session string) []db.AssistantShareReceipt
+}
+
 // replyNoticeID names the one notice of an owner input. The ordinary recovery uses the same
 // id, so the feed keeps a single notice whichever of the two writes it.
 func replyNoticeID(machine, sid, input string) string {
@@ -178,16 +185,20 @@ func RestartNotice(h platform.Base, publish func(context.Context, string, assist
 			// After the input grace period, show the owner's own words in the
 			// existing notice. Never send the missing input to the runtime again.
 			text = i18n.T(h.Lang(ctx), "injected.restart_undelivered")
-			if receipts, ok := store.(interface {
+			var rows []db.AssistantShareReceipt
+			if loader, ok := h.(ownerReceiptRows); ok {
+				rows = loader.OwnerReceiptRows(ctx, turn.SegmentMachine, turn.SegmentSession)
+			} else if receipts, ok := store.(interface {
 				AssistantShareReceipts(context.Context, string, string) ([]db.AssistantShareReceipt, error)
 			}); ok {
-				rows, err := receipts.AssistantShareReceipts(ctx, turn.SegmentMachine, turn.SegmentSession)
-				if err != nil {
-					return false, err
+				got, lookupErr := receipts.AssistantShareReceipts(ctx, turn.SegmentMachine, turn.SegmentSession)
+				if lookupErr != nil {
+					return false, lookupErr
 				}
-				if original := ownerReceiptText(rows, turn.ClientMsgID, turn.FirstOwnerInput); original != "" {
-					text += "\n" + original
-				}
+				rows = got
+			}
+			if original := ownerReceiptText(rows, turn.ClientMsgID, turn.FirstOwnerInput); original != "" {
+				text += "\n" + original
 			}
 		}
 		settled, _, err := finishTurnNotice(ctx, store, publish, turn, reason, id, itemID,
