@@ -6,6 +6,8 @@ mod batches;
 mod inputs;
 #[path = "../../../tests/hotpath_meter.rs"]
 mod meter;
+#[path = "../../../tests/hotpath_replays.rs"]
+mod replays;
 
 use std::hint::black_box;
 
@@ -745,6 +747,94 @@ fn message_and_list_hotpaths() {
     corpus("file_types.probes12", &probes, |(bytes, _)| {
         file_types::script_or_stream(bytes)
     });
+}
+
+// The four snapshot readers only expose project_json. Use that production entry rather than
+// cloning their private logic for a benchmark. Keep setup and shape checks outside the clock.
+fn replay_json(
+    batches: impl IntoIterator<Item = (&'static str, Vec<Value>)>,
+    project: fn(&str) -> Result<String, &'static str>,
+    check: impl Fn(&[Value]),
+) {
+    for (name, batch) in batches {
+        let requests: Vec<_> = batch.iter().map(Value::to_string).collect();
+        let out: Vec<_> = requests
+            .iter()
+            .map(|r| serde_json::from_str(&project(r).unwrap()).unwrap())
+            .collect();
+        check(&out);
+        corpus(&format!("{name}.json"), &requests, |s| project(s).unwrap());
+    }
+}
+
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn snapshot_hotpaths() {
+    use persona_core::{attention, graph_layout, minutes_wait, prompt_cache, rewind_edit};
+    assert!(!black_box(cfg!(debug_assertions)), "use --release");
+    println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
+    replay_json(replays::rewind(), rewind_edit::project_json, |out| match out.len() {
+        36 => assert_eq!(out[0]["can_edit_in_place"], true),
+        26 => assert!(out.iter().any(|v| v["needs_stop"] == true)),
+        8 => assert_eq!(out[1]["composer_read_only"], true),
+        1 => {
+            assert_eq!(out[0]["visible_item_ids"].as_array().unwrap().len(), 512);
+            assert_eq!(out[0]["visible_feed_ids"].as_array().unwrap().len(), 97);
+            assert_eq!(out[0]["switchers"]["old-0#0"]["current_index"], 1);
+        }
+        _ => unreachable!(),
+    });
+    for ((name, batch), count) in replays::graphs().into_iter().zip([6, 97, 154, 90, 300]) {
+        replay_json([(name, batch)], graph_layout::project_json, |out| {
+            assert_eq!(out[0]["order"].as_array().unwrap().len(), count);
+            assert_eq!(out[0]["depth"].as_object().unwrap().len(), count);
+            match count {
+                97 => assert_eq!(out[0]["frames"].as_array().unwrap().len(), 3),
+                154 => assert_eq!(out[0]["folds"]["p1"], 24),
+                300 => assert_eq!(out[0]["edges"].as_array().unwrap().len(), 600),
+                _ => (),
+            }
+        });
+    }
+    replay_json(replays::minutes(), minutes_wait::project_json, |out| match out.len() {
+        10 => assert_eq!(out[3]["final_done"], 6312.5),
+        17 => assert_eq!(out[0]["total_minutes"], 105),
+        64 => {
+            assert_eq!(out[0]["done_minutes"], 1);
+            assert_eq!(out[1]["done_minutes"], 2);
+            assert_eq!(out[3], json!({"line":"checking"}));
+        }
+        _ => unreachable!(),
+    });
+    replay_json(replays::cache(), prompt_cache::project_json, |out| {
+        assert_eq!(
+            out.iter().filter(|v| v["expired"] == true).count(),
+            if out.len() == 6 { 5 } else { 48 }
+        );
+    });
+    #[cfg(feature = "agent-bots")]
+    for (name, batch) in replays::bots() {
+        use persona_core::agent_bots;
+        let requests: Vec<agent_bots::Input> = batch.into_iter().map(|r| serde_json::from_value(r).unwrap()).collect();
+        let first = json!(agent_bots::project(&requests[0]).unwrap());
+        match name {
+            "bots.preview" => assert_eq!(first["previewText"].as_str().unwrap().chars().count(), 201),
+            "bots.order256" => assert_eq!(first["needsYou"], 64),
+            "bots.chats201" => assert_eq!(first["chats"].as_array().unwrap().len(), 200),
+            _ => (),
+        }
+        corpus(name, &requests, |r| agent_bots::project(r).unwrap());
+    }
+    for ((name, batch), (total, more)) in replays::attention()
+        .into_iter()
+        .zip([(1, 0), (8, 0), (56, 0), (224, 204)])
+    {
+        let requests: Vec<attention::Input> = batch.into_iter().map(|r| serde_json::from_value(r).unwrap()).collect();
+        let first = json!(attention::project(&requests[0]).unwrap());
+        assert_eq!(first["needs_you"], total);
+        assert_eq!(first["more"], more);
+        corpus(name, &requests, |r| attention::project(r).unwrap());
+    }
 }
 
 #[test]
