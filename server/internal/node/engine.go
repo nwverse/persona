@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/engineport"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -188,12 +187,6 @@ func (n *Node) hostEnabled(kind string) bool { return slices.Contains(n.engineCh
 
 // defaultKind is the default host of the set in use: where pane-less operations go; "" when the set is empty.
 func (n *Node) defaultKind() string { return n.engineChoice().Default }
-
-// noEngineRefusal is why nothing can start on a machine that enables no terminal engine (the empty set); the hub words
-// it by its reason (apierr's engineMissingWords, #17057).
-func noEngineRefusal() error {
-	return refusal(engineMissing, i18n.T(i18n.Default, "rpc-errors.engine_none"), map[string]any{"reason": engineNone})
-}
 
 // watchEngine starts watching the engine in use for as long as ctx lasts (Serve); engine.use moves it to the new one.
 func (n *Node) watchEngine(ctx context.Context) {

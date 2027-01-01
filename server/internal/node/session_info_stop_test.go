@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/usagezst/zsttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -100,7 +101,7 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 			check(true)
 			if ext == "" {
 				_, err := n.sessionInfo(t.Context(), remoteRaw)
-				if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
+				if runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
 					t.Fatalf("ordinary session.info: %v", err)
 				}
 			}
@@ -142,7 +143,7 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 			finish()
 			n.runtimes = newRuntimeRegistry()
 			n.runtimes.known[remoteRaw] = knownSession{runtime: "worker", label: "Worker", at: time.Now()}
-			if _, err := n.handle(t.Context(), "session.info", json.RawMessage(`{"session_id":"`+remoteRaw+`","check_stopped":true}`)); rpcCode(err) != "runtime_away" {
+			if _, err := n.handle(t.Context(), "session.info", json.RawMessage(`{"session_id":"`+remoteRaw+`","check_stopped":true}`)); runtimeextras.RPCCode(err) != "runtime_away" {
 				t.Fatalf("expected runtime_away, got %v", err)
 			}
 			delete(n.runtimes.known, remoteRaw)

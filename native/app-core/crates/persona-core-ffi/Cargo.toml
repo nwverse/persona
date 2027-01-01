@@ -19,7 +19,7 @@ test-support = ["persona-core-runtime/test-support"]
 # Device counters for Debug and the opt-in optimized instrumentation APK, without host test hooks.
 android-attribution = ["persona-core-runtime/android-attribution"]
 # Android Release excludes debug/test JNI projections and the entries, triage, sidebar chats, session search,
-# chat search, Inbox, side fold and sync replay exports.
+# chat search, fold summaries, Inbox, side fold and sync replay exports.
 release-android = []
 
 [dependencies]

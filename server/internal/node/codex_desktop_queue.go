@@ -7,22 +7,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sqlitecli"
 )
-
-func withSendQueued(ctx context.Context) (context.Context, *bool) {
-	return sessionexec.WithQueuedFlag(ctx)
-}
-
-func markSendQueued(ctx context.Context) { sessionexec.MarkQueued(ctx, false) }
 
 var codexHistoryLastTurnsCache = codexdesktop.NewLastTurnCache()
 

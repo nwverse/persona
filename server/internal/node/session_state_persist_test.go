@@ -273,7 +273,7 @@ func TestClaudeResumeKeepsInterveningChanges(t *testing.T) {
 			defer cancelStart()
 			reqDone := make(chan error, 1)
 			go func() {
-				launch, err := n.launcherFor(n.startKind(startCtx))
+				launch, err := n.launcherFor(n.StartKind(startCtx))
 				if err != nil {
 					reqDone <- err
 					return

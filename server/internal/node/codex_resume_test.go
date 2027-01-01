@@ -44,7 +44,7 @@ func TestCodexHistoryIsReadOnlyWhenStopped(t *testing.T) {
 
 	f.reset()
 	_, err = request(t, n, "session.send", map[string]any{"session_id": startThread, "text": "go on", "launcher": "claude"})
-	if code, _ := refusalOf(t, err); code != agentStopped {
+	if code, _ := refusalOf(t, err); code != proto.CodeAgentStopped {
 		t.Fatalf("a message to a stopped Codex: %v", err)
 	}
 	if got := f.trace("tab.create", "pane.send_input"); len(got) != 0 {

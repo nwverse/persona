@@ -225,7 +225,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		idn, _ := n.Assistants().Read(ref)
 		ix.Cwd, ix.ExecutionCwd = identity.CardCwd(idn.Cwd, in.Cwd), secgate.ExecutionCwdFor(in.HookEventName, in.ToolName, in.Cwd)
 	}
-	if p := n.transcriptPath(sid); p != "" {
+	if p := n.TranscriptPath(sid); p != "" {
 		if st, err := os.Stat(p); err == nil {
 			ix.SessionTitle = n.meta(p, st).title
 		}
@@ -591,14 +591,14 @@ var callerTools = slices.Concat(assistantwire.AgentToolNames, assistantwire.A2AT
 // none (a connector's card is not hung on the agent).
 func (n *Node) mcpCaller(name, session, pane string, assistant bool) string {
 	if session == "" && !assistant && slices.Contains(callerTools, name) {
-		return n.paneCaller(pane)
+		return n.PaneCaller(pane)
 	}
 	return session
 }
 
 // paneCaller is the agent session running in pane (a hook's PaneRef): the one the host shows there now, else the one
 // its hooks bound it to (an agent the host does not recognise); "" when none is known.
-func (n *Node) paneCaller(pane string) string {
+func (n *Node) PaneCaller(pane string) string {
 	if pane == "" {
 		return ""
 	}

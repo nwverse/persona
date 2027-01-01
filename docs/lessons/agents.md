@@ -3,7 +3,7 @@
 ## Classic terminal delivery states and refusal markers (#50115)
 
 - herdr's `done` is a live agent waiting after a completed turn, alongside `idle` and `working` for prompt delivery. Cover both sides of the paste boundary, including registration while `done`, when validating terminal state.
-- `host.ErrNoAgent` lets the node use its fallback paste path (`server/internal/node/send.go`). An identified agent with a pending launch or unknown status must instead return `host.ErrNotDelivered` before input; assert no text or Enter was sent and no no-agent marker escaped. After paste, do not claim that nothing was delivered.
+- `host.ErrNoAgent` lets the node use its fallback paste path (`server/internal/node/sessionexec/terminal/input.go`). An identified agent with a pending launch or unknown status must instead return `host.ErrNotDelivered` before input; assert no text or Enter was sent and no no-agent marker escaped. After paste, do not claim that nothing was delivered.
 
 ## A new CLI in a chat bridge needs its senders read back, not only its name listed
 
@@ -858,8 +858,8 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   (`CLAUDE_CONFIG_DIR`): reproduce it only with a throwaway config directory, never your own.
 - Seeing an input box doesn't mean Claude can receive text (2026-11-05, #2423): an automatic update on Claude Code startup ("Updated to latest…") also showed an Auto mode explanation.
   After node waited for the input box, `agent prompt` swallowed the first message. The transcript was only 1 KB, with no user message, and the Agent sat idle for 1.5 hours. Check the transcript after sending;
-  if it didn't arrive, wait for readiness and resend, finally mark "Needs you" (`node/firstprompt.go`). Sending alone isn't success.
-- A new reason a first message did not go in (`lostFirst`, `node/firstprompt.go`) must reach every reader of the reasons, not only the list (#7897): #5464's
+  if it didn't arrive, wait for readiness and resend, finally mark "Needs you" (`node/sessionexec/terminal/first.go`). Sending alone isn't success.
+- A new reason a first message did not go in (`lostFirst`, `node/sessionexec/terminal/first.go`) must reach every reader of the reasons, not only the list (#7897): #5464's
   `lostDialogHeld` (the node types the held message itself once the dialog is answered) was missed by `firstPromptHeldBack`, and a switch between Claude Code and Codex
   stopped keeping its handoff for the next message. `grep -n 'lostDialog\b'` finds them. Whether a message went in since is a decision: read the transcript as written now
   (`metaNow` in `promptedSince`), not the list's read of up to 3 s ago, or a handoff the held message carried goes in front of the next one again.

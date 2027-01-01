@@ -41,9 +41,12 @@ jobs:
       # worker and JVM processor counts so 3 concurrent Android pods do not thrash 32 host cores with 30-thread GC/JIT
       # pools (#52100). Keep Gradle workers at 10, Robolectric test forks at 6 with -XX:ActiveProcessorCount=2 (recycling
       # every 80 classes under a 2 GiB heap), an 8-core Gradle/Kotlin daemon cap (keeping Kotlin JVM codegen on its
-      # default single-threaded backend for determinism and remote build-cache reuse), and out-of-process 4g Android
-      # Lint workers (runLintInProcess=false so AGP 9.5 honors lint.heapSize and isolates per-component
-      # CoreApplicationEnvironment / GC heaps).
+      # default single-threaded backend for determinism and remote build-cache reuse), out-of-process 4g Android Lint
+      # workers (runLintInProcess=false so AGP 9.5 honors lint.heapSize and isolates per-component
+      # CoreApplicationEnvironment / GC heaps), and parallel UAST source sharding on large lintAnalyzeDebug tasks
+      # (6 main / 2 unitTest shards on 217k-LOC lint-spacepro, 4 main / 2 unitTest on lint-feature-settings and
+      # lint-feature-chat, 2 main / 1 unitTest on lint-app, core-alone-lint, lint-core-module, lint-feature-other,
+      # and lint-platform) so core-change cache misses stay under 3 minutes (#52266).
       ANDROID_CI_MAX_WORKERS: '10'
       ANDROID_CI_TEST_FORKS: '6'
       ANDROID_CI_TEST_FORK_EVERY: '80'
@@ -51,6 +54,8 @@ jobs:
       ANDROID_CI_TEST_JVM_CPUS: '2'
       ANDROID_CI_LINT_IN_PROCESS: 'false'
       ANDROID_CI_LINT_HEAP_SIZE: '4g'
+      ANDROID_CI_LINT_SHARDS: ${{ matrix.lane == 'lint-spacepro' && '6' || ((matrix.lane == 'lint-feature-settings' || matrix.lane == 'lint-feature-chat') && '4' || ((matrix.lane == 'lint-app' || matrix.lane == 'core-alone-lint' || matrix.lane == 'lint-core-module' || matrix.lane == 'lint-feature-other' || matrix.lane == 'lint-platform') && '2' || '1')) }}
+      ANDROID_CI_LINT_TEST_SHARDS: ${{ (matrix.lane == 'lint-spacepro' || matrix.lane == 'lint-feature-settings' || matrix.lane == 'lint-feature-chat') && '2' || '1' }}
       ANDROID_CI_GRADLE_JVMARGS: '-Xmx12g -Xss2m -XX:ActiveProcessorCount=8 -Dfile.encoding=UTF-8'
       ANDROID_CI_KOTLIN_JVMARGS: '-Xmx10g -Xss2m -XX:ActiveProcessorCount=8'
       PERSONA_TERMINAL_VT_JOBS: '10'

@@ -7,6 +7,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,7 +27,7 @@ func withStartHost(ctx context.Context, kind string) context.Context {
 }
 
 // startKind is the host a start in ctx opens in: the one it named, else the machine's default host.
-func (n *Node) startKind(ctx context.Context) string {
+func (n *Node) StartKind(ctx context.Context) string {
 	if k, _ := ctx.Value(startHostKey{}).(string); k != "" {
 		return k
 	}
@@ -33,7 +36,7 @@ func (n *Node) startKind(ctx context.Context) string {
 
 // withResumeHost prefers an explicit host, then the saved pane's enabled host. Keep a missing
 // driver's kind even outside the selected set so the start refuses it instead of using the default.
-func (n *Node) withResumeHost(ctx context.Context, id string) context.Context {
+func (n *Node) WithResumeHost(ctx context.Context, id string) context.Context {
 	if k, _ := ctx.Value(startHostKey{}).(string); k != "" {
 		return ctx
 	}
@@ -58,10 +61,10 @@ func (n *Node) checkStartHost(kind string) error {
 	}
 	if kind == proto.HostAgy {
 		if !n.agyRuntimeConnected() {
-			return refusal(proto.CodeAgyCompanionOffline, i18n.T(i18n.Default, "rpc-errors."+proto.CodeAgyCompanionOffline), nil)
+			return sessionexec.Refusal(proto.CodeAgyCompanionOffline, i18n.T(i18n.Default, "rpc-errors."+proto.CodeAgyCompanionOffline), nil)
 		}
 		const reason = "agy_companion_launcher_unsupported"
-		return refusal(proto.CodeLauncherIncompatible, i18n.T(i18n.Default, "rpc-errors.agy_companion_launcher_unsupported"),
+		return sessionexec.Refusal(proto.CodeLauncherIncompatible, i18n.T(i18n.Default, "rpc-errors.agy_companion_launcher_unsupported"),
 			map[string]any{"reason": reason})
 	}
 	if !proto.IsEngineHost(kind) {
@@ -69,14 +72,14 @@ func (n *Node) checkStartHost(kind string) error {
 	}
 	name := proto.EngineNames[kind]
 	if !n.hostEnabled(kind) { // the hub words it by its engine and reason (apierr's engineMissingKeys, #17057)
-		return refusal(engineMissing, i18n.T(i18n.Default, "rpc-errors.engine_not_enabled", i18n.Args{"engine": name}),
+		return sessionexec.Refusal(engineMissing, i18n.T(i18n.Default, "rpc-errors.engine_not_enabled", i18n.Args{"engine": name}),
 			map[string]any{"engine": kind, "reason": engineNotEnabled})
 	}
 	if proto.RuntimeEngine(kind) {
 		return nil // its runtime starts sessions (runtimecontrol.go)
 	}
 	if _, ok := n.hosts.Get(kind).(host.Launcher); !ok {
-		return cannotStartRefusal(kind)
+		return termflow.CannotStartRefusal(kind)
 	}
 	return nil
 }
@@ -86,21 +89,16 @@ func (n *Node) checkStartHost(kind string) error {
 func (n *Node) launcherFor(kind string) (host.Launcher, error) {
 	launch, err := hostCapFor[host.Launcher](n, kind)
 	if errors.Is(err, host.ErrUnsupported) {
-		return nil, cannotStartRefusal(kind)
+		return nil, termflow.CannotStartRefusal(kind)
 	}
 	return launch, err
-}
-
-// cannotStartRefusal refuses a start in host kind, which cannot start sessions; nothing is sent.
-func cannotStartRefusal(kind string) error {
-	return refusal(engineMissing, fmt.Sprintf("%s 不支持从手机新开会话，这次没有发送。", proto.EngineNames[kind]), nil)
 }
 
 // hostCapFor is the host of kind as capability C (hostCap for a start that named its host).
 func hostCapFor[C any](n *Node, kind string) (C, error) {
 	var none C
 	if kind == "" {
-		return none, noEngineRefusal()
+		return none, termflow.NoEngineRefusal()
 	}
 	h := n.hosts.Get(kind)
 	if h == nil {
@@ -108,7 +106,7 @@ func hostCapFor[C any](n *Node, kind string) (C, error) {
 	}
 	c, ok := h.(C)
 	if !ok {
-		return none, unsupported(h)
+		return none, termhost.Unsupported(h)
 	}
 	return c, nil
 }

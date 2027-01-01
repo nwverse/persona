@@ -4,13 +4,13 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -126,7 +126,7 @@ func TestSendCodexDesktopWhileWorkingKeepsOrderInOneTurn(t *testing.T) {
 	resetCodexPool(n)
 	src := codexdaemon.NewSource(home, "thread-two", path)
 	for _, text := range []string{"first", "second"} {
-		ctx, queued := withSendQueued(context.Background())
+		ctx, queued := sessionexec.WithQueuedFlag(context.Background())
 		if err := n.codexApp.Send(ctx, src.Desktop(), text, nil, false, n); err != nil || !*queued {
 			t.Fatalf("send %q: err %v, queued %v", text, err, *queued)
 		}
@@ -149,7 +149,7 @@ func TestSendCodexDesktopRightAfterAStartWaitsForThatTurn(t *testing.T) {
 	resetCodexPool(n)
 	src := codexdaemon.NewSource(home, "thread-idle", path)
 
-	ctx, queued := withSendQueued(context.Background())
+	ctx, queued := sessionexec.WithQueuedFlag(context.Background())
 	if err := n.codexApp.Send(ctx, src.Desktop(), "one", nil, false, n); err != nil || *queued {
 		t.Fatalf("idle send: err %v, queued %v", err, *queued)
 	}
@@ -157,7 +157,7 @@ func TestSendCodexDesktopRightAfterAStartWaitsForThatTurn(t *testing.T) {
 		t.Fatalf("turn text = %q", got)
 	}
 
-	ctx, queued = withSendQueued(context.Background())
+	ctx, queued = sessionexec.WithQueuedFlag(context.Background())
 	if err := n.codexApp.Send(ctx, src.Desktop(), "two", nil, false, n); err != nil || !*queued {
 		t.Fatalf("second send: err %v, queued %v", err, *queued)
 	}
@@ -188,7 +188,7 @@ func TestSendCodexDesktopWhileWorkingReadsTheHistoryDatabase(t *testing.T) {
 	}
 	n := &Node{dir: t.TempDir()}
 	resetCodexPool(n)
-	ctx, queued := withSendQueued(context.Background())
+	ctx, queued := sessionexec.WithQueuedFlag(context.Background())
 	if err := n.codexApp.Send(ctx, codexdaemon.NewSource(home, "thread-db", "").Desktop(), "go on", nil, false, n); err != nil || !*queued {
 		t.Fatalf("send: err %v, queued %v", err, *queued)
 	}
@@ -232,10 +232,10 @@ func TestSteerCodexDesktopWaitsForTurnEnd(t *testing.T) {
 	path, write := appRollout(t, turnStarted)
 	n := remoteTestNode(t)
 	src := codexdaemon.NewSource(home, "thread-steer", path)
-	ctx, queued := withSendQueued(t.Context())
+	ctx, queued := sessionexec.WithQueuedFlag(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- n.codexApp.Send(ctx, src.Desktop(), "next", nil, !n.steerBlocked("session-steer"), n)
+		done <- n.codexApp.Send(ctx, src.Desktop(), "next", nil, !n.SteerBlocked("session-steer"), n)
 	}()
 	select {
 	case <-bus.stops:

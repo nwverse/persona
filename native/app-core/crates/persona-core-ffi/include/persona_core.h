@@ -92,6 +92,10 @@ PersonaCoreBytes persona_core_project_session_search(const uint8_t *input, size_
 // One hub item in, {fields: [[group, text], ...], index: string | null} out. Run off the UI thread.
 // An empty fields array is valid. Not exported by Android Release.
 PersonaCoreBytes persona_core_project_chat_search(const uint8_t *input, size_t length);
+// Project one unfolded {items} run off the UI thread. Success returns {changes: [...]} or
+// {sources: [...]}, including [] for no matches. Neither is exported by Android Release.
+PersonaCoreBytes persona_core_project_fold_changes(const uint8_t *input, size_t length);
+PersonaCoreBytes persona_core_project_fold_sources(const uint8_t *input, size_t length);
 // Projects {operation, input} for one Inbox snapshot or bar trace off the UI thread. inbox_list also takes
 // section_titles (caller-supplied headings keyed by section). Not exported by Android Release.
 PersonaCoreBytes persona_core_project_inbox(const uint8_t *input, size_t length);

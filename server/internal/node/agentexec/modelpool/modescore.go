@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // This file owns the pure decision / parsing cores extracted from the node's modes.go: argv flag reads, mode and
@@ -184,7 +185,6 @@ func pickerKeys(levels []string, effort string) []string {
 // copies of the same literals for the picker's close-watcher (this package may not import node), matching the
 // split already used for the classification regexes in classify.go.
 var (
-	effortSliderTitleRe  = lazyre.New(`(?m)^[\t ]*Effort[\t ]*\r?$`)
 	effortSliderFooterRe = lazyre.New(`(?i)^←/→ (?:to )?adjust · (?:(s) (?:to )?use this session only · enter (?:to )?save|enter (?:to )?use this session only) · esc(?:ape)? (?:to )?cancel$`)
 )
 
@@ -192,7 +192,7 @@ var (
 // It returns an empty string when the heading or footer is missing. Joining fields handles narrow panes.
 func effortSliderConfirmKey(screenText string) string {
 	start := strings.LastIndex(screenText, "←/→")
-	if start < 0 || !effortSliderTitleRe.MatchString(screenText[:start]) {
+	if start < 0 || !screen.EffortSliderTitle(screenText[:start]) {
 		return ""
 	}
 	match := effortSliderFooterRe.FindStringSubmatch(strings.Join(strings.Fields(screenText[start:]), " "))
@@ -203,28 +203,6 @@ func effortSliderConfirmKey(screenText string) string {
 		return "s"
 	}
 	return "enter"
-}
-
-// EffortPickerShown reports whether the bottom of a plain screen is Claude Code's /effort picker: its "Effort" heading
-// above the "←/→ to adjust … Esc to cancel" footer (whatever the confirm keys between, which change with the version
-// and the level), with only blank lines or rules under that footer. A footer in the scrollback with the input box
-// under it does not count, so a picker that already closed is never closed again.
-func EffortPickerShown(s string) bool {
-	i := strings.LastIndex(s, "←/→")
-	if i < 0 || !effortSliderTitleRe.MatchString(s[:i]) {
-		return false
-	}
-	tail := strings.ToLower(s[i:])
-	j := strings.LastIndex(tail, "cancel")
-	if j < 0 || !strings.Contains(tail[:j], "adjust") || !strings.Contains(tail[:j], "esc") {
-		return false
-	}
-	for _, l := range strings.Split(tail[j+len("cancel"):], "\n") {
-		if t := strings.TrimSpace(l); t != "" && !strings.HasPrefix(t, "─") {
-			return false
-		}
-	}
-	return true
 }
 
 // effortPicker says which /effort picker is on screen: "list" and "session-slider" confirm for this session with "s",

@@ -90,6 +90,8 @@ struct ChatView: View {
     @State var sideUI: SideSessionsUI
     /// Its bot's chats, when it is a bot's (#50237): one reference too.
     @State var botUI = BotChatsUI()
+    /// Native profile card & direct chat presenter for tapped inline person pills (`people_lookup`, #51808): one reference.
+    @State var personCard = PersonCardPresenter()
     #if os(iOS)
     /// The review page of this session's changes (#151).
     @State var reviewRequest: ReviewRequest?

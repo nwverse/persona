@@ -28,17 +28,17 @@ func secretsUnavailable(ctx context.Context) error {
 func (ps *extensions) secretsCall(ctx context.Context, program *extension.Extension, method string, params json.RawMessage) (any, error) {
 	scope, err := ps.storageScope(program, host.InvocationRun(ctx))
 	if err != nil || scope.Secrets == nil || program.Record.Remote != nil || !program.Record.Enabled || program.Problem != "" {
-		return nil, storeError(ctx, storage.ErrDenied)
+		return nil, storage.CallError(ctx, storage.ErrDenied)
 	}
 	if wire.ValidateJSON(wire.Calls[method].Params, params) != nil {
-		return nil, storeError(ctx, storage.ErrInvalid)
+		return nil, storage.CallError(ctx, storage.ErrInvalid)
 	}
 	var input wire.SecretsPutParams
 	if json.Unmarshal(params, &input) != nil || len(input.Value) > extension.SecretMost {
-		return nil, storeError(ctx, storage.ErrInvalid)
+		return nil, storage.CallError(ctx, storage.ErrInvalid)
 	}
 	if method != "secrets.list" && !scope.Secrets.Allows(input.Key) {
-		return nil, storeError(ctx, storage.ErrDenied)
+		return nil, storage.CallError(ctx, storage.ErrDenied)
 	}
 	if ps.h == nil || ps.h.secret == nil {
 		return nil, secretsUnavailable(ctx)
@@ -53,7 +53,7 @@ func (ps *extensions) secretsCall(ctx context.Context, program *extension.Extens
 	}
 	release, err := ps.storageGate.Acquire(ctx, scope.Plugin+"\x00secrets", storage.IsSecretWriteMethod(method))
 	if err != nil {
-		return nil, storeError(ctx, err)
+		return nil, storage.CallError(ctx, err)
 	}
 	defer release()
 	call, cancel := context.WithTimeout(db.WithRole(ctx, db.PoolExtension), 5*time.Second)
@@ -93,7 +93,7 @@ func (ps *extensions) secretsCall(ctx context.Context, program *extension.Extens
 		return err
 	})
 	if errors.Is(err, storage.ErrDenied) || errors.Is(err, storage.ErrStale) {
-		return nil, storeError(ctx, err)
+		return nil, storage.CallError(ctx, err)
 	}
 	if err != nil {
 		return nil, secretsUnavailable(ctx)

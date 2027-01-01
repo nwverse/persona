@@ -18,7 +18,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/identity"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,6 +26,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -336,7 +338,7 @@ func mainCheckoutRoot(ctx context.Context, dir string) string {
 
 // runtimeErr is a runtime's refusal as it is (its code survives the wire), anything else said as the runtime's.
 func runtimeErr(h *runtimeConn, err error) error {
-	if err == nil || isRPCError(err) {
+	if err == nil || runtimeextras.IsRPCError(err) {
 		return err
 	}
 	return fmt.Errorf("%s: %w", h.label(), err)
@@ -544,16 +546,16 @@ func (n *Node) runtimeWorktreeAdd(ctx context.Context, h *runtimeConn, cwd, bran
 	defer cancel()
 	dir := proto.ExpandHome(strings.TrimSpace(cwd), n.home)
 	if dir == "" || !filepath.IsAbs(dir) {
-		return res, refusal("not_a_repository", "the folder is not in a Git repository", nil)
+		return res, sessionexec.Refusal("not_a_repository", "the folder is not in a Git repository", nil)
 	}
 	repo, err := localws.RepoAt(ctx, dir)
 	if err != nil {
-		return res, refusal("not_a_repository", "the folder is not in a Git repository", nil)
+		return res, sessionexec.Refusal("not_a_repository", "the folder is not in a Git repository", nil)
 	}
 	src := runtimeSource{dir: repo.Root(), repo: repo, main: mainCheckoutRoot(ctx, repo.Root())}
 	base, err := n.runtimeCheckouts(ctx, h, src)
 	if err != nil {
-		return res, refusal("worktree_failed", err.Error(), nil)
+		return res, sessionexec.Refusal("worktree_failed", err.Error(), nil)
 	}
 	type candidate struct{ branch, folder string }
 	branch = strings.TrimSpace(branch)
@@ -576,11 +578,11 @@ func (n *Node) runtimeWorktreeAdd(ctx context.Context, h *runtimeConn, cwd, bran
 			return res, err
 		}
 		if name, err = n.runtimeFolder(ctx, h, repo.Root(), base, name); err != nil {
-			return res, refusal("worktree_failed", err.Error(), nil)
+			return res, sessionexec.Refusal("worktree_failed", err.Error(), nil)
 		}
 		w, err := n.runtimeNewWorktree(ctx, h, src, b, name)
 		if err != nil {
-			return res, refusal("worktree_failed", err.Error(), nil)
+			return res, sessionexec.Refusal("worktree_failed", err.Error(), nil)
 		}
 		return proto.WorktreeAdded{Path: n.catalogDir(w.Cwd), Branch: firstOf(w.Branch, b), Root: repo.Root(), WorkspaceID: proto.PaneWorkspaceID(w.ID)}, nil
 	}

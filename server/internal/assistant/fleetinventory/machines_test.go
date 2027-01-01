@@ -59,7 +59,6 @@ func TestProjectMachines(t *testing.T) {
 		conversation("retired", "mac", "retired"),
 	}
 	list := fleetinventory.ProjectMachines([]devices.Summary{offline, online}, rows, summary)
-	offline.Online = true
 	projected := online
 	projected.ID = "root"
 	if want := []devices.Summary{offline, online, projected}; !reflect.DeepEqual(list, want) {
@@ -75,8 +74,8 @@ func TestProjectMachines(t *testing.T) {
 		t.Fatalf("ActiveMachine(retired) = (%q, %t), want (\"\", false)", active, ok)
 	}
 	got, ok := fleetinventory.ResolvePhysicalSummary("laptop", func(id string) string { return id }, summary, func(string) (string, bool) { return "mac", true })
-	if !ok || !got.Online || got.ID != "laptop" {
-		t.Fatalf("ResolvePhysicalSummary(laptop) = (%+v, %t), want online laptop", got, ok)
+	if !ok || got.Online || got.Reachable || got.ID != "laptop" {
+		t.Fatalf("ResolvePhysicalSummary(laptop) = (%+v, %t), want offline laptop", got, ok)
 	}
 }
 
@@ -86,5 +85,35 @@ func TestEachMachine(t *testing.T) {
 	fleetinventory.EachMachine(computers{"laptop": nil, "studio": nil}, func(machine string) { told = append(told, machine) })
 	if slices.Sort(told); !slices.Equal(told, []string{"gone", "laptop", "studio"}) {
 		t.Errorf("told %q", told)
+	}
+}
+
+func TestProjectMachinesDoesNotLeakOnlineOntoOfflinePhysicalRoot(t *testing.T) {
+	offline := devices.Summary{ID: "laptop", Name: "Laptop", Online: false, Reachable: false}
+	online := devices.Summary{ID: "mac", Name: "Mac", Online: true, Reachable: true}
+	physical := map[string]devices.Summary{offline.ID: offline, online.ID: online}
+	summary := func(id string) (devices.Summary, bool) { m, ok := physical[id]; return m, ok }
+	conversation := func(root, host, state string) db.LogicalConversation {
+		var segment logwire.Segment
+		segment.MachineID, segment.State = host, state
+		return db.LogicalConversation{MachineID: root, Segments: []logwire.Segment{segment}}
+	}
+	rows := []db.LogicalConversation{
+		conversation("laptop", "mac", "active"),
+		conversation("removed-root", "mac", "active"),
+	}
+	list := fleetinventory.ProjectMachines([]devices.Summary{offline, online}, rows, summary)
+	if len(list) != 3 {
+		t.Fatalf("len(list) = %d, want 3: %+v", len(list), list)
+	}
+	if list[0].ID != "laptop" || list[0].Online || list[0].Reachable {
+		t.Fatalf("offline physical root leaked online/reachable: %+v", list[0])
+	}
+	if list[2].ID != "removed-root" || !list[2].Online || !list[2].Reachable {
+		t.Fatalf("removed logical root should still project from active host: %+v", list[2])
+	}
+	got, ok := fleetinventory.ResolvePhysicalSummary("laptop", func(id string) string { return id }, summary, func(string) (string, bool) { return "mac", true })
+	if !ok || got.ID != "laptop" || got.Online || got.Reachable {
+		t.Fatalf("ResolvePhysicalSummary(laptop) = (%+v, %t), want offline/unreachable laptop", got, ok)
 	}
 }
