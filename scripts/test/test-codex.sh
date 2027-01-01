@@ -54,7 +54,7 @@ if command -v go >/dev/null; then
 else
   eval "$(python3 scripts/persona_config.py env)"
   d=".cache/persona-test-$(basename "$PWD")"
-  ssh "$PERSONA_HUB_SSH" "mkdir -p ~/$d"
+  ssh "$PERSONA_HUB_SSH" "mkdir -p ~/$d/server ~/$d/sdk/go ~/$d/extensions/imessage" || exit 1
   rsync -a --delete --exclude bin server/ "$PERSONA_HUB_SSH":"$d/server/" || exit 1
   rsync -a --delete sdk/go/ "$PERSONA_HUB_SSH":"$d/sdk/go/" || exit 1
   rsync -a --delete extensions/imessage/ "$PERSONA_HUB_SSH":"$d/extensions/imessage/" || exit 1

@@ -25,7 +25,7 @@ build() { # package output
   else
     eval "$(python3 scripts/persona_config.py env)"
     local d=".cache/persona-test-$(basename "$PWD")"
-    ssh "$PERSONA_HUB_SSH" "mkdir -p ~/$d"
+    ssh "$PERSONA_HUB_SSH" "mkdir -p ~/$d/server ~/$d/sdk/go ~/$d/extensions/imessage"
     rsync -a --delete --exclude bin server/ "$PERSONA_HUB_SSH":"$d/server/"
     rsync -a --delete sdk/go/ "$PERSONA_HUB_SSH":"$d/sdk/go/"
     rsync -a --delete extensions/imessage/ "$PERSONA_HUB_SSH":"$d/extensions/imessage/"
