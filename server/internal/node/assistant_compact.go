@@ -42,7 +42,7 @@ func (n *Node) takeWarmOverflowHeal(id string, p *nodeassistant.Process) (taken 
 	if !n.processes.TakeWarmOverflowHeal(id, p) {
 		return nil, false
 	}
-	p.KeepLaunch(&n.policy)
+	p.KeepLaunch(n.commands.Policy())
 	n.seat().Forget(p, false) // n->k (#33387)
 	return p, true
 }
@@ -62,7 +62,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 	}
 	if saved, ok := n.state.Get(id); ok && proto.IsExternalLauncher(saved.Launcher()) {
 		var finish func()
-		ctx, finish = n.beginExternalStartup(ctx, id)
+		ctx, finish = n.processes.BeginExternalStart(ctx, id)
 		defer finish()
 	}
 	defer n.assistantExec().Life().Take(id)() // not while a send or a restore has this conversation's process (model_restore.go)
@@ -309,7 +309,7 @@ func (c codexCLI) compactDir(id, _ string, st record.View, _, _ bool) (string, e
 func (codexCLI) goesOn(string) bool { return true } // its app-server finds the thread, or refuses
 
 func (n *Node) startsAsMain(id string, stored bool, current modelExecution, answered bool) bool {
-	main, forget := nodeassistant.CompactStartsAsMain(stored, current.IsMain, current.OriginKnown, answered, n.policy.HasLaunch(id))
+	main, forget := nodeassistant.CompactStartsAsMain(stored, current.IsMain, current.OriginKnown, answered, n.commands.Policy().HasLaunch(id))
 	if forget {
 		n.writes().Forget(id, n.policyRecords())
 	}

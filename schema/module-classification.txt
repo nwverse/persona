@@ -163,6 +163,7 @@ go server/internal/assistant/autopull core
 go server/internal/assistant/availability core
 go server/internal/assistant/behaviorevents core
 go server/internal/assistant/bgjob core
+go server/internal/assistant/bgjob/jobstore core
 go server/internal/assistant/bgjob/model core
 go server/internal/assistant/bgjob/model/modeladapt core
 go server/internal/assistant/botmuxowner core
@@ -174,6 +175,7 @@ go server/internal/assistant/capability core
 go server/internal/assistant/capability/capabilityadapt core
 go server/internal/assistant/capabilitymatrix core
 go server/internal/assistant/captures core
+go server/internal/assistant/captures/capturestore core
 go server/internal/assistant/cardanswer core
 go server/internal/assistant/clientapps core
 go server/internal/assistant/clubagentread core
@@ -865,6 +867,7 @@ go server/internal/extmgr/resultjson core
 go server/internal/extmgr/reviewowner core
 go server/internal/extmgr/sandboxmedia core
 go server/internal/extmgr/settingspatch core
+go server/internal/extmgr/skillrules core
 go server/internal/extmgr/sourcechat core
 go server/internal/extmgr/sourceguard core
 go server/internal/extmgr/sourcesubs core
@@ -1040,6 +1043,7 @@ go server/internal/node/agentexec/agy/usagedir core
 go server/internal/node/agentexec/catalogsupport core
 go server/internal/node/agentexec/cindy core
 go server/internal/node/agentexec/claude core
+go server/internal/node/agentexec/claude/ccplugin core
 go server/internal/node/agentexec/claude/claudemodels core
 go server/internal/node/agentexec/claude/desktop core
 go server/internal/node/agentexec/claude/inputbox core
@@ -1142,6 +1146,7 @@ go server/internal/node/integration/runtime core
 go server/internal/node/integration/sessionops core
 go server/internal/node/iphoneport core
 go server/internal/node/larkgate core
+go server/internal/node/larkgate/approval core
 go server/internal/node/larkgateport core
 go server/internal/node/launchhook core
 go server/internal/node/localclitest core
@@ -1339,6 +1344,7 @@ go server/internal/tmux core
 go server/internal/todocli core
 go server/internal/tokenuse core
 go server/internal/tokenuse/usageparse core
+go server/internal/toolcaps core
 go server/internal/toolcli core
 go server/internal/toolfold core
 go server/internal/toolschema core

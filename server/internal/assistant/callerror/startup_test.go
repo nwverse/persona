@@ -57,7 +57,7 @@ func TestStartupDeliveryPreservesUncertainOrUnrelatedErrors(t *testing.T) {
 }
 
 func TestStartupDeliveryRestoresMissingLauncherEvidence(t *testing.T) {
-	for _, code := range []string{proto.CodeClaudeMissing, proto.CodeLauncherMissing} {
+	for _, code := range []string{proto.CodeClaudeMissing, proto.CodeLauncherMissing, assistantwire.CodeCodexHomeMismatch} {
 		got := WithStartupDelivery(&rpc.Error{Code: code})
 		var refusal *rpc.Error
 		if !errors.As(got, &refusal) || refusal.Code != code || Delivered(got) != "none" {

@@ -98,6 +98,17 @@ func (c *Connector) Describe(ctx context.Context, name string, args json.RawMess
 		where += "「" + it.Title + "」"
 	}
 	act := connector.Action{Name: name, Visible: a.Repo + " 仓库能看到的所有人（公开仓库是所有人）", Format: connector.FormatMarkdown}
+	switch name {
+	case "github_comment":
+		// Comments are outward messages whose full body is the canonical preview.
+		act.OutboundReviewState = "message"
+		act.Preview = &connector.ApprovalMessagePreview{Channel: name, Operation: "comment", TargetName: a.ref(), Body: a.Body, OriginalRunes: len([]rune(a.Body))}
+	case "github_review":
+		// Reviews (approve, request changes, review comment) are external operations: the approval-critical
+		// event and full body stay in the card summary and no message preview is attached, so the server
+		// never reclassifies them as a message that could bypass the review floor.
+		act.OutboundReviewState = "external_operation_complete"
+	}
 	var head string
 	switch {
 	case name == "github_comment":

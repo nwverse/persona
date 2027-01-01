@@ -70,7 +70,7 @@ PersonaCoreBytes persona_core_project_sort(const uint8_t *input, size_t length);
 // a refusal carries only a reason code and protocol key names. Pure function, no core handle or payload projection.
 PersonaCoreBytes persona_core_transport_frame(const uint8_t *input, size_t length);
 
-// The pure projections below share the sort contract: one UTF-8 JSON document in, one UTF-8 JSON document out, no
+// The pure projections below share the sort contract: one UTF-8 JSON document in (except look_colors), one JSON document out, no
 // core handle, and an empty buffer on any decode, projection or encode failure. The caller frees every returned
 // buffer with persona_core_bytes_free, including an empty one.
 
@@ -111,11 +111,30 @@ PersonaCoreBytes persona_core_project_side_fold(const uint8_t *input, size_t len
 // Projects a card_actions::Input off the UI thread. No card returns {}, not an empty buffer.
 // Does not execute any action. Not exported by Android Release.
 PersonaCoreBytes persona_core_project_card_actions(const uint8_t *input, size_t length);
+// Offline {url} -> JSON string (public, private, metadata or invalid), never permission to open.
+// These two replays run off the UI thread and are not exported by Android Release.
+PersonaCoreBytes persona_core_project_link_routing(const uint8_t *input, size_t length);
+// {tool_name?, command?} -> {key, values?: {what}}. An empty key is a successful result.
+PersonaCoreBytes persona_core_project_permission_title(const uint8_t *input, size_t length);
+
 // Display only, never model selection. JSON operation: display {id} -> {name,context},
 // same {picked,answered} -> boolean, compact {input} -> string (including ""). No Android Release export.
 PersonaCoreBytes persona_core_project_model_names(const uint8_t *input, size_t length);
 // JSON {name} -> {kind,color}. A null color inherits its surroundings. No Android Release export.
 PersonaCoreBytes persona_core_project_file_kinds(const uint8_t *input, size_t length);
+// Replay one {given:{kept},when} transition -> {kept,totals}. No Android Release export.
+PersonaCoreBytes persona_core_project_counts_views(const uint8_t *input, size_t length);
+// {tokens: int64, rounding?: "decimal" | "binary64"} -> {text}. No Android Release export.
+PersonaCoreBytes persona_core_project_token_count(const uint8_t *input, size_t length);
+// Off-thread tool display replay: {check, input, tool?, skipping?}. JSON null, "" and [] are successes;
+// only a malformed request or failure returns an empty buffer. Not exported by Android Release.
+PersonaCoreBytes persona_core_project_tool_names(const uint8_t *input, size_t length);
+// Off-thread {text, full_size?} -> {lang: string | null, offer: {"zh-Hans": bool, en: bool, ja: bool}}.
+// Both this and look_colors are host/debug replays, excluded from Android Release.
+PersonaCoreBytes persona_core_project_reply_language(const uint8_t *input, size_t length);
+// Raw straight sRGB RGBA8 (not PNG or JSON) -> JSON string "#RRGGBB". Borrowed for this call only.
+// Rejects null, zero bytes, partial pixels and more than 1024 * 1024 pixels before reading. Run off-thread.
+PersonaCoreBytes persona_core_project_look_colors(const uint8_t *rgba, size_t length);
 // Applies one question-answer operation (answer::Input) and returns the complete Transition JSON. An operation that
 // cannot produce a transition (invalid page, out-of-range option) returns an empty buffer.
 PersonaCoreBytes persona_core_project_answer(const uint8_t *input, size_t length);

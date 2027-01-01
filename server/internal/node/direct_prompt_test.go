@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/larkgate/approval"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
@@ -87,7 +88,7 @@ func TestDirectPromptMainBuiltinTools(t *testing.T) {
 			t.Errorf("%s differs: %q / %q", flag, argAfter(standard, flag), argAfter(direct, flag))
 		}
 	}
-	if round := n.claudeAssistantMCPAndToolsWith("main", cwd, "round", true); argAfter(round, "--tools") != claudeShellBuiltins(runtime.GOOS, nodeassistant.W123RoundBuiltinTools) {
+	if round := n.claudeAssistantMCPAndToolsWith("main", cwd, "round", true); argAfter(round, "--tools") != claudeShellBuiltins(runtime.GOOS, nodeassistant.RoundBuiltinTools) {
 		t.Errorf("a supervision round got %q", argAfter(round, "--tools"))
 	}
 	recordtest.Put(n.state, "inbox", recordtest.Row{Origin: originInbox, OriginKnown: true})
@@ -142,7 +143,7 @@ func TestDirectPromptLeaderMark(t *testing.T) {
 
 // directGateCheck runs the command gate for testThread in a default-mode conversation whose process started with the
 // direct launch or not (procDirect), in a directory the manager prepared as direct or standard (dirDirect).
-func directGateCheck(t *testing.T, procDirect, dirDirect bool, origin, cmd string, setup ...func(*Node, string) string) (larkCheckOutcome, int) {
+func directGateCheck(t *testing.T, procDirect, dirDirect bool, origin, cmd string, setup ...func(*Node, string) string) (approval.Outcome, int) {
 	t.Helper()
 	n, fh, home, work := newBypassScriptPolicyTestNode(t, autoApprovePolicy, proto.ModeDefault, false)
 	cwd := work
@@ -174,14 +175,14 @@ func TestDirectPromptDynamicCommandName(t *testing.T) {
 		`"$TOOLS_DIR/run" --summary`,
 		`command -v "$REPORT_BIN" && $REPORT_BIN --summary`,
 	} {
-		if res, cards := directGateCheck(t, true, true, "", cmd); cards != 0 || res.decision != "" {
-			t.Errorf("direct launch %s: decision=%q reason=%q cards=%d, want the usual flow", cmd, res.decision, res.reason, cards)
+		if res, cards := directGateCheck(t, true, true, "", cmd); cards != 0 || res.Decision() != "" {
+			t.Errorf("direct launch %s: decision=%q reason=%q cards=%d, want the usual flow", cmd, res.Decision(), res.Reason(), cards)
 		}
 		if res, cards := directGateCheck(t, false, true, "", cmd); cards != 1 {
-			t.Errorf("standard launch %s: decision=%q cards=%d, want a card", cmd, res.decision, cards)
+			t.Errorf("standard launch %s: decision=%q cards=%d, want a card", cmd, res.Decision(), cards)
 		}
 		if res, cards := directGateCheck(t, true, false, "", cmd); cards != 1 {
-			t.Errorf("standard directory %s: decision=%q cards=%d, want a card", cmd, res.decision, cards)
+			t.Errorf("standard directory %s: decision=%q cards=%d, want a card", cmd, res.Decision(), cards)
 		}
 	}
 }
@@ -199,7 +200,7 @@ func TestDirectPromptDynamicCommandNameStillAsks(t *testing.T) {
 		return spaceDir
 	}
 	inRemote := func(n *Node, _ string) string {
-		n.gates().MarkRemote(testThread)
+		n.commandLink().Proxy().MarkRemote(testThread)
 		return ""
 	}
 	asGuest := func(n *Node, _ string) string {
@@ -254,11 +255,11 @@ func TestDirectPromptDynamicCommandNameStillAsks(t *testing.T) {
 		}
 		std, stdCards := directGateCheck(t, false, true, tc.origin, tc.cmd, setups...)
 		res, cards := directGateCheck(t, true, true, tc.origin, tc.cmd, setups...)
-		if cards != stdCards || res.decision != std.decision {
-			t.Errorf("%s (%s): direct decision=%q cards=%d, standard decision=%q cards=%d", tc.name, tc.cmd, res.decision, cards, std.decision, stdCards)
+		if cards != stdCards || res.Decision() != std.Decision() {
+			t.Errorf("%s (%s): direct decision=%q cards=%d, standard decision=%q cards=%d", tc.name, tc.cmd, res.Decision(), cards, std.Decision(), stdCards)
 		}
-		if cards != 1 && res.decision != "deny" {
-			t.Errorf("%s (%s): decision=%q reason=%q cards=%d, want a card or a refusal", tc.name, tc.cmd, res.decision, res.reason, cards)
+		if cards != 1 && res.Decision() != "deny" {
+			t.Errorf("%s (%s): decision=%q reason=%q cards=%d, want a card or a refusal", tc.name, tc.cmd, res.Decision(), res.Reason(), cards)
 		}
 	}
 }
@@ -267,7 +268,7 @@ func TestDirectPromptDynamicCommandNameStillAsks(t *testing.T) {
 func TestDirectSessionChecksProcAndDirectory(t *testing.T) {
 	n, _ := testNode(t)
 	cwd := t.TempDir()
-	if n.directSession("") || n.directSession("missing") {
+	if n.DirectSession("") || n.DirectSession("missing") {
 		t.Fatal("empty or missing session counted as direct")
 	}
 	n.mu.Lock()
@@ -275,16 +276,16 @@ func TestDirectSessionChecksProcAndDirectory(t *testing.T) {
 	n.processes.Register("dir", "", testProc(agentexec.ProcessStart{ID: "dir", Cwd: cwd, Direct: true}))
 	n.preparations.Store(cwd, toolgate.Preparation{}.WithPrompt(false, nodekit.PromptProfileDirect, ""))
 	n.mu.Unlock()
-	if n.directSession("std") {
+	if n.DirectSession("std") {
 		t.Fatal("non-direct process counted as direct")
 	}
-	if !n.directSession("dir") {
+	if !n.DirectSession("dir") {
 		t.Fatal("direct process in direct directory did not count as direct")
 	}
 	n.mu.Lock()
 	n.preparations.Store(cwd, toolgate.Preparation{})
 	n.mu.Unlock()
-	if n.directSession("dir") {
+	if n.DirectSession("dir") {
 		t.Fatal("direct process in standard directory counted as direct")
 	}
 }
@@ -293,7 +294,7 @@ func TestDirectSessionChecksProcAndDirectory(t *testing.T) {
 func TestDirectDynamicNameConditions(t *testing.T) {
 	cfg := proto.AssistantLark{Gates: []proto.CommandGate{{Command: "ol"}}}
 	base := larkgate.LarkVerdict{Other: true, Dynamic: true}
-	if !directDynamicName(cfg, base, `$TOOL --summary`, false) {
+	if !larkgate.DirectDynamicName(cfg, base, `$TOOL --summary`, false) {
 		t.Fatal("a bare dynamic program name was not let through")
 	}
 	for name, tc := range map[string]struct {
@@ -331,7 +332,7 @@ func TestDirectDynamicNameConditions(t *testing.T) {
 		"ssh remote dynamic": {base, `ssh host "$TOOL"`, false},
 		"unparsable":         {base, `$TOOL "--summary`, false},
 	} {
-		if directDynamicName(cfg, tc.v, tc.cmd, tc.held) {
+		if larkgate.DirectDynamicName(cfg, tc.v, tc.cmd, tc.held) {
 			t.Errorf("%s: let through", name)
 		}
 	}

@@ -4,8 +4,10 @@
 // start checks) loads with the lazy chunks that use it (the switch, New agent, the plan cards, the Agents chat list), not
 // on every first screen: a first-screen file that imports one name from a module ships all of it (#31625,
 // docs/lessons/web.md). lib/ultracode.ts re-exports all of it.
-import { ApiError } from "./api";
+import { ApiError, getToken } from "./api";
+import { errorObjectHasTerminalStop, errorObjectIsNonRetryable } from "./api-errors";
 import { activityOf } from "./format";
+import { currentSendScope, loadDelayedWriteGuard } from "./message-send";
 import { hasModes } from "./session-actions";
 import { getSession, hubHas } from "./store";
 import type { Session } from "./types";
@@ -41,24 +43,18 @@ export function ultracodeMarkShown(s: Session): boolean {
 export const ULTRACODE_PENDING_CODE = "ultracode_pending";
 
 export function isUltracodeQueued(e: unknown): boolean {
-  return e instanceof ApiError && e.code === ULTRACODE_PENDING_CODE;
+  if (!(e instanceof ApiError) || e.code !== ULTRACODE_PENDING_CODE) return false;
+  if (e.bodyReadFailed || errorObjectIsNonRetryable(e.body)) return false;
+  if (e.body.delivered !== undefined && e.body.delivered !== "none") return false;
+  return !errorObjectHasTerminalStop(e.body);
 }
 
 /** Resolves true once the session has no change waiting for its turn (checked every `every` ms, not before `minMs`, so
- *  a push that has not come yet is not taken for "through"); false after `maxMs`, or when the session is gone. A turn
- *  may run long: the default waits up to half an hour. */
-export function ultracodeQueueDone(mid: string, sid: string, { minMs = 1500, maxMs = 30 * 60_000, every = 1000 }: { minMs?: number; maxMs?: number; every?: number } = {}): Promise<boolean> {
-  const start = Date.now();
-  return new Promise((resolve) => {
-    const tick = setInterval(() => {
-      const s = getSession(mid, sid);
-      const waited = Date.now() - start;
-      const done = !s || waited >= maxMs ? false : waited >= minMs && !s.ultracode_pending ? true : undefined;
-      if (done === undefined) return;
-      clearInterval(tick);
-      resolve(done);
-    }, every);
-  });
+ *  a push that has not come yet is not taken for "through"); false after `maxMs`, when the session stops or is gone,
+ *  or when the originating login/manager changes. A turn may run long: the default waits up to half an hour. */
+export function ultracodeQueueDone(mid: string, sid: string, opts?: { minMs?: number; maxMs?: number; every?: number }): Promise<boolean> {
+  const start = Date.now(), originScope = currentSendScope(), originToken = getToken(), initial = getSession(mid, sid);
+  return loadDelayedWriteGuard().then((m) => m.waitUltracodeQueue(mid, sid, originScope, originToken, initial, start, opts), () => false);
 }
 
 /** The resume notice is up: it was on before the agent resumed, and nothing turned it back on yet. */

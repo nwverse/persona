@@ -143,7 +143,7 @@ func recordOf(p *nodeassistant.Process, cursor uint64) runnerRecord {
 		Partial: r.Partial, InitSeen: r.InitSeen, Lifecycle: r.Lifecycle, TUI: s.TUI, InputJournal: s.InputJournal, InputLaunch: s.InputLaunch,
 		CacheBase: runner.Endpoints().CacheBase, Gate: runner.Endpoints().GateBase != ""}
 	if o := ownerOf(p, nil); o != nil {
-		if gp := o.gateOwner().Existing(); gp != nil && rec.Gate {
+		if gp := o.commands.Proxies().Existing(); gp != nil && rec.Gate {
 			rec.Leases = gp.LeasesOf(string(s.ID))
 		}
 	}
@@ -373,7 +373,7 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 		}
 		runner.OnCleanup(closeGate)
 		if len(rec.Leases) > 0 {
-			if releaseGates, err = n.gates().RestoreLeases(id, rec.Leases); err != nil {
+			if releaseGates, err = n.commandLink().Proxy().RestoreLeases(id, rec.Leases); err != nil {
 				runner.Release()
 				return nil, fmt.Errorf("gate addresses: %w", err)
 			}
@@ -458,7 +458,7 @@ func (n *Node) handoverReport() *sessionhost.Report {
 // runnerInventory is node.info's runners: every runner-hosted conversation this resident process reads (nil for a
 // node serving one connection, which keeps no resident keeper).
 func (n *Node) runnerInventory() []proto.NodeRunner {
-	if n.handsOn == nil {
+	if n.processes.Resident() == nil {
 		return nil
 	}
 	out := []proto.NodeRunner{}
@@ -496,7 +496,7 @@ func (n *Node) runnerCounts() (before, reattached *int) {
 // the current node no longer announces them. On Windows the gate stays closed while its supervisor's Job Object forbids
 // runner breakaway (fail-closed).
 func (n *Node) announcesHotUpdate() bool {
-	if n.handsOn == nil || !runnerHandoverPossible() || n.updater == nil {
+	if n.processes.Resident() == nil || !runnerHandoverPossible() || n.updater == nil {
 		return false
 	}
 	ok, _ := n.updater.Capability()

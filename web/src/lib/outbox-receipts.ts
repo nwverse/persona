@@ -3,10 +3,15 @@
 import { t } from "../i18n";
 import { api, ApiError, credentialOwner, getToken, isWriteBlockedByCompat, onCredentialChange, sessionPath, subscribeCredentialOwner } from "./api";
 import { errorObjectHasAccountRestriction } from "./api-errors";
+import { conversationKeyDeleted } from "./conversation-deleted";
+import { sessionHasStop } from "./delayed-write-guard";
+export { evaluateDelayedWrite, finishUltracodeWait, retryGuardResult, sessionHasStop, waitUltracodeQueue } from "./delayed-write-guard";
 import { isEcho, type Seen } from "./echo";
 import { activityOf, isUUID } from "./format";
+import { settleMessageEcho } from "./message-send";
+import { readPayloadImages } from "./payload-images";
 import { getSession, getState, onHubEvent, subscribe } from "./store";
-import { bindAutomaticReceiptChecks, checkOutbox, claimedLines, confirmDelivery, refreshOutboxTranscript, unconfirmedReceipt, clearAutoCheck, clearFailure, CLOCK_SLACK_MS, FAILED_RETENTION_MS, failureDetails, heldOnComputer, inDoubtReason, isFastSettleCommand, neverAnswered, outboxEntry, outboxKey, outboxSent, receiptRefreshes, retryOutboxEntry, update, type ClientOperation, type OutboxCheck, type OutboxEntry, type ReceiptGate } from "./outbox";
+import { bindAutomaticReceiptChecks, checkOutbox, claimedLines, list, refreshOutboxTranscript, unconfirmedReceipt, clearFailure, CLOCK_SLACK_MS, FAILED_RETENTION_MS, failureDetails, heldOnComputer, inDoubtReason, isFastSettleCommand, neverAnswered, outboxEntry, outboxKey, outboxSent, receiptRefreshes, retryOutboxEntry, update, wentInIds, write, type ClientOperation, type OutboxCheck, type OutboxEntry, type ReceiptGate } from "./outbox";
 import { usersShown } from "./outbox-ask";
 import { timeNs, timeOrNaN } from "./times";
 import { isKept, type KeptReply } from "./undelivered";
@@ -151,6 +156,44 @@ const pageReady = () => globalThis.document?.visibilityState !== "hidden"
   && globalThis.navigator?.onLine !== false
   && !isWriteBlockedByCompat();
 
+const hydratingImages = new Set<string>();
+onCredentialChange(() => hydratingImages.clear());
+
+/** Picture payloads arrive from IndexedDB just after the synchronous text/metadata restore. Merge them into the
+ *  existing bubble; never replace a newer in-memory entry or another tab's state. */
+export async function hydrateRestoredImages(mid: string, sid: string, items: readonly (readonly [string, string])[]) {
+  const key = outboxKey(mid, sid);
+  for (const [id, storageKey] of items) {
+    if (hydratingImages.has(storageKey)) continue;
+    hydratingImages.add(storageKey);
+    try {
+      const images = await readPayloadImages("outbox", storageKey);
+      if (!images?.length) continue;
+      const current = outboxEntry(mid, sid, id);
+      if (!current || current.images.length || conversationKeyDeleted(key)) continue;
+      const missingReason = current.error === t("lib-outbox.not_confirmed_images");
+      update(key, id, {
+        images,
+        imageCount: undefined,
+        lostImages: undefined,
+        ...(missingReason ? { error: current.unconfirmedEcho ? t("lib-outbox.delivery_unknown") : t("lib-outbox.not_confirmed") } : {}),
+      });
+    } finally {
+      hydratingImages.delete(storageKey);
+    }
+  }
+}
+
+const clearAutoCheck = { autoCheckStopped: undefined, autoCheckCount: undefined, nextAutoCheckAt: undefined };
+
+function confirmDelivery(mid: string, sid: string, id: string) {
+  const key = outboxKey(mid, sid);
+  receiptRefreshes.add(key);
+  wentInIds.add(id);
+  settleMessageEcho(mid, sid, id);
+  write(key, list(key).filter((e) => e.id !== id));
+}
+
 /** Apply the receipt only to the original draft and credential owner. */
 export async function reconcileDelivery(mid: string, sid: string, entry: OutboxEntry,
   auth: { token: string; tokenOwner: string; isAuthContextCurrent: () => boolean }, gate: ReceiptGate | boolean, at: number, refreshTranscript: boolean): Promise<OutboxCheck> {
@@ -288,7 +331,9 @@ export function judge(op: ClientOperation | undefined, missing: boolean, entry: 
   }
   const age = Date.now() - entry.at;
   // The hub keeps operations for 30 days, longer than a message is kept here, so none means it never got there.
-  if (missing && isUUID(entry.id) && age >= 0 && age < FAILED_RETENTION_MS && !entry.lostImages && !inDoubtReason(entry.code, entry.relay)) {
+  // Never turn an uncertain write blocked for review (or on a stopped session) into permission to reissue a write.
+  if (missing && isUUID(entry.id) && age >= 0 && age < FAILED_RETENTION_MS && !entry.lostImages && !inDoubtReason(entry.code, entry.relay)
+    && !entry.autoRetryBlocked && !stopsForReview(entry) && !sessionHasStop(getSession(mid, sid))) {
     // The hub claims UUID operations before sending. Reuse the ID so that a concurrent original send still wins once.
     return { result: "not_applied", patch: { ...clearFailure, ...clearAutoCheck, queued: undefined, queuedScope: undefined, restoredAt: undefined, state: "failed", error: t("lib-outbox.delivery_not_recorded"), inDoubt: false, newId: false, checkFailed: undefined, unconfirmedEcho: undefined, inChat: undefined } };
   }
@@ -561,4 +606,11 @@ export async function takenAfter(mid: string, sid: string, e: Pick<OutboxEntry, 
     const other = timeNs(times[i]);
     return mine !== null && other !== null && other > mine;
   });
+}
+
+export async function syncTakenAfter(mid: string, sid: string, e: Pick<OutboxEntry, "id" | "at" | "takenAt">, users: Seen[]): Promise<void> {
+  const before = await takenAfter(mid, sid, e, users);
+  const key = outboxKey(mid, sid);
+  const now = list(key).find((x) => x.id === e.id);
+  if (now?.delivered && before && (now.before ?? []).join() !== before.join()) update(key, e.id, { before });
 }

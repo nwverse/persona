@@ -749,7 +749,7 @@
           "sources": {
             "type": "array",
             "title": "参与历史通道的知识库来源",
-            "description": "来源 id 列表（如 lark、openwechat）；留空或填 * 表示覆盖全部 chats 来源。群聊筛选不在此配置，统一由上游知识库选择规则决定",
+            "description": "来源 id 列表（如 lark、whatsapp）；留空或填 * 表示覆盖全部 chats 来源。群聊筛选不在此配置，统一由上游知识库选择规则决定",
             "items": {
               "type": "string"
             },

@@ -85,7 +85,7 @@ var movedClusters = []struct {
 	// The local-extension coarse domain (W8-1b #33387) absorbs the former node/mcpcatalog micro-package whole
 	// (CacheKey/Query/Snapshots and the prepare/evict/clear path) and the former node/memoryselect micro-package
 	// (guest-only exact memory-file selection), plus the node root's clearest-boundary skill/memory/MCP/plugin pure
-	// cores. mcp_tools_changes.go and local_routes.go stay as root wiring. Probe is in
+	// cores. mcp_tools_changes.go and local_socket.go stay as root wiring. Probe is in
 	// autoScanNameSkip because the root still declares its own launcher Probe type in launcherprobe.go (an unrelated
 	// family probe); the catalog Probe moved to localext.
 	{"node", "node/localext", nil, nil},
@@ -125,6 +125,13 @@ var movedClusters = []struct {
 	// stems are not prefixes; the exact moved names and the claudepeer_ family are.
 	{"node", "node/agentexec/claude", []string{"claude_desktop_envs.go", "claudepeer_other.go",
 		"claudepeer_windows.go", "claudepeer_"}, nil},
+	// The gate owns policy epochs and approvals. The hook and Claude plugin
+	// packages own local requests and plugin interactions, respectively.
+	{"node", "node/larkgate/approval", []string{"larkgate.go", "larkgate_edit.go", "larkgate_env.go"}, []string{"larkCheck", "larkCheckOutcomeCore", "larkCheckOutcome", "assistantLarkEnv", "assistantLarkEnvWithLease", "assistantLarkEnvNamed", "assistantRuntimeEnv"}},
+	{"node", "node/larkgate", []string{"larkgate_refresh.go", "larkgate_host_methods.go"}, []string{"inboxLarkOutbound", "larkCLIOnlyCommand", "larkCLIReadonlyReply"}},
+	{"node", "node/hooks", []string{"scriptcli.go", "local_routes.go", "inbox_policy.go"}, []string{"scriptInteractionID", "notifyBodyMost", "cutRunes"}},
+	{"node", "node/agentexec/claude/ccplugin", []string{"globalhooks_shim.go", "ccplugin.go", "ccplugin_perm.go", "ccplugin_peer_other.go", "ccplugin_peer_unix.go", "ccplugin_peer_windows.go"},
+		[]string{"installGlobalHooks", "uninstallGlobalHooks", "globalHookEvents", "splitOwned", "stripGroup", "pluginAsks", "pluginAskPane", "pluginAskKeeper", "ccPluginPermDoneRequest", "ccPluginPermissionDone", "ccPluginPermission"}},
 	// Claude Code's ultracode switch (#33387): what was seen of it per process, the queued switch and the command that
 	// makes it. The root keeps ultracodeport.go, which answers what the package asks of the node.
 	{"node", "node/agentexec/claude/ultracode", []string{"ultracode.go", "ultracode_history.go"},
@@ -171,8 +178,7 @@ var movedClusters = []struct {
 	// Admission is in autoScanNameSkip; every other immediate export is auto-checked.
 	{"node", "node/sessionexec", nil, nil},
 	// The Wave-4 Lark gateway extraction (#34265, #33387) moved thirteen root files into the sibling
-	// internal/larkgate, now internal/node/larkgate after W10-2c. The root keeps the larkgate.go entry plus the
-	// edit/env/host-method/refresh files, gateproxy.go (the *Node side of the gate proxy) and larkcli_runtime.go, so the broad
+	// internal/larkgate, now internal/node/larkgate after W10-2c. The approval and launch files are listed above. The broad
 	// larkgate_ stem is unsafe; each exact moved basename is a prefix and the 375 exported names are additionally
 	// auto-checked.
 	{"node", "node/larkgate", []string{"larkcli_flags_generated.go", "larkcligate.go", "lark_family.go",
@@ -200,8 +206,7 @@ var movedClusters = []struct {
 	// assistant_start.go, hooks.go and node.go keep the turn wiring.
 	{"node", "node/turnresume", []string{"assistant_answer_again"}, nil},
 	// The Lark permission-tier gateway and its pass/readonly/redact parts were retired from the root and re-homed in
-	// larkgateport (#16558, retirement #33414); larkgate.go, hooks.go, larkcli_runtime.go and the larkgate_host_methods/
-	// usage files stay root. The permission_tier_gateway family must not reappear.
+	// larkgateport (#16558, retirement #33414). The permission_tier_gateway family must not reappear.
 	{"node", "node/larkgateport", []string{"permission_tier_gateway"}, nil},
 
 	// --- Other recent symbol extractions from surviving node-root files (names-only locks) ---
@@ -351,6 +356,22 @@ var movedClusters = []struct {
 	{"assistant", "assistant/archiverecovery", []string{"kb_archive_recovery"}, nil},
 	{"assistant", "assistant/kbsent", []string{"kb_sent"}, nil}, // into the knowledge-ui module, now knowledge-history (#14407), back to the core as its own package (#16266)
 	{"db", "assistant/repositorystore", []string{"todo_repositories", "workspace_naming", "task_workspaces"}, nil},
+	// Supervised background jobs persistence (#34788, #52567): the first bounded-context store extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d), removing internal/bgjobwire from internal/db.
+	{"db", "assistant/bgjob/jobstore", []string{"supervised_jobs"}, []string{
+		"ErrJobChanged", "jobColumns", "managementMode",
+		"SupervisedJobsByProbe", "SupervisorJobs", "SupervisedJob", "SupervisedJobByDedupKey",
+		"DueSupervisedJobs", "SupervisedJobsWritable", "SaveSupervisedJob", "WakeSupervisedJobs",
+	}},
+	// Quick-capture persistence (#34788, #52623): extracted out of internal/db onto db.Executor / db.NewExecutor(d)
+	// directly implementing captureswire.Store, removing internal/captureswire and db.CapturesWireStore from internal/db.
+	{"db", "assistant/captures/capturestore", []string{"captures.go", "captures_wire.go"}, []string{
+		"Capture", "CaptureFilter", "CapturesWireStore", "NewCapturesWireStore",
+		"captureColumns", "scanCapture", "nullJSON",
+		"toWireCapture", "fromWireCapture", "toDBCaptureFilter", "toWireCaptureFilter",
+		"toDBStatuses", "toWireStatuses",
+		"InsertCapture", "Captures", "CapturesToSort", "SetCaptureResult",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

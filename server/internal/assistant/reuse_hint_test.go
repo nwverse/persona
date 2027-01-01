@@ -63,7 +63,7 @@ func TestReuseHintsBoundary(t *testing.T) {
 		t.Fatalf("a different directory must not match: %+v", hints)
 	}
 	f.setSessions("box", proto.Session{SessionID: "mine001", Status: proto.StatusWorking, State: proto.StateWorking})
-	if hints := s.reuseHints(ctx, "conv1", "", "/other/repo/nested", 4); len(hints) != 1 || hints[0].sessionID != "mine001" {
+	if hints := s.reuseHints(ctx, "conv1", "", "/other/repo/nested", 4); len(hints) != 1 || hints[0].Session() != "mine001" {
 		t.Fatalf("nested directory did not match own agent: %+v", hints)
 	}
 	releaseBoxLink(t, s, mine.ID, "mine001")

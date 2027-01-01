@@ -1027,8 +1027,11 @@ func (s *Engine) A2ALaunched(ctx context.Context, st a2aStore, t *a2aTask, sessi
 	previous := t.TargetSession
 	t.Launch.Pending = false
 	if r := t.Launch.Resolved; r != nil {
+		request := map[string]any{} // as the start named it
+		s.models().ApplyResolvedToParams(ctx, *r, request)
 		// A lost start reply can leave reconciliation as our first observation.
-		if !failed && !permconfirm.MatchesWorkerMode(r.LegacyMode, r.Capability, session.PermissionMode, false) {
+		if !failed && request["permission_mode"] != nil &&
+			!permconfirm.MatchesWorkerMode(r.LegacyMode, r.Capability, session.PermissionMode, false) {
 			failed, why = true, permconfirm.ErrExecutionPermissionChanged.Error()
 			if err := s.call(ctx, t.TargetMachine, "session.interrupt", map[string]any{"session_id": session.SessionID}, nil); err != nil {
 				why += " (" + err.Error() + ")"

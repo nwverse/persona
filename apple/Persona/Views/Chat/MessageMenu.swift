@@ -220,6 +220,7 @@ final class MessageMenu {
         guard let lift else { return }
         // All of them then: the words move as the rest comes in.
         guard lift.bar.rest == nil else { return readLift { [weak self] _ in self?.selectInPlace(at: nil) } }
+        guard MessageActionBar.hasSelectableText(lift.bar) else { return }
         Haptics.tap()
         withAnimation(Theme.Motion.state) { inPlace = InPlaceSelect(at: point) }
     }
@@ -784,10 +785,18 @@ struct MessageActionBar: View {
         }
     }
 
+    /// Whether `bar` has text that can be selected in place (or deferred full text still to be loaded).
+    /// Image-only messages (`text: ""`, `rest == nil`) have no `.selectableInLift` overlay and hide Select Text.
+    static func hasSelectableText(_ bar: MessageBarInfo) -> Bool {
+        !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || bar.rest != nil
+    }
+
     /// How many actions the bar has for this message.
-    static func count(id: String, isUser: Bool, menu: MessageMenu, pending: Bool = false, deletes: Bool = false, item: Item? = nil) -> Int {
-        if pending { return 3 + (deletes ? 1 : 0) }
-        return 4
+    static func count(id: String, isUser: Bool, menu: MessageMenu, pending: Bool = false, deletes: Bool = false,
+                      item: Item? = nil, selectableText: Bool = true) -> Int {
+        let select = selectableText ? 1 : 0
+        if pending { return 2 + select + (deletes ? 1 : 0) }
+        return 3 + select
             + (editAction(id: id, isUser: isUser, menu: menu, pending: pending) != nil ? 1 : 0)
             + (forks(id: id, isUser: isUser, menu: menu) ? 1 : 0)
             + (rewinds(id: id, isUser: isUser, menu: menu, item: item) ? 1 : 0)
@@ -876,7 +885,7 @@ struct MessageActionBar: View {
                 menu.copy(menu.textWithPages(copied ?? text, for: bar), asMarkdown: !isUser, to: pasteboard)
             })
         }
-        if shows(.selectText) {
+        if shows(.selectText), Self.hasSelectableText(bar) {
             all.append(Action(placement: .selectText, title: String(localized: "Select Text [Message Menu 4d8efc]"),
                               symbol: Theme.Icon.select, closes: false) {
                 if pinned {

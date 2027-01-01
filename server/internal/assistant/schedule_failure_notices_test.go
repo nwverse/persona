@@ -219,7 +219,7 @@ func TestFailureNoticeConfirmsPreDispatchFailureOnce(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.setLocale(string(i18n.En))
 	s := newStorelessService(t, f)
-	s.runRetry = 10 * time.Millisecond
+	s.schedule().SchedState().RunRetry = 10 * time.Millisecond
 	f.failAssistant = errors.New("machine is offline")
 	setTasks(s, schedule.Task{ID: "p", Title: "Patrol", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
 		At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server"})
@@ -244,7 +244,7 @@ func TestPreDispatchFailureCoveredByTheStreakDoesNotDuplicate(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.setLocale(string(i18n.En))
 	s := newStorelessService(t, f)
-	s.runRetry = time.Millisecond
+	s.schedule().SchedState().RunRetry = time.Millisecond
 	f.failAssistant = errors.New("machine is offline")
 	task := schedule.Task{ID: "p", Title: "Patrol", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
 		At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server"}

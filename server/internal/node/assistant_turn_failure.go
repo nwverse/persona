@@ -10,27 +10,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/textfmt"
 )
-
-type assistantExitError struct {
-	text     string
-	kind     string
-	rev      int64
-	lastText string
-	at       time.Time
-}
-
-const maxAssistantExitErrors = 256
-
-func (n *Node) clearAssistantExitError(id string) {
-	if n == nil || id == "" {
-		return
-	}
-	n.mu.Lock()
-	delete(n.exitErrors, id)
-	n.mu.Unlock()
-}
 
 // recordAssistantExitError retains a redacted turn error when an assistant subprocess dies unexpectedly mid-turn
 // before finishing its result, so the chat shows why the turn stopped instead of collapsing to "No response returned".
@@ -56,11 +36,9 @@ func (n *Node) recordAssistantExitError(id string, p *nodeassistant.Process, wai
 
 // retiring is the still-registered process whose result is being preserved before it stops.
 func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *nodeassistant.Process) {
-	text = textfmt.ClipText(strings.TrimSpace(text), 400)
-	if text == "" {
+	if strings.TrimSpace(text) == "" {
 		return
 	}
-
 	var rev int64
 	var lastText string
 	if path := n.TranscriptPath(id); path != "" {
@@ -70,70 +48,25 @@ func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *nodea
 		}
 	}
 
+	e := nodeassistant.NewExitError(text, kind, rev, lastText)
 	n.mu.Lock()
-	// A newer process or recovery started while stderr drained: don't attach this stale exit error to it.
-	if current := n.processes.Session(id); (current != nil && current != retiring) || n.recoveries().Of(id) != nil {
-		n.mu.Unlock()
+	remembered := n.processes.RememberExitError(id, retiring, e)
+	n.mu.Unlock()
+	if !remembered {
 		return
 	}
-	if n.exitErrors == nil {
-		n.exitErrors = map[string]assistantExitError{}
-	}
-	n.exitErrors[id] = assistantExitError{
-		text:     text,
-		kind:     kind,
-		rev:      rev,
-		lastText: lastText,
-		at:       time.Now(),
-	}
-	for len(n.exitErrors) > maxAssistantExitErrors {
-		var oldestID string
-		var oldestAt time.Time
-		for k, v := range n.exitErrors {
-			if oldestID == "" || v.at.Before(oldestAt) {
-				oldestID, oldestAt = k, v.at
-			}
-		}
-		if oldestID == "" {
-			break
-		}
-		delete(n.exitErrors, oldestID)
-	}
-	n.mu.Unlock()
 	if retiring == nil && n.peer != nil && !n.botmuxPending() && n.canPublishSessionList() {
 		n.sent.SendExit(n.peer, func() []proto.Session {
 			probe, at := n.inventory.Probe()
 			n.mu.Lock()
-			same := n.exitErrors[id].text == text
+			current := n.processes.ExitErrorCurrent(id, e.Text())
 			n.mu.Unlock()
-			if at.IsZero() || !same || n.processes.Session(id) != nil || n.recoveries().Of(id) != nil {
+			if at.IsZero() || !current {
 				return nil
 			}
 			return probe
-		}, id, text, kind)
+		}, id, e.Text(), kind)
 	}
-}
-
-func (n *Node) decorateAssistantExitError(s *proto.Session) {
-	if n == nil || s == nil || s.SessionID == "" {
-		return
-	}
-	if s.Status == proto.StatusWorking {
-		n.clearAssistantExitError(s.SessionID)
-		return
-	}
-	n.mu.Lock()
-	e, ok := n.exitErrors[s.SessionID]
-	if ok && s.Rev > e.rev && s.LastText != "" && s.LastText != e.lastText {
-		delete(n.exitErrors, s.SessionID)
-		ok = false
-	}
-	n.mu.Unlock()
-	if !ok || s.TurnError != "" {
-		return
-	}
-	s.TurnError = e.text
-	s.TurnErrorKind = e.kind
 }
 
 // The scheduler owns a strict task result after the node's bounded recovery. A generic Continue would run

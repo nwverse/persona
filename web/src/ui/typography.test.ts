@@ -232,7 +232,7 @@ it("measures prose without constraining the ancestors of wide blocks", () => {
   expect(properties(".prose-j table")["overflow-x"]).toBe("auto");
 });
 
-it("uses the transcript column as the prose measure in conversations at every chat width", () => {
+it("lifts the prose measure in conversations only at the Wide chat width", () => {
   const measure = css.nodes.find(node => node.type === "rule" && node.selector.startsWith(".prose-j :is(p, li, blockquote, h1"));
   const caps: { selector: string; value: string }[] = [];
   if (measure?.type === "rule") measure.walkDecls("max-width", decl => {
@@ -247,12 +247,65 @@ it("uses the transcript column as the prose measure in conversations at every ch
   const [reply, outside] = host.querySelectorAll("p");
   const lang = root.lang;
   try {
-    for (const language of ["en", "zh-Hans"]) {
+    for (const [language, normal] of [["en", "65ch"], ["zh-Hans", "42ic"]]) {
       root.lang = language;
-      for (const width of [undefined, "focus", "comfort", "wide"]) {
+      for (const [width, expected] of [[undefined, normal], ["focus", normal], ["wide", "none"]]) {
         if (width) root.dataset.chatWidth = width; else delete root.dataset.chatWidth;
-        expect(cap(reply)).toBe("none");
+        expect(cap(reply)).toBe(expected);
         expect(cap(outside)).toBe("65ch");
+      }
+    }
+  } finally {
+    delete root.dataset.chatWidth;
+    root.lang = lang;
+    host.remove();
+  }
+});
+
+it("applies the CJK measure to virtualized long replies and keeps protected surfaces out", () => {
+  const measure = css.nodes.find(node => node.type === "rule" && node.selector.startsWith(".prose-j :is(p, li, blockquote, h1"));
+  // Resolve each declaration's full selector through the nested rule chain so the outer
+  // :not(.prose-compact *, .card-ui *, [data-export-sheet] *, [data-work-detail] *) guard is included.
+  const caps: { selector: string; value: string }[] = [];
+  if (measure?.type === "rule") {
+    measure.walkDecls("max-width", decl => {
+      const chain: Rule[] = [];
+      let current: Rule | undefined = decl.parent as Rule | undefined;
+      while (current?.type === "rule") { chain.unshift(current); current = current.parent as Rule | undefined; }
+      let selector = chain[0]?.selector ?? "";
+      for (const rule of chain.slice(1)) selector = rule.selector.replaceAll("&", selector);
+      caps.push({ selector, value: decl.value });
+    });
+  }
+  const root = document.documentElement;
+  const host = document.createElement("div");
+  // A >=64 KiB reply is rendered by VirtualReplyMarkdown: [data-answer] > [data-virtual-blocks] > [data-vblock] > .prose-j.
+  host.innerHTML = `
+    <div data-chat-scroll>
+      <div data-answer><div data-virtual-blocks><div data-vblock><div class="prose-j"><p id="virtual-zh"></p></div></div></div></div>
+      <div data-answer><div class="prose-j"><p id="ordinary-zh"></p></div></div>
+      <div data-answer><div class="prose-j prose-compact"><p id="compact"></p></div></div>
+      <div data-answer><div class="card-ui"><div class="prose-j"><p id="card"></p></div></div></div>
+      <div data-export-sheet><div class="prose-j"><p id="export"></p></div></div>
+      <div data-work-detail><div class="prose-j"><p id="work"></p></div></div>
+    </div>`;
+  document.body.append(host);
+  const cap = (id: string) => {
+    const el = host.querySelector(`#${id}`)!;
+    return caps.filter(({ selector }) => el.matches(selector)).at(-1)?.value;
+  };
+  const lang = root.lang;
+  try {
+    for (const [language, normal] of [["en", "65ch"], ["zh-Hans", "42ic"]]) {
+      root.lang = language;
+      for (const [width, expected] of [[undefined, normal], ["focus", normal], ["wide", "none"]] as const) {
+        if (width) root.dataset.chatWidth = width; else delete root.dataset.chatWidth;
+        expect(cap("virtual-zh"), `${language}/${width} virtualized`).toBe(expected);
+        expect(cap("ordinary-zh"), `${language}/${width} ordinary`).toBe(expected);
+        // The outer guard excludes compact, card, export sheet and work-detail prose at every width/language.
+        for (const id of ["compact", "card", "export", "work"]) {
+          expect(cap(id), `${language}/${width} ${id}`).toBeUndefined();
+        }
       }
     }
   } finally {

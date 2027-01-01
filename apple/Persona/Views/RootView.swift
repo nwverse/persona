@@ -518,8 +518,9 @@ nonisolated struct PadSettingsPresentation: Equatable, Sendable {
 }
 
 /// The iPad's routes (`PadRouter`) and its Settings, on the tabs: a sheet on the iPad; on a phone (iPhone Duo open) the
-/// whole window, one column across, as ChatGPT shows its account page there, not a sheet over half of it (#3701). At a
-/// phone's own width (the Sidebar layout's drawer, #6332) the sheet the shell shows it in.
+/// whole window (`fullScreenCover`, not a sheet over half of it, #3701), adapting by width between a full-width stack in
+/// portrait and side-by-side split in landscape. At a phone's own width (the Sidebar layout's drawer, #6332) the sheet
+/// the shell shows it in.
 private struct PadRoutes: ViewModifier {
     @Environment(AppModel.self) private var model
     @Environment(\.horizontalSizeClass) private var width
@@ -542,8 +543,9 @@ private struct PadRoutes: ViewModifier {
                                  presentation.update(isPresented: false, isPhone: phone, isRegularWidth: width == .regular)
                                  model.consumePendingLinkSheet()
                              }) {
-                // Keep natural regular size class on unfolded iPhone Duo so Settings uses SplitNavigation master-detail
-                // in landscape and overlay sidebar + detail in portrait (matching Web & iPad).
+                // Keep natural regular size class on unfolded iPhone Duo so Settings adapts by width: full-width
+                // single-column NavigationStack in portrait (when side-by-side columns do not fit) and side-by-side
+                // master-detail in landscape.
                 settings
                     .accessibilityAction(.escape) { model.shellSettings = false } // VoiceOver's scrub, as on a sheet
             }

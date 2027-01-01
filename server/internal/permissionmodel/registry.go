@@ -136,6 +136,8 @@ func validCapabilityTrack(t CapabilityTrack) bool {
 
 func trackOfSubDomain(s SubDomain) (CapabilityTrack, bool) {
 	switch s {
+	case SubWorkspaceDevice:
+		return TrackWorkspaceDevice, true
 	case SubMoneySpending, SubHealthPrivacy, SubSpeakingAsOwner:
 		return TrackOutwardPersonal, true
 	case SubPasswordsLogin, SubSecondFactor, SubDevicePhysicalLock, SubPolicySettingsMutation:

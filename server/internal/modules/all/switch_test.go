@@ -26,9 +26,13 @@ func TestEverySeamFollowsTheSwitch(t *testing.T) {
 	// build owns), and fills no runtime port, so it is not a switch seam.
 	// sandbox.RequireInstalled records the isolation required by an installed
 	// program even in builds without its built-in provider. It exposes no port.
+	// recovery.Provide mounts the admin storage-recovery route for the standalone
+	// Mail extension, whose connector host and database support stay compiled in
+	// every build after the bundled program retirement (#51770); it is extension
+	// HTTP assembly, not the module.mail feature switch.
 	switchtest.Check(t, ".", slices.Concat(wantModules, wantStandards),
 		[]string{
 			"kernel.Provide", "collabport.Provide", "builtinext.RegisterBuiltinProgramModule",
-			"extension.SetRetiredBuiltins", "sandbox.RequireInstalled",
+			"extension.SetRetiredBuiltins", "sandbox.RequireInstalled", "recovery.Provide",
 		}, nil)
 }

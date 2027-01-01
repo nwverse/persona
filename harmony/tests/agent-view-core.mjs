@@ -61,6 +61,15 @@ export function hostCardActions(input) {
   return project(12, 'card_actions', input);
 }
 
+// Transport the original NAPI string, so the Rust decoder sees malformed and duplicate fields.
+export function hostLinkRouting(input) {
+  return project(12, 'link_routing_raw', JSON.stringify(input));
+}
+
+export function hostPermissionTitle(input) {
+  return project(12, 'permission_title_raw', JSON.stringify(input));
+}
+
 export function hostModelNames(input) {
   return project(12, 'model_names', input);
 }
@@ -69,11 +78,35 @@ export function hostFileKinds(input) {
   return project(12, 'file_kinds', input);
 }
 
+export function hostCountsViews(input) {
+  return project(12, 'counts_views', input);
+}
+
+export function hostTokenCount(input) {
+  return project(12, 'token_count', input);
+}
+
+export function hostToolNames(input) {
+  return project(12, 'tool_names', input);
+}
+
+export function hostReplyLanguage(input) {
+  return project(12, 'reply_language', input);
+}
+
+export function hostLookColors(rgba) {
+  if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
+  return send(15, rgba);
+}
+
 function project(command, kind, input) {
-  if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the host projection');
   // Validate a single JSON document without discarding duplicate keys in the raw host replay.
   JSON.parse(input);
-  const payload = Buffer.from(`{"kind":${JSON.stringify(kind)},"input":${input}}`);
+  return send(command, Buffer.from(`{"kind":${JSON.stringify(kind)},"input":${input}}`));
+}
+
+function send(command, payload) {
+  if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the host projection');
   const frame = Buffer.alloc(5);
   frame.writeUInt32LE(payload.length + 1, 0);
   frame[4] = command;

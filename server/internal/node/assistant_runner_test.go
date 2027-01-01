@@ -116,7 +116,7 @@ func TestAssistantRunnerGateCredentialsStayInNode(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	n.dir = dir
-	env, release := n.assistantLarkEnv(cwd, "fixture-session")
+	env, release := n.commandLaunch().Process(cwd, "fixture-session")
 	defer release()
 	if strings.Contains(strings.Join(env, "\n"), "test-token") {
 		t.Fatal("gate credentials in child env")
@@ -137,7 +137,7 @@ func TestAssistantRunnerGateCredentialsStayInNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer prepared.Close()
-	env = nodeassistant.RunnerGateEnv(env, prepared.Endpoints().GateBase, n.gates().Addr())
+	env = nodeassistant.RunnerGateEnv(env, prepared.Endpoints().GateBase, n.commandLink().Proxy().Addr())
 	base, _ := envOf(env, "EXAMPLE_BASE")
 	if code, _ := send(t, "GET", base+"/api/v1/me", ""); code != 200 {
 		t.Fatalf("forwarded gate status %d", code)

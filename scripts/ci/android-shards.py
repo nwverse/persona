@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Map literal Gradle project includes to thirty-one balanced CI lanes with disjoint, exhaustive lint and unit tests."""
+"""Map literal Gradle project includes to thirty-three balanced CI lanes with disjoint, exhaustive lint and unit tests."""
 import argparse
 from pathlib import Path
 import re
 import sys
 
 # Each lane is one Gradle invocation, so the upstream tasks its parts share run once per lane. The parts are
-# balanced by measured task time across thirty-one lanes to keep the critical path <=3m30s even on
-# partial/cold PR cache misses: seven disjoint Android lint lanes (splitting heavy `:feature:chat`, `:feature:settings`,
-# `:app`, and `:spacepro` into dedicated pods while `:platform:*` and fallback modules run in `lint-platform`), split
+# balanced by measured task time across thirty-three lanes to keep the critical path <=3m30s even on
+# partial/cold PR cache misses: nine disjoint Android lint lanes (splitting heavy `:feature:chat`, `:feature:settings`,
+# `:feature:agents`, `:feature:assistant`, `:app`, and `:spacepro` into dedicated pods while `:platform:*` and fallback
+# modules run in `lint-platform`), split
 # APK assembly (`build-apk`) and Python/build-logic guard checks (`build-guards`), seventeen disjoint unit-test lanes
 # splitting `:feature:chat`, `:feature:assistant`, `:app` debug, and `:app` release into complementary Shots/Core
 # shards (`testDebugUnitTestShots` / `testDebugUnitTestCore` and `testReleaseUnitTestShots` /
@@ -20,6 +21,8 @@ PARTS = {
     "lint-core-module": ("lint-core", "lint-module"),
     "lint-feature-chat": ("lint-feature-chat",),
     "lint-feature-settings": ("lint-feature-settings",),
+    "lint-feature-agents": ("lint-feature-agents",),
+    "lint-feature-assistant": ("lint-feature-assistant",),
     "lint-feature-other": ("lint-feature-other",),
     "lint-app": ("lint-app",),
     "lint-platform": ("lint-platform",),
@@ -53,6 +56,8 @@ LANES = ("full", *PARTS)
 DEDICATED_LINT_FEATURES = {
     "lint-feature-chat": (":feature:chat",),
     "lint-feature-settings": (":feature:settings",),
+    "lint-feature-agents": (":feature:agents",),
+    "lint-feature-assistant": (":feature:assistant",),
 }
 SHARDED_TEST_FEATURES = {
     "feature-chat-shots": (":feature:chat", ":feature:chat:testDebugUnitTestShots"),

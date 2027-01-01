@@ -107,7 +107,7 @@ func RelayInDoubt(err error) bool {
 	}
 	var re *rpc.Error
 	return ReplyInDoubt(err) || errors.Is(err, rpc.ErrClosed) ||
-		errors.As(err, &re) && callerror.Delivered(err) == "yes" && (retryableStartup(re.Code) || OriginUnavailable(err))
+		errors.As(err, &re) && callerror.Delivered(err) == "yes" && (retryableStartup(re.Code) || PausedSetupCode(re.Code) || OriginUnavailable(err))
 }
 
 // OrdinaryAnswerRows rejects aliases and protected rows on either side of a lookup.
@@ -255,6 +255,9 @@ func ClassifyRelayFailure(err error, code string, coded bool, switchingReason, m
 	if TerminalInputRefusal(err, code) {
 		return FailureRefused
 	}
+	if coded && (PausedSetupCode(code) || isCodexHomeMismatchReason(err, code)) {
+		return FailureSetup
+	}
 	if _, waiting := err.(agentAnswerWait); waiting || retryableStartup(code) {
 		return FailureNotNow
 	}
@@ -295,6 +298,16 @@ func ClassifyRelayFailure(err error, code string, coded bool, switchingReason, m
 		return FailureSetup
 	}
 	return FailureRefused
+}
+
+// isCodexHomeMismatchReason reports whether err carries the rolling-upgrade-safe
+// CodeAssistantStartFailed + reason=codex_home_mismatch refusal.
+func isCodexHomeMismatchReason(err error, code string) bool {
+	if code != assistantwire.CodeAssistantStartFailed {
+		return false
+	}
+	re, ok := errors.AsType[*rpc.Error](err)
+	return ok && re.Code == assistantwire.CodeAssistantStartFailed && refusalReason(err) == assistantwire.ReasonCodexHomeMismatch
 }
 
 // refusalReason is the reason in err's data.

@@ -107,7 +107,7 @@ func TestExternalCancelInterruptsInventoryAndInitializeBeforeInput(t *testing.T)
 					return os.IsNotExist(err)
 				})
 			}
-			if f.n.externalStarts.has(id) {
+			if f.n.processes.ExternalStartPending(id) {
 				t.Fatal("an ended send retained its startup cancellation token")
 			}
 
@@ -168,7 +168,7 @@ func TestExternalCancelColdCompactionInitialization(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the canceled cold compaction remained pending")
 	}
-	if strings.Contains(f.file("external-stdin"), "/compact") || f.n.externalStarts.has(id) {
+	if strings.Contains(f.file("external-stdin"), "/compact") || f.n.processes.ExternalStartPending(id) {
 		t.Fatal("the canceled cold compaction delivered input or retained its startup token")
 	}
 	if err := os.Remove(filepath.Join(f.dir, "init-hold")); err != nil {
@@ -229,33 +229,6 @@ func TestColdCompactionFailureDropsStartOfRefusedOnlyConversation(t *testing.T) 
 	}
 }
 
-func TestExternalCancelPendingGenerationsAreIndependent(t *testing.T) {
-	n := &Node{}
-	const id = "11111111-2222-4333-8444-555555555555"
-	first, finishFirst := n.beginExternalStartup(t.Context(), id)
-	defer finishFirst()
-	queued, finishQueued := n.beginExternalStartup(t.Context(), id)
-	defer finishQueued()
-	n.cancelExternalStartups(id)
-	if first.Err() == nil || queued.Err() == nil {
-		t.Fatal("Stop did not cancel every already-pending send for the session")
-	}
-	later, finishLater := n.beginExternalStartup(t.Context(), id)
-	defer finishLater()
-	finishFirst()
-	finishQueued()
-	if later.Err() != nil || !n.externalStarts.has(id) {
-		t.Fatal("an old cancellation or deferred cleanup canceled/deleted the new operation")
-	}
-	if err := finishExternalStartup(later); err != nil {
-		t.Fatal(err)
-	}
-	finishLater()
-	if n.externalStarts.has(id) {
-		t.Fatal("completed startup tokens were not released")
-	}
-}
-
 // This fixture establishes a lifecycle mechanism, not behavior observed from a real Claude Code process: after
 // acknowledging initialize, the leader leaves a TERM-ignoring child in its original process group and exits first.
 func TestExternalCancelLeaderExitSweepsGroupBeforeSettingsCleanup(t *testing.T) {
@@ -305,17 +278,17 @@ func TestExternalCancelLeaderExitSweepsGroupBeforeSettingsCleanup(t *testing.T) 
 
 func TestExternalCancelCompletedStartupDoesNotOwnProcessLifetime(t *testing.T) {
 	f, launcher, execution, _ := externalAssistantFixture(t)
-	ctx, finish := f.n.beginExternalStartup(t.Context(), execution.External.SessionID)
+	ctx, finish := f.n.processes.BeginExternalStart(t.Context(), execution.External.SessionID)
 	defer finish()
 	// The shared startup lifecycle (kill until detached) is what the hosted
 	// external path uses too; drive it with a real short-lived command here instead of the removed direct wrapper.
-	startup := externalStartupOf(ctx)
+	startup := nodeassistant.ExternalStartupOf(ctx)
 	cmd := exec.Command("/bin/sh", "-c", "/bin/sleep 0.1")
 	kill := func() { _ = osproc.StopGroup(cmd.Process.Pid, true) }
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	startup.launched(kill)
+	startup.Launched(kill)
 	if err := finishExternalStartup(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +371,7 @@ func (s cancelledAsItRan) Launched(id string, r *nodeassistant.Runner) {
 func TestExternalCancelAsTheAdapterStartsFreesItsSlot(t *testing.T) {
 	f, launcher, execution, _ := externalAssistantFixture(t)
 	id, printed := execution.External.SessionID, filepath.Join(f.dir, "printed")
-	ctx, finish := f.n.beginExternalStartup(t.Context(), id)
+	ctx, finish := f.n.processes.BeginExternalStart(t.Context(), id)
 	defer finish()
 	runner, err := f.n.prepareRunnerProcess(ctx, id, id, runnerproto.Resources{}, false)
 	if err != nil {
@@ -412,7 +385,7 @@ func TestExternalCancelAsTheAdapterStartsFreesItsSlot(t *testing.T) {
 	cmd.SysProcAttr = osproc.GroupAttr()
 	effects := cancelledAsItRan{assistantClaudeStart{n: f.n, external: hosting}, func() {
 		cliWait(t, "the adapter's first line", func() bool { return f.file("printed") != "" })
-		f.n.cancelExternalStartups(id)
+		f.n.processes.CancelExternalStarts(id)
 	}}
 	p, err := f.n.startPrepared(ctx, id, f.dir, launcher, nodeassistant.NewLaunch(agentexec.ProcessStart{Agent: "claude", Cmd: cmd}, execution.Execution, nil, runner, effects))
 	if err == nil || p == nil {

@@ -203,6 +203,7 @@ func TestListIsKeptOverARestart(t *testing.T) {
 		}
 		for name, raw := range map[string]string{
 			"cut off":              string(good[:len(good)/2]),
+			"legacy rules v1":      strings.Replace(string(good), fmt.Sprintf(`"rules":%d`, savedRules), `"rules":1`, 1),
 			"other rules":          strings.Replace(string(good), fmt.Sprintf(`"rules":%d`, savedRules), `"rules":99`, 1),
 			"another's":            strings.Replace(string(good), `"id":"chat"`, `"id":"other"`, 1),
 			"ahead of the session": strings.Replace(string(good), `"after":3`, `"after":300`, 1),

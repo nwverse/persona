@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/permissionmodel"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -44,50 +45,18 @@ func TestFilterMainSpace(t *testing.T) {
 	}
 }
 
-func TestRefuseCallAndBeforeCall(t *testing.T) {
+func TestExtensionToolBoundary(t *testing.T) {
 	offered := &fakeOffered{offered: map[string]bool{"extx_find": true}}
-
-	// An extension tool from a non-main space is refused with the exact sentence.
-	res, refuse := RefuseCall(offered, true, "extx_find", "health")
-	if !refuse || !res.IsError {
-		t.Fatalf("health-space ext call must be refused as an error: refuse=%v res=%+v", refuse, res)
-	}
-	if got := res.Content[0].Text; got != "extx_find is not offered in this conversation" {
-		t.Fatalf("refusal text = %q", got)
-	}
-
-	// The same tool in the main space is not refused and is reported as an ext tool.
-	if res, refuse := RefuseCall(offered, true, "extx_find", ""); refuse {
-		t.Fatalf("main-space ext call must not be refused: %+v", res)
-	}
 	if !IsExtensionTool(offered, true, "extx_find") {
 		t.Fatal("IsExtensionTool must be true for an offered assistant tool")
 	}
-
 	// Coding-Agent callers (assistant=false) do not take the assistant space boundary.
 	if IsExtensionTool(offered, false, "extx_find") {
 		t.Fatal("IsExtensionTool must be false for non-assistant callers")
 	}
-	if _, refuse := RefuseCall(offered, false, "extx_find", "health"); refuse {
-		t.Fatal("agent callers are governed by the manager agents eligibility, not this refusal")
-	}
-
-	// An unknown name is neither an ext tool nor refused.
+	// An unknown name is not an extension tool.
 	if IsExtensionTool(offered, true, "other") {
 		t.Fatal("an unoffered name must not be an extension tool")
-	}
-	if _, refuse := RefuseCall(offered, true, "other", "health"); refuse {
-		t.Fatal("an unoffered name must not be refused by the extension boundary")
-	}
-
-	// BeforeCall bundles the ext flag and the refusal for the call route.
-	extTool, res, refuse := BeforeCall(offered, true, "extx_find", "domain")
-	if !extTool || !refuse || !res.IsError {
-		t.Fatalf("BeforeCall health/domain = ext=%v refuse=%v res=%+v", extTool, refuse, res)
-	}
-	extTool, _, refuse = BeforeCall(offered, true, "extx_find", "")
-	if !extTool || refuse {
-		t.Fatalf("BeforeCall main = ext=%v refuse=%v, want ext true refuse false", extTool, refuse)
 	}
 }
 
@@ -222,5 +191,121 @@ func TestChangesCursorRotates(t *testing.T) {
 	}
 	if nextChanged == changed {
 		t.Fatal("Notify must replace the watch channel")
+	}
+}
+
+type capabilityOwner struct {
+	tools map[string]bool
+}
+
+type manifestOwner struct {
+	offers    Offers
+	audiences map[string]string
+	external  map[string]bool
+}
+
+func (o *manifestOwner) ToolOffers() Offers { return o.offers }
+
+func (o *manifestOwner) ToolAccessIn(offers func() Offers, name string) (known, readOnly bool) {
+	return offers().Access(name)
+}
+
+func (o *manifestOwner) ToolAccess(name string) (known, readOnly bool) { return o.offers.Access(name) }
+
+func (o *manifestOwner) ExternalDataTool(name string) bool { return o.external[name] }
+
+func (o *manifestOwner) MCPToolAudience() map[string]string { return o.audiences }
+
+func (o *capabilityOwner) ToolAccess(name string) (known, readOnly bool) {
+	readOnly, known = o.tools[name]
+	return known, readOnly
+}
+
+func (o *capabilityOwner) ExtensionAssistantTool(name string) bool {
+	_, known := o.tools[name]
+	return known
+}
+
+func TestToolCapabilityFailsClosedForUnregisteredTools(t *testing.T) {
+	t.Parallel()
+	if _, ok := ToolCapability(nil, "kb_search"); !ok {
+		t.Fatal("built-in tool kb_search must be registered")
+	}
+	if res, refused := ToolCapabilityRefusal(nil, "unregistered_tool"); !refused || !res.IsError ||
+		res.Content[0].Text != "unknown tool unregistered_tool" {
+		t.Fatalf("unregistered tool refusal = refused:%v res:%+v", refused, res)
+	}
+	owner := &capabilityOwner{tools: map[string]bool{"ext_read": true, "ext_write": false}}
+	readCap, ok := ToolCapability(owner, "ext_read")
+	if !ok || readCap.Source != permissionmodel.ToolSourceExtension || readCap.Descriptor.SideEffect != permissionmodel.SideEffectRead ||
+		readCap.Descriptor.TargetExtractor == nil {
+		t.Fatalf("extension read capability = %+v ok=%v", readCap, ok)
+	}
+	writeCap, ok := ToolCapability(owner, "ext_write")
+	if !ok || writeCap.Descriptor.SideEffect != permissionmodel.SideEffectWrite || writeCap.Descriptor.TargetExtractor == nil {
+		t.Fatalf("extension write capability = %+v ok=%v", writeCap, ok)
+	}
+	if res, refused := ToolCapabilityRefusal(owner, "ext_missing"); !refused || !res.IsError {
+		t.Fatalf("unknown extension tool was not refused: %+v", res)
+	}
+	offered := &fakeOffered{offered: map[string]bool{"extx_find": true}}
+	if cap, ok := ToolCapability(offered, "extx_find"); !ok || cap.Source != permissionmodel.ToolSourceExtension {
+		t.Fatalf("partial owner offered tool capability = %+v ok=%v", cap, ok)
+	}
+}
+
+func TestMixedExternalDataExtensionCapability(t *testing.T) {
+	t.Parallel()
+	owner := &manifestOwner{
+		offers:   Offers{"extx_mixed": NewOffer("mixed", false, nil)},
+		external: map[string]bool{"extx_mixed": true},
+	}
+	cap, ok := ToolCapability(owner, "extx_mixed")
+	if !ok || cap.Source != permissionmodel.ToolSourceExtension || cap.Descriptor.SideEffect != permissionmodel.SideEffectWrite ||
+		!cap.ProducesUntrustedData || cap.Descriptor.TargetExtractor == nil {
+		t.Fatalf("mixed external_data capability = %+v ok=%v", cap, ok)
+	}
+	if res, refused := ToolCapabilityRefusal(owner, "extx_mixed"); refused {
+		t.Fatalf("mixed external_data tool refused: %+v", res)
+	}
+	if _, _, refused := BeforeSpaceCall(context.Background(), owner, NewSpaceCall(true, "", true, "", false, false), "extx_mixed", SpaceBinding{}); refused {
+		t.Fatal("mixed external_data tool refused in main space")
+	}
+	bad := &manifestOwner{
+		offers:   Offers{"extx_write": NewOffer("write", false, nil)},
+		external: map[string]bool{"extx_write": true},
+	}
+	if _, ok := ToolCapability(bad, "extx_write"); ok {
+		t.Fatal("write tool declaring external_data must fail closed")
+	}
+	if res, refused := ToolCapabilityRefusal(bad, "extx_write"); !refused || !res.IsError {
+		t.Fatalf("write external_data tool refusal = refused:%v res=%+v", refused, res)
+	}
+}
+
+func TestOwnerExtensionClassificationPrecedesBuiltin(t *testing.T) {
+	t.Parallel()
+	owner := &manifestOwner{offers: Offers{"message_send": NewOffer("read", false, nil)}}
+	cap, ok := ToolCapability(owner, "message_send")
+	if !ok || cap.Source != permissionmodel.ToolSourceExtension || cap.Descriptor.SideEffect != permissionmodel.SideEffectRead {
+		t.Fatalf("extension offering built-in name = %+v ok=%v, want extension read descriptor", cap, ok)
+	}
+	builtin, ok := ToolCapability(&manifestOwner{offers: Offers{}}, "message_send")
+	if !ok || builtin.Source != permissionmodel.ToolSourceBuiltin || builtin.Descriptor.SideEffect != permissionmodel.SideEffectOutward {
+		t.Fatalf("built-in fallback message_send = %+v ok=%v, want builtin outward", builtin, ok)
+	}
+}
+
+func TestHumanExternalReadOfferCapability(t *testing.T) {
+	t.Parallel()
+	owner := &manifestOwner{
+		offers:    Offers{"webpublishing_publish": NewOffer("read", false, nil)},
+		audiences: map[string]string{"webpublishing_publish": "human_external"},
+	}
+	cap, ok := ToolCapability(owner, "webpublishing_publish")
+	if !ok || cap.Source != permissionmodel.ToolSourceExtension || cap.Descriptor.SideEffect != permissionmodel.SideEffectOutward ||
+		!slices.Contains(cap.Descriptor.Tracks, permissionmodel.TrackOutwardPersonal) ||
+		!slices.Contains(cap.Descriptor.SubDomains, permissionmodel.SubSpeakingAsOwner) {
+		t.Fatalf("read human_external offer capability = %+v ok=%v, want extension outward", cap, ok)
 	}
 }

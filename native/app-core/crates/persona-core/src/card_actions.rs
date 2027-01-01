@@ -10,7 +10,7 @@ use crate::card_actions_wire::{
     PendingCard, PendingCardAction as Action, PendingCardActionKey as Key, PendingCardClass as Class,
 };
 use crate::ids_wire::ConversationID;
-use crate::projection_input::{Record, Time};
+use crate::projection_input::{Record, Time, word};
 use crate::todo::ReviewState;
 
 #[derive(Debug, Deserialize)]
@@ -42,12 +42,6 @@ struct Facts {
     supervision: Option<Record<Supervision>>,
     direction_id: Option<ConversationID>,
     origin: Option<ConversationID>,
-}
-
-// Unit-variant serde also accepts an externally tagged object. These wire words
-// must be strings: a map or index must not create an action on a malformed card.
-fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<T, D::Error> {
-    T::deserialize(String::deserialize(d)?.into_deserializer())
 }
 
 fn optional_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {

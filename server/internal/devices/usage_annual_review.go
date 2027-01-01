@@ -64,10 +64,10 @@ func parseAnnualReviewYear(raw string, now time.Time, loc *time.Location, inWind
 }
 
 // annualReviewDayBounds returns strictly ascending day start boundaries in loc covering
-// [year-01-01 00:00:00, min((year+1)-01-01 00:00:00, now)). Returns nil when the range is empty.
+// [year-01-01, min((year+1)-01-01, now)). Returns nil when the range is empty.
 func annualReviewDayBounds(year int, now time.Time, loc *time.Location) []time.Time {
-	start := time.Date(year, time.January, 1, 0, 0, 0, 0, loc)
-	end := time.Date(year+1, time.January, 1, 0, 0, 0, 0, loc)
+	start := usageDayStart(year, time.January, 1, loc)
+	end := usageDayStart(year+1, time.January, 1, loc)
 	if now.Before(end) {
 		end = now
 	}
@@ -76,9 +76,12 @@ func annualReviewDayBounds(year int, now time.Time, loc *time.Location) []time.T
 	}
 	bounds := make([]time.Time, 0, 367)
 	for day := 0; ; day++ {
-		t := time.Date(year, time.January, 1+day, 0, 0, 0, 0, loc)
+		t := usageDayStart(year, time.January, 1+day, loc)
 		if !t.Before(end) {
 			break
+		}
+		if len(bounds) > 0 && !t.After(bounds[len(bounds)-1]) {
+			continue
 		}
 		bounds = append(bounds, t)
 	}

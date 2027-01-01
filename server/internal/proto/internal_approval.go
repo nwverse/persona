@@ -98,7 +98,12 @@ func autonomousApprovalEligible(ix Interaction, allowUserSender bool) bool {
 		ix.OwnerProposal || ix.DecisionClass == DecisionInPerson || ix.RequiresReview || ix.HasVoiceLintHardBlocks() {
 		return false
 	}
-	if ix.IsOutwardCard() {
+	// Only a canonical message card may ever receive autonomous approval; external operations (complete or
+	// incomplete), opaque agent proxies and unknown or absent declarations stay fail-closed.
+	if ix.OutboundReviewState != "" && ix.OutboundReviewState != OutboundReviewStateMessage {
+		return false
+	}
+	if ix.OutboundReviewState == OutboundReviewStateMessage || ix.IsOutwardCard() {
 		p := ix.MessagePreview
 		if p == nil || p.Truncated || strings.TrimSpace(p.Body) == "" || MessagePreviewMentionsEveryone(p) {
 			return false

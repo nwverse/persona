@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/secgate"
@@ -283,7 +284,7 @@ func (n *Node) queueDesktopSettings(id, model, effort string) {
 		n.noteModes(id, "", effort)
 	}
 	if model != "" || effort != "" {
-		n.queueCCPluginSettings(id, model, effort)
+		n.ccPlugins.QueueSettings(id, model, effort)
 	}
 }
 
@@ -308,11 +309,11 @@ func (n *Node) ensureDesktopImport(ctx context.Context, id string) error {
 // desktopPlanReady requires a current plugin enabled in Desktop's config directory, or a live Desktop plugin
 // advertising permission approval for the session being resumed (any Desktop session for a new start).
 func (n *Node) desktopPlanReady(id string) bool {
-	if n.desktopPluginReady() && ccPluginInstalledFor(n, filepath.Join(n.home, ".claude")) {
+	if ccplugin.DesktopReady(n.claudePluginStatus()) && n.pluginInstalledFor(filepath.Join(n.home, ".claude")) {
 		return true
 	}
 	return slices.ContainsFunc(n.liveClaudes(), func(c claudeProc) bool {
-		return (id == "" || id == c.SessionID) && desktop.IsApp(c.Entrypoint) && n.ccPluginPermissionsCapable(c.SessionID, c.pid)
+		return (id == "" || id == c.SessionID) && desktop.IsApp(c.Entrypoint) && n.ccPlugins.PermissionsCapable(c.SessionID, c.pid, time.Now())
 	})
 }
 

@@ -1087,6 +1087,59 @@ func TestCodexDefaultModelUnavailableSpeaksTheClientsLanguage(t *testing.T) {
 	}
 }
 
+func TestCodexHomeMismatchSpeaksTheClientsLanguage(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        *rpc.Error
+		wantCode   string
+		wantReason any
+	}{
+		{
+			name: "wire_start_failed_reason",
+			err: &rpc.Error{
+				Code:    "assistant_start_failed",
+				Message: i18n.T(i18n.En, "rpc-errors.codex_home_mismatch"),
+				Data:    json.RawMessage(`{"reason":"codex_home_mismatch","delivered":"none","retryable":false}`),
+			},
+			wantCode:   "assistant_start_failed",
+			wantReason: "codex_home_mismatch",
+		},
+		{
+			name: "direct_code",
+			err: &rpc.Error{
+				Code:    "codex_home_mismatch",
+				Message: i18n.T(i18n.En, "rpc-errors.codex_home_mismatch"),
+				Data:    json.RawMessage(`{"delivered":"none","retryable":false}`),
+			},
+			wantCode:   "codex_home_mismatch",
+			wantReason: nil,
+		},
+	}
+	for _, tc := range cases {
+		wrappedErr := fmt.Errorf("codex-b (codex app-server) failed to start: %w", tc.err)
+		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+			want := i18n.T(lang, "rpc-errors.codex_home_mismatch")
+			for form, err := range map[string]error{"direct": tc.err, "wrapped": wrappedErr} {
+				body := CallStatusBodyFor(lang, "Studio", http.StatusConflict, err)
+				if body["code"] != tc.wantCode || body["reason"] != tc.wantReason || body["error"] != want ||
+					body["delivered"] != "none" || body["retryable"] != false || body["detail"] != nil {
+					t.Fatalf("%s/%s/%s: body=%v, want code=%q reason=%v error=%q", tc.name, lang, form, body, tc.wantCode, tc.wantReason, want)
+				}
+			}
+		}
+	}
+	// Plain assistant_start_failed without codex_home_mismatch reason must keep its own message.
+	plain := &rpc.Error{
+		Code:    "assistant_start_failed",
+		Message: "plain start failure",
+		Data:    json.RawMessage(`{"delivered":"none"}`),
+	}
+	body := CallStatusBodyFor(i18n.ZhHans, "Studio", http.StatusBadGateway, plain)
+	if body["code"] != "assistant_start_failed" || body["error"] != "plain start failure" {
+		t.Fatalf("plain assistant_start_failed altered: %v", body)
+	}
+}
+
 type fakeNetErr struct {
 	msg     string
 	timeout bool

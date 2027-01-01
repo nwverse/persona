@@ -609,6 +609,26 @@ unsafe fn replay_json(
     .unwrap_or_else(PersonaCoreBytes::empty)
 }
 
+/// Classifies a literal host without resolving or opening it.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(all(feature = "link-routing", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_link_routing(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::link_routing::project_json) }
+}
+
+/// Picks a localization key, never grants a permission.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_permission_title(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::permission_title::project_json) }
+}
+
 /// Replays one display operation. Even an empty label is JSON, not the failure sentinel.
 ///
 /// # Safety
@@ -627,6 +647,66 @@ pub unsafe extern "C" fn persona_core_project_model_names(input: *const u8, leng
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn persona_core_project_file_kinds(input: *const u8, length: usize) -> PersonaCoreBytes {
     unsafe { replay_json(input, length, persona_core_domain::file_kinds::project_json) }
+}
+
+/// Replays a kept-view transition. No views is a successful result, not the failure sentinel.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_counts_views(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::counts_views::project_json) }
+}
+
+/// Formats one signed token count for display.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_token_count(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::token_count::project_json) }
+}
+
+/// Replays one tool display request. Even a missing label has an owned JSON result (`null`).
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(all(feature = "tool-names", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_tool_names(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::tool_names::project_json) }
+}
+
+/// Replay reply language and the three translation offers off the UI thread.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_reply_language(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::reply_language::project_json) }
+}
+
+/// Borrow raw, straight RGBA8 rather than a JSON pixel array. Check the byte budget before making a slice.
+///
+/// # Safety
+/// For a valid byte length, a non-null `rgba` must be readable and immutable for `length` bytes during this call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_look_colors(rgba: *const u8, length: usize) -> PersonaCoreBytes {
+    use persona_core_domain::look_colors;
+    catch_unwind(AssertUnwindSafe(|| {
+        if rgba.is_null() || !look_colors::valid_length(length) {
+            return None;
+        }
+        let seed = look_colors::project_json(unsafe { slice(rgba, length) }).ok()?;
+        Some(PersonaCoreBytes::from_vec(seed.into_bytes()))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_else(PersonaCoreBytes::empty)
 }
 
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or

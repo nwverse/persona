@@ -48,7 +48,7 @@ func (e assistantStopEffects) StopAsked(id string, hubAt time.Time) error {
 	}
 	// An explicit Stop wins over any queued same-model or fallback continuation: cancelled before the session lock, a
 	// recovery send that has not started gives up at once instead of holding Stop behind it (#3495).
-	e.n.cancelExternalStartups(id)
+	e.n.processes.CancelExternalStarts(id)
 	e.n.cancelAssistantRecovery(id)
 	return nil
 }
@@ -177,7 +177,7 @@ func (n *Node) takeAssistant(id string) *nodeassistant.Process {
 // takeUnlessTurningLocked is takeAssistant for a process that is to go only while no turn runs in it (busy).
 func (n *Node) takeUnlessTurningLocked(id string) (p *nodeassistant.Process, busy bool) {
 	if p, busy = n.processes.TakeUnlessTurning(id); p != nil {
-		p.KeepLaunch(&n.policy)
+		p.KeepLaunch(n.commands.Policy())
 		n.seat().Forget(p, false)
 		if p.Codex() != nil {
 			p.InvalidateUpdateTasks()
@@ -188,7 +188,7 @@ func (n *Node) takeUnlessTurningLocked(id string) (p *nodeassistant.Process, bus
 
 func (n *Node) takeAssistantLocked(id string) *nodeassistant.Process {
 	p := n.processes.Session(id)
-	p.KeepLaunch(&n.policy) // for its replacement while there is no policy to go by; before the table forgets it, since launch policy is read without n.mu
+	p.KeepLaunch(n.commands.Policy()) // for its replacement while there is no policy to go by; before the table forgets it, since launch policy is read without n.mu
 	return n.processes.Take(id)
 }
 
@@ -315,7 +315,7 @@ func (n *Node) compactIdle(p *nodeassistant.Process) {
 
 // recoversOrHooks: a recovery of id's turn or a hook of its CLI is under way.
 func (n *Node) recoversOrHooks(id string) bool {
-	return n.recoveries().Of(id) != nil || n.hookFlights.active(id)
+	return n.processes.Recoveries().Of(id) != nil || n.hookFlights.active(id)
 }
 
 // subagentUnder: a subagent works under p.
@@ -338,7 +338,7 @@ func (n *Node) reapAssistants(ctx context.Context) {
 			ids := n.assistantIDsLocked()
 			spare := n.processes.TakeSpare()
 			n.mu.Unlock()
-			if n.handsOn != nil { // a resident node: the next connection takes them over (assistant_keep.go)
+			if n.processes.Resident() != nil { // a resident node: the next connection takes them over (assistant_keep.go)
 				if spare != nil {
 					spare.Stop()
 				}

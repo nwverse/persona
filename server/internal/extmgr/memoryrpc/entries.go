@@ -31,6 +31,8 @@ type memoryPageShape struct {
 	After   *string            `json:"after"`
 	// StandingBytes is the budget the program wants for its standing entries; the assistant caps it.
 	StandingBytes *int64 `json:"standing_bytes"`
+	// StandingFirst is an explicit ordering promise; omitted means false.
+	StandingFirst *bool `json:"standing_first"`
 }
 
 // memoryEntryWithoutTriple is a fresh defined type so it carries no methods;
@@ -80,6 +82,9 @@ func DecodePageFiltered(raw json.RawMessage, most int, drops *map[string]int, al
 	if shape.StandingBytes != nil {
 		// Past any budget the assistant allows: kept at its cap there (memoryExtensionStandingMost), never wrapped.
 		page.StandingBytes = int(min(*shape.StandingBytes, 1<<30))
+	}
+	if shape.StandingFirst != nil {
+		page.StandingFirst = *shape.StandingFirst
 	}
 	for _, e := range *shape.Entries {
 		var rawEntry memoryEntryJSON

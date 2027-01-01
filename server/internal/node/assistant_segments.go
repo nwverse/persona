@@ -20,7 +20,7 @@ func (n *Node) workspaceRuntime(h *runtimeowner.Conn, launcher string) bool {
 }
 
 func (n *Node) segmentOps() nodeassistant.Segments {
-	return nodeassistant.NewSegments(n.assistantExec(), &n.processes, n.recoveries(), n)
+	return nodeassistant.NewSegments(n.assistantExec(), &n.processes, n.processes.Recoveries(), n)
 }
 
 func (n *Node) assistantSegment(ctx context.Context, method string, raw json.RawMessage) (any, error) {
@@ -160,10 +160,10 @@ func (n *Node) SegmentRetired(ctx context.Context, id string) {
 	go n.SendHeld(context.WithoutCancel(ctx), id)
 }
 
-func (n *Node) SegmentRuntime(id string) nodeassistant.W122SegmentRuntimeState {
+func (n *Node) SegmentRuntime(id string) nodeassistant.SegmentRuntimeState {
 	h, _, _ := n.runtimes.Belongs(id)
 	if h == nil {
-		return nodeassistant.W122SegmentRuntimeState{}
+		return nodeassistant.SegmentRuntimeState{}
 	}
 	row, listed := h.Row(id)
 	turn, background, settled := false, false, func(_, status string) (string, bool) { return status, sessionexec.AtRest(status) }
@@ -171,7 +171,7 @@ func (n *Node) SegmentRuntime(id string) nodeassistant.W122SegmentRuntimeState {
 		turn, background = r.segmentWork(h, id)
 		settled = r.segmentSettled
 	}
-	return nodeassistant.NewW122SegmentRuntimeState(row, turn, background, func() (string, bool) {
+	return nodeassistant.NewSegmentRuntimeState(row, turn, background, func() (string, bool) {
 		if !listed {
 			return "", false
 		}
