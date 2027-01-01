@@ -535,6 +535,116 @@ func TestRunWriteTranslatesWindowLocalCoordinates(t *testing.T) {
 	}
 }
 
+func TestRunWriteRejectsPartialLocalCoordinatesBeforeBinding(t *testing.T) {
+	plan, err := PlanSteps("Example Mac", "Example App", 0, 0, json.RawMessage(`[{"click":{"x":10,"y":20}}]`))
+	if err != nil {
+		t.Fatalf("PlanSteps: %v", err)
+	}
+	// Simulate a malformed window-local action missing its y coordinate: pre-translation validation must reject it
+	// instead of letting rebinding turn y=0 into a valid-looking global coordinate.
+	plan.batch.Steps[0].Action.Y = 0
+	var tools []string
+	res, err := RunWrite(func(tool string, args map[string]any) (*proto.ComputerResult, error) {
+		tools = append(tools, tool)
+		switch tool {
+		case "open_lease":
+			return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, LeaseEpoch: 3, ApprovalRevision: 1}), nil
+		case "tree":
+			return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, Tree: &proto.PersonaControlTree{
+				Revision: 7, Window: &proto.PersonaControlWindow{X: -100, Y: -100, Width: 800, Height: 600, Scale: 2}}}), nil
+		default:
+			return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool}), nil
+		}
+	}, plan, nil)
+	if err == nil || !strings.Contains(err.Error(), "requires ref or x and y") || res != nil {
+		t.Fatalf("partial local coordinates result=%+v err=%v", res, err)
+	}
+	if strings.Join(tools, ",") != "open_lease,tree,release" {
+		t.Fatalf("calls = %v, want no batch", tools)
+	}
+}
+
+func TestRunWritePreservesZeroGlobalCoordinatesFromNegativeOrigin(t *testing.T) {
+	cases := []struct {
+		name     string
+		window   *proto.PersonaControlWindow
+		steps    string
+		wantX    int
+		wantY    int
+		wantJSON []string
+	}{
+		{"negative origin maps x to exact zero", &proto.PersonaControlWindow{X: -100, Y: 50, Width: 800, Height: 600, Scale: 2},
+			`[{"click":{"x":200,"y":40}}]`, 0, 70, []string{`"x":0`, `"y":70`}},
+		{"negative origin maps y to exact zero", &proto.PersonaControlWindow{X: 50, Y: -100, Width: 800, Height: 600, Scale: 2},
+			`[{"click":{"x":20,"y":200}}]`, 60, 0, []string{`"x":60`, `"y":0`}},
+		{"negative origin maps both axes to exact zero", &proto.PersonaControlWindow{X: -100, Y: -100, Width: 800, Height: 600, Scale: 2},
+			`[{"focus":{"x":200,"y":200}}]`, 0, 0, []string{`"x":0`, `"y":0`}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := PlanSteps("Example Mac", "Example App", 0, 0, json.RawMessage(tc.steps))
+			if err != nil {
+				t.Fatalf("PlanSteps: %v", err)
+			}
+			var got proto.ControlBatch
+			var sawBatch bool
+			_, err = RunWrite(func(tool string, args map[string]any) (*proto.ComputerResult, error) {
+				switch tool {
+				case "open_lease":
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, LeaseEpoch: 3, ApprovalRevision: 1}), nil
+				case "tree":
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, Tree: &proto.PersonaControlTree{Revision: 7, Window: tc.window}}), nil
+				case "batch":
+					got, _ = args["batch"].(proto.ControlBatch)
+					sawBatch = true
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, Batch: &proto.ControlBatchReceipt{OK: true}}), nil
+				default:
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool}), nil
+				}
+			}, plan, nil)
+			if err != nil {
+				t.Fatalf("RunWrite: %v", err)
+			}
+			if !sawBatch || len(got.Steps) != 1 || got.Steps[0].Action == nil {
+				t.Fatalf("bound batch = %+v", got.Steps)
+			}
+			a := got.Steps[0].Action
+			if a.X != tc.wantX || a.Y != tc.wantY || !a.HasCoordinates() {
+				t.Fatalf("bound action = %+v, want (%d,%d) with preserved presence", a, tc.wantX, tc.wantY)
+			}
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("marshal bound batch: %v", err)
+			}
+			for _, want := range tc.wantJSON {
+				if !strings.Contains(string(raw), want) {
+					t.Fatalf("bound batch JSON %s does not contain %s", raw, want)
+				}
+			}
+			var wire proto.ControlBatch
+			if err := json.Unmarshal(raw, &wire); err != nil {
+				t.Fatalf("unmarshal bound batch: %v", err)
+			}
+			if err := wire.Validate(); err != nil {
+				t.Fatalf("node rejected wire batch: %v (%s)", err, raw)
+			}
+			wa := wire.Steps[0].Action
+			if wa == nil || wa.X != tc.wantX || wa.Y != tc.wantY || !wa.HasCoordinates() {
+				t.Fatalf("wire action = %+v, want (%d,%d) with preserved presence", wa, tc.wantX, tc.wantY)
+			}
+			reencoded, err := json.Marshal(wire)
+			if err != nil {
+				t.Fatalf("re-encode wire batch: %v", err)
+			}
+			for _, want := range tc.wantJSON {
+				if !strings.Contains(string(reencoded), want) {
+					t.Fatalf("re-encoded batch JSON %s does not contain %s", reencoded, want)
+				}
+			}
+		})
+	}
+}
+
 func TestRunWriteCoordinateFailClosed(t *testing.T) {
 	cases := []struct {
 		name   string
