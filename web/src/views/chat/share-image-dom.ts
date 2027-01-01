@@ -491,7 +491,25 @@ function extractCleanElementText(el: HTMLElement): string {
     const child = node as HTMLElement;
     if (child.matches(DELETE_SKIP_SELECTOR) || isPersonPillDecor(child)) return;
     if (child.classList.contains("share-ellipsis")) return;
+    if (child.classList.contains("katex")) {
+      const tex = child.querySelector("annotation")?.textContent?.trim();
+      if (tex) {
+        parts.push(tex);
+        return;
+      }
+      const visual = child.querySelector<HTMLElement>(".katex-html");
+      if (visual) {
+        for (const grand of Array.from(visual.childNodes)) walk(grand);
+        return;
+      }
+    }
+    if (child.classList.contains("katex-mathml")) {
+      const tex = child.querySelector("annotation")?.textContent?.trim();
+      if (tex) parts.push(tex);
+      return;
+    }
     const tag = child.tagName.toLowerCase();
+    if (child.classList.contains("katex-html") || tag === "annotation") return;
     if (tag === "br") {
       parts.push("\n");
       return;
@@ -907,13 +925,19 @@ export function extractCleanRangeText(range: Range): string {
     ? (range.commonAncestorContainer as Element)
     : range.commonAncestorContainer.parentElement;
   if (isPersonPillDecor(commonEl)) return "";
+  const inPersonPill = Boolean(commonEl?.closest("[data-person-pill]"));
   const frag = range.cloneContents();
   const doc = range.startContainer.ownerDocument ?? document;
   const walker = doc.createTreeWalker(frag, NodeFilter.SHOW_TEXT);
   const parts: string[] = [];
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
     const parent = (n as Text).parentElement;
-    if (parent?.closest(DELETE_SKIP_SELECTOR) || parent?.closest(".share-ellipsis, [aria-hidden='true'], [aria-hidden='']") || isPersonPillDecor(parent)) {
+    if (
+      parent?.closest(DELETE_SKIP_SELECTOR) ||
+      parent?.closest(".share-ellipsis") ||
+      isPersonPillDecor(parent) ||
+      (inPersonPill && Boolean(parent?.closest("[aria-hidden='true'], [aria-hidden='']")))
+    ) {
       continue;
     }
     if (n.nodeValue) parts.push(n.nodeValue);
@@ -929,13 +953,20 @@ export function extractMaskOnceFragments(range: Range, fallbackText: string): st
   if (commonEl?.closest("[data-redact-id]") || isPersonPillDecor(commonEl)) {
     return [];
   }
+  const inPersonPill = Boolean(commonEl?.closest("[data-person-pill]"));
   const frag = range.cloneContents();
   const doc = range.startContainer.ownerDocument ?? document;
   const walker = doc.createTreeWalker(frag, NodeFilter.SHOW_TEXT);
   const pieces: string[] = [];
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
     const parent = (n as Text).parentElement;
-    if (parent?.closest("[data-redact-id], [aria-hidden='true'], [aria-hidden='']") || isPersonPillDecor(parent)) continue;
+    if (
+      parent?.closest("[data-redact-id]") ||
+      isPersonPillDecor(parent) ||
+      (inPersonPill && Boolean(parent?.closest("[aria-hidden='true'], [aria-hidden='']")))
+    ) {
+      continue;
+    }
     const v = (n.nodeValue ?? "").trim();
     if (v && !/^[\s：:，,。.、；;（）()\[\]]+$/.test(v)) pieces.push(v);
   }
@@ -954,6 +985,7 @@ export function buildSharePlainText(input: {
   redactOptions: Omit<RedactOptions, "exemptIds">;
   appliedMatches?: readonly RedactMatch[];
   deletedRoot?: HTMLElement;
+  resolvedRoot?: HTMLElement;
 }): string {
   const sections: string[] = input.deletedRoot
     ? buildSectionsFromDeletedRoot(input.deletedRoot, input.anonSender, input.speakerLabels)
@@ -963,6 +995,13 @@ export function buildSharePlainText(input: {
       const headLines = [input.title?.trim(), input.subtitle?.trim()].filter(Boolean);
       if (headLines.length > 0) sections.push(headLines.join("\n"));
     }
+    const stagedBlocks = input.resolvedRoot
+      ? new Map(
+        Array.from(input.resolvedRoot.querySelectorAll<HTMLElement>(":scope > [data-export-block]"))
+          .filter((el) => el.dataset.exportBlockKey)
+          .map((el) => [el.dataset.exportBlockKey!, el]),
+      )
+      : null;
     for (const m of input.messages) {
       const role = m.role === "user" ? "user" : "assistant";
       const speaker = anonymizeSpeaker({
@@ -971,7 +1010,16 @@ export function buildSharePlainText(input: {
         anonymous: input.anonSender,
         labels: input.speakerLabels,
       });
-      const body = m.text.trim();
+      let body = m.text.trim();
+      const staged = stagedBlocks?.get(`msg:${m.id}`);
+      if (staged?.querySelector("[data-person-pill]")) {
+        const bodyHost =
+          staged.querySelector<HTMLElement>("[data-share-body-root]") ??
+          staged.querySelector<HTMLElement>("[data-share-user-bubble]") ??
+          staged;
+        const extracted = extractCleanElementText(bodyHost);
+        if (extracted) body = extracted;
+      }
       if (!body) continue;
       sections.push(`${speaker}:\n${body}`);
     }

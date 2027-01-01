@@ -194,4 +194,75 @@ describe("share-image-dom person pills", () => {
     expect(extractMaskOnceFragments(range, "BBob Lin")).toEqual(["Bob Lin"]);
     expect(extractCleanRangeText(range)).toBe("Bob Lin");
   });
+
+  it("extractMaskOnceFragments and extractCleanRangeText preserve visible .katex-html formula text when dragging across KaTeX and adjacent prose", () => {
+    const p = document.createElement("p");
+    p.innerHTML =
+      'Rate <span class="katex">' +
+      '<span class="katex-mathml"><math><semantics><mrow><mi>x</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">x+1</annotation></semantics></math></span>' +
+      '<span class="katex-html" aria-hidden="true"><span class="base"><span class="mord">x+1</span></span></span>' +
+      "</span> exceeds threshold";
+    const katexText = p.querySelector(".katex-html .mord")!.firstChild as Text;
+    const proseText = p.lastChild as Text;
+    const range = document.createRange();
+    range.setStart(katexText, 0);
+    range.setEnd(proseText, " exceeds".length);
+
+    expect(extractMaskOnceFragments(range, "x+1 exceeds")).toEqual(["x+1", "exceeds"]);
+    expect(extractCleanRangeText(range)).toBe("x+1 exceeds");
+  });
+
+  it("buildSharePlainText extracts a single formula representation for KaTeX + PersonPill content and keeps pill-free messages on their raw text", () => {
+    const resolvedRoot = document.createElement("div");
+    resolvedRoot.innerHTML = `
+      <div data-export-block data-export-block-key="msg:m1" data-export-block-role="assistant" data-export-block-author="Persona">
+        <div data-share-body-root="">
+          <div class="prose-j">
+            <p>
+              Owner <span data-person-pill="" class="person-pill"><span aria-hidden="true" class="person-pill-mono">A</span><span class="person-pill-name">Alice Chen</span></span>
+              verified
+              <span class="katex">
+                <span class="katex-mathml"><math><semantics><mrow><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></mrow><annotation encoding="application/x-tex">E=mc^2</annotation></semantics></math></span>
+                <span class="katex-html" aria-hidden="true"><span class="base">E=mc2</span></span>
+              </span>.
+            </p>
+          </div>
+        </div>
+      </div>
+      <div data-export-block data-export-block-key="msg:m2" data-export-block-role="assistant" data-export-block-author="Persona">
+        <div data-share-body-root="">
+          <div class="prose-j">
+            <p>
+              Formula only
+              <span class="katex">
+                <span class="katex-mathml"><math><semantics><mrow><mi>a</mi><mo>+</mo><mi>b</mi></mrow><annotation encoding="application/x-tex">a+b</annotation></semantics></math></span>
+                <span class="katex-html" aria-hidden="true"><span class="base">a+b</span></span>
+              </span>
+            </p>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const plain = buildSharePlainText({
+      heading: false,
+      messages: [
+        { id: "m1", role: "persona", author: "Persona", text: "Owner `alice_chen` verified $E=mc^2$.", time: "", images: [] },
+        { id: "m2", role: "persona", author: "Persona", text: "Formula only $a+b$", time: "", images: [] },
+      ],
+      anonSender: false,
+      speakerLabels: { user: "User", assistant: "Persona" },
+      redactOptions: { mode: "off", categories: { secrets: true, pii: true, networkPaths: true, custom: true }, customTerms: [] },
+      resolvedRoot,
+    });
+
+    expect(plain).toContain("Owner Alice Chen");
+    expect(plain).not.toContain("AAlice Chen");
+    expect(plain).toContain("E=mc^2");
+    expect(plain).not.toContain("E=mc2");
+    expect(plain.match(/E=mc/g)).toHaveLength(1);
+    // Pill-free message keeps original m.text path intact.
+    expect(plain).toContain("Formula only $a+b$");
+    expect(plain.match(/a\+b/g)).toHaveLength(1);
+  });
 });

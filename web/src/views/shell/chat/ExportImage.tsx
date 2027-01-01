@@ -1202,17 +1202,17 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
   const handleCopyRedactedText = async () => {
     if (!messages) return;
     let deletedRoot: HTMLElement | undefined;
-    const hasResolvedPersonPills = Boolean(sourceRef.current?.querySelector("[data-person-pill]"));
-    if ((removedBlockIds.length > 0 || removedTextOps.length > 0 || hasResolvedPersonPills) && sourceRef.current) {
+    let resolvedRoot: HTMLElement | undefined;
+    if ((removedBlockIds.length > 0 || removedTextOps.length > 0) && sourceRef.current) {
       const working = document.createElement("div");
       for (const child of Array.from(sourceRef.current.children)) {
         working.appendChild(child.cloneNode(true));
       }
       annotateShareBlocks(working);
-      if (removedBlockIds.length > 0 || removedTextOps.length > 0) {
-        applyCanvasDeletions(working, removedBlockIds, removedTextOps);
-      }
+      applyCanvasDeletions(working, removedBlockIds, removedTextOps);
       deletedRoot = working;
+    } else if (sourceRef.current?.querySelector("[data-person-pill]")) {
+      resolvedRoot = sourceRef.current;
     }
     const text = buildSharePlainText({
       heading: prefs.heading,
@@ -1242,6 +1242,7 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
       },
       appliedMatches: stats.appliedMatches,
       deletedRoot,
+      resolvedRoot,
     });
     if (!text) return;
     await copyText(text, { done: t("chat-exportimage.copied_redacted_text") });
