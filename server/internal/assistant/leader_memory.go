@@ -175,7 +175,7 @@ func (s *Service) visibleLedgerUserDecisions(ctx context.Context, machine, sessi
 	now := time.Now().UTC()
 	// Decision tags carry the direction's stable id; match the direction this session currently leads.
 	sessionDirection := session
-	if key, err := s.directionStoredKey(ctx, session); err == nil && key != "" {
+	if key, err := s.supervisors(ctx).DirectionKey(ctx, session); err == nil && key != "" {
 		sessionDirection = key
 	}
 	todosLoaded := false

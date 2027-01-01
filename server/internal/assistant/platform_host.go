@@ -511,10 +511,11 @@ func (s *Service) models() *models.Component {
 		},
 		DirectionLeads:  func(ctx context.Context) []string { return directionLeads(s, ctx) },
 		IsDirectionLead: s.isLeader, DirectionPinPick: s.leadPinPick,
-		DirectionKey: s.directionStoredKey,
+		DirectionKey: func(ctx context.Context, id string) (string, error) {
+			return s.supervisors(ctx).DirectionKey(ctx, id)
+		},
 		DirectionLead: func(ctx context.Context, key string) (string, bool) {
-			lead := s.directionLeadWire(ctx, key)
-			return lead, lead != ""
+			return s.supervisors(ctx).DirectionLead(ctx, key)
 		},
 		FollowAcrossAgents:       s.followHandoffOn,
 		WorkflowBudgetController: func() *workflowbudget.Controller { return budgetCtrl(s) },

@@ -318,7 +318,7 @@ func (s *Service) directionDeleted(ctx context.Context) (map[[2]string]bool, err
 func (s *Service) directionHeld(ctx context.Context, rules directionRules, records map[string]directionFiling, direction string,
 	except [2]string, look *directionLook) (int, error) {
 	records = s.directionRecordsForLeads(ctx, records)
-	lead := s.directionLeadWire(ctx, direction)
+	lead, _ := s.supervisors(ctx).DirectionLead(ctx, direction)
 	placed, err := s.directionPlacements(ctx, rules, records, func(d string) bool { return d == lead }, look)
 	if err != nil {
 		return 0, err

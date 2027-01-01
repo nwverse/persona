@@ -199,7 +199,7 @@ func (s *Service) admissionMachineFacts(ctx context.Context, machineID string) (
 func (s *Service) directionCap(ctx context.Context, direction, project string, cfg AdmissionSettings) int {
 	name, _ := s.directionDisplayName(ctx, direction)
 	key := direction
-	if fixed, err := s.directionStoredKey(ctx, direction); err == nil {
+	if fixed, err := s.supervisors(ctx).DirectionKey(ctx, direction); err == nil {
 		key = fixed
 	}
 	return admissionline.DirectionCap(cfg, key, name, project)

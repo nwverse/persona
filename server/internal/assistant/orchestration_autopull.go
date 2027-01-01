@@ -139,7 +139,7 @@ func (s *Service) autopullKey(ctx context.Context, id string) string {
 	if id == "" {
 		return ""
 	}
-	if key, err := s.directionStoredKey(ctx, id); err == nil && key != "" {
+	if key, err := s.supervisors(ctx).DirectionKey(ctx, id); err == nil && key != "" {
 		return key
 	}
 	return id

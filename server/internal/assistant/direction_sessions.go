@@ -288,14 +288,12 @@ func (s *Service) fileDirectionSessionInput(ctx context.Context, in fileDirectio
 	}
 	out, refusal, err := s.fileDirectionSession(ctx, ask)
 	if err == nil && refusal == nil {
-		// Answer with the conversation clients know; a direction with no current lead leaves the field empty rather
-		// than exposing its fixed id as a conversation.
 		if out.Direction != nil {
-			lead := s.directionLeadWire(ctx, *out.Direction)
+			lead, _ := s.supervisors(ctx).DirectionLead(ctx, *out.Direction)
 			out.Direction = &lead
 		}
 		if out.Previous != nil {
-			lead := s.directionLeadWire(ctx, *out.Previous)
+			lead, _ := s.supervisors(ctx).DirectionLead(ctx, *out.Previous)
 			out.Previous = &lead
 		}
 	}
@@ -599,33 +597,6 @@ func (s *Service) directionSessionsLocked(ctx context.Context) bool {
 }
 
 // directionSessionRecords returns a value copy: readers never hold or mutate the book's live map.
-// directionStoredKey is the fixed id a wire entry id names ("" for no direction).
-func (s *Service) directionStoredKey(ctx context.Context, id string) (string, error) {
-	if id == "" {
-		return "", nil
-	}
-	ids, err := s.supervisors(ctx).Identities(ctx, []string{id})
-	if err != nil {
-		return "", err
-	}
-	return directionidadapt.Store(ids.Of(id)).ID, nil
-}
-
-// directionLeadWire is the conversation to show for a fixed id, "" when it has no current lead.
-func (s *Service) directionLeadWire(ctx context.Context, fixed string) string {
-	if fixed == "" {
-		return ""
-	}
-	ids, err := s.supervisors(ctx).Identities(ctx, []string{fixed})
-	if err != nil {
-		return ""
-	}
-	if lead, ok := ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: fixed})); ok {
-		return lead
-	}
-	return ""
-}
-
 func (s *Service) directionSessionRecords(ctx context.Context) (map[string]directionFiling, error) {
 	b := &s.directionFilings
 	b.mu.Lock()
@@ -638,14 +609,12 @@ func (s *Service) directionSessionRecords(ctx context.Context) (map[string]direc
 	return s.directionRecordsForLeads(ctx, records), nil
 }
 
-// directionRecordsForLeads presents the book's stored fixed direction ids as the lead conversations the placement and
-// hidden-space checks key on; an entry with no current lead becomes "" so it is placed nowhere. An unreadable identity
-// leaves the keys as stored, which the conversation-keyed lookups miss and the hidden check fails closed on.
+// directionRecordsForLeads presents stored fixed ids as the lead conversations placement and hidden checks key on.
 func (s *Service) directionRecordsForLeads(ctx context.Context, records map[string]directionFiling) map[string]directionFiling {
 	if len(records) == 0 {
 		return records
 	}
-	known := make([]string, 0, len(records))
+	known := []string{}
 	for _, e := range records {
 		if e.Direction != "" {
 			known = append(known, e.Direction)
@@ -655,13 +624,12 @@ func (s *Service) directionRecordsForLeads(ctx context.Context, records map[stri
 	if err != nil {
 		return records
 	}
-	for key, e := range records {
-		if e.Direction == "" {
-			continue
+	leads := ids.LeadMap(known)
+	for k, e := range records {
+		if e.Direction != "" {
+			e.Direction = leads[e.Direction]
+			records[k] = e
 		}
-		lead, _ := ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: e.Direction}))
-		e.Direction = lead
-		records[key] = e
 	}
 	return records
 }

@@ -415,7 +415,7 @@ func (s *Service) secondOpinionPlanInput(ctx context.Context, p *TaskPlan) assis
 		if in.DirectionID == "" {
 			directionRaw = cmp.Or(t.DirectionID, t.Supervisor)
 			if directionRaw != "" {
-				key, err := s.directionStoredKey(ctx, directionRaw)
+				key, err := s.supervisors(ctx).DirectionKey(ctx, directionRaw)
 				if err != nil {
 					key = directionRaw
 				}
@@ -446,7 +446,7 @@ func (s *Service) secondOpinionPlanInput(ctx context.Context, p *TaskPlan) assis
 func (s *Service) secondOpinionDecisionInput(ctx context.Context, t Todo) assistantwire.SecondOpinionDecisionInput {
 	in := assistantwire.SecondOpinionDecisionInput{TodoID: wireids.TodoID(t.ID), Title: t.Title, Notes: t.Notes}
 	if dirID, d, ok := s.directionForTodo(ctx, t); ok {
-		key, err := s.directionStoredKey(ctx, dirID)
+		key, err := s.supervisors(ctx).DirectionKey(ctx, dirID)
 		if err != nil {
 			key = dirID
 		}

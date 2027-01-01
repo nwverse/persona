@@ -256,7 +256,7 @@ func (s *Service) taskDirectionAndProject(ctx context.Context, t *PlanTask) (dir
 	)
 	// The policy match keys on the direction's stable id, not the conversation that currently leads it.
 	if dirID != "" {
-		if fixed, err := s.directionStoredKey(ctx, dirID); err == nil {
+		if fixed, err := s.supervisors(ctx).DirectionKey(ctx, dirID); err == nil {
 			dirID = fixed
 		}
 	}

@@ -470,7 +470,7 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		{Setting: settings.ManagerEntry(manualreview.Key, getSet),
 			get: func(ctx context.Context) (string, error) { return manualreview.Document(ctx, s.store()) },
 			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-				saved, err := manualreview.RewriteKeys(ctx, raw, s.directionResolver(ctx))
+				saved, err := manualreview.RewriteKeys(ctx, raw, s.supervisors(ctx).DirectionID)
 				if err != nil {
 					return nil, err
 				}
@@ -2860,8 +2860,10 @@ func (s *Service) rulebooks() *rulebooks.Component {
 		IsLeader: func(ctx context.Context, id string) bool {
 			return s.supervisionRoleOf(ctx, id).IsLeader()
 		},
-		DirectionProject:  s.rulebookDirectionProject,
-		DirectionKey:      s.directionStoredKey,
+		DirectionProject: s.rulebookDirectionProject,
+		DirectionKey: func(ctx context.Context, id string) (string, error) {
+			return s.supervisors(ctx).DirectionKey(ctx, id)
+		},
 		EntriesReadAccess: func(id string) (bool, bool) { return s.entries().ReadAccess(id) },
 		EntriesChanged:    s.rulebookEntriesChanged,
 	}).WithAdvisor(s.models(), s.directionLeadIDs, s.directionMachineNow, s.outwardReader)
