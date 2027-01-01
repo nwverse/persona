@@ -8,6 +8,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { resetConversationLookupCache, setLinkPrefetcher } from "../lib/link-more";
 import { LinkManager } from "../lib/manager-choice";
 import { closePanel, getPanel } from "../lib/panel";
+import { resetPathPresence } from "../lib/path-presence";
 import { applyCompleteSessions, getState, rememberSessionRow, rowHints, updateTodoCache } from "../lib/store";
 import type { Todo } from "../lib/todos";
 import type { Session } from "../lib/types";
@@ -53,6 +54,7 @@ describe("inline Markdown links", () => {
   beforeEach(() => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     api.mockClear();
+    resetPathPresence();
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -63,6 +65,7 @@ describe("inline Markdown links", () => {
     host.remove();
     closePanel();
     setLinkPrefetcher(() => {});
+    resetPathPresence();
     Object.assign(getState(), { assistant: null, sessions: {}, sessionSummaries: [], machines: [] });
     updateTodoCache(() => ({ todos: [] }));
     vi.unstubAllGlobals();
