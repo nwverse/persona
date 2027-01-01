@@ -530,7 +530,7 @@ func (ps *Sources) StandingInstallation(p *extension.Extension) *StandingInstall
 	if p == nil {
 		return out
 	}
-	out.Installation = Installation{InstalledAt: p.Record.InstalledAt, PermissionDigest: p.Record.GrantedDigest}
+	out.MemoryInstallation = Installation{InstalledAt: p.Record.InstalledAt, PermissionDigest: p.Record.GrantedDigest}
 	ready, entries, age, refreshing := ps.tracker.lkg.readiness(p.Record.ID, ps.tracker.clock())
 	out.StandingReady, out.StandingEntries, out.StandingAgeMS, out.StandingRefreshing = ready, entries, age.Milliseconds(), refreshing
 	if !ready {
