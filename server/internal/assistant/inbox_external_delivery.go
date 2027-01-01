@@ -202,25 +202,23 @@ func (s *Service) resolveExternalSupervisor(ctx context.Context, dest *externalD
 func (s *Service) recordExternalDelivery(ctx context.Context, work w.ExternalInboxWork, dest externalDelivery, owner, uncertain bool) error {
 	id := string(dest.Target.ID)
 	main := s.settings(ctx).Main
-	var conversation string
+	todoOrigin := ""
+	leaderRef := false
 	if dest.Target.Kind == w.ExternalTargetTodo {
-		t, _ := s.todoNow(id)
-		leaderRef := t.Origin != "" && s.isLeaderRef(t.Origin)
-		todoMain := ""
-		if t.Origin == "" || leaderRef {
-			todoMain = main
+		if t, ok := s.todoNow(id); ok {
+			todoOrigin = t.Origin
+			leaderRef = t.Origin != "" && s.isLeaderRef(t.Origin)
 		}
-		conversation = source.ExternalFeedConversation(dest.Target, t.Origin, leaderRef, todoMain, "")
-	} else if dest.Tried && dest.Session != "" {
-		// A resumed delivery is reconciled only against its original recipient; the activity entry stays there.
-		conversation = dest.Session
-	} else {
-		lead, _, _, err := s.externalDirection(ctx, dest.Target)
+	}
+	lead := ""
+	if dest.Target.Kind == w.ExternalTargetDirection && !(dest.Tried && dest.Session != "") {
+		resolved, _, _, err := s.externalDirection(ctx, dest.Target)
 		if err != nil {
 			return err
 		}
-		conversation = source.ExternalFeedConversation(dest.Target, "", false, main, lead)
+		lead = resolved
 	}
+	conversation := source.ActivityConversation(dest.Target, todoOrigin, leaderRef, dest.Tried, dest.Session, main, lead)
 	text := taskapp.ExternalUpdateText(work.ExternalInboxEvent)
 	if work.URL != "" {
 		text += "\n" + work.URL

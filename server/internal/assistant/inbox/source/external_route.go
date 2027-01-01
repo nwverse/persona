@@ -222,3 +222,20 @@ func RelayFrom(target w.ExternalInboxTarget, session string) string {
 	}
 	return session
 }
+
+// ActivityConversation chooses the conversation that owns a routed item's activity entry: the to-do origin (or
+// main for a leader reference), the original session for an already-tried direction delivery, otherwise the
+// current direction lead with main as the fallback.
+func ActivityConversation(target w.ExternalInboxTarget, todoOrigin string, leaderRef, tried bool, triedSession, main, lead string) string {
+	if target.Kind == w.ExternalTargetTodo {
+		todoMain := main
+		if todoOrigin != "" && !leaderRef {
+			todoMain = ""
+		}
+		return ExternalFeedConversation(target, todoOrigin, leaderRef, todoMain, "")
+	}
+	if tried && triedSession != "" {
+		return triedSession
+	}
+	return ExternalFeedConversation(target, "", false, main, lead)
+}

@@ -46,7 +46,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -1632,84 +1631,33 @@ func stopLossCtrl(s *Service) *stoploss.Controller {
 	return taskapp.EnsureStopLossController(&s.tasks.stopLoss, s.store())
 }
 
-func stopLossTarget(s *Service, ctx context.Context, todoID, directionID, machine, launcher, model, session string) (stoploss.Target, error) {
-	ids, err := s.directionIdentities(ctx)
-	if err != nil {
-		return stoploss.Target{}, err
-	}
-	return stopLossTargetWithIDs(s, ctx, ids, todoID, directionID, machine, launcher, model, session)
-}
-
-func stopLossTargetWithIDs(s *Service, ctx context.Context, ids supervisionstore.Identities, todoID, directionID, machine, launcher, model, session string) (stoploss.Target, error) {
-	rootID, dir, err := taskapp.ResolveStopLossDirection(todoID, directionID,
+// stopLossTargets is the component resolver shared by start, post-start and effects checks.
+func (s *Service) stopLossTargets() *taskapp.StopLossTargets {
+	return taskapp.NewStopLossTargets(
+		func() *stoploss.Controller { return stopLossCtrl(s) },
 		func(id string) (string, string, bool) {
 			t, ok := s.todoNow(id)
 			if !ok {
 				return "", "", false
 			}
-			d := t.DirectionID
-			if d == "" {
-				if foundID, _, found := s.directionForTodo(ctx, t); found {
-					d = foundID
+			direction := t.DirectionID
+			if direction == "" {
+				if foundID, _, found := s.directionForTodo(context.Background(), t); found {
+					direction = foundID
 				}
 			}
-			return t.PartOf, d, true
+			return t.PartOf, direction, true
 		},
-		func(raw string) (string, error) {
-			if fixed := directionidadapt.Store(ids.Of(raw)).ID; fixed != "" {
-				return fixed, nil
-			}
-			return raw, nil // unknown: preserve the pre-stable-id value
-		})
-	if err != nil {
-		return stoploss.Target{}, err
-	}
-	if machine != "" {
-		machine = s.canonical(machine)
-	}
-	return taskapp.StopLossTarget(todoID, rootID, dir, machine, launcher, model, session), nil
-}
-
-func evalStopLossTarget(s *Service, ctx context.Context, target stoploss.Target) stoploss.Decision {
-	tid := strings.TrimPrefix(target.Workflow(), "todo:")
-	if tid == target.Workflow() {
-		tid = ""
-	}
-	if tid == "" && target.Machine() != "" && target.Session() != "" {
-		if t, ok := s.taskOf(ctx, target.Machine(), target.Session()); ok {
-			tid = t.ID
-		}
-	}
-	resolved, err := stopLossTarget(s, ctx, tid, target.Direction(), target.Machine(), target.Launcher(), target.Model(), target.Session())
-	if err != nil {
-		return stoploss.DrainDecision(err.Error())
-	}
-	return stopLossCtrl(s).Evaluate(resolved)
-}
-
-func checkStopLossStart(s *Service, ctx context.Context, todoID, machine, launcher, model string) error {
-	target, err := stopLossTarget(s, ctx, todoID, "", machine, launcher, model, "")
-	if err != nil {
-		return err
-	}
-	return stopLossCtrl(s).CheckNewStart(target)
-}
-
-func checkStopLossPostStart(s *Service, ctx context.Context, todoID, machine, launcher, model, sid string) error {
-	target, err := stopLossTarget(s, ctx, todoID, "", machine, launcher, model, sid)
-	if err != nil {
-		return err
-	}
-	dec, ok := stopLossCtrl(s).ShouldCancelActive(target)
-	if !ok {
-		return nil
-	}
-	if machine != "" && sid != "" {
-		ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		_ = s.call(ictx, machine, deviceSessionInterrupt, map[string]any{"session_id": sid}, nil)
-		cancel()
-	}
-	return stoploss.NewBlockedError(dec)
+		func(ctx context.Context, machine, session string) (string, bool) {
+			t, ok := s.taskOf(ctx, machine, session)
+			return t.ID, ok
+		},
+		s.directionKeys,
+		s.canonical,
+		func(ctx context.Context, machine, sid string) error {
+			return s.call(ctx, machine, deviceSessionInterrupt, map[string]any{"session_id": sid}, nil)
+		},
+	)
 }
 
 func sweepExpiredStopLoss(s *Service, ctx context.Context) {
@@ -1720,13 +1668,14 @@ func sweepExpiredStopLoss(s *Service, ctx context.Context) {
 }
 
 func applyStopLossChange(s *Service, ctx context.Context, d proto.StopLossDirective, snap proto.StopLossSnapshot) (int, int) {
-	ids, idErr := s.directionIdentities(ctx)
+	keys, idErr := s.directionKeys(ctx)
 	if idErr != nil {
-		// The cancel/drain still applies to machine/model/global scopes: continue with an empty direction so one
-		// unreadable mapping never skips every running Agent.
+		// The cancel/drain still applies to machine/model/global scopes: continue with empty keys so one unreadable
+		// mapping never skips every running Agent.
 		s.logf("stop-loss direction mapping unavailable: %v", idErr)
-		ids = supervisionstore.Identities{}
+		keys = supervisionstore.NewDirectionKeys(supervisionstore.Identities{})
 	}
+	targets := s.stopLossTargets().WithKeys(keys)
 	return taskapp.ApplyStopLossEffects(ctx, stopLossCtrl(s), d, snap, s.devs,
 		func(qctx context.Context, ctrl *stoploss.Controller) int {
 			n := 0
@@ -1735,7 +1684,7 @@ func applyStopLossChange(s *Service, ctx context.Context, d proto.StopLossDirect
 					if p.State != planStarted || pt.Queue == nil {
 						continue
 					}
-					target, err := stopLossTargetWithIDs(s, qctx, ids, pt.TodoID, "", pt.Machine, pt.Launcher, pt.Model, "")
+					target, err := targets.Target(qctx, pt.TodoID, "", pt.Machine, pt.Launcher, pt.Model, "")
 					if err != nil {
 						s.logf("stop-loss target for %s: %v", pt.TodoID, err)
 						continue
@@ -1772,7 +1721,7 @@ func applyStopLossChange(s *Service, ctx context.Context, d proto.StopLossDirect
 			if t, ok := s.taskOf(sctx, sess.MachineID, sess.SessionID); ok {
 				tid = t.ID
 			}
-			return stopLossTargetWithIDs(s, sctx, ids, tid, "", sess.MachineID, firstNonEmpty(sess.Launcher, sess.Agent), sess.Model, sess.SessionID)
+			return targets.SessionTarget(sctx, tid, sess.MachineID, firstNonEmpty(sess.Launcher, sess.Agent), sess.Model, sess.SessionID)
 		},
 		func(ictx context.Context, machine, sid string) error {
 			return s.call(ictx, machine, deviceSessionInterrupt, map[string]any{"session_id": sid}, nil)

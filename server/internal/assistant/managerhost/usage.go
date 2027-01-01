@@ -50,7 +50,14 @@ func EffectiveLinkTime(ctx context.Context, now time.Time) time.Time {
 // directions maps each leader conversation id to the stable id of the direction
 // it leads; the leader table keeps conversation keys, while every direction
 // value it hands out, and the filed and link keys, are stable direction ids.
+// DirectionKeys resolves conversation/text ids to stable direction ids and back to the lead conversation.
+type DirectionKeys interface {
+	Of(id string) string
+	Lead(id string) (string, bool)
+}
+
 type UsageMembership struct {
+	keys            DirectionKeys
 	known           map[string]bool
 	leaders         map[[2]string]wireids.ConversationID
 	filed           map[[2]string]string
@@ -63,11 +70,17 @@ type usageLink struct {
 	from, until                         time.Time
 }
 
-// NewUsageMembership builds the leader table from special conversations and
-// directions (conversation id to stable direction id).
-func NewUsageMembership(main string, special map[[2]string]bool, directions map[string]string) *UsageMembership {
-	m := &UsageMembership{known: map[string]bool{}, leaders: map[[2]string]wireids.ConversationID{}, filed: map[[2]string]string{}}
-	for _, direction := range directions {
+// NewUsageMembership builds the leader table from special conversations and the known directions, resolving every
+// conversation id to its stable direction id through keys.
+func NewUsageMembership(main string, special map[[2]string]bool, known map[string]bool, keys DirectionKeys) (*UsageMembership, error) {
+	m := &UsageMembership{keys: keys, known: map[string]bool{}, leaders: map[[2]string]wireids.ConversationID{}, filed: map[[2]string]string{}}
+	directions := map[string]string{}
+	for conversation := range known {
+		direction := keys.Of(conversation)
+		if direction == "" {
+			return nil, fmt.Errorf("no direction mapping for known conversation %q", conversation)
+		}
+		directions[conversation] = direction
 		m.known[direction] = true
 	}
 	for key := range special {
@@ -80,15 +93,38 @@ func NewUsageMembership(main string, special map[[2]string]bool, directions map[
 			}
 		}
 	}
-	return m
+	return m, nil
+}
+
+// convertDirection maps task/filed text to the stable id; an empty input stays empty and an unknown non-empty value
+// is an error for Link.
+func (m *UsageMembership) convertDirection(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if m.keys == nil {
+		return raw, nil
+	}
+	// A value already stored as a fixed direction id is kept as-is; only legacy conversation spellings go through Of.
+	if _, ok := m.keys.Lead(raw); ok {
+		return raw, nil
+	}
+	direction := m.keys.Of(raw)
+	if direction == "" {
+		return "", fmt.Errorf("no direction mapping for direction %q", raw)
+	}
+	return direction, nil
 }
 
 // NewUsageMembershipWithStore constructs a UsageMembership and, when store
 // exposes PersonaStartedSessions, loads the recent Persona-started sessions so
 // unassigned usage distinguishes platform-started sessions (unknown) from
 // standalone terminal sessions (manual).
-func NewUsageMembershipWithStore(ctx context.Context, store any, main string, special map[[2]string]bool, directions map[string]string, scope map[string][]string, aliases func(string) []string) (*UsageMembership, error) {
-	m := NewUsageMembership(main, special, directions)
+func NewUsageMembershipWithStore(ctx context.Context, store any, main string, special map[[2]string]bool, known map[string]bool, keys DirectionKeys, scope map[string][]string, aliases func(string) []string) (*UsageMembership, error) {
+	m, err := NewUsageMembership(main, special, known, keys)
+	if err != nil {
+		return nil, err
+	}
 	if reader, ok := store.(interface {
 		PersonaStartedSessions(context.Context, time.Time, []string, []string) (map[[2]string]time.Time, error)
 	}); ok {
@@ -132,17 +168,27 @@ func (m *UsageMembership) SetPersonaSessions(sessions map[[2]string]time.Time) {
 
 // File ignores tombstones retained only for undo.
 func (m *UsageMembership) File(key [2]string, direction string, live bool) {
-	if live {
+	if !live {
+		return
+	}
+	if converted, err := m.convertDirection(direction); err == nil {
+		m.filed[key] = converted
+	} else {
 		m.filed[key] = direction
 	}
 }
 
 // Link includes released assignments so replaying an old minute still
 // finds the worker's then-current task. Only legacy tasks need inference.
-func (m *UsageMembership) Link(machine, session, task, direction string, stored bool, from time.Time, ends ...*time.Time) {
+func (m *UsageMembership) Link(machine, session, task, direction string, stored bool, from time.Time, ends ...*time.Time) error {
 	if machine == "" || session == "" || direction == "" && (stored || task == "") {
-		return
+		return nil
 	}
+	converted, err := m.convertDirection(direction)
+	if err != nil {
+		return err
+	}
+	direction = converted
 	link := usageLink{machine: machine, session: session, direction: direction, legacy: task, from: from}
 	for _, end := range ends {
 		if end != nil && (link.until.IsZero() || end.Before(link.until)) {
@@ -150,6 +196,7 @@ func (m *UsageMembership) Link(machine, session, task, direction string, stored 
 		}
 	}
 	m.links = append(m.links, link)
+	return nil
 }
 
 // Lookup is for one serial batch writer. Canonicalize outside the task
@@ -192,11 +239,24 @@ func (m *UsageMembership) Lookup(canonical func(string) string, root conversatio
 		}
 	}
 	effective := sync.OnceValue(func() map[string]string {
-		directions := make(map[string]string, len(m.known))
-		for id := range m.known {
-			directions[id] = id
+		// The workspace resolver checks supervisor/origin conversation ids; give it the conversations that lead
+		// known directions, then convert its answers back to stable ids here.
+		conversations := map[string]string{}
+		for key, id := range m.leaders {
+			if id != devicewire.UsageMain {
+				conversations[key[1]] = key[1]
+			}
 		}
-		return legacy(directions)
+		resolved := legacy(conversations)
+		out := make(map[string]string, len(resolved))
+		for todoID, raw := range resolved {
+			converted, err := m.convertDirection(raw)
+			if err != nil {
+				continue
+			}
+			out[todoID] = converted
+		}
+		return out
 	})
 	roots := map[[2]string][2]string{}
 	hasRoot := map[[2]string]bool{}
@@ -282,52 +342,4 @@ func DeferredUsageOwners[T any](service **T, lookup func(*T, context.Context, ma
 		}
 		return lookup(*service, ctx, sessions)
 	}
-}
-
-// DirectionMap maps each known leader conversation id to the stable direction id it leads. An empty mapping for a
-// known conversation is an error rather than a silent drop.
-func DirectionMap(of func(string) string, known map[string]bool) (map[string]string, error) {
-	out := make(map[string]string, len(known))
-	for conversation := range known {
-		direction := of(conversation)
-		if direction == "" {
-			return nil, fmt.Errorf("no direction mapping for supervisor conversation %q", conversation)
-		}
-		out[conversation] = direction
-	}
-	return out, nil
-}
-
-// ConvertDirection maps one task direction text to its stable id. Empty stays empty; a non-empty value that no
-// mapping knows is an error.
-func ConvertDirection(of func(string) string, raw string) (string, error) {
-	if raw == "" {
-		return "", nil
-	}
-	direction := of(raw)
-	if direction == "" {
-		return "", fmt.Errorf("no direction mapping for task direction %q", raw)
-	}
-	return direction, nil
-}
-
-// LeadConversations gives the conversation ids that currently lead the known directions, keyed for the legacy
-// workspace resolver's supervisor/origin membership checks.
-func LeadConversations(directions map[string]string, lead func(string) (string, bool)) map[string]string {
-	out := map[string]string{}
-	for stable := range directions {
-		if conversation, ok := lead(stable); ok {
-			out[conversation] = conversation
-		}
-	}
-	return out
-}
-
-// ConvertResolved turns the legacy resolver's todo-to-conversation answers into stable direction ids.
-func ConvertResolved(of func(string) string, resolved map[string]string) map[string]string {
-	out := make(map[string]string, len(resolved))
-	for todoID, raw := range resolved {
-		out[todoID] = of(raw)
-	}
-	return out
 }

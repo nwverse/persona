@@ -182,12 +182,12 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 					callerTodo = t.ID
 				}
 			}
-			if err := checkStopLossStart(s, ctx, callerTodo, to.Machine, launcher, model); err != nil {
+			if err := s.stopLossTargets().CheckStart(ctx, callerTodo, to.Machine, launcher, model); err != nil {
 				return err
 			}
 			if to.Session != "" {
 				if t, ok := s.taskOf(ctx, to.Machine, to.Session); ok && t.ID != "" && t.ID != callerTodo {
-					return checkStopLossStart(s, ctx, t.ID, to.Machine, launcher, model)
+					return s.stopLossTargets().CheckStart(ctx, t.ID, to.Machine, launcher, model)
 				}
 			}
 			return nil

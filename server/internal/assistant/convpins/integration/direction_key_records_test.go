@@ -5,10 +5,10 @@ import (
 	"testing"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
-	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 )
 
 // After A hands the direction to B, both leader records can be in the direction book; keying briefs by the fixed id

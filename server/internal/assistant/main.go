@@ -41,7 +41,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extmgr/larkxdm"
@@ -373,7 +372,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		},
 		StopLossSnapshot: func(ctx context.Context) (proto.StopLossSnapshot, error) { return stopLossCtrl(svc).Hydrate(ctx) },
 		StopLossCheck: func(ctx context.Context, target stoploss.Target) stoploss.Decision {
-			return evalStopLossTarget(svc, ctx, target)
+			return svc.stopLossTargets().Evaluate(ctx, target)
 		},
 		Logf:         log.New(stderr, "devices: ", log.LstdFlags).Printf,
 		ProjectState: func(st devicewire.States) devicewire.States { return svc.logicalHistory().LogicalProjectStates(st) },
@@ -701,12 +700,7 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	if err != nil {
 		return nil, err
 	}
-	identities, err := s.directionIdentities(ctx)
-	if err != nil {
-		return nil, err
-	}
-	of := func(id string) string { return directionidadapt.Store(identities.Of(id)).ID }
-	directions, err := managerhost.DirectionMap(of, knownConversations)
+	keys, err := s.directionKeys(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -722,7 +716,7 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 			delete(special, key) // registered for workers, no leader conversation
 		}
 	}
-	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, directions, sessions, s.PhysicalAliases)
+	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, knownConversations, keys, sessions, s.PhysicalAliases)
 	if err != nil {
 		return nil, err
 	}
@@ -731,19 +725,12 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	}
 	links, _ := s.todos.agentLinks()
 	for _, l := range links {
-		direction, err := managerhost.ConvertDirection(of, l.direction)
-		if err != nil {
+		if err := owners.Link(l.MachineID, l.SessionID, l.todo, l.direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt); err != nil {
 			return nil, err
 		}
-		owners.Link(l.MachineID, l.SessionID, l.todo, direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt)
 	}
-	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.PhysicalAliases), func(map[string]string) map[string]string {
-		lead := func(stable string) (string, bool) {
-			return identities.Lead(directionidadapt.Restore(directionidadapt.Record{ID: stable}))
-		}
-		conversations := managerhost.LeadConversations(directions, lead)
+	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.PhysicalAliases), func(conversations map[string]string) map[string]string {
 		items := s.treeTodos()
-		resolved := s.directionOwners(items, true).resolveEffectiveDirections(items, conversations)
-		return managerhost.ConvertResolved(of, resolved)
+		return s.directionOwners(items, true).resolveEffectiveDirections(items, conversations)
 	}), nil
 }
