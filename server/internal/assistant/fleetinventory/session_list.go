@@ -73,6 +73,8 @@ type Observation struct {
 	before  Previous
 	next    Previous
 	unsure  []proto.Session
+
+	reconnected bool // the first list of a new connection after one with a list
 }
 
 // Previous returns the machine's immutable snapshot. A machine never seen returns the zero value (nil rows).
@@ -128,9 +130,6 @@ func (v Previous) Listed(id string) bool {
 func (p PriorTurn) LastObservation() (status string, rev int64, lastText string, updatedAt time.Time) {
 	return p.status, p.rev, p.lastText, p.updatedAt
 }
-
-// TurnErrorChanged reports whether sess rests with another turn error than the row did.
-func (p PriorTurn) TurnErrorChanged(sess *proto.Session) bool { return p.turnError != sess.TurnError }
 
 // TurnContext returns the loop, goal-turn, wake and a2a-idle facts.
 func (p PriorTurn) TurnContext() (nativeLoop, goalTurn, wokeByTask, a2aIdle bool) {
@@ -203,10 +202,10 @@ func Observe(machine string, rows []proto.Session, conn time.Time, unsure []prot
 		nextRows[id] = p
 	}
 	return Observation{
-		machine: machine,
-		before:  before,
-		next:    Previous{rows: nextRows, conn: conn},
-		unsure:  unsure,
+		machine: machine, reconnected: reconnected,
+		before: before,
+		next:   Previous{rows: nextRows, conn: conn},
+		unsure: unsure,
 	}
 }
 

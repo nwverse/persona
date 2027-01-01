@@ -78,7 +78,6 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 	// The first list of a new connection after one with a list: a node that started again (an ssh node whose link dropped) can list a turn still running as stopped. Its transcript says whether such a stop ended the turn.
 	reconnected := before.Len() > 0 && !connected.Equal(before.Connection())
 	var unsure []proto.Session
-	var interruptedSystemTurns []proto.Session
 	var inlineUpdates []SessionRef
 	var workingInlineUpdates []views.WorkingInlineUpdate
 	var a2aIdleRefs []a2ahop.Ref
@@ -175,21 +174,10 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 		}
 		// Register inline persona-view blocks when an assistant session advances without a normal turn-end settle:   - stopped -> stopped (for example an unexported runtime turn flushing final persisted item ids), or   - working -> working / stopped -> working (continuous queued turns or wakes keeping StatusWorking).
 		isAsst := sess.Assistant || (hasMachine && fleetIsAssistant(fm, sess))
-		routedUnsure := wasWorking && (sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle || taskapp.ProvenStoppedRow(sess)) && (reconnectStop || taskapp.ProvenStoppedRow(sess))
-		routedTurnEnd := !routedUnsure && wasWorking && fleetstate.TurnEnded(&sess)
-		if isAsst && !routedUnsure && !routedTurnEnd && sameProcessSystemSettleEdge(sess, was, wasWorking, reconnectStop) {
-			row := sess
-			row.Assistant = true
-			interruptedSystemTurns = append(interruptedSystemTurns, row)
-		}
 		if hasInlineStore && isAsst {
-			if (prev == proto.StatusDone || prev == proto.StatusIdle) &&
-				(sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle) &&
-				(sess.Rev != wasRev || sess.LastText != wasLastText) {
+			if was.RestingRowAdvanced(&sess) {
 				inlineUpdates = append(inlineUpdates, SessionRef{MachineID: machine, SessionID: sess.SessionID})
-			} else if sess.Status == proto.StatusWorking &&
-				(wasWorking || prev == proto.StatusDone || prev == proto.StatusIdle) &&
-				(sess.Rev != wasRev || sess.LastText != wasLastText || (sess.Rev == 0 && !sess.UpdatedAt.Equal(wasUpdatedAt)) || (sess.WokeByTask && !wasWokeByTask)) {
+			} else if was.WorkingRowAdvanced(&sess) {
 				workingInlineUpdates = append(workingInlineUpdates, views.WorkingInlineUpdate{
 					Ref:          SessionRef{MachineID: machine, SessionID: sess.SessionID},
 					Agy:          views.IsAntigravityInlineSession(sess.SessionID, sess),
@@ -258,9 +246,7 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 	for _, sess := range standalone {
 		go s.reconnectedTurnEnd(endCtx, machine, sess, now)
 	}
-	for _, sess := range interruptedSystemTurns {
-		go s.settleInterruptedSystemTurn(machine, sess)
-	}
+	s.turnResumeComponent().SettleStoppedRows(s.runCtx(), machine, o.StopsPastTurnEnd(list, func(row *proto.Session) bool { return hasMachine && fleetIsAssistant(fm, *row) }))
 	for todo, group := range byTask {
 		go s.reconnectedTaskEnd(endCtx, machine, todo, connected, group, now)
 	}
@@ -314,10 +300,7 @@ func (s *Service) reconnectedTurnEnd(ctx context.Context, machine string, sess p
 	items, read := s.lastTurnItems(ctx, machine, sess.SessionID)
 	_, closed := turnEndForSession(sess, items)
 	if !read || !closed || taskapp.TurnEndInterrupted(items) {
-		s.logf("agent %s/%s listed stopped as its node connected again, with no turn end in its transcript: not taken as one", machine, short(sess.SessionID))
-		if s.isAssistantRow(sess) {
-			s.settleInterruptedSystemTurn(machine, sess)
-		}
+		s.turnResumeComponent().StopNotTurnEnd(s.runCtx(), machine, sess)
 		return
 	}
 	if taskapp.ProvenStoppedRow(sess) || sess.Status == proto.StatusUnknown {
@@ -347,12 +330,7 @@ func (s *Service) reconnectedTaskEnd(ctx context.Context, machine, todo string, 
 	}
 	rep, _, ok := s.verifyReconnectRows(ctx, machine, todo, conn, group, true)
 	if !ok {
-		s.logf("agent %s/%s listed stopped as its node connected again, with no turn end in its transcript: not taken as one", machine, short(group[0].SessionID))
-		for _, sess := range group {
-			if s.isAssistantRow(sess) {
-				s.settleInterruptedSystemTurn(machine, sess)
-			}
-		}
+		s.turnResumeComponent().StopNotTurnEnd(s.runCtx(), machine, group...)
 		return
 	}
 	prev, present := s.fleet.list.Previous(machine).Lookup(rep.SessionID)
@@ -367,45 +345,6 @@ func (s *Service) reconnectedTaskEnd(ctx context.Context, machine, todo string, 
 		s.applyReplyWakes(nil, s.tasks.replyWaits.Observe(machine, sess, observedAt, s.logf))
 		s.meetingHooks().JustMeEnded(machine, sess.SessionID, todoruntime.BackgroundRunning(sess))
 	}
-}
-
-// sameProcessSystemSettleEdge reports whether a fleet list update moved an assistant session
-// into a settled or interrupted state through a path that bypasses turnEndSeen (for example
-// working -> interrupted, away offline -> idle/done, post-reconnect idle/done, or an intra-poll
-// stopped revision update). Every case is a change: a row listed again as it was starts nothing, and
-// the turn-resume sweep retries what an edge could not settle.
-func sameProcessSystemSettleEdge(sess proto.Session, was fleetinventory.PriorTurn, wasWorking, reconnectStop bool) bool {
-	prev, wasRev, _, wasUpdatedAt := was.LastObservation()
-	if sess.IsDeleted() || sess.Starting {
-		return false
-	}
-	switch sess.Status {
-	case proto.StatusInterrupted:
-		return sess.Status != prev || reconnectStop || sess.Rev != wasRev
-	case proto.StatusIdle, proto.StatusDone:
-		if prev == proto.StatusOffline || prev == proto.StatusInterrupted || (prev == proto.StatusUnknown && !wasWorking) || reconnectStop {
-			return true
-		}
-		if prev == "" {
-			return sess.TurnError != "" || sess.Capabilities != nil && sess.Capabilities.StopCause == proto.StopRestart
-		}
-		if prev == proto.StatusIdle || prev == proto.StatusDone {
-			return sess.Rev != wasRev || !sess.UpdatedAt.Equal(wasUpdatedAt) || was.TurnErrorChanged(&sess)
-		}
-		return false
-	default:
-		return false
-	}
-}
-
-// settleInterruptedSystemTurn runs the fenced same-process system-turn recovery when a node
-// reconnect, StatusInterrupted transition, or offline->idle recovery bypasses turnEndSeen.
-func (s *Service) settleInterruptedSystemTurn(machine string, sess proto.Session) {
-	if !s.isAssistantRow(sess) || sess.IsDeleted() || sess.Starting {
-		return
-	}
-	sess.TurnError, sess.TurnErrorKind = models.LatestTurnError(sess)
-	s.turnResumeComponent().SettleSameProcessSystemTurn(s.runCtx(), machine, sess)
 }
 
 func (s *Service) recheckReconnectedTaskTurns(machine string, unsure []proto.Session) {
