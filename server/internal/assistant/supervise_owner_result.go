@@ -24,7 +24,6 @@ import (
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -507,7 +506,7 @@ func (s *Service) ownerResultDurableWakeReply(ctx context.Context, machine, conv
 			if ctx.Err() != nil {
 				return "", false, false
 			}
-			if !ownerResultMatchesWakeItem(row.Item, conversation, after, turn) || seenSeq[row.Item.Seq] {
+			if !supervision.MatchesWakeItem(row.Item, conversation, after, turn) || seenSeq[row.Item.Seq] {
 				continue
 			}
 			seenSeq[row.Item.Seq] = true
@@ -593,7 +592,7 @@ func (s *Service) ownerResultRoundReply(ctx context.Context, machine, conversati
 					}
 					if accumulated[i].Seq == wakeSeq &&
 						slices.ContainsFunc(transcript.SupervisionRoundOpeningInput(accumulated, i), func(part proto.Item) bool {
-							return ownerResultMatchesWakeItem(part, conversation, after, turn)
+							return supervision.MatchesWakeItem(part, conversation, after, turn)
 						}) {
 						wakeIdx = i
 						break
@@ -657,18 +656,6 @@ func (s *Service) ownerResultRoundReply(ctx context.Context, machine, conversati
 		*replyText[0] = text
 	}
 	return replyID, true
-}
-
-func ownerResultMatchesWakeItem(it proto.Item, conversation string, after time.Time, turn proto.TaskResultTurnID) bool {
-	if it.Role != "user" || it.ToolUseID != "" || !(it.Kind == proto.KindText || it.Wake) {
-		return false
-	}
-	if it.Queued || !it.TS.After(after) {
-		return false
-	}
-	source := prompts.ItemSource(it)
-	return source != nil && source.Kind == proto.SourceSupervision &&
-		source.TaskResultTurnID == turn && source.ConversationID == conversation
 }
 
 // ownerResultPageIntegrityOK verifies page-level coverage and freshness: real coverage gaps,

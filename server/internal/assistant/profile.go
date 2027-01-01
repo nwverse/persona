@@ -432,8 +432,7 @@ type Settings struct {
 	// SupervisionBatchMinutes independently batches routine supervision per final recipient, anchored at its first
 	// routine signal. Nil or 0 preserves the legacy shared gather and spacing. Immediate signals bypass the batch.
 	SupervisionBatchMinutes *int `json:"supervision_batch_minutes,omitempty"`
-	// SupervisionIntervalMinutes is how often the owner wants tasks followed up: at least this long passes between two
-	// supervision rounds of one conversation, except for what cannot wait (relay.WaitsForRound). Nil or 0: as it happens.
+	// SupervisionIntervalMinutes is the least time between two supervision rounds of one conversation (relay.WaitsForRound).
 	SupervisionIntervalMinutes *int `json:"supervision_interval_minutes,omitempty"`
 	// SupervisionDigestEnabled opts into the unified routine digest: configurable per-to-do spacing and semantic
 	// dedup, with fail-open model urgency screening. Nil preserves the older manager-configured batch behavior.
@@ -1384,8 +1383,7 @@ type assistantView struct {
 	// the tasks no leader supervises.
 	MainSupervisesOwnTasks  bool `json:"main_supervises_own_tasks"`
 	SupervisionBatchMinutes int  `json:"supervision_batch_minutes"`
-	// SupervisionFrequency is how often to follow up, as the choice SupervisionIntervalMinutes is: immediate, every_10,
-	// every_30, every_60, or custom.
+	// SupervisionFrequency names the choice that SupervisionIntervalMinutes is (settings.SupervisionFrequencyOf).
 	SupervisionFrequency       string `json:"supervision_frequency"`
 	SupervisionIntervalMinutes int    `json:"supervision_interval_minutes"`
 	// SupervisionDigestEnabled is the new routine-digest switch; false also covers a hub that has not opted in.
@@ -1602,8 +1600,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		PREventsRouteToAgent:            autonomy.BoolSetting(v.Permissions.SavedPolicy(), "assistant.pr_events_route_to_agent", v.PREventsRouteToAgent),
 		MainSupervisesOwnTasks:          !s.independentSupervision(v),
 		SupervisionBatchMinutes:         supervisionBatchViewMinutes(v, policy),
-		SupervisionFrequency:            supervisionFrequencyOf(v),
-		SupervisionIntervalMinutes:      supervisionIntervalMinutesOf(v),
+		SupervisionFrequency:            settings.SupervisionFrequencyOf(settings.SupervisionIntervalMinutesOf(v.SupervisionIntervalMinutes), supervisionTuned(v)),
+		SupervisionIntervalMinutes:      settings.SupervisionIntervalMinutesOf(v.SupervisionIntervalMinutes),
 		SupervisionDigestEnabled:        supervisionDigestSwitchOn(v),
 		SupervisionTodoIntervalMinutes:  supervisionTodoIntervalMinutesOf(v),
 		SupervisionDedupWindowMinutes:   supervisionDedupWindowMinutesOf(v),

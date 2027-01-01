@@ -28,8 +28,8 @@ import (
 
 // supervisequeue.SigCheck's kinds of news (supervisequeue.Signal.Report).
 const (
-	checkNoProgressReport = "no_progress"
-	checkErrorReport      = "error"
+	checkNoProgressReport = supervisequeue.CheckNoProgressReport
+	checkErrorReport      = supervisequeue.CheckErrorReport
 )
 
 var (
@@ -741,16 +741,7 @@ func digestWait(now, last time.Time, pending []supervisequeue.Signal, p supervis
 
 // The legacy scheduler ignores cached urgency verdicts when the digest policy is off.
 func digestWaitWithUrgency(now, last time.Time, pending []supervisequeue.Signal, p superviseTimings, digestEnabled bool) (time.Duration, bool) {
-	var due supervisequeue.DigestDue
-	var cooldown time.Time
-	if !last.IsZero() {
-		cooldown = last.Add(p.every)
-	}
-	for _, g := range pending {
-		atOnce := relay.SignalClass(g).AtOnce() || (digestEnabled && relay.DigestAtOnce(g))
-		due.Add(g.GatherAt(p.gather), g.RetryHold.Due(g.NotBefore), cooldown, g.BatchUntil, atOnce)
-	}
-	return due.Wait(now)
+	return relay.DigestDue(now, last, pending, p.gather, p.every, digestEnabled)
 }
 
 // Schedule a newly observed stretch unless it was already told.
@@ -1069,21 +1060,9 @@ func (s *Service) releaseHolds(list []proto.Session) {
 	}
 }
 
-// defers reports whether g stays pending while another recipient or an urgent signal is delivered.
-func (p supervisionDigestPolicy) defers(g supervisequeue.Signal, now time.Time) bool {
-	if p.Interval > 0 {
-		return relay.WaitsForRound(g) && g.BatchUntil.After(now.Add(time.Second))
-	}
-	return supervisionBatchDeferred(g, now, p.Enabled)
-}
-
 func (p supervisionDigestPolicy) wait(now, last time.Time, list []supervisequeue.Signal, timing superviseTimings) (time.Duration, bool) {
 	if p.Interval > 0 {
-		var due supervisequeue.DigestDue
-		for _, g := range list {
-			due.Add(g.GatherAt(timing.gather), g.RetryHold.Due(g.NotBefore), time.Time{}, g.BatchUntil, !relay.WaitsForRound(g))
-		}
-		return due.Wait(now)
+		return relay.RoundDue(now, last, list, timing.gather, timing.every)
 	}
 	if p.Enabled {
 		return digestWaitForPolicy(now, list, timing)
@@ -1096,6 +1075,9 @@ func (s *Service) scheduleDigestLocked(now time.Time) {
 	b := &s.supervise
 	policy := s.supervisionDigestPolicy(context.Background())
 	b.syncBatchInterval(policy.Batch)
+	if b.rounds.ReleaseGathered(policy.Interval) {
+		b.releaseBatchesLocked()
+	}
 	list := slices.Collect(maps.Values(b.pending))
 	list = slices.DeleteFunc(list, func(g supervisequeue.Signal) bool {
 		if g.RetrySave.IsZero() {
@@ -1315,6 +1297,9 @@ func (s *Service) superviseLoop(ctx context.Context) {
 		s.handOverFormerMainTasks(ctx) // what a replaced main conversation still holds goes to the main one (main_handover.go)
 		s.backgroundStranded(ctx)      // what waits for a background supervisor that is gone is told again (supervise_background.go)
 		s.superviseWatch(ctx, time.Now())
+		if s.supervisionDigestPolicy(ctx).Interval > 0 && s.refreshPendingDigestPriority(true) {
+			s.rescheduleSupervision() // a changed priority or deadline ends a signal's wait for the next round
+		}
 		s.drainHeldRelays(ctx, time.Now()) // nothing held for the owner is left behind (relay_drain.go)
 		s.RunConversationPatrol(ctx, time.Now())
 		s.sweepKeptRelays(ctx, time.Now()) // kept messages unread past their look-by, or gone unread, are told (keptwatch)

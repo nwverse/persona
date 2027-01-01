@@ -712,7 +712,7 @@ func (s *Service) reconcileStops(parent context.Context) bool {
 					if list == nil {
 						return supervisequeue.RetireLeader(ctx, machine, params, out, s.conversationParamsAvailable, s.callDevice)
 					}
-					return s.call(supervisionSourceContext(ctx, list), machine, DeviceSessionSendOnce, params, &todoNodeReceipt{})
+					return s.call(supervisequeue.SourceContext(ctx, list), machine, DeviceSessionSendOnce, params, &todoNodeReceipt{})
 				}, s.logf)
 		}, func(records map[string]bool) supervisequeue.OpenReceipts {
 			return supervisequeue.OpenLeaders(records, supervisequeue.LeaderEvent)

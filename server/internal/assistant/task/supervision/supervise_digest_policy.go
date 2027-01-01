@@ -126,13 +126,14 @@ func TodoIntervalMinutes(v *int) int {
 
 // MarkPriority marks structured high-priority work before the legacy shared-spacing calculation. Without this,
 // an urgent to-do could still wait behind a previous routine message even though the gate would release it later.
-// A to-do that is due by soon is urgent too (zero: a deadline does not matter).
-func (c *Component) MarkPriority(list []Notice, soon time.Time) {
+// With pressing, which reports whether a to-do cannot wait for another reason, that one is urgent too, and so is a
+// signal that only an interval between rounds would hold.
+func (c *Component) MarkPriority(list []Notice, pressing func(todo string) bool) {
 	for _, g := range list {
-		if g.Todo() == "" || soon.IsZero() && g.Immediate() || g.Urgency() == UrgencyImmediate {
+		if g.Todo() == "" || pressing == nil && g.Immediate() || g.Urgency() == UrgencyImmediate {
 			continue
 		}
-		if _, priority, ok := c.host.TodoNow(g.Todo()); ok && (digestHighPriority(priority) || !soon.IsZero() && c.host.TodoDueBy(g.Todo(), soon)) {
+		if _, priority, ok := c.host.TodoNow(g.Todo()); ok && (digestHighPriority(priority) || pressing != nil && pressing(g.Todo())) {
 			g.SetUrgency(UrgencyImmediate)
 		}
 	}

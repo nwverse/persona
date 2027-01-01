@@ -52,7 +52,7 @@ func (s *Service) signalPendingReviewNudge(ctx context.Context, t Todo, agents [
 	} else if ok && !a.Stale(taskFacts(t)) && a.AcceptedAt.IsZero() {
 		return
 	}
-	if !cardlessAgentsReachable(t, lists) || !cardlessWorkersStopped(agents) {
+	if !cardlessAgentsReachable(t, lists) || !supervisequeue.WorkersStopped(agents) {
 		return
 	}
 	if s.reporterStopped(ctx, t.Origin) {

@@ -2,6 +2,7 @@ package relay
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
@@ -44,15 +45,20 @@ func DigestAtOnce(g supervisequeue.Signal) bool {
 
 // WaitsForRound reports whether g can wait for its conversation's next round when the owner set how often to follow up
 // (#52130): a routine check, finished work to review and news of a task's own closeout. What somebody is blocked on,
-// what the owner asked for, a failure that needs a remedy and high-priority or nearly due work (DigestUrgency) cannot,
-// and neither can a kind this does not know.
+// what the owner asked for, a failure that needs a remedy and work that DigestUrgency marks (high priority, nearly due, or
+// waiting on the owner) cannot, and neither can a kind this does not know.
 func WaitsForRound(g supervisequeue.Signal) bool {
 	if g.P0 || g.TaskResultID != "" || g.DigestUrgency == supervision.UrgencyImmediate {
 		return false
 	}
 	switch g.Kind {
 	case supervisequeue.SigIdle:
-		return !g.Handoff && !g.SupervisorFollowUp() // those bring an owner's answer or a decision nobody took
+		// Those bring an owner's answer, a decision nobody took, or a run that failed or waits for a confirmation.
+		return !g.Handoff && !g.SupervisorFollowUp() && !strings.HasPrefix(g.Key, "external-run:")
+	case supervisequeue.SigCheck:
+		return g.Report != supervisequeue.CheckDecidedReport && g.Report != supervisequeue.CheckErrorReport
+	case supervisequeue.SigInbox:
+		return !g.InboxForwardFailed() && (g.Inbox == nil || g.Inbox.ToAgent != "unhandled")
 	case supervisequeue.SigReview, supervisequeue.SigAcceptanceRecheck, supervisequeue.SigUnjudged, supervisequeue.SigAllStopped, supervisequeue.SigStarted,
 		supervisequeue.SigPRMerged, supervisequeue.SigParentCloseout, supervisequeue.SigCoveredByDone, supervisequeue.SigTodoReady,
 		supervisequeue.SigBlockersUnblocked:
@@ -63,11 +69,6 @@ func WaitsForRound(g supervisequeue.Signal) bool {
 		return false // notices, but of something that goes wrong until somebody acts
 	}
 	return !SignalClass(g).AtOnce()
-}
-
-// AllWaitForRound: nothing in list keeps its round from waiting.
-func AllWaitForRound(list []supervisequeue.Signal) bool {
-	return !slices.ContainsFunc(list, func(g supervisequeue.Signal) bool { return !WaitsForRound(g) })
 }
 
 // WaitsOnDecision: somebody waits on what the conversation decides about the signal, so a present owner holds the

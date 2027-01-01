@@ -55,7 +55,7 @@ func TestTaskScopeAllowedWhenAWorkerCardIsPending(t *testing.T) {
 }
 
 // A worker whose session is already working again (the list changed before the ledger's supervisedWorking ran, the
-// snapshot window the watch's cardlessWorkersStopped guards) means this is not a settled review wait: allow it.
+// snapshot window the watch's supervisequeue.WorkersStopped guards) means this is not a settled review wait: allow it.
 func TestTaskScopeAllowedWhileAWorkerStillWorks(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "做完了。")

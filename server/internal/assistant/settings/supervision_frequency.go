@@ -59,3 +59,15 @@ func ChooseSupervisionFrequency(name *string, minutes **int) bool {
 	*minutes = &n
 	return true
 }
+
+// SaveSupervisionFrequency saves what ChooseSupervisionFrequency took: minutes into interval. A choice by name is all there
+// is to the timing, so older digest settings that are in effect (tuned) give way to it: digest is switched off.
+func SaveSupervisionFrequency(name *string, minutes *int, interval **int, digest **bool, tuned bool) {
+	if minutes != nil {
+		*interval = minutes
+	}
+	if name != nil && tuned {
+		off := false
+		*digest = &off
+	}
+}

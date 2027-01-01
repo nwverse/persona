@@ -578,7 +578,7 @@ func (s *Service) sendToLeader(ctx context.Context, lead TodoAgent, text string,
 	if !supervisionSignalsAllowed(s.supervisionMode(ctx), sent) {
 		return errSupervisionSuppressed // the last look before the send (supervise_switch.go)
 	}
-	ctx = supervisionSourceContext(ctx, sent)
+	ctx = supervisequeue.SourceContext(ctx, sent)
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancel()
 	attempted := time.Now()
@@ -666,7 +666,7 @@ func (s *Service) sendToLeaderNow(ctx context.Context, lead TodoAgent, text stri
 	if !supervisionSignalsAllowed(s.supervisionMode(ctx), kept) {
 		return errSupervisionSuppressed // also a retry or resume that was already running
 	}
-	ctx = supervisionSourceContext(ctx, kept)
+	ctx = supervisequeue.SourceContext(ctx, kept)
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.leaderResumeTime())
 	defer cancel()
 	return s.sendLeaderSupervision(sctx, lead, text, kept)

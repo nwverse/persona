@@ -20,7 +20,10 @@ func (s *Service) gateDigestBatchesForPolicy(ctx context.Context, order []string
 		list := groups[to]
 		urgent := slices.ContainsFunc(list, func(g supervisequeue.Signal) bool { return relay.SignalClass(g).AtOnce() })
 		if p.Interval > 0 {
-			urgent, list = s.supervisionRoundMustGo(to, list, now.Add(p.Interval))
+			// A round that waits for its turn also takes in what is new, so that it does not become two.
+			list = slices.Clone(list)
+			s.markPressing(list, maxTime(now, b.rounds.Last(to).Add(p.Interval)))
+			urgent = !relay.AllWaitForRound(list) || len(s.queuedDigestSignals(to)) > 0
 		} else if p.Enabled {
 			urgent, list = s.supervisionDigestMustWake(ctx, list)
 		}
@@ -29,7 +32,8 @@ func (s *Service) gateDigestBatchesForPolicy(ctx context.Context, order []string
 		gap, last, perTodo := cooldown, b.told[to], p.Enabled
 		if p.Interval > 0 {
 			// The deadline follows the last round, which may have reached the conversation long after it was accepted.
-			gap, last, perTodo = p.Interval, b.rounds.Last(to, last), false
+			gap, last, perTodo = p.Interval, b.rounds.Last(to), false
+			b.rounds.HoldGathered(p.Interval)
 			delete(b.batch, to)
 		} else if p.Enabled {
 			gap = p.TodoInterval
@@ -64,69 +68,42 @@ func (s *Service) gateDigestBatchesForPolicy(ctx context.Context, order []string
 	return out
 }
 
-// supervisionRoundMustGo reports whether conversation to's next round goes now although the owner's interval has not
-// passed, and list with what is urgent by its to-do marked: due before soon, or a high priority. A round that already waits
-// for its turn also takes in what is new, so that it does not become two.
-func (s *Service) supervisionRoundMustGo(to string, list []supervisequeue.Signal, soon time.Time) (bool, []supervisequeue.Signal) {
-	list = slices.Clone(list)
-	taskSupervisionOf(s).MarkPriority(digestNotices(list), soon)
-	return !relay.AllWaitForRound(list) || len(s.queuedDigestSignals(to)) > 0, list
+// markPressing marks in list what its to-do makes urgent before conversation to's next round, which is at next.
+func (s *Service) markPressing(list []supervisequeue.Signal, next time.Time) {
+	loc := s.location(context.Background())
+	taskSupervisionOf(s).MarkPriority(digestNotices(list), func(id string) bool {
+		t, ok := s.todoNow(id)
+		return ok && t.PressingBy(next, loc)
+	})
 }
 
-// supervisionRoundWait is how long what waits in conversation to's queue stays there for the owner's interval: until it
-// has passed since the last round reached it, and not at all with something in it that cannot wait.
+// supervisionRoundWait is how long what waits in conversation to's queue stays there for the owner's follow-up interval.
 func (s *Service) supervisionRoundWait(ctx context.Context, cfg Settings, to string, now time.Time) time.Duration {
-	interval := supervisionDigestPolicyOf(cfg).Interval
-	if interval <= 0 {
-		return 0
-	}
-	b := &s.supervise
-	b.mu.Lock()
-	wait := b.rounds.Wait(to, now, interval)
-	b.mu.Unlock()
+	interval, rounds := supervisionDigestPolicyOf(cfg).Interval, &s.supervise.rounds
+	wait := rounds.Wait(to, now, interval)
 	if wait <= 0 {
 		return 0
 	}
 	v, _ := s.relays.ReadSignals(ctx)
-	for _, msg := range v.Queues[to] {
-		if msg.Tool != relay.SuperviseTool {
-			continue
-		}
-		signals, ok := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
-		taskSupervisionOf(s).MarkPriority(digestNotices(signals), now.Add(wait))
-		if !ok || !relay.AllWaitForRound(signals) {
-			return 0
-		}
+	if !v.RoundWaits(to, func(g supervisequeue.Signal) bool {
+		list := []supervisequeue.Signal{g}
+		s.markPressing(list, now.Add(wait))
+		return relay.WaitsForRound(list[0])
+	},
+		func(g supervisequeue.Signal) string { return s.digestTarget(ctx, cfg, g) }) {
+		return 0
 	}
+	rounds.HoldQueued(interval)
 	return wait
-}
-
-// supervisionRoundStarted notes that a supervision message reached conversation to now.
-func (s *Service) supervisionRoundStarted(to string, now time.Time) {
-	b := &s.supervise
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.rounds.Start(to, now)
 }
 
 // syncSupervisionInterval applies another choice of how often to follow up to what waits, gathered or queued, at once.
 func (s *Service) syncSupervisionInterval(ctx context.Context) {
-	cfg, b := s.settings(ctx), &s.supervise
-	b.mu.Lock()
-	changed := b.rounds.Space(supervisionDigestPolicyOf(cfg).Interval)
-	if changed {
-		b.releaseBatchesLocked()
-		if len(b.pending) > 0 {
-			s.scheduleDigestLocked(time.Now())
-		}
-	}
-	b.mu.Unlock()
-	if !changed {
-		return
-	}
-	v, _ := s.relays.ReadSignals(ctx)
-	for to, queue := range v.Queues {
-		if slices.ContainsFunc(queue, func(m relay.Message) bool { return m.Tool == relay.SuperviseTool }) {
+	cfg := s.settings(ctx)
+	s.rescheduleSupervision() // releases what is held under another interval
+	if s.supervise.rounds.ReleaseQueued(supervisionDigestPolicyOf(cfg).Interval) {
+		v, _ := s.relays.ReadSignals(ctx)
+		for _, to := range v.RoundsQueued() {
 			s.relays.ArmDrain(s.directionMachine(ctx, cfg, to), to, 0)
 		}
 	}

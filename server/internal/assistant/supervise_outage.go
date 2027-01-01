@@ -508,20 +508,8 @@ func (s *Service) recheckOutageHolds(ctx context.Context, now time.Time) {
 	}
 }
 
-func outageLang(language string) i18n.Lang {
-	switch language {
-	case "English":
-		return i18n.En
-	// i18n-ignore: language identifier returned by answerLanguage
-	case "Japanese", "日本語":
-		return i18n.Ja
-	default:
-		return i18n.ZhHans
-	}
-}
-
 func (s *Service) outageLatestState(t Todo, agents []proto.Session, o *supervisequeue.Outage, language string) string {
-	l := outageLang(language)
+	l := supervisequeue.OutageLang(language)
 	var parts []string
 	if t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewRework && t.Supervision.Round > 0 {
 		parts = append(parts, i18n.T(l, "assistant-supervise_outage.rework_round", i18n.Args{"round": t.Supervision.Round}))
@@ -560,7 +548,7 @@ func (s *Service) outageLatestState(t Todo, agents []proto.Session, o *supervise
 }
 
 func outageStateLabel(language, key string) string {
-	l := outageLang(language)
+	l := supervisequeue.OutageLang(language)
 	switch key {
 	case "offline":
 		return i18n.T(l, "assistant-supervise_outage.offline")

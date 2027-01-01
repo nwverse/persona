@@ -49,6 +49,7 @@ func (s *Service) toldRecipient(to string, now time.Time) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.rounds.Accept(to, now)
 	if b.told == nil {
 		b.told = map[string]time.Time{}
 	}
@@ -80,9 +81,12 @@ func digestWaitWithBatchEnabled(now, last time.Time, pending []supervisequeue.Si
 
 // supervisionBatchDeferred reports whether g stays pending while another recipient or an immediate signal is delivered.
 // The optional urgency verdict belongs to the enabled digest only; the legacy path uses custody class alone.
-func supervisionBatchDeferred(g supervisequeue.Signal, now time.Time, digestEnabled bool) bool {
+func supervisionBatchDeferred(g supervisequeue.Signal, now time.Time, p supervisionDigestPolicy) bool {
+	if p.Interval > 0 {
+		return relay.HeldForRound(g, now)
+	}
 	atOnce := relay.SignalClass(g).AtOnce()
-	if digestEnabled {
+	if p.Enabled {
 		atOnce = relay.DigestAtOnce(g)
 	}
 	return !atOnce && g.BatchUntil.After(now.Add(time.Second))

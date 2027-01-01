@@ -143,13 +143,13 @@ func TestSourcePermissionMixedDigestFailsClosed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := devicewire.WithSourcePermission(context.Background(), proof)
-			if got := devicewire.SourcePermissionFrom(supervisionSourceContext(ctx, tc.signals)); got.Class != tc.want {
+			if got := devicewire.SourcePermissionFrom(supervisequeue.SourceContext(ctx, tc.signals)); got.Class != tc.want {
 				t.Fatalf("class %+v", got)
 			}
 		})
 	}
 	other.Class = "prompting"
-	if devicewire.SourcePermissionFrom(supervisionSourceContext(context.Background(), []supervisequeue.Signal{{Session: "s1", SourcePermission: proof}, {Session: "s2", SourcePermission: other}})).Valid() {
+	if devicewire.SourcePermissionFrom(supervisequeue.SourceContext(context.Background(), []supervisequeue.Signal{{Session: "s1", SourcePermission: proof}, {Session: "s2", SourcePermission: other}})).Valid() {
 		t.Fatal("mixed classes attested")
 	}
 }

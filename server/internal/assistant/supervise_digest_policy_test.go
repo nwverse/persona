@@ -176,7 +176,7 @@ func TestSupervisionDigestPriorityPromotionOverridesRoutineVerdict(t *testing.T)
 	g := supervisequeue.Signal{Todo: "urgent", Kind: supervisequeue.SigNoProgress, Key: "a", At: now,
 		DigestUrgency: supervisionUrgencyRoutine, BatchTo: "lead", BatchUntil: now.Add(time.Hour)}
 	s.supervise.pending[g.ID()] = g
-	s.refreshPendingDigestPriority(time.Time{})
+	s.refreshPendingDigestPriority(false)
 	got := s.supervise.pending[g.ID()]
 	failSupervisionIf(t, !relay.DigestAtOnce(got) || got.DigestUrgency != supervisionUrgencyImmediate, "priority promotion did not override the routine verdict: %+v", got)
 	wait, ok := digestWaitForPolicy(now, []supervisequeue.Signal{got}, superviseTimings{gather: time.Second})
@@ -255,8 +255,8 @@ func TestDigestOffIgnoresUrgencyVerdicts(t *testing.T) {
 	failSupervisionIf(t, !enabledOK || enabledWait != p.gather, "enabled digest urgency must release at the gather: %v %v", enabledWait, enabledOK)
 	heldForBatch := supervisequeue.Signal{Kind: supervisequeue.SigNoProgress, BatchUntil: now.Add(time.Hour),
 		DigestUrgency: supervisionUrgencyImmediate}
-	failSupervisionIf(t, !supervisionBatchDeferred(heldForBatch, now, false), "off policy let a stale immediate verdict bypass the legacy batch deadline")
-	failSupervisionIf(t, supervisionBatchDeferred(heldForBatch, now, true), "enabled policy did not honor its immediate verdict")
+	failSupervisionIf(t, !supervisionBatchDeferred(heldForBatch, now, supervisionDigestPolicy{}), "off policy let a stale immediate verdict bypass the legacy batch deadline")
+	failSupervisionIf(t, supervisionBatchDeferred(heldForBatch, now, supervisionDigestPolicy{Enabled: true}), "enabled policy did not honor its immediate verdict")
 }
 
 func (v Settings) supervisionDigestOn() bool {

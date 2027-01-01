@@ -59,7 +59,7 @@ func (s *Service) cardlessOwnerWaitGuard(ctx context.Context, t Todo, req taskSc
 			return false, nil // a real pending card stands for the owner
 		}
 		if c.State == "working" || c.Starting {
-			return false, nil // the work goes on; this is not a settled review wait (matches cardlessWorkersStopped)
+			return false, nil // the work goes on; this is not a settled review wait (matches supervisequeue.WorkersStopped)
 		}
 	}
 	if s.hasInvestigationFindingScopeBlocker(ctx, t, v) {
