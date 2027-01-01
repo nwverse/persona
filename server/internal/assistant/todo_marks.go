@@ -70,7 +70,7 @@ func (s *Service) restoreTodoIn(ctx context.Context, personal db.PersonalTodoSto
 			}
 			return st.RestoreTodo(ctx, id, now)
 		},
-		func(r *db.TodoRow) error { r.RestoredAt = &now; return nil })
+		func(r *db.TodoRow) error { r.RestoredAt = &now; r.StateRevision++; return nil })
 }
 
 // setTodoSomeday puts todo id off to Someday until until, or with nil takes it out; db.ErrTodoCompleted when until is
@@ -105,7 +105,7 @@ func (s *Service) takeUpResumed(ctx context.Context, on resumeTodoUndo, unchange
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
 	still := func() bool { // asked under todoBook.writing, as every mark is written under it
-		t, ok := s.openTodoOfAgent(on.machineID, on.sessionID)
+		t, ok := s.todos.activeTodo([2]string{on.machineID, on.sessionID})
 		return ok && t.ID == on.todoID && t.SomedayUntil != nil && unchanged()
 	}
 	if _, err := s.markTodo(ctx, on.todoID, func(st todoStore) (*db.TodoRow, error) {
@@ -127,10 +127,28 @@ func (s *Service) markAllowed(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (s *Service) todoMarkRoutes() {
-	s.handleTask(assistantwire.RouteTaskRestored, s.restoreTask)
-	s.handle("PUT /api/v1/todos/{id}/restored", lifecycleapi.ServeMarkRestored(s.markAllowed, func(ctx context.Context, id string) (any, error) { return s.restoreTodo(ctx, id) }))
+	taskMark := func(mutate func(context.Context, string) (Todo, error)) http.HandlerFunc {
+		return lifecycleapi.ServeTaskMark(s.markAllowed,
+			func(id string) bool {
+				current, ok := s.todoNow(id)
+				return ok && taskapp.ClassifyTodo(todoRowOf(current), false, workspaceHasTaskWork(current, false)).HasTask()
+			},
+			func(ctx context.Context, id string) (assistantwire.TaskWritten, error) {
+				t, err := mutate(ctx, id)
+				if err != nil {
+					return assistantwire.TaskWritten{}, err
+				}
+				return s.taskWritten(t), nil
+			})
+	}
+	s.handleTask(assistantwire.RouteTaskRestored, taskMark(s.restoreTodo))
+	s.handleTask(assistantwire.RouteTaskClearSomeday, taskMark(func(ctx context.Context, id string) (Todo, error) {
+		return s.setTodoSomeday(ctx, id, nil)
+	}))
+	told := func(t Todo, err error) (any, error) { return t.Told(s.runCtx(), s.taskRunLinks), err }
+	s.handle("PUT /api/v1/todos/{id}/restored", lifecycleapi.ServeMarkRestored(s.markAllowed, func(ctx context.Context, id string) (any, error) { return told(s.restoreTodo(ctx, id)) }))
 	set := func(ctx context.Context, id string, until *time.Time) (any, error) {
-		return s.setTodoSomeday(ctx, id, until)
+		return told(s.setTodoSomeday(ctx, id, until))
 	}
 	s.handle("PUT /api/v1/todos/{id}/someday", lifecycleapi.ServeMarkSomeday(s.markAllowed, false, set))
 	s.handle("DELETE /api/v1/todos/{id}/someday", lifecycleapi.ServeMarkSomeday(s.markAllowed, true, set))

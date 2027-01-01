@@ -104,37 +104,7 @@ func UserInputPreviewsForWithHighlights(items []proto.Item, positions []proto.Us
 	if len(positions) == 0 {
 		return []proto.UserInputPosition{}
 	}
-	selected := make(map[proto.UserInputRef]bool, len(positions))
-	for _, pos := range positions {
-		selected[pos] = true
-	}
-	order := inputGroups(items, func(pos proto.UserInputRef) bool { return selected[pos] })
-	out := make([]proto.UserInputPosition, 0, len(positions))
-	end := len(items)
-	for i := len(order) - 1; i >= 0; i-- {
-		g := &order[i]
-		ref := g.position.Ref()
-		switch {
-		case g.present && !g.excluded:
-			if selected[ref] {
-				g.position.Answer = inputIndexAnswer(items[g.start+1 : end])
-				if g.hasBody {
-					g.position.Attachments = 0
-				}
-				out = append(out, g.position)
-			}
-			end = g.start
-		case g.otherExchange:
-			if selected[ref] {
-				g.position.Preview = nonUserTurnPreview(items[g.start])
-				g.position.Answer = inputIndexAnswer(items[g.start+1 : end])
-				out = append(out, g.position)
-			}
-			end = g.start
-		}
-	}
-	slices.Reverse(out)
-	return out
+	return projectInputPreviews(items, selectPreviews(positions), true)
 }
 
 func nonUserTurnPreview(it proto.Item) string {
@@ -160,6 +130,20 @@ func nonUserTurnPreview(it proto.Item) string {
 	body, _ := inputIndexText(it.Text)
 	body, _ = inputIndexBody(body)
 	return inputIndexPreview(body)
+}
+
+// SessionUserInputs dispatches the session.items user_inputs variants (plain/compact, with/without highlights).
+func (f *File) SessionUserInputs(ctx context.Context, before int, metaOnly, highlights bool, pendingToolUseIDs, starredItemIDs []string) (proto.UserInputIndex, error) {
+	if highlights {
+		if metaOnly {
+			return f.CompactUserInputsWithHighlights(ctx, before, pendingToolUseIDs, starredItemIDs)
+		}
+		return f.UserInputsWithHighlights(ctx, before, pendingToolUseIDs, starredItemIDs)
+	}
+	if metaOnly {
+		return f.CompactUserInputs(ctx, before)
+	}
+	return f.UserInputs(ctx, before)
 }
 
 // CompactUserInputsWithHighlights returns the compact index plus deterministic turn highlights,
@@ -343,6 +327,8 @@ func extractToolResultHighlight(ev *highlightEvent, it proto.Item) {
 	if strings.HasPrefix(cleaned, "{") {
 		var obj struct {
 			Visibility  string `json:"visibility"`
+			Noop        bool   `json:"noop"`
+			Downgraded  bool   `json:"downgraded"`
 			Background  bool   `json:"background"`
 			Dismiss     bool   `json:"dismiss"`
 			Reason      string `json:"reason"`
@@ -359,7 +345,9 @@ func extractToolResultHighlight(ev *highlightEvent, it proto.Item) {
 		}
 		if json.Unmarshal([]byte(cleaned), &obj) == nil {
 			ev.isDecisionJSON = true
-			ev.supervisionFinishVis = obj.Visibility
+			if obj.Visibility == "user" || (obj.Visibility == "silent" && !obj.Noop && !obj.Downgraded) {
+				ev.supervisionFinishVis = obj.Visibility
+			}
 			ev.taskReviewBackground = obj.Background
 			if obj.Dismiss || obj.Cancel || obj.Cancelled || obj.Pending || obj.Remembered ||
 				obj.AutoStarted || obj.Defaulted ||
@@ -637,7 +625,7 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 		switch use.supervisionTool {
 		case "notify_user", "ask_user", "urgent_call":
 			promoted = true
-		case "supervision_finish":
+		case "supervision_finish", "interaction_answer":
 			switch res.supervisionFinishVis {
 			case "user":
 				promoted = true

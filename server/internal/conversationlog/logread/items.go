@@ -20,6 +20,7 @@ func Bound(it proto.Item) (logwire.Item, error) {
 	if !conversationlog.ValidIdentity(it.ID, it.Seq, it.Role, it.Kind) {
 		return logwire.Item{}, errors.New("invalid conversation item identity")
 	}
+	it.MemoryInjections = nil
 	raw, err := json.Marshal(it)
 	if err != nil {
 		return logwire.Item{}, err
@@ -39,6 +40,9 @@ func Bound(it proto.Item) (logwire.Item, error) {
 		IsError: it.IsError, Queued: it.Queued, Wake: it.Wake,
 		FullSize: max(it.FullSize, len(it.Text))}
 	row.Item.SourceFingerprint = boundedSourceFingerprint(it.ID, it.SourceFingerprint)
+	if it.InputGeneration.Valid() {
+		row.Item.InputGeneration = it.InputGeneration
+	}
 	row.Item.From = prefix(it.From, 512)
 	if it.Source != nil {
 		row.Item.Source = &proto.MessageSource{

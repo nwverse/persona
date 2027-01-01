@@ -15,6 +15,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -28,7 +32,10 @@ func supervisedReview(t *testing.T) (*Service, *fakeHub, Todo, *reviewNode) {
 	s, f, todo, n := autoReviewTask(t, nil)
 	reviewWorkerTurn(s, f, proto.StatusWorking, "")
 	reviewWorkerTurn(s, f, proto.StatusDone, "修好了，我的思路是先改 layout 再补测试，PR https://github.com/o/r/pull/901")
-	waitFor(t, "the reviewer", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
+	waitFor(t, "the reviewer", func() bool {
+		a := autoReviewOf(s, todo.ID)
+		return a.SessionID != "" && s.isReviewer(a.MachineID, a.SessionID)
+	})
 	return s, f, todo, n
 }
 
@@ -39,7 +46,7 @@ func TestAutoReviewOnlyWhenConfigured(t *testing.T) {
 	withReviewNode(f, n)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "修好了", 0)
-	waitFor(t, "the wait for review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "the wait for review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	if v := todoNow(s, todo.ID).Supervision; v.AutoReview != nil {
 		t.Fatalf("a review ran unconfigured: %+v", v.AutoReview)
 	}
@@ -57,12 +64,14 @@ func TestAutoReviewSkipsUnattributedCheckout(t *testing.T) {
 		task.Workspace.Existing = "/code/app"
 		task.WorkspaceResolved.Path = "/code/app"
 	})
-	s.releaseWorkspaceClaimsOnly(todo.ID)
-	failSupervisionIf(t, !s.preclaimWorkspace(t.Context(), "box", "/code/app", todo.ID), "could not claim the main checkout for the fixture")
+	s.tasks.workspaces.Release(todo.ID)
+	if id, _, _ := s.tasks.workspaces.Reserve(t.Context(), s, "box", "/code/app", todo.ID, false); id != "" {
+		t.Fatalf("could not claim the main checkout for the fixture")
+	}
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", WorkspaceCwd: "/code/app",
 		RepoRoot: "/projects/app", Worktree: "/code/app", Status: proto.StatusIdle})
-	s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Work reported complete"}, nil)
-	if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending || v.AutoReview != nil {
+	s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Work reported complete"}, nil)
+	if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending || v.AutoReview != nil {
 		t.Fatalf("shared checkout entered automatic review: %+v", v)
 	}
 	assertNoAutoReviewCalls(t, f)
@@ -152,18 +161,18 @@ func TestAutoReviewAdmission(t *testing.T) {
 			worker := reviewWorker(proto.StatusDone)
 			peers := tc.change(t, s, todo, &worker)
 			f.setSessions("box", append([]proto.Session{worker}, peers...)...)
-			s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Work reported complete"}, nil)
+			s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Work reported complete"}, nil)
 			if tc.reason == "" {
 				waitFor(t, "the automatic reviewer", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
 				run := autoReviewOf(s, todo.ID)
 				n.answer(f, run.SessionID, "No findings.\n<review-findings count=0 blocking=0/>")
 				s.autoReviewTurnEnded(t.Context(), "box", run.SessionID)
-				if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending || v.AutoReview.State != autoClean {
+				if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending || v.AutoReview.State != autoClean {
 					t.Fatalf("eligible worktree did not finish automatic review: %+v", v)
 				}
 				return
 			}
-			if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending || v.AutoReview != nil {
+			if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending || v.AutoReview != nil {
 				t.Fatalf("ineligible task entered automatic review: %+v", v)
 			}
 			assertNoAutoReviewCalls(t, f)
@@ -181,16 +190,20 @@ func bindExistingReviewTree(t *testing.T, s *Service, todo Todo, claim bool) {
 		p.WorkspaceInferred = false
 		p.WorkspaceResolved = &TaskWorkspaceResolved{Machine: "box", Path: reviewWork}
 	})
-	s.releaseWorkspaceClaimsOnly(todo.ID)
-	failSupervisionIf(t, claim && !s.preclaimWorkspace(t.Context(), "box", reviewWork, todo.ID), "could not claim the existing worktree")
+	s.tasks.workspaces.Release(todo.ID)
+	if claim {
+		if id, _, _ := s.tasks.workspaces.Reserve(t.Context(), s, "box", reviewWork, todo.ID, false); id != "" {
+			t.Fatal("could not claim the existing worktree")
+		}
+	}
 }
 
 func parkReviewTask(t *testing.T, s *Service, todo Todo, evidence *ParkEvidence) {
 	t.Helper()
 	_, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool {
 		now := time.Now().UTC()
-		v.State = reviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: reviewParked, Until: now.Add(time.Hour), Evidence: evidence})
+		v.State = todobook.ReviewParked
+		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), Evidence: evidence})
 		return true
 	})
 	requireSupervisionOK(t, err)
@@ -212,8 +225,8 @@ func addReviewPeerTask(t *testing.T, s *Service, cwd string) {
 func TestAutoReviewPreservesCommandWatch(t *testing.T) {
 	s, f, todo, _ := autoReviewTask(t, nil)
 	parkReviewTask(t, s, todo, &ParkEvidence{Kind: "watch", Watch: &parkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}})
-	s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Work reported complete"}, nil)
-	if v := todoNow(s, todo.ID).Supervision; v.parking() == nil || v.AutoReview != nil {
+	s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Work reported complete"}, nil)
+	if v := todoNow(s, todo.ID).Supervision; v.Parking() == nil || v.AutoReview != nil {
 		t.Fatalf("agent completion replaced the command watch: %+v", v)
 	}
 	assertNoAutoReviewCalls(t, f)
@@ -226,12 +239,12 @@ func TestAutoReviewCleansCopyIfTreeBecomesShared(t *testing.T) {
 		f.sessions["box"] = []proto.Session{reviewWorker(proto.StatusIdle), reviewPeer(reviewWork)}
 	}
 	f.mu.Unlock()
-	s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Work reported complete"}, nil)
+	s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Work reported complete"}, nil)
 	waitFor(t, "the copy to be removed", func() bool {
 		_, removed := n.cleaned(f)
 		return len(removed) == 1 && removed[0]["path"] == reviewCopy
 	})
-	if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending || v.AutoReview.State != autoFailed ||
+	if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending || v.AutoReview.State != autoFailed ||
 		!strings.Contains(v.AutoReview.Error, "其他活跃会话") || len(startsOf(f)) != 1 {
 		t.Fatalf("the copy escaped the changed worktree scope: %+v", v)
 	}
@@ -260,7 +273,7 @@ func TestAutoReviewRechecksBeforeRework(t *testing.T) {
 				worker.Cwd, worker.WorkspaceCwd, worker.Worktree = "/wt/app/replacement", "/wt/app/replacement", "/wt/app/replacement"
 				f.setSessions("box", worker)
 			case "claim lost":
-				s.releaseWorkspaceClaimsOnly(todo.ID)
+				s.tasks.workspaces.Release(todo.ID)
 			case "loop started":
 				worker.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: time.Now().Add(time.Hour)}
 				f.setSessions("box", worker)
@@ -276,7 +289,7 @@ func TestAutoReviewRechecksBeforeRework(t *testing.T) {
 			n.answer(f, run.SessionID, "P1 login/view.swift:11 Missing regression coverage\n<review-findings count=1 blocking=1/>")
 			s.autoReviewTurnEnded(t.Context(), "box", run.SessionID)
 			v := todoNow(s, todo.ID).Supervision
-			if v.State != reviewPending || v.Round != 0 || v.AutoReview.State != autoBlocking || v.AutoReview.Error == "" || len(sentToAgent(f)) != 0 {
+			if v.State != todobook.ReviewPending || v.Round != 0 || v.AutoReview.State != autoBlocking || v.AutoReview.Error == "" || len(sentToAgent(f)) != 0 {
 				t.Fatalf("unsafe automatic rework was not handed back: state=%s round=%d review=%+v sends=%q", v.State, v.Round, v.AutoReview, sentToAgent(f))
 			}
 			waitFor(t, "findings and the reason in the supervisor's review", func() bool {
@@ -295,7 +308,7 @@ func TestAutoReviewRechecksBeforeRework(t *testing.T) {
 func TestAutoReviewBlockingFindingsRework(t *testing.T) {
 	s, f, todo, n := supervisedReview(t)
 	ctx := context.Background()
-	if v := todoNow(s, todo.ID).Supervision; v.State != "" || v.AutoReview.State != autoRunning || v.AutoReview.Worktree != reviewCopy {
+	if v := todoNow(s, todo.ID).Supervision; v.State != "" || v.AutoReview.State != todobook.AutoRunning || v.AutoReview.Worktree != reviewCopy {
 		t.Fatalf("while it runs: state %q, run %+v", v.State, v.AutoReview)
 	}
 	if len(n.snapshots) != 1 || n.snapshots[0]["cwd"] != reviewWork {
@@ -329,16 +342,16 @@ func TestAutoReviewBlockingFindingsRework(t *testing.T) {
 			link = ag
 		}
 	}
-	failSupervisionIf(t, link.Source != sourceReview || link.Via != a.ID || link.ReleasedAt == nil, "the reviewer's link: %+v", link)
+	failSupervisionIf(t, link.Source != todobook.SourceReview || link.Via != a.ID || link.ReleasedAt == nil, "the reviewer's link: %+v", link)
 	failSupervisionIf(t, !slices.ContainsFunc(s.todoReport(ctx).Quiet, func(q SessionRef) bool { return q.SessionID == a.SessionID }), "the reviewer is not quiet")
 
 	n.answer(f, a.SessionID, "1. P0 login/view.swift:11 横屏仍会走旧路径 → 改成 layout()\n2. P2 命名\n<review-findings count=\"2\" blocking=\"1\"/>")
 	s.autoReviewTurnEnded(ctx, "box", a.SessionID)
 	v := todoNow(s, todo.ID).Supervision
-	if v.State != reviewRework || v.Round != 1 || v.AutoReview.State != autoBlocking || v.AutoReview.Count != 2 || v.AutoReview.Blocking != 1 {
+	if v.State != todobook.ReviewRework || v.Round != 1 || v.AutoReview.State != autoBlocking || v.AutoReview.Count != 2 || v.AutoReview.Blocking != 1 {
 		t.Fatalf("after blocking findings: state %q round %d run %+v", v.State, v.Round, v.AutoReview)
 	}
-	if last := v.Reviews[len(v.Reviews)-1]; last.By != reviewerBy || last.Verdict != reviewRework || !strings.Contains(last.Note, "横屏仍会走旧路径") {
+	if last := v.Reviews[len(v.Reviews)-1]; last.By != reviewerBy || last.Verdict != todobook.ReviewRework || !strings.Contains(last.Note, "横屏仍会走旧路径") {
 		t.Fatalf("the review on the ledger: %+v", last)
 	}
 	sent := sentToAgent(f)
@@ -396,7 +409,7 @@ func TestAutoReviewCleanWaitsForReview(t *testing.T) {
 	n.answer(f, a.SessionID, "没有阻断问题。\n1. P2 login/view.swift:12 变量名可以更清楚\n<review-findings count=\"1\" blocking=\"0\"/>")
 	s.autoReviewTurnEnded(context.Background(), "box", a.SessionID)
 	v := todoNow(s, todo.ID).Supervision
-	if v.State != reviewPending || v.Round != 0 || v.AutoReview.State != autoClean || v.AutoReview.Count != 1 ||
+	if v.State != todobook.ReviewPending || v.Round != 0 || v.AutoReview.State != autoClean || v.AutoReview.Count != 1 ||
 		!strings.Contains(v.AutoReview.Findings, "变量名可以更清楚") || strings.Contains(v.AutoReview.Findings, "review-findings") {
 		t.Fatalf("after a clean review: state %q run %+v", v.State, v.AutoReview)
 	}
@@ -417,7 +430,7 @@ func TestAutoReviewRoundLimit(t *testing.T) {
 	s, f, todo, n := autoReviewTask(t, nil)
 	ctx := context.Background()
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.State, v.Round = reviewRework, maxReworkRounds
+		v.State, v.Round = todobook.ReviewRework, todobook.MaxReworkRounds
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -429,7 +442,7 @@ func TestAutoReviewRoundLimit(t *testing.T) {
 	n.answer(f, a.SessionID, "P0 login/view.swift:11 还是会崩\n<review-findings count=\"1\" blocking=\"1\"/>")
 	s.autoReviewTurnEnded(ctx, "box", a.SessionID)
 	v := todoNow(s, todo.ID).Supervision
-	if v.State != reviewPending || v.Round != maxReworkRounds || v.AutoReview.State != autoBlocking || len(sentToAgent(f)) != 0 {
+	if v.State != todobook.ReviewPending || v.Round != todobook.MaxReworkRounds || v.AutoReview.State != autoBlocking || len(sentToAgent(f)) != 0 {
 		t.Fatalf("over the limit: state %q round %d run %+v sent %q", v.State, v.Round, v.AutoReview, sentToAgent(f))
 	}
 	waitFor(t, "the supervisor's message", func() bool { return len(f.notices()) == 1 })
@@ -447,18 +460,18 @@ func TestAutoReviewTickEndsAndTimesOut(t *testing.T) {
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle},
 		proto.Session{SessionID: a.SessionID, MachineID: "box", Cwd: reviewCopy, Agent: "claude", Status: proto.StatusWorking})
 	s.autoReviewTick(ctx, time.Now())
-	failSupervisionIf(t, autoReviewOf(s, todo.ID).State != autoRunning, "ended while the reviewer works")
+	failSupervisionIf(t, autoReviewOf(s, todo.ID).State != todobook.AutoRunning, "ended while the reviewer works")
 	n.answer(f, a.SessionID, "没有问题。\n<review-findings count=\"0\" blocking=\"0\"/>")
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle},
 		proto.Session{SessionID: a.SessionID, MachineID: "box", Cwd: reviewCopy, Agent: "claude", Status: proto.StatusIdle})
 	s.autoReviewTick(ctx, time.Now())
-	if v := todoNow(s, todo.ID).Supervision; todoNow(s, todo.ID).DoneAt != nil || v.State != reviewPending || v.AutoReview.State != autoClean {
+	if v := todoNow(s, todo.ID).Supervision; todoNow(s, todo.ID).DoneAt != nil || v.State != todobook.ReviewPending || v.AutoReview.State != autoClean {
 		t.Fatalf("after the tick: %q %+v", v.State, v.AutoReview)
 	}
 
 	s2, f2, todo2, _ := supervisedReview(t)
 	s2.autoReviewTick(ctx, time.Now().Add(31*time.Minute))
-	if v := todoNow(s2, todo2.ID).Supervision; v.State != reviewPending || v.AutoReview.State != autoFailed || v.AutoReview.Error != "评审超时" {
+	if v := todoNow(s2, todo2.ID).Supervision; v.State != todobook.ReviewPending || v.AutoReview.State != autoFailed || v.AutoReview.Error != "评审超时" {
 		t.Fatalf("past the deadline: %q %+v", v.State, v.AutoReview)
 	}
 	waitFor(t, "the supervisor's message", func() bool { return len(f2.notices()) == 1 })
@@ -505,7 +518,7 @@ func TestAutoReviewStartFailures(t *testing.T) {
 			c.breakIt(f)
 			f.mu.Unlock()
 			reviewWorkerTurn(s, f, proto.StatusDone, "修好了")
-			waitFor(t, "the wait for review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+			waitFor(t, "the wait for review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 			if a := autoReviewOf(s, todo.ID); a.State != c.state || !strings.Contains(a.Error, c.want) {
 				t.Fatalf("run %+v", a)
 			}
@@ -533,12 +546,12 @@ func TestAutoReviewSurvivesRestart(t *testing.T) {
 		proto.Session{SessionID: a.SessionID, MachineID: "box", Cwd: reviewCopy, Agent: "claude", Status: proto.StatusIdle})
 	requireSupervisionOK(t, again.ensureTodosLoaded(context.Background()))
 	got := autoReviewOf(again, todo.ID)
-	if got.ID != a.ID || got.State != autoRunning || got.SessionID != a.SessionID || got.Worktree != reviewCopy || !again.isReviewer("box", a.SessionID) {
+	if got.ID != a.ID || got.State != todobook.AutoRunning || got.SessionID != a.SessionID || got.Worktree != reviewCopy || !again.isReviewer("box", a.SessionID) {
 		t.Fatalf("after the restart: %+v", got)
 	}
 	n.answer(f2, a.SessionID, "P1 login/view.swift:11 缺测试\n<review-findings count=\"1\" blocking=\"1\"/>")
 	again.autoReviewTick(context.Background(), time.Now())
-	if v := todoNow(again, todo.ID).Supervision; v.State != reviewRework || v.Round != 1 || v.AutoReview.State != autoBlocking {
+	if v := todoNow(again, todo.ID).Supervision; v.State != todobook.ReviewRework || v.Round != 1 || v.AutoReview.State != autoBlocking {
 		t.Fatalf("ended after the restart: %q %d %+v", v.State, v.Round, v.AutoReview)
 	}
 	rows, err := database.ListTodoSupervision(context.Background())
@@ -579,7 +592,7 @@ func TestAutoReviewBlockedFastFailAndCleanup(t *testing.T) {
 		t0 := a.StartedAt.Add(15 * time.Second)
 		for _, offset := range []time.Duration{0, 30 * time.Second, 60 * time.Second, autoReviewBlockedTimeout - time.Second} {
 			s.autoReviewTick(ctx, t0.Add(offset))
-			if got := autoReviewOf(s, todo.ID); got.State != autoRunning {
+			if got := autoReviewOf(s, todo.ID); got.State != todobook.AutoRunning {
 				t.Fatalf("at +%s: failed early: %+v", offset, got)
 			}
 			closed, removed := n.cleaned(f)
@@ -593,7 +606,7 @@ func TestAutoReviewBlockedFastFailAndCleanup(t *testing.T) {
 		// notifies the supervisor with an actionable config hint, and removes the tracker entry.
 		s.autoReviewTick(ctx, t0.Add(autoReviewBlockedTimeout))
 		v := todoNow(s, todo.ID).Supervision
-		if v.State != reviewPending || v.AutoReview.State != autoFailed {
+		if v.State != todobook.ReviewPending || v.AutoReview.State != autoFailed {
 			t.Fatalf("after blocked threshold: state=%q review=%+v", v.State, v.AutoReview)
 		}
 		if v.AutoReview.Error != whyBlocked ||
@@ -624,19 +637,12 @@ func TestAutoReviewBlockedFastFailAndCleanup(t *testing.T) {
 		a := autoReviewOf(s, todo.ID)
 
 		// Hook-paused permission prompt: node status is still working, while manager holds an unclaimed card.
-		cardDone := make(chan proto.Resolution, 1)
-		s.fleet.mu.Lock()
-		if s.fleet.interactions == nil {
-			s.fleet.interactions = map[string]*pending{}
-		}
-		s.fleet.interactions["ix_rev_perm"] = &pending{
-			ix: proto.Interaction{
+		cardDone := cardbooktest.AnswersTo(t, &s.fleet.cards, pendCard(s, cardbooktest.Card{
+			Ix: proto.Interaction{
 				ID: "ix_rev_perm", MachineID: "box", SessionID: a.SessionID, Kind: proto.IxPermission,
 				ToolName: "Bash", CreatedAt: a.StartedAt,
 			},
-			done: cardDone,
-		}
-		s.fleet.mu.Unlock()
+		}))
 
 		f.setSessions("box",
 			reviewWorker(proto.StatusIdle),
@@ -649,23 +655,20 @@ func TestAutoReviewBlockedFastFailAndCleanup(t *testing.T) {
 		t0 := a.StartedAt.Add(10 * time.Second)
 		s.autoReviewTick(ctx, t0)
 		s.autoReviewTick(ctx, t0.Add(autoReviewBlockedTimeout-time.Second))
-		if got := autoReviewOf(s, todo.ID); got.State != autoRunning {
+		if got := autoReviewOf(s, todo.ID); got.State != todobook.AutoRunning {
 			t.Fatalf("failed before threshold: %+v", got)
 		}
 
 		s.autoReviewTick(ctx, t0.Add(autoReviewBlockedTimeout))
 		v := todoNow(s, todo.ID).Supervision
-		if v.State != reviewPending || v.AutoReview.State != autoFailed || v.AutoReview.Error != whyBlocked {
+		if v.State != todobook.ReviewPending || v.AutoReview.State != autoFailed || v.AutoReview.Error != whyBlocked {
 			t.Fatalf("after pending-interaction threshold: state=%q review=%+v", v.State, v.AutoReview)
 		}
 		waitFor(t, "reviewer closed and worktree removed", func() bool {
 			closed, removed := n.cleaned(f)
 			return slices.Equal(closed, []string{a.SessionID}) && len(removed) == 1
 		})
-		s.fleet.mu.Lock()
-		_, stillPending := s.fleet.interactions["ix_rev_perm"]
-		s.fleet.mu.Unlock()
-		failSupervisionIf(t, stillPending, "pending permission card for closed hidden reviewer was not cancelled")
+		failSupervisionIf(t, s.fleet.cards.Has("ix_rev_perm"), "pending permission card for closed hidden reviewer was not cancelled")
 		select {
 		case res := <-cardDone:
 			failSupervisionIf(t, (res.Allow != nil && *res.Allow) || (res.Approve != nil && *res.Approve), "hidden reviewer permission card must never be auto-approved: %+v", res)
@@ -698,7 +701,7 @@ func TestAutoReviewTransientBlockResetsAndCompletes(t *testing.T) {
 	s.autoReviewTick(ctx, t0)
 	s.autoReviewTick(ctx, t0.Add(30*time.Second))
 	s.autoReviewTick(ctx, t0.Add(60*time.Second))
-	if autoReviewOf(s, todo.ID).State != autoRunning {
+	if autoReviewOf(s, todo.ID).State != todobook.AutoRunning {
 		t.Fatalf("killed during transient 60s block: %+v", autoReviewOf(s, todo.ID))
 	}
 
@@ -711,7 +714,7 @@ func TestAutoReviewTransientBlockResetsAndCompletes(t *testing.T) {
 	setReviewer(proto.StatusBlocked)
 	s.autoReviewTick(ctx, t0.Add(80*time.Second))
 	s.autoReviewTick(ctx, t0.Add(125*time.Second))
-	if autoReviewOf(s, todo.ID).State != autoRunning {
+	if autoReviewOf(s, todo.ID).State != todobook.AutoRunning {
 		t.Fatalf("killed on non-continuous cumulative block time: %+v", autoReviewOf(s, todo.ID))
 	}
 
@@ -720,7 +723,7 @@ func TestAutoReviewTransientBlockResetsAndCompletes(t *testing.T) {
 	setReviewer(proto.StatusIdle)
 	s.autoReviewTick(ctx, t0.Add(130*time.Second))
 	v := todoNow(s, todo.ID).Supervision
-	if v.State != reviewPending || v.AutoReview.State != autoClean {
+	if v.State != todobook.ReviewPending || v.AutoReview.State != autoClean {
 		t.Fatalf("expected clean completion after transient block, got state=%q review=%+v", v.State, v.AutoReview)
 	}
 	if blockedTrackerCount(s) != 0 {
@@ -745,7 +748,7 @@ func TestAutoReviewAutoDegradedDistinguishesWorkingVsStalled(t *testing.T) {
 		t0 := a.StartedAt.Add(10 * time.Second)
 		for _, offset := range []time.Duration{0, 30 * time.Second, 90 * time.Second, 5 * time.Minute} {
 			s.autoReviewTick(ctx, t0.Add(offset))
-			if got := autoReviewOf(s, todo.ID); got.State != autoRunning {
+			if got := autoReviewOf(s, todo.ID); got.State != todobook.AutoRunning {
 				t.Fatalf("active working AutoDegraded reviewer killed at +%s: %+v", offset, got)
 			}
 			failSupervisionIf(t, blockedTrackerCount(s) != 0, "active working AutoDegraded reviewer should not arm blocked timer at +%s", offset)
@@ -762,7 +765,7 @@ func TestAutoReviewAutoDegradedDistinguishesWorkingVsStalled(t *testing.T) {
 		)
 		s.autoReviewTick(ctx, t0.Add(6*time.Minute))
 		v := todoNow(s, todo.ID).Supervision
-		if v.State != reviewRework || v.Round != 1 || v.AutoReview.State != autoBlocking {
+		if v.State != todobook.ReviewRework || v.Round != 1 || v.AutoReview.State != autoBlocking {
 			t.Fatalf("AutoDegraded reviewer did not finish normally: state=%q round=%d review=%+v", v.State, v.Round, v.AutoReview)
 		}
 	})
@@ -783,13 +786,13 @@ func TestAutoReviewAutoDegradedDistinguishesWorkingVsStalled(t *testing.T) {
 		t0 := a.StartedAt.Add(10 * time.Second)
 		s.autoReviewTick(ctx, t0)
 		s.autoReviewTick(ctx, t0.Add(60*time.Second))
-		if got := autoReviewOf(s, todo.ID); got.State != autoRunning {
+		if got := autoReviewOf(s, todo.ID); got.State != todobook.AutoRunning {
 			t.Fatalf("stalled AutoDegraded reviewer failed before threshold: %+v", got)
 		}
 
 		s.autoReviewTick(ctx, t0.Add(autoReviewBlockedTimeout))
 		v := todoNow(s, todo.ID).Supervision
-		if v.State != reviewPending || v.AutoReview.State != autoFailed || v.AutoReview.Error != whyAutoDegradedStalled {
+		if v.State != todobook.ReviewPending || v.AutoReview.State != autoFailed || v.AutoReview.Error != whyAutoDegradedStalled {
 			t.Fatalf("stalled AutoDegraded reviewer did not fast-fail: state=%q review=%+v", v.State, v.AutoReview)
 		}
 		if !strings.Contains(v.AutoReview.Error, "agents.review.permission") || !strings.Contains(v.AutoReview.Error, proto.ModeBypass) {
@@ -821,7 +824,7 @@ func TestAutoReviewAutoDegradedDistinguishesWorkingVsStalled(t *testing.T) {
 		s.autoReviewTick(ctx, t0)
 		s.autoReviewTick(ctx, t0.Add(autoReviewBlockedTimeout))
 		v := todoNow(s, todo.ID).Supervision
-		if v.State != reviewPending || v.AutoReview.State != autoFailed || v.AutoReview.Error != whyAutoDegradedStalled {
+		if v.State != todobook.ReviewPending || v.AutoReview.State != autoFailed || v.AutoReview.Error != whyAutoDegradedStalled {
 			t.Fatalf("blocked AutoDegraded reviewer did not fast-fail: state=%q review=%+v", v.State, v.AutoReview)
 		}
 		waitFor(t, "cleaned up", func() bool {
@@ -862,7 +865,7 @@ func TestAutoReviewAutoDegradedDistinguishesWorkingVsStalled(t *testing.T) {
 				t0 := a.StartedAt.Add(10 * time.Second)
 				s.autoReviewTick(ctx, t0)
 				s.autoReviewTick(ctx, t0.Add(autoReviewBlockedTimeout+time.Minute))
-				if got := autoReviewOf(s, todo.ID); got.State != autoRunning {
+				if got := autoReviewOf(s, todo.ID); got.State != todobook.AutoRunning {
 					t.Fatalf("killed active background/working AutoDegraded reviewer: %+v", got)
 				}
 				if blockedTrackerCount(s) != 0 {
@@ -879,7 +882,7 @@ func TestAutoReviewAutoDegradedDistinguishesWorkingVsStalled(t *testing.T) {
 					},
 				)
 				s.autoReviewTick(ctx, t0.Add(autoReviewBlockedTimeout+2*time.Minute))
-				if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending || v.AutoReview.State != autoClean {
+				if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending || v.AutoReview.State != autoClean {
 					t.Fatalf("expected clean completion after background work, got state=%q review=%+v", v.State, v.AutoReview)
 				}
 			})
@@ -914,7 +917,7 @@ func TestAutoReviewAutoDegradedDistinguishesWorkingVsStalled(t *testing.T) {
 		t0 := a.StartedAt.Add(10 * time.Second)
 		s.autoReviewTick(ctx, t0)
 		s.autoReviewTick(ctx, t0.Add(autoReviewBlockedTimeout+30*time.Second))
-		if got := autoReviewOf(s, todo.ID); got.State != autoRunning {
+		if got := autoReviewOf(s, todo.ID); got.State != todobook.AutoRunning {
 			t.Fatalf("transient items RPC error killed AutoDegraded review: %+v", got)
 		}
 		if closed, removed := n.cleaned(f); len(closed) != 0 || len(removed) != 0 {
@@ -930,7 +933,7 @@ func TestAutoReviewAutoDegradedDistinguishesWorkingVsStalled(t *testing.T) {
 		failItems = false
 		f.mu.Unlock()
 		s.autoReviewTick(ctx, t0.Add(autoReviewBlockedTimeout+45*time.Second))
-		if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending || v.AutoReview.State != autoClean {
+		if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending || v.AutoReview.State != autoClean {
 			t.Fatalf("expected clean completion after RPC recovery, got state=%q review=%+v", v.State, v.AutoReview)
 		}
 	})
@@ -975,7 +978,7 @@ func TestAutoReviewAutoDegradedDistinguishesWorkingVsStalled(t *testing.T) {
 				t0 := a.StartedAt.Add(10 * time.Second)
 				s.autoReviewTick(ctx, t0)
 				s.autoReviewTick(ctx, t0.Add(autoReviewBlockedTimeout+30*time.Second))
-				if got := autoReviewOf(s, todo.ID); got.State != autoRunning {
+				if got := autoReviewOf(s, todo.ID); got.State != todobook.AutoRunning {
 					t.Fatalf("%s misattributed to permission fast-fail: %+v", tc.name, got)
 				}
 				if closed, removed := n.cleaned(f); len(closed) != 0 || len(removed) != 0 {
@@ -1006,7 +1009,7 @@ func TestAutoReviewTurnEndedYieldsWhenReviewerBlocked(t *testing.T) {
 		)
 
 		s.autoReviewTurnEnded(ctx, "box", a.SessionID)
-		if got := autoReviewOf(s, todo.ID); got.State != autoRunning {
+		if got := autoReviewOf(s, todo.ID); got.State != todobook.AutoRunning {
 			t.Fatalf("autoReviewTurnEnded preempted blocked reviewer with %+v", got)
 		}
 
@@ -1024,17 +1027,12 @@ func TestAutoReviewTurnEndedYieldsWhenReviewerBlocked(t *testing.T) {
 		ctx := context.Background()
 		a := autoReviewOf(s, todo.ID)
 
-		s.fleet.mu.Lock()
-		if s.fleet.interactions == nil {
-			s.fleet.interactions = map[string]*pending{}
-		}
-		s.fleet.interactions["ix_rev_turn_end"] = &pending{
-			ix: proto.Interaction{
+		pendCard(s, cardbooktest.Card{
+			Ix: proto.Interaction{
 				ID: "ix_rev_turn_end", MachineID: "box", SessionID: a.SessionID, Kind: proto.IxPermission,
 				ToolName: "Bash", CreatedAt: a.StartedAt,
 			},
-		}
-		s.fleet.mu.Unlock()
+		})
 
 		f.setSessions("box",
 			reviewWorker(proto.StatusIdle),
@@ -1045,7 +1043,7 @@ func TestAutoReviewTurnEndedYieldsWhenReviewerBlocked(t *testing.T) {
 		)
 
 		s.autoReviewTurnEnded(ctx, "box", a.SessionID)
-		if got := autoReviewOf(s, todo.ID); got.State != autoRunning {
+		if got := autoReviewOf(s, todo.ID); got.State != todobook.AutoRunning {
 			t.Fatalf("autoReviewTurnEnded failed with pending card: %+v", got)
 		}
 	})
@@ -1067,7 +1065,7 @@ func TestAutoReviewBlockedTrackerCleanupAndConcurrency(t *testing.T) {
 
 		// Backward clock step must reset since safely instead of triggering false fast-fail.
 		s.autoReviewTick(ctx, t0.Add(-5*time.Second))
-		if autoReviewOf(s, todo.ID).State != autoRunning {
+		if autoReviewOf(s, todo.ID).State != todobook.AutoRunning {
 			t.Fatalf("backward clock step caused false fast-fail: %+v", autoReviewOf(s, todo.ID))
 		}
 
@@ -1137,7 +1135,7 @@ func TestAutoReviewBlockedTrackerCleanupAndConcurrency(t *testing.T) {
 
 		// One final sweep guarantees no stale entry survives concurrent races.
 		s.autoReviewTick(ctx, t0.Add(autoReviewBlockedTimeout+10*time.Second))
-		if got := autoReviewOf(s, todo.ID); got.State == autoRunning {
+		if got := autoReviewOf(s, todo.ID); got.State == todobook.AutoRunning {
 			t.Fatalf("review stayed running after concurrent terminal events: %+v", got)
 		}
 		if blockedTrackerCount(s) != 0 {
@@ -1169,7 +1167,7 @@ func TestAutoReviewGovernancePR2(t *testing.T) {
 		a := autoReviewOf(s, todo.ID)
 		n.answer(f, a.SessionID, "LGTM\n<review-findings count=\"0\" blocking=\"0\"/>")
 		s.autoReviewTurnEnded(ctx, "box", a.SessionID)
-		if v := todoNow(s, todo.ID).Supervision; v.AutoReviewRunning || v.State != reviewPending || v.AutoReview.Outcome != assistantwire.AutoReviewOutcomeClean {
+		if v := todoNow(s, todo.ID).Supervision; v.AutoReviewRunning || v.State != todobook.ReviewPending || v.AutoReview.Outcome != assistantwire.AutoReviewOutcomeClean {
 			t.Fatalf("expected clean pending_review: %+v", v.AutoReview)
 		}
 	})
@@ -1180,12 +1178,12 @@ func TestAutoReviewGovernancePR2(t *testing.T) {
 		a := autoReviewOf(s, todo.ID)
 		_, _, _ = s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
 			now := time.Now().UTC()
-			v.Reviews, v.StalledReworkRounds = []TaskReview{{At: now, Verdict: reviewRework, By: reviewerBy, Round: 1}, {At: now, Verdict: reviewRework, ReworkKind: reworkSubstantiveNew, Round: 2}, {At: now, Verdict: reviewRework, By: reviewerBy, Round: 3}}, 0
+			v.Reviews, v.StalledReworkRounds = []TaskReview{{At: now, Verdict: todobook.ReviewRework, By: reviewerBy, Round: 1}, {At: now, Verdict: todobook.ReviewRework, ReworkKind: reworkSubstantiveNew, Round: 2}, {At: now, Verdict: todobook.ReviewRework, By: reviewerBy, Round: 3}}, 0
 			return true
 		})
 		n.answer(f, a.SessionID, "P0 bug\n<review-findings count=\"1\" blocking=\"1\"/>")
 		s.autoReviewTurnEnded(ctx, "box", a.SessionID)
-		if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending || v.AutoReview.Outcome != assistantwire.AutoReviewOutcomeReworkCapReached || v.AutoReview.Blocking != 1 {
+		if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending || v.AutoReview.Outcome != assistantwire.AutoReviewOutcomeReworkCapReached || v.AutoReview.Blocking != 1 {
 			t.Fatalf("expected rework_cap_reached: state=%q review=%+v", v.State, v.AutoReview)
 		}
 		s2, f2, todo2, _ := supervisedReview(t)
@@ -1198,12 +1196,12 @@ func TestAutoReviewGovernancePR2(t *testing.T) {
 		f2.mu.Unlock()
 		f2.setSessions("box", reviewWorker(proto.StatusIdle), proto.Session{SessionID: a2.SessionID, MachineID: "box", Cwd: reviewCopy, Agent: "claude", Status: proto.StatusWorking})
 		s2.autoReviewTick(ctx, a2.StartedAt.Add(30*time.Second))
-		if v := todoNow(s2, todo2.ID).Supervision; v.State != reviewPending || v.AutoReview.Outcome != assistantwire.AutoReviewOutcomeBudgetExceeded || v.AutoReview.ToolCalls != 3 {
+		if v := todoNow(s2, todo2.ID).Supervision; v.State != todobook.ReviewPending || v.AutoReview.Outcome != assistantwire.AutoReviewOutcomeBudgetExceeded || v.AutoReview.ToolCalls != 3 {
 			t.Fatalf("expected budget_exceeded: state=%q review=%+v", v.State, v.AutoReview)
 		}
 		e := directionFilingEnv(t, nil)
-		if code, _ := doRoute(t, e.s, http.MethodPut, "/api/v1/assistant/directions/conv_lead_a/auto-review-policy", `{"auto_review_policy":"before_leader"}`, roleFull); code != http.StatusOK || e.s.directionOf("conv_lead_a").AutoReviewPolicy != assistantwire.AutoReviewPolicyBeforeLeader {
-			t.Fatalf("PUT policy failed: code=%d policy=%q", code, e.s.directionOf("conv_lead_a").AutoReviewPolicy)
+		if code, _ := doRoute(t, e.s, http.MethodPut, "/api/v1/assistant/directions/conv_lead_a/auto-review-policy", `{"auto_review_policy":"before_leader"}`, roleFull); code != http.StatusOK || e.s.directions().Of("conv_lead_a").AutoReviewPolicy != assistantwire.AutoReviewPolicyBeforeLeader {
+			t.Fatalf("PUT policy failed: code=%d policy=%q", code, e.s.directions().Of("conv_lead_a").AutoReviewPolicy)
 		}
 		if res := e.s.toolPersonaSettings(ctx, ToolCall{MachineID: "box", SessionID: "conv_lead_a"}, json.RawMessage(`{"action":"set","key":"direction.conv_lead_a.auto_review_policy","value":"off"}`)); !res.IsError {
 			t.Fatalf("direction lead must not set own auto_review_policy: %+v", res)
@@ -1229,7 +1227,7 @@ func TestAutoReviewGovernancePR2(t *testing.T) {
 		if _, err := s4.editTodo(ctx, todo4.ID, db.TodoEdit{Done: &doneTrue}); err != nil {
 			t.Fatalf("human editTodo close: %v", err)
 		}
-		var heldPending *superviseSignal
+		var heldPending *supervisequeue.Signal
 		defer func() {
 			if heldPending != nil {
 				t.Logf("cancelled auto-review left held done report pending: %+v", *heldPending)
@@ -1239,7 +1237,7 @@ func TestAutoReviewGovernancePR2(t *testing.T) {
 			s4.supervise.mu.Lock()
 			heldPending = nil
 			for _, g := range s4.supervise.pending {
-				if g.Todo == todo4.ID && g.Kind == sigReport && g.Report == upReportDone {
+				if g.Todo == todo4.ID && g.Kind == supervisequeue.SigReport && g.Report == supervisequeue.UpReportDone {
 					heldPending = &g
 					break
 				}

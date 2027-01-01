@@ -13,7 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
+	"github.com/nwverse/persona/server/internal/assistant/settings/mainbackground"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
@@ -21,16 +27,17 @@ import (
 )
 
 func laterSendsCount(s *Service) int {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return len(b.st.LaterSends)
+	var st savedRelay
+	if _, err := s.store().Setting(context.Background(), relayStateKey, &st); err != nil {
+		panic(err)
+	}
+	return len(st.LaterSends)
 }
 
-func storedRelayState(t *testing.T, st Store) relayState {
+func storedRelayState(t *testing.T, st Store) savedRelay {
 	t.Helper()
-	var rs relayState
-	if _, err := st.Setting(context.Background(), relayKey, &rs); err != nil {
+	var rs savedRelay
+	if _, err := st.Setting(context.Background(), relayStateKey, &rs); err != nil {
 		t.Fatalf("read stored relay state: %v", err)
 	}
 	return rs
@@ -56,7 +63,7 @@ func reportConv1(s *Service, id, outcome string) {
 
 func keepConv1Later(t *testing.T, s *Service, text string) {
 	t.Helper()
-	if _, ok := s.keepRelayLater("conv1", relayMsg{From: "conv2", FromTitle: "Lead", Text: text, At: time.Now().UTC()}); !ok {
+	if _, ok := s.keepRelayLater("conv1", relay.Message{From: "conv2", FromTitle: "Lead", Text: text, At: time.Now().UTC()}); !ok {
 		t.Fatalf("could not keep quiet note %q", text)
 	}
 }
@@ -92,7 +99,7 @@ func sentTextFor(f *fakeHub, id string) string {
 // <persona-context> block, consumes them (and deletes its owner: LaterSends reservation) only once the node accepts
 // the message, and publishes a snapshot that clears queuedRelays without starting any extra manager turn.
 func TestOwnerSendCarriesAndDrainsQuietRelay(t *testing.T) {
-	st, relay := newCountingRelayStore()
+	st, saves := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
 	f.known["conv2"] = true
 	f.setSessions("server",
@@ -102,7 +109,7 @@ func TestOwnerSendCarriesAndDrainsQuietRelay(t *testing.T) {
 	if _, err := s.toolConversationSend(context.Background(), "conv2", []byte(`{"id":"conv1","text":"Quiet sync: PR is green.","wake":false}`)); err != nil {
 		t.Fatal(err)
 	}
-	if labels, ok := s.queuedRelays(); !ok || len(labels["conv1"]) != 1 || !strings.Contains(labels["conv1"][0], "Quiet sync: PR is green.") {
+	if labels, ok := s.relays.WaitingSenders(context.Background()); !ok || len(labels["conv1"]) != 1 || !strings.Contains(labels["conv1"][0], "Quiet sync: PR is green.") {
 		t.Fatalf("queuedRelays before owner send = %v, %v", labels, ok)
 	}
 	if got := snapshotQueuedFor(f.lastSnapshot(), "conv1"); len(got) != 1 {
@@ -116,8 +123,8 @@ func TestOwnerSendCarriesAndDrainsQuietRelay(t *testing.T) {
 		t.Fatalf("owner send payload did not prepend quiet relay context:\n%s", payload)
 	}
 	// User-visible body extraction and chat search keep only what the user typed, never raw <persona-context> markup.
-	if got := strings.TrimSpace(stripContext(payload)); got != "Check the latest status." {
-		t.Fatalf("stripContext = %q, want user text only", got)
+	if got := strings.TrimSpace(channelpace.ClipContext(payload)); got != "Check the latest status." {
+		t.Fatalf("channelpace.ClipContext = %q, want user text only", got)
 	}
 	if indexed, ok := searchtext.IndexText(proto.Item{Role: "user", Kind: proto.KindText, ClientMsgID: "owner-msg-1", Text: payload}); !ok || indexed != "Check the latest status." {
 		t.Fatalf("searchtext.IndexText = %q, %v; want user text only", indexed, ok)
@@ -142,7 +149,7 @@ func TestOwnerSendCarriesAndDrainsQuietRelay(t *testing.T) {
 	f.mu.Lock()
 	snapsBefore := len(f.snaps)
 	f.mu.Unlock()
-	writesBeforeSettle := relay.writes()
+	writesBeforeSettle := saves.writes()
 
 	reportConv1(s, "owner-msg-1", assistantwire.ConversationDelivered)
 
@@ -153,14 +160,14 @@ func TestOwnerSendCarriesAndDrainsQuietRelay(t *testing.T) {
 	if n := laterSendsCount(s); n != 0 {
 		t.Fatalf("LaterSends after ConversationDelivered = %d, want 0", n)
 	}
-	if got := relay.writes() - writesBeforeSettle; got != 1 {
+	if got := saves.writes() - writesBeforeSettle; got != 1 {
 		t.Fatalf("settlement relay writes = %d, want 1 combined save", got)
 	}
 	persisted := storedRelayState(t, st)
 	if len(persisted.Later) != 0 || len(persisted.LaterSends) != 0 {
 		t.Fatalf("persisted relay state not cleared after delivery: Later=%+v LaterSends=%+v", persisted.Later, persisted.LaterSends)
 	}
-	if labels, ok := s.queuedRelays(); !ok || len(labels["conv1"]) != 0 {
+	if labels, ok := s.relays.WaitingSenders(context.Background()); !ok || len(labels["conv1"]) != 0 {
 		t.Fatalf("queuedRelays after delivery = %v, %v; want empty", labels, ok)
 	}
 	f.mu.Lock()
@@ -180,11 +187,11 @@ func TestOwnerSendCarriesAndDrainsQuietRelay(t *testing.T) {
 // Reproduces the high-rate owner messaging scenario: 300 delivered owner sends with nothing queued write nothing to
 // LaterSends, trigger zero relay state saves, and keep the serialized relay state at 2 B ("{}").
 func TestOwnerSendEmptyQueueZeroRelayWritesAndNoBloat(t *testing.T) {
-	st, relay := newCountingRelayStore()
-	if err := st.memStore.PutSetting(context.Background(), relayKey, relayState{}); err != nil {
+	st, saves := newCountingRelayStore()
+	if err := st.memStore.PutSetting(context.Background(), relayStateKey, savedRelay{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(relay.raw()); got != 2 {
+	if got := len(saves.raw()); got != 2 {
 		t.Fatalf("initial relay state size = %d B, want 2 B", got)
 	}
 	s, f := newQuietServiceOn(t, st)
@@ -198,19 +205,18 @@ func TestOwnerSendEmptyQueueZeroRelayWritesAndNoBloat(t *testing.T) {
 		}
 		reportConv1(s, id, assistantwire.ConversationDelivered)
 	}
-	if got := relay.writes(); got != 0 {
+	if got := saves.writes(); got != 0 {
 		t.Fatalf("relay state written %d times across %d empty-queue owner sends, want 0", got, sends)
 	}
 	if got := laterSendsCount(s); got != 0 {
 		t.Fatalf("LaterSends = %d after %d empty-queue owner sends, want 0", got, sends)
 	}
-	if raw := relay.raw(); len(raw) != 2 || string(raw) != "{}" {
+	if raw := saves.raw(); len(raw) != 2 || string(raw) != "{}" {
 		t.Fatalf("relay state bloated to %d B (%q), want 2 B (\"{}\")", len(raw), string(raw))
 	}
 	reloaded, _ := newQuietServiceOn(t, st)
-	reloaded.relays.mu.Lock()
-	ok, reloadedCount := reloaded.relayLocked(context.Background()), len(reloaded.relays.st.LaterSends)
-	reloaded.relays.mu.Unlock()
+	rs := relayNow(t, reloaded)
+	ok, reloadedCount := reloaded.relays.EnsureLoaded(context.Background()), len(rs.LaterSends)
 	if !ok || reloadedCount != 0 {
 		t.Fatalf("reloaded LaterSends = %d (ok=%v), want 0", reloadedCount, ok)
 	}
@@ -310,21 +316,21 @@ func TestOwnerSendRetryIdempotentAndPreservesNewQuietRelays(t *testing.T) {
 		if len(laterFor(settled, "conv1")) != 0 || laterSendsCount(settled) != 0 {
 			t.Fatalf("next send did not clear Later/LaterSends: Later=%+v LaterSends=%d", laterFor(settled, "conv1"), laterSendsCount(settled))
 		}
-		if labels, ok := settled.queuedRelays(); !ok || len(labels["conv1"]) != 0 {
+		if labels, ok := settled.relays.WaitingSenders(context.Background()); !ok || len(labels["conv1"]) != 0 {
 			t.Fatalf("queuedRelays still non-empty: %v, %v", labels, ok)
 		}
 	})
 
 	t.Run("initially_empty_after_failed_send", func(t *testing.T) {
-		st, relay := newCountingRelayStore()
+		st, saves := newCountingRelayStore()
 		s, f := newQuietServiceOn(t, st)
 		setIdleConv1(f)
 
 		if firstText := sendOwnerText(t, s, "Owner prompt", "empty-fail-1"); firstText != "Owner prompt" {
 			t.Fatalf("unexpected context on empty Later: %q", firstText)
 		}
-		if relay.writes() != 0 || laterSendsCount(s) != 0 {
-			t.Fatalf("empty-queue send wrote relay state: writes=%d LaterSends=%d", relay.writes(), laterSendsCount(s))
+		if saves.writes() != 0 || laterSendsCount(s) != 0 {
+			t.Fatalf("empty-queue send wrote relay state: writes=%d LaterSends=%d", saves.writes(), laterSendsCount(s))
 		}
 
 		// Refused before typing: nothing reached the node. A quiet relay arrives before the retry.
@@ -342,14 +348,14 @@ func TestOwnerSendRetryIdempotentAndPreservesNewQuietRelays(t *testing.T) {
 	})
 
 	t.Run("initially_empty_in_doubt_owner_retry", func(t *testing.T) {
-		st, relay := newCountingRelayStore()
+		st, saves := newCountingRelayStore()
 		s, f := newQuietServiceOn(t, st)
 		setIdleConv1(f)
 
 		// Attempt 1 had nothing queued and ended with unknown outcome; hub keeps it with CodeDeliveryUnknown (TriedAt set).
 		_ = sendOwnerText(t, s, "Did this land?", "empty-doubt-1")
-		if relay.writes() != 0 || laterSendsCount(s) != 0 {
-			t.Fatalf("empty-queue send wrote relay state: writes=%d LaterSends=%d", relay.writes(), laterSendsCount(s))
+		if saves.writes() != 0 || laterSendsCount(s) != 0 {
+			t.Fatalf("empty-queue send wrote relay state: writes=%d LaterSends=%d", saves.writes(), laterSendsCount(s))
 		}
 		reportConv1(s, "empty-doubt-1", assistantwire.ConversationUnknown)
 		keepUndeliveredConv1(t, s, "Did this land?", "empty-doubt-1", assistantwire.CodeDeliveryUnknown, time.Now().Add(-time.Second))
@@ -375,21 +381,21 @@ func TestOwnerSendRetryIdempotentAndPreservesNewQuietRelays(t *testing.T) {
 	})
 }
 
-// Unnamed owner sends (no client_msg_id) lack a durable settlement key so they leave relayState.Later untouched
+// Unnamed owner sends (no client_msg_id) lack a durable settlement key so they leave savedRelay.Later untouched
 // instead of risking non-idempotent duplicate carry, and non-assistant Agent sessions never attach or consume quiet
 // relays even if SendParams is invoked.
 func TestOwnerSendWithoutClientMsgIDAndNonAssistantGuard(t *testing.T) {
-	st, relay := newCountingRelayStore()
+	st, saves := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
 	f.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "agent1", MachineID: "server", Assistant: false, PaneID: "%1", Status: proto.StatusIdle},
 	)
 	keepConv1Later(t, s, "Needs named delivery.")
-	if _, ok := s.keepRelayLater("agent1", relayMsg{From: "conv2", FromTitle: "Lead", Text: "Must stay untouched.", At: time.Now().UTC()}); !ok {
+	if _, ok := s.keepRelayLater("agent1", relay.Message{From: "conv2", FromTitle: "Lead", Text: "Must stay untouched.", At: time.Now().UTC()}); !ok {
 		t.Fatal("could not keep agent1 note")
 	}
-	writesBefore := relay.writes()
+	writesBefore := saves.writes()
 
 	// Non-assistant Agent session is unaffected.
 	agentParams, err := requestSendParams(t, s, "server", "agent1", map[string]any{"text": "Run tests", "client_msg_id": "agent-1"})
@@ -401,7 +407,7 @@ func TestOwnerSendWithoutClientMsgIDAndNonAssistantGuard(t *testing.T) {
 	}
 	s.ConversationSent(context.Background(), ConversationSent{MachineID: "server", SessionID: "agent1", ClientMsgID: "agent-1", Outcome: assistantwire.ConversationDelivered})
 	if len(laterFor(s, "agent1")) != 1 {
-		t.Fatal("non-assistant session modified relayState.Later")
+		t.Fatal("non-assistant session modified savedRelay.Later")
 	}
 
 	// Repeated unnamed owner sends (no client_msg_id) neither attach quiet context nor mutate Later/LaterSends.
@@ -413,9 +419,9 @@ func TestOwnerSendWithoutClientMsgIDAndNonAssistantGuard(t *testing.T) {
 		}
 		reportConv1(s, "", assistantwire.ConversationDelivered)
 	}
-	if len(laterFor(s, "conv1")) != 1 || laterSendsCount(s) != 0 || relay.writes() != writesBefore {
+	if len(laterFor(s, "conv1")) != 1 || laterSendsCount(s) != 0 || saves.writes() != writesBefore {
 		t.Fatalf("unnamed sends disturbed relay state: Later=%d LaterSends=%d extraWrites=%d",
-			len(laterFor(s, "conv1")), laterSendsCount(s), relay.writes()-writesBefore)
+			len(laterFor(s, "conv1")), laterSendsCount(s), saves.writes()-writesBefore)
 	}
 
 	// Next named owner send carries and drains the quiet relay cleanly.
@@ -519,7 +525,7 @@ func TestOwnerSendReusedClientMsgIDNonCarryingDoesNotDropQuietRelay(t *testing.T
 		reportConv1(seed, "degrade-reuse-1", assistantwire.ConversationFailed)
 
 		// Manager restarts during a transient relay read outage; attempt 2 degrades and sends without quiet relays.
-		st.FailKey(relayKey, errors.New("transient read failure"))
+		st.FailKey(relayStateKey, errors.New("transient read failure"))
 		s, f := newQuietServiceOn(t, st)
 		setIdleConv1(f)
 		if degraded := sendOwnerText(t, s, "Try 2", "degrade-reuse-1"); degraded != "Try 2" {
@@ -527,7 +533,7 @@ func TestOwnerSendReusedClientMsgIDNonCarryingDoesNotDropQuietRelay(t *testing.T
 		}
 
 		// Storage recovers before ConversationDelivered arrives: must NOT drop Q1 (which Try 2 never carried).
-		st.FailKey(relayKey, nil)
+		st.FailKey(relayStateKey, nil)
 		reportConv1(s, "degrade-reuse-1", assistantwire.ConversationDelivered)
 		if left := laterFor(s, "conv1"); len(left) != 1 || left[0].Text != "Must survive degraded retry." {
 			t.Fatalf("degraded delivery dropped uncarried quiet relay: %+v", left)
@@ -609,46 +615,11 @@ func TestOwnerSendUndeliveredRetryAndLandedDrainQuietRelay(t *testing.T) {
 	}
 }
 
-// Unsettled owner: reservations expire after ownerLaterKeep (24h, matching undeliveredGiveUp), while manager
-// assistant.send once_id reservations stay until relayLaterKeep (7d).
-func TestOwnerRelayLaterExpiresSoonerThanManagerOnceID(t *testing.T) {
-	s, _ := newQuietService(t)
-	now := time.Now().UTC()
-	ownerFresh := keptwatch.CarryKey("conv1", keptwatch.OwnerOnce("fresh-owner"))
-	ownerStale := keptwatch.CarryKey("conv1", keptwatch.OwnerOnce("stale-owner"))
-	managerOnce := keptwatch.CarryKey("conv1", "manager-once-1")
-
-	b := &s.relays
-	b.mu.Lock()
-	s.relayLocked(context.Background())
-	b.st.LaterSends = map[string]relayLaterSend{
-		ownerFresh:  {At: now.Add(-ownerLaterKeep + time.Hour), Text: "fresh"},
-		ownerStale:  {At: now.Add(-ownerLaterKeep - time.Hour), Text: "stale"},
-		managerOnce: {At: now.Add(-ownerLaterKeep - time.Hour), Text: "manager"},
-	}
-	s.pruneRelayLaterLocked(now)
-	_, hasFresh := b.st.LaterSends[ownerFresh]
-	_, hasStale := b.st.LaterSends[ownerStale]
-	_, hasManager := b.st.LaterSends[managerOnce]
-	b.mu.Unlock()
-	if !hasFresh || hasStale || !hasManager {
-		t.Fatalf("unexpected prune result: fresh=%v stale=%v manager=%v", hasFresh, hasStale, hasManager)
-	}
-
-	b.mu.Lock()
-	s.pruneRelayLaterLocked(now.Add(relayLaterKeep))
-	_, hasManagerAfterWeek := b.st.LaterSends[managerOnce]
-	b.mu.Unlock()
-	if hasManagerAfterWeek {
-		t.Fatal("manager once_id reservation survived past relayLaterKeep (7d)")
-	}
-}
-
 // When nothing is queued or relay state cannot be read, an owner's own message is never blocked by relay storage
 // failures; when quiet messages ARE waiting and saving the carry reservation fails, the send still fails closed.
 func TestOwnerSendStorageResilienceVsCarryFailClosed(t *testing.T) {
 	t.Run("empty_queue_ignores_write_failure", func(t *testing.T) {
-		st, relay := newCountingRelayStore()
+		st, saves := newCountingRelayStore()
 		s, f := newQuietServiceOn(t, st)
 		setIdleConv1(f)
 		st.FailPuts(errors.New("database read-only"))
@@ -656,8 +627,8 @@ func TestOwnerSendStorageResilienceVsCarryFailClosed(t *testing.T) {
 		if got := sendOwnerText(t, s, "Still works when relay store is read-only", "empty-readonly-1"); got != "Still works when relay store is read-only" {
 			t.Fatalf("unexpected text: %q", got)
 		}
-		if relay.writes() != 0 {
-			t.Fatalf("empty-queue send attempted %d relay writes, want 0", relay.writes())
+		if saves.writes() != 0 {
+			t.Fatalf("empty-queue send attempted %d relay writes, want 0", saves.writes())
 		}
 	})
 
@@ -667,14 +638,11 @@ func TestOwnerSendStorageResilienceVsCarryFailClosed(t *testing.T) {
 		keepConv1Later(t, seed, "Safe while unreadable.")
 
 		// Fresh service started while relay state is unreadable: owner message goes through without quiet context.
-		st.FailKey(relayKey, errors.New("corrupt relay setting"))
+		st.FailKey(relayStateKey, errors.New("corrupt relay setting"))
 		s, f := newQuietServiceOn(t, st)
 		setIdleConv1(f)
-		s.relays.mu.Lock()
-		loaded := s.relays.loaded
-		s.relays.mu.Unlock()
-		if loaded {
-			t.Fatal("expected relay state to stay unloaded while relayKey fails to read")
+		if s.relays.EnsureLoaded(context.Background()) {
+			t.Fatal("expected relay state to stay unloaded while relayStateKey fails to read")
 		}
 
 		if got := sendOwnerText(t, s, "User message during relay outage", "unreadable-1"); got != "User message during relay outage" {
@@ -683,7 +651,7 @@ func TestOwnerSendStorageResilienceVsCarryFailClosed(t *testing.T) {
 		reportConv1(s, "unreadable-1", assistantwire.ConversationDelivered)
 
 		// Once relay storage recovers, the queued message is still intact and carried by the next owner send.
-		st.FailKey(relayKey, nil)
+		st.FailKey(relayStateKey, nil)
 		nextText := sendOwnerText(t, s, "After recovery", "recovered-1")
 		if !strings.Contains(nextText, "Safe while unreadable.") || !strings.HasSuffix(nextText, "\nAfter recovery") {
 			t.Fatalf("queued quiet relay was lost during read outage: %q", nextText)
@@ -716,16 +684,16 @@ func TestOwnerSendCarrySaveFailureRefusesBeforeNodeWrite(t *testing.T) {
 // switch off every message is sent as before. A kept message goes in with the next message the conversation gets
 // anyway, as every wake: false message does.
 func TestMainBackgroundHoldsTurnKeepsBackgroundWorkOutOfTheMainRound(t *testing.T) {
-	background := []relayMsg{
+	background := []relay.Message{
 		{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "routine report"},
-		{From: "supervise", Tool: superviseTool, Text: "📋 督办"},
-		{From: "task1", FromTitle: "任务「x」", Tool: noticeTool, State: "done", Text: "done"},
-		{From: "s1", Tool: spawnNoticeTool, Text: "spawned ended"},
+		{From: "supervise", Tool: relay.SuperviseTool, Text: "📋 督办"},
+		{From: "task1", FromTitle: "任务「x」", Tool: relay.NoticeTool, State: "done", Text: "done"},
+		{From: "s1", Tool: relay.SpawnNoticeTool, Text: "spawned ended"},
 	}
-	atOnce := []relayMsg{
-		{From: "supervise", Tool: superviseTool, Urgent: true, Text: "needs you"},
-		{From: "s2", Tool: spawnNoticeTool, State: "failed", Text: "spawned failed"},
-		{From: "conv2", Tool: "conversation_send", Quote: &relayRequest{BriefRequest: BriefRequest{Text: "the owner said"}}, Text: "handed over"},
+	atOnce := []relay.Message{
+		{From: "supervise", Tool: relay.SuperviseTool, Urgent: true, Text: "needs you"},
+		{From: "s2", Tool: relay.SpawnNoticeTool, State: "failed", Text: "spawned failed"},
+		{From: "conv2", Tool: "conversation_send", Quote: &quoteverify.Request{BriefRequest: briefs.BriefRequest{Text: "the owner said"}}, Text: "handed over"},
 		{From: "conv2", Tool: "conversation_send", Handover: "h1", Text: "handed over"},
 		{From: "s1", Tool: "notify_user", Text: "the owner asked to be told"},
 		{From: "conv2", Tool: "conversation_send", Priority: "urgent", Text: "urgent notice"},
@@ -734,7 +702,7 @@ func TestMainBackgroundHoldsTurnKeepsBackgroundWorkOutOfTheMainRound(t *testing.
 		t.Run(map[bool]string{true: "switch on", false: "off (the default)"}[on], func(t *testing.T) {
 			s, f := newQuietServiceOn(t, &memStore{})
 			if on {
-				setSettings(t, s, func(v *Settings) { v.MainBackgroundHoldsTurn = ptr(true) })
+				setSettings(t, s, func(v *Settings) { v.MainBackground.Turn(mainbackground.HoldsTurnKey, true) })
 			}
 			f.mu.Lock()
 			f.known["conv2"] = true
@@ -744,7 +712,7 @@ func TestMainBackgroundHoldsTurnKeepsBackgroundWorkOutOfTheMainRound(t *testing.
 				proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 			)
 			ctx := context.Background()
-			relay := func(msg relayMsg) {
+			relay := func(msg relay.Message) {
 				msg.At = time.Now().UTC()
 				if err := s.tryDirectRelay(ctx, "server", "conv1", &msg); err != nil {
 					t.Fatalf("%s: %v", msg.Tool, err)
@@ -753,7 +721,7 @@ func TestMainBackgroundHoldsTurnKeepsBackgroundWorkOutOfTheMainRound(t *testing.
 			for _, msg := range background {
 				relay(msg)
 			}
-			kept, ok := s.queuedRelays()
+			kept, ok := s.relays.WaitingSenders(context.Background())
 			if !ok {
 				t.Fatal("the relay state could not be read")
 			}
@@ -786,19 +754,19 @@ func TestMainBackgroundHoldsTurnExemptsTodoDeliveryOutbox(t *testing.T) {
 	st := newCASTestStore()
 	s, f := newQuietServiceOn(t, st)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-	setSettings(t, s, func(v *Settings) { v.MainBackgroundHoldsTurn = ptr(true) })
+	setSettings(t, s, func(v *Settings) { v.MainBackground.Turn(mainbackground.HoldsTurnKey, true) })
 	busy := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	f.setSessions("server", busy)
 	todo := createRequestAndPiece(t, s, "conv1", "Routine review", "", "", nil)
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.Supervisor, v.State, v.DoneWhen = "conv1", reviewPending, []string{"done"}
+		v.Supervisor, v.State, v.DoneWhen = "conv1", todobook.ReviewPending, []string{"done"}
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
-	g := superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "round-1", Detail: "routine review"}
-	if g.waitsOnDecision() {
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "round-1", Detail: "routine review"}
+	if relay.WaitsOnDecision(g) {
 		t.Fatal("test signal must be non-urgent so only TodoDeliveryID exempts it from holdMainBackground")
 	}
 	key := wakeDeliveryKey(g)
@@ -808,8 +776,8 @@ func TestMainBackgroundHoldsTurnExemptsTodoDeliveryOutbox(t *testing.T) {
 	setSuperviseTimingsForTest(s, shortSuperviseTimings)
 	s.sendDigest(ctx)
 	setSuperviseTimingsForTest(s, heldSuperviseTimings())
-	if s.queuedFor("conv1") != 1 || len(laterFor(s, "conv1")) != 0 {
-		t.Fatalf("busy main queue=%d later=%d, want 1 and 0", s.queuedFor("conv1"), len(laterFor(s, "conv1")))
+	if s.relays.QueueCount("conv1") != 1 || len(laterFor(s, "conv1")) != 0 {
+		t.Fatalf("busy main queue=%d later=%d, want 1 and 0", s.relays.QueueCount("conv1"), len(laterFor(s, "conv1")))
 	}
 	if err := s.replayTodoOutbox(ctx); err != nil {
 		t.Fatal(err)
@@ -819,8 +787,8 @@ func TestMainBackgroundHoldsTurnExemptsTodoDeliveryOutbox(t *testing.T) {
 	}
 	f.setSessions("server", idle)
 	drainRelayTest(t, s, idle)
-	if len(laterFor(s, "conv1")) != 0 || s.queuedFor("conv1") != 0 || len(f.notices()) != 1 {
-		t.Fatalf("after drain: later=%d queue=%d notices=%d, want 0, 0, 1", len(laterFor(s, "conv1")), s.queuedFor("conv1"), len(f.notices()))
+	if len(laterFor(s, "conv1")) != 0 || s.relays.QueueCount("conv1") != 0 || len(f.notices()) != 1 {
+		t.Fatalf("after drain: later=%d queue=%d notices=%d, want 0, 0, 1", len(laterFor(s, "conv1")), s.relays.QueueCount("conv1"), len(f.notices()))
 	}
 	box := todoruntime.NewOutbox(st)
 	if e, found, err := box.Lookup(ctx, key); err != nil || !found || e.State() != todoruntime.Acked() {
@@ -835,7 +803,7 @@ func TestMainBackgroundHoldsTurnExemptsTodoDeliveryOutbox(t *testing.T) {
 	if len(laterFor(s, "conv1")) != 0 || len(f.notices()) != 1 || len(pendingKinds(s, todo.ID)) != 0 {
 		t.Fatalf("post-ack replay produced duplicate: later=%d notices=%d pending=%v", len(laterFor(s, "conv1")), len(f.notices()), pendingKinds(s, todo.ID))
 	}
-	direct := relayMsg{From: "supervise", Tool: superviseTool, Text: "outbox-owned direct", TodoDeliveryID: "delivery-direct", At: time.Now().UTC()}
+	direct := relay.Message{From: "supervise", Tool: relay.SuperviseTool, Text: "outbox-owned direct", TodoDeliveryID: "delivery-direct", At: time.Now().UTC()}
 	if held, err := s.holdMainBackground(ctx, "conv1", direct); held || err != nil || len(laterFor(s, "conv1")) != 0 {
 		t.Fatalf("holdMainBackground unexpectedly held TodoDeliveryID message (later=%d)", len(laterFor(s, "conv1")))
 	}

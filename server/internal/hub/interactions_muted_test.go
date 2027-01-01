@@ -23,9 +23,9 @@ func TestInteractionsCarryMutedFlag(t *testing.T) {
 		{SessionID: "allowed", SpaceName: "team"},
 	}
 	box.mu.Unlock()
-	h.fleet.mu.Lock()
-	h.byID["box"] = box
-	h.fleet.mu.Unlock()
+
+	h.reg().PutMachine("box", box)
+
 	h.mutesMu.Lock()
 	h.mutes = &Pins{Sessions: []string{"box/agentmuted"}, Spaces: []string{"box/team"}, Allowed: []string{"box/allowed"}}
 	h.mutesMu.Unlock()

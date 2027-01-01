@@ -64,6 +64,27 @@ test('the ArkTS adapter owns one NAPI handle, decodes effects and closes idempot
   assert.equal(core.flush(5000), false);
 });
 
+test('PersonaCore sync uses the executor and rejects a result after close or reopen', async () => {
+  const core = new PersonaCore();
+  const host = { changed: assert.fail, run: assert.fail };
+  const command = { kind: 'start', features: 'fixture' };
+  const reply = { state: null, actions: [] };
+  await assert.rejects(core.sync(command, assert.fail), /closed/);
+  core.open(host);
+  assert.deepEqual(await core.sync(command, async (handle, bytes) => {
+    assert.equal(handle, globalThis.handle);
+    assert.deepEqual(wire.decodeSyncCommand(bytes), command);
+    return wire.encodeSyncReply(reply);
+  }), reply);
+  const pending = Promise.withResolvers();
+  const late = core.sync(command, () => pending.promise);
+  core.close();
+  core.open(host);
+  pending.resolve(wire.encodeSyncReply(reply));
+  await assert.rejects(late, /closed/);
+  core.close();
+});
+
 test('the ArkTS adapter selects targeted wake only when supplied', () => {
   globalThis.handle = 0;
   globalThis.patchBytes = wire.encodeChatPatch({version: 1, covered: 0, history: null, has_more: null, loaded_once: false, verified: false, acked: null, ops: []});

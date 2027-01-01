@@ -41,6 +41,10 @@ type Run struct {
 	// no client_msg_id because it was sent through assistant.send.
 	Head    bool      `json:"head,omitempty"`
 	Started time.Time `json:"started"`
+	// DeliveredAt is when a message initially queued in assistant.undelivered (for example while the
+	// conversation compacted) was actually delivered to the node. WaitFrom starts post-delivery grace
+	// windows from it so a long compaction does not exhaust QuietGrace or QueuedMost prematurely.
+	DeliveredAt time.Time `json:"delivered_at,omitempty"`
 	// Seen: the conversation was seen working since (until then a quiet one may just not have started).
 	Seen bool `json:"seen,omitempty"`
 	// ReceiptPending keeps the original IDs after a missing reply. Only a matching
@@ -75,13 +79,16 @@ type Run struct {
 	ToneCard proto.ToneCardRef `json:"tone_card,omitzero"`
 }
 
-// WaitFrom is when the turn being waited on was asked for: the message, the latest hold, or the ask for an answer.
+// WaitFrom is when the turn being waited on was asked for: the message, its post-queue delivery, the latest hold, or the ask for an answer.
 func (r *Run) WaitFrom() time.Time {
-	if r.Again.After(r.Started) {
+	if r.Again.After(r.Started) && !r.DeliveredAt.After(r.Again) {
 		return r.Again
 	}
-	if r.Held && !r.HeldAt.IsZero() {
+	if r.Held && !r.HeldAt.IsZero() && !r.DeliveredAt.After(r.HeldAt) {
 		return r.HeldAt
+	}
+	if r.DeliveredAt.After(r.Started) {
+		return r.DeliveredAt
 	}
 	return r.Started
 }
@@ -146,7 +153,7 @@ func (m Message) PluginRunExt(v View) map[string]string {
 			delete(ext, key)
 		}
 	}
-	if v.Kind == KindMention {
+	if v.Kind == KindMention || m.ChatKind == ChatKindGroup || m.ChatKind == ChatKindTopic {
 		ext["public"] = "1"
 	}
 	if v.Capabilities.Threads {
@@ -254,6 +261,9 @@ func (r *Run) Fold(o *Run) {
 	}
 	if o.Started.Before(r.Started) {
 		r.Started = o.Started
+	}
+	if o.DeliveredAt.After(r.DeliveredAt) {
+		r.DeliveredAt = o.DeliveredAt
 	}
 	r.Folded = append(append(r.Folded, o.Folded...), Folded{ReplyTo: o.ReplyTo, Ext: o.Ext})
 	r.MsgIDs = append(slices.Clone(o.MsgIDs), r.MsgIDs...)
@@ -539,6 +549,10 @@ func (r *Run) Find(items []proto.Item, holds func(proto.Item) bool) (int, bool) 
 		holds = func(it proto.Item) bool { return strings.Contains(it.Text, r.Probe) }
 	}
 	waitFrom := r.WaitFrom()
+	// Legacy compatibility for older nodes that do not echo client_msg_id on the first (cached) read:
+	// allow Probe matching only when the item carries no client_msg_id at all (or the run has no MsgIDs).
+	// Items carrying a different client_msg_id are always rejected; live fallback clears Probe so only
+	// exact original client_msg_id matching is permitted.
 	for i, it := range items {
 		if it.Role == "user" && it.Kind == proto.KindText && (len(r.MsgIDs) == 0 || it.ClientMsgID == "") &&
 			(it.TS.IsZero() || !it.TS.Before(waitFrom)) && holds(it) {

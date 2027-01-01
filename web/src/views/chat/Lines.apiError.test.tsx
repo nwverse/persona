@@ -7,17 +7,20 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { parseAPIError } from "../../lib/api-errors";
-import { turnErrorFix } from "../../lib/readiness";
+import { turnErrorFix as fixWith } from "../../lib/readiness";
+import * as help from "../../lib/turn-error-help";
 import { recoveryExhausted } from "../../lib/model-fallback";
 import { usageLimitClock } from "../../lib/usage-limit";
 import type { ChatLine } from "../../lib/turns";
 import type { Item } from "../../lib/types";
+import { turnErrorHelp } from "../after-paint";
 import { APIErrorDetails, ChatLineView, ErrorBanner, errorKey } from "./Lines";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-beforeAll(async () => { await APIErrorDetails.preload(); });
+beforeAll(async () => { await Promise.all([APIErrorDetails.preload(), turnErrorHelp.load()]); });
 
+const turnErrorFix = (code: string, launcher?: string) => fixWith(code, launcher, help);
 type ErrorLine = Extract<ChatLine, { kind: "apiError" }>;
 function line(text: string): ErrorLine {
   const item = { id: "e1", seq: 1, role: "assistant", kind: "text", text } as Item;
@@ -45,6 +48,22 @@ describe("a model error's fix", () => {
     const repair = [...host.querySelectorAll("button")].find((b) => b.textContent === "修复")!;
     act(() => repair.click());
     expect(location.pathname + location.search).toBe("/settings?tab=models&launcher=team-relay");
+    act(() => root.unmount());
+    host.remove();
+    history.replaceState(null, "", "/");
+  });
+
+  it("opens the Add Provider wizard when Fix it repairs not_logged_in on built-in claude (#48913)", () => {
+    history.replaceState(null, "", "/");
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const fix = turnErrorFix("not_logged_in", "claude");
+    act(() => root.render(<ErrorBanner line={line("Not logged in · Please run /login")} onDismiss={() => {}} assistant fix={fix} />));
+    expect(host.textContent).toContain("claude ·");
+    const repair = [...host.querySelectorAll("button")].find((b) => b.textContent === "修复")!;
+    act(() => repair.click());
+    expect(location.pathname + location.search).toBe("/settings?tab=models&add=1");
     act(() => root.unmount());
     host.remove();
     history.replaceState(null, "", "/");
@@ -80,17 +99,109 @@ describe("a model error's fix", () => {
     expect(html).not.toContain("修复");
   });
 
-  it("recognizes safeguards as requiring action and offers editing only on a supported agent chat", () => {
-    const text = "API Error: Opus 5.5's safeguards flagged this message. Details: [frontier_llm]";
+  it.each([
+    "API Error: Opus 5.5's safeguards flagged this message. Details: [frontier_llm]",
+    "API Error: 400 Request blocked due to prohibited content guidelines. Please modify your input and retry.",
+  ])("recognizes safeguards as requiring action and offers editing only on a supported agent chat: %s", (text) => {
     const info = parseAPIError(text)!;
     expect(info.code).toBe("safeguards");
     expect(info.transient).toBe(false);
     const html = banner(text, false, { onEditLastMessage: () => {} });
     expect(html).toContain("编辑上一条消息");
     expect(html).toContain("模型的安全检查拦截了这条消息");
+    expect(html).not.toContain("参数或上下文存在异常");
     expect(html).not.toContain(">重试</button>");
     expect(banner(text, false)).not.toContain("编辑上一条消息");
     expect(banner(text, true, { onEditLastMessage: () => {} })).not.toContain("编辑上一条消息");
+  });
+});
+
+describe("quoted safety classifications in 503 diagnostics (#51937)", () => {
+  const AMBIGUOUS_BODIES = [
+    '{"error":{"message":"unavailable"},"trace":{"stop_reason":"refusal"}}',
+    '{"error":{"message":"unavailable"},"trace":{"stop_reason":"content_filter"}}',
+    '{"error":{"message":"unavailable"},"input":"Example [frontier_llm]"}',
+    '{"error":{"message":"unavailable"},"request":{"note":"safety classifier refused"}}',
+    '{"error":{"message":"unavailable"},"input":"[frontier_llm] request too large"}',
+    '{"error":{"message":"unavailable"},"trace":"{\\"stop_reason\\":\\"refusal\\"}"}',
+    '{"type":"response.failed","response":{"error":{"message":"unavailable"},"input":"Example [frontier_llm]"},"trace":{"id":"t1"}}',
+  ];
+
+  it.each(AMBIGUOUS_BODIES)(
+    "keeps retry off, reports an unconfirmed cause instead of safeguards, and preserves raw details: %s",
+    (body) => {
+      const text = `API Error: 503 ${body}`;
+      const info = parseAPIError(text)!;
+      expect(info.status).toBe(503);
+      expect(info.code).toBeUndefined();
+      expect(info.transient).toBe(false);
+
+      const html = banner(text, false, { onEditLastMessage: () => {}, onCompactAndResend: () => {} });
+      expect(html).not.toContain("模型的安全检查拦截了这条消息");
+      expect(html).not.toContain("图片数量过多");
+      expect(html).not.toContain("压缩并重发");
+      expect(html).not.toContain("编辑上一条消息");
+      expect(html).not.toContain(">重试</button>");
+      expect(html).toContain("原因未确认");
+      expect(html).toContain("已关闭自动重试");
+      expect(html).toContain("详情");
+
+      const assistantHtml = banner(text, true, { onCompactAndResend: () => {} });
+      expect(assistantHtml).not.toContain("模型的安全检查拦截了这条消息");
+      expect(assistantHtml).not.toContain("图片数量过多");
+      expect(assistantHtml).not.toContain("压缩并重发");
+      expect(assistantHtml).not.toContain("换个模型");
+      expect(assistantHtml).not.toContain("重新发送");
+      expect(assistantHtml).not.toContain(">重试</button>");
+      expect(assistantHtml).toContain("原因未确认");
+
+      const host = document.createElement("div");
+      document.body.append(host);
+      const root = createRoot(host);
+      act(() => root.render(<ErrorBanner line={line(text)} onRetry={() => {}} onDismiss={() => {}} assistant={false} />));
+      act(() => [...host.querySelectorAll("button")].find((b) => b.textContent === "详情")!.click());
+      const details = host.querySelector("[data-error-details]")!;
+      expect(details.textContent).toContain("503");
+      expect(details.querySelector("pre")!.textContent).toBe(text);
+      act(() => root.unmount());
+      host.remove();
+    },
+  );
+
+  it.each([
+    '{"error":{"message":"safety classifier refused"},"trace":{"note":"unrelated diagnostic"}}',
+    '{"error":"blocked","message":"safety classifier refused","trace":{"id":"t1"}}',
+    '{"error":[{"message":"safety classifier refused"}],"trace":{"id":"t1"}}',
+    '{"type":"response.failed","response":{"error":{"message":"safety classifier refused"}},"trace":{"id":"t1"}}',
+    '{"error":{"message":"unavailable"},"stop_reason":"refusal","trace":{"note":"unrelated diagnostic"}}',
+    '{"stop_reason":"refusal","trace":{"note":"unrelated diagnostic"}}',
+    '{"stop_reason":"content_filter","trace":{"id":"t1"}}',
+    '{"stop_details":{"type":"refusal"}}',
+  ])("keeps direct safeguards attribution and stop semantics even alongside trace metadata: %s", (body) => {
+    const text = `API Error: 503 ${body}`;
+    const info = parseAPIError(text)!;
+    expect(info.status).toBe(503);
+    expect(info.code).toBe("safeguards");
+    expect(info.transient).toBe(false);
+
+    const html = banner(text, false, { onEditLastMessage: () => {} });
+    expect(html).toContain("模型的安全检查拦截了这条消息");
+    expect(html).toContain("编辑上一条消息");
+    expect(html).not.toContain(">重试</button>");
+  });
+
+  it("keeps plain 503 unavailable transient and retryable", () => {
+    const text = 'API Error: 503 {"error":{"message":"unavailable"}}';
+    const info = parseAPIError(text)!;
+    expect(info.status).toBe(503);
+    expect(info.code).toBeUndefined();
+    expect(info.transient).toBe(true);
+
+    const html = banner(text, false);
+    expect(html).toContain("模型服务暂时不可用");
+    expect(html).toContain(">重试</button>");
+    expect(html).not.toContain("模型的安全检查拦截了这条消息");
+    expect(html).not.toContain("原因未确认");
   });
 });
 
@@ -151,7 +262,6 @@ describe("a request the model service refused with its bare 400 (upstream_invali
     const details = host.querySelector("[data-error-details]")!;
     expect(details.textContent).not.toContain("请求 ID");
     expect(details.querySelector('[aria-label="复制请求 ID"]')).toBeNull();
-    act(() => [...details.querySelectorAll("button")].find((b) => b.textContent === "原文")!.click());
     expect(details.querySelector("pre")!.textContent).toBe(error);
     act(() => root.unmount());
     host.remove();
@@ -209,7 +319,7 @@ describe("a model error is cindy's error notice (#5157)", () => {
     expect(html).not.toContain("1ebd0000:7e470000");
   });
 
-  it("holds the ids, the status code, how many times and the original under Details", () => {
+  it("holds the ids, the status code, how many times and the original directly under Details in one click", () => {
     const host = document.createElement("div");
     document.body.append(host);
     const root = createRoot(host);
@@ -224,13 +334,30 @@ describe("a model error is cindy's error notice (#5157)", () => {
     expect(details.textContent).toContain("1ebd0000:7e470000");
     expect(details.textContent).toContain("502");
     expect(details.textContent).toContain("连续 3 次");
-    // the raw text is the second fold, Original, closed until asked for (DESIGN_SYSTEM.md 3.10.1)
-    expect(details.querySelector("pre")).toBeNull();
-    const original = [...details.querySelectorAll("button")].find((b) => b.textContent === "原文")!;
-    expect(original.getAttribute("aria-expanded")).toBe("false");
-    act(() => original.click());
+    // One click on Details shows the raw text directly without a nested Original toggle (#50766).
+    expect([...details.querySelectorAll("button")].some((b) => b.textContent === "原文")).toBe(false);
     expect(details.querySelector("pre")!.textContent).toBe(gpu);
     // the original's well copies it (one Copy, in its corner)
+    expect(details.querySelectorAll("[data-copy-original]")).toHaveLength(1);
+    act(() => root.unmount());
+    host.remove();
+  });
+
+  it("renders the Volcengine Ark embedded-429 RPM limit as rate-limited and opens status + request ID + raw text in one click", () => {
+    const ark =
+      "API Error: Request rejected (429) · The Requests Per Minute (RPM) limit of the associated endpoint for your account has been exceeded. Request id: 021798657328029b538a17431386f9d946dfdd644798a02e63b33";
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    act(() => root.render(<ErrorBanner line={line(ark)} onRetry={() => {}} onDismiss={() => {}} />));
+    expect(host.textContent).toContain("请求过于频繁，已触发限流");
+    expect(host.textContent).not.toContain("模型请求失败");
+    expect([...host.querySelectorAll("button")].some((b) => b.textContent === "重试")).toBe(true);
+    act(() => [...host.querySelectorAll("button")].find((b) => b.textContent === "详情")!.click());
+    const details = host.querySelector("[data-error-details]")!;
+    expect(details.textContent).toContain("021798657328029b538a17431386f9d946dfdd644798a02e63b33");
+    expect(details.textContent).toContain("429");
+    expect(details.querySelector("pre")!.textContent).toBe(ark);
     expect(details.querySelectorAll("[data-copy-original]")).toHaveLength(1);
     act(() => root.unmount());
     host.remove();
@@ -396,10 +523,10 @@ describe("image-limit turn failures (#13045)", () => {
         expect(compactBtn?.textContent).toBe("压缩并重发");
         act(() => compactBtn!.click());
         expect(onCompactAndResend).toHaveBeenCalledTimes(1);
-        // Raw error text is kept under Details › Original.
+        // Raw error text is kept directly under Details in one click.
         act(() => buttons.find((b) => b.textContent === "详情")!.click());
-        act(() => [...host.querySelectorAll<HTMLButtonElement>("[data-error-details] button")].find((b) => b.textContent === "原文")!.click());
         expect(host.querySelector("[data-error-details] pre")!.textContent).toBe(raw);
+        expect(host.querySelectorAll("[data-error-details] [data-copy-original]")).toHaveLength(1);
         act(() => root.unmount());
         host.remove();
       }
@@ -463,10 +590,10 @@ describe("context-too-long turn failures (#24951)", () => {
         expect(compactBtn?.textContent).toBe("压缩并重发");
         act(() => compactBtn!.click());
         expect(onCompactAndResend).toHaveBeenCalledTimes(1);
-        // Raw error text is kept under Details › Original.
+        // Raw error text is kept directly under Details in one click.
         act(() => buttons.find((b) => b.textContent === "详情")!.click());
-        act(() => [...host.querySelectorAll<HTMLButtonElement>("[data-error-details] button")].find((b) => b.textContent === "原文")!.click());
         expect(host.querySelector("[data-error-details] pre")!.textContent).toBe(raw);
+        expect(host.querySelectorAll("[data-error-details] [data-copy-original]")).toHaveLength(1);
         act(() => root.unmount());
         host.remove();
       }
@@ -575,5 +702,25 @@ describe("an Antigravity quota refusal (#26984)", () => {
   it("keeps the session's own limit line when the hub sends one", () => {
     const html = renderToStaticMarkup(<ChatLineView line={quotaLine()} mid="m" sid="s" expandFold={async () => {}} limit="用量上限 · 15:00 重置" />);
     expect(html).toContain("用量上限 · 15:00 重置");
+  });
+});
+
+describe("explicit account restrictions wrapped in 429 or 503 (#51866)", () => {
+  it.each([
+    'API Error: 429 {"error":{"type":"account_suspended"}}',
+    'API Error: 503 {"error":{"code":"account_disabled"}}',
+  ])("suppresses Retry and distinguishes from auth key and safeguards cards: %s", (raw) => {
+    const html = banner(raw, true, { turnErrorCode: "account_restricted" });
+    expect(html).toContain("该账号已被停用或受限");
+    expect(html).toContain("重试无法解决");
+    expect(html).not.toContain(">重试</button>");
+    expect(html).not.toContain("修复");
+    expect(html).not.toContain("换个模型");
+    expect(html).not.toContain("重新发送");
+  });
+
+  it("keeps Retry available for ordinary 429 and 503 temporarily unavailable", () => {
+    expect(banner("API Error: 429 Too Many Requests", false)).toContain(">重试</button>");
+    expect(banner("API Error: 503 temporarily unavailable", false)).toContain(">重试</button>");
   });
 });

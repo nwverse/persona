@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"io"
 	"net"
 	"net/http"
@@ -18,83 +19,20 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mdp/qrterminal/v3"
+
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/setupservice"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/update"
-
-	"github.com/mdp/qrterminal/v3"
-
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
-type MachineConfig struct {
-	// OwnerRequired prevents a dedicated local entry from falling back to the
-	// carrier when its separately persisted ownership is missing or unavailable.
-	OwnerRequired bool   `json:"owner_required,omitempty"`
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	// Trust is a retired legacy hub.json field ("personal" / "work"); kept so existing configs keep loading and are
-	// treated as ordinary personal computers.
-	Trust string `json:"trust,omitempty"`
-	// Kind: local | service (the hub dials the computer's connector, service.go) | link (the computer's persona-link
-	// dials the hub, link.go) | ssh | tailcat (tailcat only, no ssh). ssh and tailcat are kept for hub.json files that
-	// have them (docs/archive/operations/plan-hub-center.md 4).
-	Kind    string `json:"kind"`
-	SSHHost string `json:"ssh_host,omitempty"`
-	// Address is a service computer's connector, host:port (its pin and credential are in Postgres); Proxy an optional
-	// socks5://host:port the hub dials it through (a computer reachable only from behind another machine).
-	Address string `json:"address,omitempty"`
-	Proxy   string `json:"proxy,omitempty"`
-	// TailcatAddr is the machine's tailcat address (`personad node tailcat init` there): the way in when ssh does not
-	// work, e.g. a computer behind NAT (tailcat.go, docs/server/server.md "tailcat hole punching"). A secret, like the token.
-	TailcatAddr string `json:"tailcat_addr,omitempty"`
-	Icon        string `json:"icon,omitempty"`
-	// RemoteBin is the personad path on the remote machine (default ~/.persona/bin/personad).
-	RemoteBin string `json:"remote_bin,omitempty"`
-	// ClaudeConfigDirs are Claude Code config directories (CLAUDE_CONFIG_DIR of launchers) besides ~/.claude to look
-	// in for sessions; those of running claudes are found by themselves. "~/" is the remote home.
-	ClaudeConfigDirs []string            `json:"claude_config_dirs,omitempty"`
-	CodexDiscovery   *bool               `json:"codex_discovery,omitempty"`
-	CodexHomes       []string            `json:"codex_homes,omitempty"`
-	CodexServers     []proto.CodexServer `json:"codex_servers,omitempty"`
-	// Launchers adds configured wrappers or overrides the type reported by the node.
-	Launchers []assistantwire.ConfiguredLauncher `json:"launchers,omitempty"`
-	// LauncherRecovery bounds rediscovery of a missing Assistant launcher and names its only permitted substitutes.
-	LauncherRecovery *assistantwire.LauncherRecovery `json:"launcher_recovery,omitempty"`
-	// Botmux false: the machine's node does not list botmux's sessions and never runs botmux (docs/integrations/engines.md "botmux");
-	// unset lists them, as before.
-	Botmux *bool `json:"botmux,omitempty"`
-	// PersonaStartedSessionsOnly limits Agents listings to sessions started by Persona on this computer.
-	PersonaStartedSessionsOnly bool `json:"persona_started_sessions_only,omitempty"`
-	// HerdrAutostart false: the machine's node never starts herdr's server itself when it is not running
-	// (docs/integrations/engines.md "When herdr is not running"); unset starts it when needed.
-	HerdrAutostart *bool `json:"herdr_autostart,omitempty"`
-	// HerdrAutoinstall true: when the machine has no herdr, the node's own starts (at node start, before a start or
-	// resume) install the pinned herdr first (docs/integrations/engines.md "When herdr is not installed"); unset only the Agents list's "Start" does.
-	HerdrAutoinstall bool `json:"herdr_autoinstall,omitempty"`
-	// ClaudeGlobalHooks true: the machine's node puts report-only hooks into its default claude config directory's
-	// settings.json, so the sessions Persona did not start report their turns and cards too (docs/integrations/claude-integration.md
-	// "Global report-only hooks"). Off unless set; false (or removing the key) takes them out again.
-	ClaudeGlobalHooks bool `json:"claude_global_hooks,omitempty"`
-	// UsageWindows defaults on. Account-pool gateways are configured separately by the manager.
-	UsageWindows                  *bool    `json:"usage_windows,omitempty"`
-	UsageWindowsDisabledProviders []string `json:"usage_windows_disabled_providers,omitempty"`
-
-	// ClaudeStartDir is the CLAUDE_CONFIG_DIR the agents Persona starts with plain claude use on this machine, for a
-	// computer whose claude is logged in under a profile directory rather than ~/.claude (#1459); "~/" is the remote
-	// home. Unset, claude uses its default. Launchers (a ~/.zshrc alias, a managed one) keep their own.
-	ClaudeStartDir string `json:"claude_start_dir,omitempty"`
-	// InboxDir is where files sent to this machine to keep land (dest=inbox, phone to computer and computer to
-	// computer, docs/protocol/file-transfer.md): "~/" is the remote home, or an absolute folder in it. Unset,
-	// proto.DefaultInboxDir. The node refuses a folder the phone may not write to.
-	InboxDir string `json:"inbox_dir,omitempty"`
-	// ExtraPath are directories the machine's node puts in front of its PATH, for the tools a service's PATH lacks
-	// (#10127): "~/" is the remote home, or absolute. The node adds mise's and asdf's shims by itself.
-	ExtraPath []string `json:"extra_path,omitempty"`
-}
+// MachineConfig keeps the historical hub name for registry.Entry.
+type MachineConfig = registry.Entry
 
 // NodePackagesConfig is where the manager fetches the node builds for the computers that the hub has none of its own
 // for (docs/operations/node-update.md "Node packages", docs/operations/docker.md "Node builds"): URL is a release's dl/ (a mirror of the
@@ -176,12 +114,12 @@ type Config struct {
 	// language the hub does not know, is zh-Hans as before.
 	InitialLocale i18n.Lang `json:"initial_locale,omitempty"`
 	// ShutdownTimeoutSeconds bounds the entire shutdown, including pool closure (default 8; policy, not a latency measurement).
-	ShutdownTimeoutSeconds int              `json:"shutdown_timeout_seconds,omitempty"`
-	Listen                 string           `json:"listen"`
-	Token                  string           `json:"token"`
-	PublicURL              string           `json:"public_url"`
-	Sharing                *SharingConfig   `json:"sharing,omitempty"`
-	Artifacts              *ArtifactsConfig `json:"artifacts,omitempty"`
+	ShutdownTimeoutSeconds int                            `json:"shutdown_timeout_seconds,omitempty"`
+	Listen                 string                         `json:"listen"`
+	Token                  string                         `json:"token"`
+	PublicURL              string                         `json:"public_url"`
+	Sharing                *SharingConfig                 `json:"sharing,omitempty"`
+	Artifacts              *artifactowner.ArtifactsConfig `json:"artifacts,omitempty"`
 	// DatabaseURL points at the Postgres container (scripts/deploy/deploy.sh creates it and fills this in).
 	DatabaseURL string `json:"database_url"`
 	// The manager's own sections (managerconf.Moved: the connectors, extensions, bots, mail sign-ins, Lark, usage
@@ -211,7 +149,7 @@ type Config struct {
 
 	Security SecurityConfig `json:"security,omitempty"`
 	// Admin is who may open the admin UI (docs/operations/admin.md).
-	Admin AdminConfig `json:"admin,omitempty"`
+	Admin httpauth.AdminConfig `json:"admin,omitempty"`
 	// Tailcat tunes reaching machines over tailcat (tailcat.go).
 	Tailcat TailcatConfig `json:"tailcat,omitempty"`
 	// NodePackages is where node builds the hub has none of come from.
@@ -297,8 +235,8 @@ func LoadConfig() (*Config, error) {
 		return nil, err
 	}
 	cfg, err := readConfigFile(dir)
-	if errors.Is(err, errNoHubJSON) || errors.Is(err, errNoHubToken) {
-		if err := initConfigFile(dir); err != nil {
+	if errors.Is(err, setupservice.ErrNoHubJSON) || errors.Is(err, setupservice.ErrNoHubToken) {
+		if err := setupservice.InitConfigFile(dir, defaultConfig()); err != nil {
 			return nil, err
 		}
 		return readConfigFile(dir)
@@ -310,50 +248,21 @@ func LoadConfig() (*Config, error) {
 // manager-code, assistant-token). It never writes, not even the state directory: a hub.json one of them made would make
 // a later `persona-hub setup` take this machine for a hub that has already run (setup_config.go, config).
 func runningHubConfig() (*Config, error) {
-	home, err := os.UserHomeDir()
+	dir, err := setupservice.RunningConfigDir()
 	if err != nil {
 		return nil, err
 	}
-	return readConfigFile(identity.DataDir(home))
+	return readConfigFile(dir)
 }
 
-var (
-	errNoHubJSON  = errors.New("set this machine up as the hub first: persona-hub setup (or personad hub setup)")
-	errNoHubToken = errors.New("the hub has not started with this hub.json yet: start it, or set this machine up as " +
-		"the hub with persona-hub setup (or personad hub setup)")
-)
-
-// readConfigFile is <dir>/hub.json over the defaults, with the environment's overrides. It never writes content: a
-// missing file is errNoHubJSON, one without a token errNoHubToken (LoadConfig fills both in). A file copied in by
-// hand keeps cp's 0644, so on every read it is made the owner's only the way tunnel.readJSON does: the file holds the
-// master token and the database password, and every load path (the hub's start and the commands that only talk to a
-// running hub) goes through here. On Windows POSIX permission bits do not apply, so the mode checks in the callers'
-// tests are gated on GOOS.
+// readConfigFile is the root's Config adaptation of the single hub.json reader: defaults, the retired machine trust
+// field, environment overrides and the directory later database targets use. The file rules and error identities
+// live in setupservice.
 func readConfigFile(dir string) (*Config, error) {
-	path := filepath.Join(dir, "hub.json")
-	b, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return nil, fmt.Errorf("no %s: %w", path, errNoHubJSON)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o077 != 0 {
-		if err := os.Chmod(path, 0o600); err != nil {
-			return nil, fmt.Errorf("%s is readable by others and cannot be made private: %w", path, err)
-		}
-	}
 	cfg := defaultConfig()
 	cfg.Token = "" // the file's, never one made up here
-	if err := json.Unmarshal(b, cfg); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
-	}
-	raw, err := parseJSONObject(b)
-	if err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
-	}
-	if _, ok := raw.Get("token"); !ok {
-		return nil, fmt.Errorf("%s has no token: %w", path, errNoHubToken)
+	if err := setupservice.ReadConfigFile(dir, cfg); err != nil {
+		return nil, err
 	}
 	for i := range cfg.Machines {
 		// Legacy machines[].trust entries ("work", "personal") load cleanly and are treated as personal computers.
@@ -361,44 +270,10 @@ func readConfigFile(dir string) (*Config, error) {
 	}
 	cfg.applyEnv()
 	if cfg.Token == "" {
-		return nil, fmt.Errorf("%s: token is empty", path)
+		return nil, fmt.Errorf("%s: token is empty", filepath.Join(dir, "hub.json"))
 	}
 	cfg.dir = dir
 	return cfg, nil
-}
-
-// errHubJSONKept ends an edit of hub.json with nothing to change: editHubJSON then writes nothing.
-var errHubJSONKept = errors.New("hub.json kept as it is")
-
-// initConfigFile gives <dir>/hub.json what the hub's first run needs, as every other edit of it is made (editHubJSON:
-// under the directory's lock, a temporary file renamed over the old one, mode 0600): none yet gets defaultConfig, one
-// without a token (db.sh's, the only copy of the database password) gets a token and keeps everything else, so a key it
-// leaves out (machines: the hub's default computer at every start) stays out. A token another process wrote in the
-// meantime is kept.
-func initConfigFile(dir string) error {
-	err := editHubJSON(dir, func(o *jsonObject) error {
-		if _, ok := o.Get("token"); ok {
-			return errHubJSONKept
-		}
-		if _, err := os.Stat(filepath.Join(dir, "hub.json")); err == nil {
-			return o.Set("token", randomHex(24)) // as defaultConfig makes it
-		} else if !os.IsNotExist(err) {
-			return err
-		}
-		out, err := marshalNoEscape(defaultConfig())
-		if err != nil {
-			return err
-		}
-		defaults, err := parseJSONObject(out)
-		if err != nil {
-			return err
-		}
-		return fillMissing(o, defaults)
-	})
-	if errors.Is(err, errHubJSONKept) {
-		return nil
-	}
-	return err
 }
 
 func randomHex(n int) string {

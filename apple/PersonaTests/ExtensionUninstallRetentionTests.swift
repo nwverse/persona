@@ -12,7 +12,7 @@ struct ExtensionUninstallRetentionTests {
 
     private static func catalogJSON(id: String = "example", name: String = "示例扩展", installed: String? = "1.0.0", fromMarket: Bool = true) -> String {
         let installedPart = installed.map { #","installed":"\#($0)","installed_source":"installed","from_this_market":\#(fromMarket)"# } ?? ""
-        return #"{"markets":[{"id":"m1","spec":"https://plugins.example.com/","name":"Example","has_token":false}],"plugins":[{"market":"m1","id":"\#(id)","name":"\#(name)","version":"1.0.0"\#(installedPart)}]}"#
+        return #"{"markets":[{"id":"m1","spec":"https://plugins.example.com/","name":"Example","has_token":false}],"extensions":[{"market":"m1","id":"\#(id)","name":"\#(name)","version":"1.0.0"\#(installedPart)}]}"#
     }
 
     private static func validPreviewJSON(id: String = "example", name: String = "示例扩展", upgrade: Bool = false, expiresAt: String = "2099-01-01T00:00:00Z") -> String {
@@ -57,7 +57,7 @@ struct ExtensionUninstallRetentionTests {
 
     @Test func syncUninstallAlwaysSendsExplicitKeepDataAndPackFlags() async throws {
         let hub = FakeHub()
-        hub.on("DELETE", "/api/v1/plugins/pack/-/", json: #"{"ok":true,"removed_members":["notes"]}"#)
+        hub.on("DELETE", "/api/v1/extensions/pack/-/", json: #"{"ok":true,"removed_members":["notes"]}"#)
 
         _ = try await hub.client.uninstallExtension("pack")
         _ = try await hub.client.uninstallExtension("pack", keepData: true, cascade: false, members: false)
@@ -65,7 +65,7 @@ struct ExtensionUninstallRetentionTests {
         _ = try await hub.client.uninstallExtension("pack", keepData: true, cascade: true, members: true)
         _ = try await hub.client.uninstallExtension("pack", keepData: false, cascade: true, members: true)
 
-        let queries = hub.sent("DELETE", "/api/v1/plugins/pack/-/").map(\.query)
+        let queries = hub.sent("DELETE", "/api/v1/extensions/pack/-/").map(\.query)
         #expect(queries == [
             ["keep_data": "1"],
             ["keep_data": "1"],
@@ -78,10 +78,10 @@ struct ExtensionUninstallRetentionTests {
     @Test func asyncSteppedUninstallAlwaysSendsExplicitKeepDataAndTracksIntent() async throws {
         let hub = FakeHub()
         var call = 0
-        hub.on("DELETE", "/api/v1/plugins/pack/-/") { _ in
+        hub.on("DELETE", "/api/v1/extensions/pack/-/") { _ in
             call += 1
             let opID = "op-rm-\(call)"
-            hub.on("GET", "/api/v1/plugins/-/operations/\(opID)", json: Self.uninstallOpJSON(id: opID, state: "succeeded", extensionID: "pack", updated: "2026-12-13T08:00:09Z"))
+            hub.on("GET", "/api/v1/extensions/-/operations/\(opID)", json: Self.uninstallOpJSON(id: opID, state: "succeeded", extensionID: "pack", updated: "2026-12-13T08:00:09Z"))
             return Data((#"{"operation":"# + Self.uninstallOpJSON(id: opID, state: "running", extensionID: "pack") + "}").utf8)
         }
 
@@ -94,7 +94,7 @@ struct ExtensionUninstallRetentionTests {
         #expect(deleted.state == .succeeded)
         #expect(store.keepData(for: deleted) == false)
 
-        let sent = hub.sent("DELETE", "/api/v1/plugins/pack/-/")
+        let sent = hub.sent("DELETE", "/api/v1/extensions/pack/-/")
         #expect(sent.map(\.query) == [
             ["async": "1", "keep_data": "1", "members": "1"],
             ["async": "1", "keep_data": "0", "cascade": "1", "members": "1"],
@@ -146,7 +146,7 @@ struct ExtensionUninstallRetentionTests {
         // Upgrade requests must never send discard_retained.
         let hub = FakeHub()
         var upgradeSent: JSONValue?
-        hub.on("POST", "/api/v1/plugins/example/-/upgrade") { req in
+        hub.on("POST", "/api/v1/extensions/example/-/upgrade") { req in
             upgradeSent = try JSON.decoder.decode(JSONValue.self, from: req.body ?? Data())
             return Data((#"{"operation":"# + Self.installOpJSON(state: "running") + "}").utf8)
         }
@@ -155,9 +155,9 @@ struct ExtensionUninstallRetentionTests {
         #expect(upgradeSent?["discard_retained"] == nil)
 
         // Sync install with discardRetained sends it only in JSON body, never duplicated in query.
-        hub.on("POST", "/api/v1/plugins/-/install", json: Self.singleDetail)
+        hub.on("POST", "/api/v1/extensions/-/install", json: Self.singleDetail)
         _ = try await hub.client.installExtension(preview: preview, discardRetained: true)
-        let req = try #require(hub.sent("POST", "/api/v1/plugins/-/install").first)
+        let req = try #require(hub.sent("POST", "/api/v1/extensions/-/install").first)
         #expect(req.query["discard_retained"] == nil, "server retentionChoice rejects duplicate query + body flags")
         let sentBody = try JSON.decoder.decode(JSONValue.self, from: try #require(req.body))
         #expect(sentBody["discard_retained"] == .bool(true))
@@ -178,13 +178,13 @@ struct ExtensionUninstallRetentionTests {
     @Test func syncInstallWithIncompatibleRetainedDataFailsClosedUntilExplicitOwnerConfirmation() async throws {
         let hub = FakeHub()
         var installed = false
-        hub.on("GET", "/api/v1/plugins/-/catalog") { _ in
+        hub.on("GET", "/api/v1/extensions/-/catalog") { _ in
             Data(Self.catalogJSON(installed: installed ? "1.0.0" : nil).utf8)
         }
-        hub.on("GET", "/api/v1/plugins/example/-/", json: Self.singleDetail)
-        hub.on("POST", "/api/v1/plugins/-/catalog/preview", json: Self.validPreviewJSON())
+        hub.on("GET", "/api/v1/extensions/example/-/", json: Self.singleDetail)
+        hub.on("POST", "/api/v1/extensions/-/catalog/preview", json: Self.validPreviewJSON())
         var bodies: [JSONValue] = []
-        hub.on("POST", "/api/v1/plugins/-/install") { req in
+        hub.on("POST", "/api/v1/extensions/-/install") { req in
             let body = try JSON.decoder.decode(JSONValue.self, from: req.body ?? Data())
             bodies.append(body)
             guard body["discard_retained"] == .bool(true) else {
@@ -218,26 +218,26 @@ struct ExtensionUninstallRetentionTests {
     @Test func steppedInstallWithIncompatibleRetainedDataRecoversOnlyAfterConfirmation() async throws {
         let hub = FakeHub()
         var installed = false
-        hub.on("GET", "/api/v1/plugins/-/catalog") { _ in
+        hub.on("GET", "/api/v1/extensions/-/catalog") { _ in
             Data(Self.catalogJSON(installed: installed ? "1.0.0" : nil).utf8)
         }
-        hub.on("GET", "/api/v1/plugins/example/-/", json: Self.singleDetail)
-        hub.on("POST", "/api/v1/plugins/-/catalog/preview", json: #"{"operation":"# + Self.installOpJSON(state: "running", step: "download") + "}")
-        hub.on("GET", "/api/v1/plugins/-/operations/op-in-1") { _ in
+        hub.on("GET", "/api/v1/extensions/example/-/", json: Self.singleDetail)
+        hub.on("POST", "/api/v1/extensions/-/catalog/preview", json: #"{"operation":"# + Self.installOpJSON(state: "running", step: "download") + "}")
+        hub.on("GET", "/api/v1/extensions/-/operations/op-in-1") { _ in
             let waiting = Self.installOpJSON(state: "needs_consent", step: "consent", updated: "2026-12-13T08:00:06Z", previewID: "pv1")
             return Data((String(waiting.dropLast()) + #","preview":"# + Self.validPreviewJSON() + "}").utf8)
         }
-        hub.on("DELETE", "/api/v1/plugins/-/operations/op-in-1") { _ in Data() }
+        hub.on("DELETE", "/api/v1/extensions/-/operations/op-in-1") { _ in Data() }
         var bodies: [JSONValue] = []
-        hub.on("POST", "/api/v1/plugins/-/install") { req in
+        hub.on("POST", "/api/v1/extensions/-/install") { req in
             let body = try JSON.decoder.decode(JSONValue.self, from: req.body ?? Data())
             bodies.append(body)
             if body["discard_retained"] == .bool(true) {
                 installed = true
-                hub.on("GET", "/api/v1/plugins/-/operations/op-in-2", json: Self.installOpJSON(id: "op-in-2", state: "succeeded", updated: "2026-12-13T08:00:12Z"))
+                hub.on("GET", "/api/v1/extensions/-/operations/op-in-2", json: Self.installOpJSON(id: "op-in-2", state: "succeeded", updated: "2026-12-13T08:00:12Z"))
                 return Data((#"{"operation":"# + Self.installOpJSON(id: "op-in-2", state: "running", updated: "2026-12-13T08:00:10Z") + "}").utf8)
             }
-            hub.on("GET", "/api/v1/plugins/-/operations/op-in-1", json: Self.installOpJSON(
+            hub.on("GET", "/api/v1/extensions/-/operations/op-in-1", json: Self.installOpJSON(
                 id: "op-in-1", state: "failed", updated: "2026-12-13T08:00:08Z",
                 error: "Invalid extension identity transition.", errorCode: "install_failed"))
             return Data((#"{"operation":"# + Self.installOpJSON(id: "op-in-1", state: "running", updated: "2026-12-13T08:00:07Z") + "}").utf8)
@@ -271,13 +271,13 @@ struct ExtensionUninstallRetentionTests {
 
     @Test func expiredPreviewBlocksDiscardRetainedInstall() async throws {
         let hub = FakeHub()
-        hub.on("GET", "/api/v1/plugins/-/catalog", json: Self.catalogJSON(installed: nil))
+        hub.on("GET", "/api/v1/extensions/-/catalog", json: Self.catalogJSON(installed: nil))
         let page = MarketExtensionModel(market: "m1", id: "example", deps: .init(api: { hub.client }))
         await page.load()
         let expired = try JSON.decoder.decode(ExtensionPreview.self, from: Data(Self.validPreviewJSON(expiresAt: "2020-01-01T00:00:00Z").utf8))
         page.retainedDataConflict = ExtensionRetainedDataConflict(extensionID: "example", name: "示例扩展", message: "扩展身份变更无效。", preview: expired)
         #expect(await page.confirmDiscardRetainedAndInstall() == false)
-        #expect(hub.sent("POST", "/api/v1/plugins/-/install").isEmpty)
+        #expect(hub.sent("POST", "/api/v1/extensions/-/install").isEmpty)
         #expect(page.error != nil)
     }
 
@@ -286,12 +286,12 @@ struct ExtensionUninstallRetentionTests {
     @Test func marketUninstallKeepDataEnablesExplicitPurgeAndPreservesChoiceAcrossCascadeAndRetry() async throws {
         let hub = FakeHub()
         var installed = true
-        hub.on("GET", "/api/v1/plugins/-/catalog") { _ in
+        hub.on("GET", "/api/v1/extensions/-/catalog") { _ in
             Data(Self.catalogJSON(installed: installed ? "1.0.0" : nil).utf8)
         }
-        hub.on("GET", "/api/v1/plugins/example/-/", json: Self.singleDetail)
+        hub.on("GET", "/api/v1/extensions/example/-/", json: Self.singleDetail)
         var deletes: [[String: String]] = []
-        hub.on("DELETE", "/api/v1/plugins/example/-/") { req in
+        hub.on("DELETE", "/api/v1/extensions/example/-/") { req in
             deletes.append(req.query)
             if installed {
                 installed = false
@@ -314,11 +314,11 @@ struct ExtensionUninstallRetentionTests {
 
     @Test func marketUninstallDeleteDataPreservesKeepDataFalseAcrossCascadeAndRetry() async throws {
         let hub = FakeHub()
-        hub.on("GET", "/api/v1/plugins/-/catalog", json: Self.catalogJSON(id: "pack", name: "示例合集", installed: "1.0.0"))
-        hub.on("GET", "/api/v1/plugins/pack/-/", json: Self.packDetail)
-        hub.on("GET", "/api/v1/plugins", json: #"{"plugins":[{"id":"notes","name":"示例笔记","kind":"ui","status":"running"}]}"#)
+        hub.on("GET", "/api/v1/extensions/-/catalog", json: Self.catalogJSON(id: "pack", name: "示例合集", installed: "1.0.0"))
+        hub.on("GET", "/api/v1/extensions/pack/-/", json: Self.packDetail)
+        hub.on("GET", "/api/v1/extensions", json: #"{"extensions":[{"id":"notes","name":"示例笔记","kind":"ui","status":"running"}]}"#)
         var attempt = 0
-        hub.on("DELETE", "/api/v1/plugins/pack/-/") { req in
+        hub.on("DELETE", "/api/v1/extensions/pack/-/") { req in
             attempt += 1
             if attempt == 1 {
                 throw APIError(status: 409, message: "需要确认", fields: ["code": "has_dependents"],
@@ -343,7 +343,7 @@ struct ExtensionUninstallRetentionTests {
         #expect(page.partialRemoval != nil)
         #expect(await page.retry())
 
-        let sent = hub.sent("DELETE", "/api/v1/plugins/pack/-/").map(\.query)
+        let sent = hub.sent("DELETE", "/api/v1/extensions/pack/-/").map(\.query)
         #expect(sent == [
             ["keep_data": "0", "members": "1"],
             ["keep_data": "0", "cascade": "1", "members": "1"],
@@ -354,9 +354,9 @@ struct ExtensionUninstallRetentionTests {
 
     @Test func extensionSettingsLifecycleUninstallsWithKeepDataChoiceAndManagerScope() async throws {
         let hub = FakeHub()
-        hub.on("GET", "/api/v1/plugins/-/upgrades", json: #"{"auto":true,"upgrades":[]}"#)
+        hub.on("GET", "/api/v1/extensions/-/upgrades", json: #"{"auto":true,"upgrades":[]}"#)
         var attempt = 0
-        hub.on("DELETE", "/api/v1/plugins/pack/-/") { req in
+        hub.on("DELETE", "/api/v1/extensions/pack/-/") { req in
             attempt += 1
             if attempt == 1 {
                 throw APIError(status: 409, message: "需要确认", fields: ["code": "has_dependents"],
@@ -379,11 +379,85 @@ struct ExtensionUninstallRetentionTests {
         #expect(lifecycle.uninstalled)
         #expect(lifecycle.removalMessage == "合集及 2 个成员已卸载，数据已删除")
 
-        let sent = hub.sent("DELETE", "/api/v1/plugins/pack/-/")
+        let sent = hub.sent("DELETE", "/api/v1/extensions/pack/-/")
         #expect(sent.map(\.query) == [
             ["keep_data": "0", "members": "1"],
             ["keep_data": "0", "cascade": "1", "members": "1"],
         ])
         #expect(sent.allSatisfy { $0.headers[APIClient.managerHeader] == "work" })
+    }
+
+    // MARK: - storage_choice_required guidance on ordinary devices (#50017)
+
+    @Test func storageChoiceMatcherCoversCodeErrorAndOperationOnly() {
+        #expect(ExtensionStorageChoice.isRequired(code: "storage_choice_required"))
+        #expect(ExtensionStorageChoice.isRequired(code: "  STORAGE_CHOICE_REQUIRED "))
+        #expect(!ExtensionStorageChoice.isRequired(code: "restore_changed"))
+        #expect(!ExtensionStorageChoice.isRequired(code: nil))
+        #expect(ExtensionStorageChoice.matches(error: APIError(status: 409, message: "x", fields: ["code": "storage_choice_required"])))
+        #expect(!ExtensionStorageChoice.matches(error: APIError(status: 409, message: "x", fields: ["code": "restore_changed"])))
+
+        let failed = ExtensionOperation(id: "op1", kind: .install, extensionID: "example", state: .failed,
+                                       error: "raw server sentence", errorCode: "storage_choice_required")
+        #expect(ExtensionStorageChoice.matches(operation: failed))
+        let running = ExtensionOperation(id: "op2", kind: .install, extensionID: "example", state: .running,
+                                         error: nil, errorCode: "storage_choice_required")
+        #expect(!ExtensionStorageChoice.matches(operation: running))
+    }
+
+    @Test func storageChoiceGuidanceNamesAdminExtensionsAndNeverLeaksRawError() {
+        let guidance = ExtensionStorageChoice.guidance()
+        #expect(guidance.contains("/admin"))
+        #expect(guidance.contains("网页管理后台"))
+        let op = ExtensionOperation(id: "op1", kind: .install, extensionID: "example", state: .failed,
+                                    error: "保留记录详情", errorCode: "storage_choice_required")
+        let shown = ExtensionOperationText.failureMessage(op) ?? ""
+        #expect(shown.contains("/admin"))
+        #expect(!shown.contains("保留记录详情"))
+    }
+
+    @Test func syncInstallStorageChoiceRequiredShowsAdminGuidanceAndNoRecoverySheet() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/extensions/-/catalog") { _ in
+            Data(Self.catalogJSON(installed: nil).utf8)
+        }
+        hub.on("GET", "/api/v1/extensions/example/-/", json: Self.singleDetail)
+        hub.on("POST", "/api/v1/extensions/-/catalog/preview", json: Self.validPreviewJSON())
+        hub.on("POST", "/api/v1/extensions/-/install") { _ in
+            throw APIError(status: 409, message: "请选择保留记录", fields: ["code": "storage_choice_required"])
+        }
+
+        let page = MarketExtensionModel(market: "m1", id: "example", deps: .init(api: { hub.client }))
+        await page.load()
+        await page.prepare()
+        #expect(await page.confirm() == false)
+        #expect(page.retainedDataConflict == nil)
+        let error = page.error ?? ""
+        #expect(error.contains("/admin"))
+        #expect(error.contains("网页管理后台"))
+        #expect(!error.contains("请选择保留记录"))
+    }
+
+    @Test func extensionDetailDecodesKeepDataReason() throws {
+        let json = #"{"id":"health","name":"健康","kind":"module","status":"running","source":"built-in","enabled":true,"version":"1.0.0","keep_data_reason":"记录会保留。"}"#
+        let detail = try JSON.decoder.decode(HubExtensionDetail.self, from: Data(json.utf8))
+        #expect(detail.keepDataReason == "记录会保留。")
+        let empty = try JSON.decoder.decode(HubExtensionDetail.self, from: Data(Self.singleDetail.utf8))
+        #expect(empty.keepDataReason == nil)
+    }
+
+    @Test func marketLoadReadsKeepDataReasonFromTheExistingDetailRequest() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/extensions/-/catalog") { _ in
+            Data(Self.catalogJSON(id: "health", name: "健康", installed: "1.0.0").utf8)
+        }
+        let claimedDetail = #"{"id":"health","name":"健康","kind":"module","status":"running","source":"built-in","enabled":true,"version":"1.0.0","origin":"market:m1/health","keep_data_reason":"记录会保留。"}"#
+        hub.on("GET", "/api/v1/extensions/health/-/", json: claimedDetail)
+
+        let page = MarketExtensionModel(market: "m1", id: "health", deps: .init(api: { hub.client }))
+        await page.load()
+        #expect(page.keepDataReason == "记录会保留。")
+        // No extra detail request beyond load()'s own plugin read.
+        #expect(hub.sent("GET", "/api/v1/extensions/health/-/").count == 1)
     }
 }

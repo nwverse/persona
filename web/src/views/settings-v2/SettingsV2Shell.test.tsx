@@ -30,8 +30,8 @@ import { setAssistantTokenSpeedShown } from "../../lib/assistant-token-speed";
 import { loadPages } from "../../lib/lazy-page";
 import { setLook } from "../../lib/looks";
 import { chooseManager, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
-import { getConfigured, isShortcutsHeld } from "../../lib/shortcuts";
-import { clearBinding, resetAllBindings } from "../../lib/shortcuts-edit";
+import { isShortcutsHeld } from "../../lib/shortcuts";
+import { getConfigured, clearBinding, resetAllBindings, setEscapeMode } from "../../lib/shortcuts-edit";
 import { readSettingsFocusMode, writeSettingsFocusMode } from "../../lib/settings/focus-mode";
 import { readSettingsScrollMode, writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
 import { keepStartPage } from "../../lib/start-page";
@@ -700,7 +700,8 @@ describe("Settings v2 shell behavior", () => {
     ["persona.assistantTokenSpeed", "0", "true", "appearance"],
     ["persona.settings.scroll-mode", "true", "1", "appearance"],
     ["persona.language", "system", "future-locale", "general"],
-    ["persona.startPage", "", "p:example/removed", "general"],
+    ["persona.startPage", "", "persona", "general"],
+    ["persona.startPage", "persona-new", "p:example/removed", "general"],
     ["persona.shortcuts", "", '{"jump":"Mod+Shift+O"}', "shortcuts"],
   ])("recognizes existing %s choices without rewriting them", (key, unchanged, saved, category) => {
     localStorage.setItem(key, unchanged);
@@ -715,6 +716,17 @@ describe("Settings v2 shell behavior", () => {
   it("keeps non-storage indicators when saved preferences cannot be read", () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("blocked"); });
     expect([...detectModifiedCategories({ notes: "saved" }, true)]).toEqual(["integrations", "memory"]);
+  });
+
+  it("updates the Shortcuts dot for Escape alone while filtering", async () => {
+    await openSettings("/settings?tab=shortcuts");
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-modified-filter]")!.click());
+    const dot = () => host.querySelector('[data-settings-v2-tab="shortcuts"] .sv2-modified-dot');
+    expect(dot()).toBeNull();
+    act(() => setEscapeMode("double"));
+    expect(dot()).not.toBeNull();
+    act(() => resetAllBindings());
+    expect(dot()).toBeNull();
   });
 
   it("shows the Appearance dot only while continuous scrolling is enabled", async () => {
@@ -764,6 +776,19 @@ describe("Settings v2 shell behavior", () => {
     expect(detectModifiedCategories({ stale_todo_enabled: false }).has("automation")).toBe(true);
     expect(detectModifiedCategories({ stale_todo_brief_after_minutes: 1000 }).has("automation")).toBe(true);
     expect(detectModifiedCategories({ stale_todo_owner_after_minutes: 20000 }).has("automation")).toBe(true);
+  });
+
+  it("marks Automation modified only once priority and acceptance decisions wait", () => {
+    expect(detectModifiedCategories({ direction_decisions_wait: false }).has("automation")).toBe(false);
+    expect(detectModifiedCategories({ direction_decisions_wait: true }).has("automation")).toBe(true);
+  });
+
+  it("marks Memory modified only when memory_dreaming or task_lessons is disabled, and never marks Knowledge modified for kb_topics", () => {
+    expect(detectModifiedCategories({ memory_dreaming: true, task_lessons: true, kb_topics: true }).has("memory")).toBe(false);
+    expect(detectModifiedCategories({ memory_dreaming: true, task_lessons: true, kb_topics: true }).has("knowledge")).toBe(false);
+    expect(detectModifiedCategories({ kb_topics: false }).has("knowledge")).toBe(false);
+    expect(detectModifiedCategories({ memory_dreaming: false }).has("memory")).toBe(true);
+    expect(detectModifiedCategories({ task_lessons: false }).has("memory")).toBe(true);
   });
 
   it("ignores retired settings_v2, todos_v2, and tasks_kernel flags when detecting modified Labs settings", () => {
@@ -1100,5 +1125,36 @@ describe("Settings v2 shell behavior", () => {
     await flush();
     expect(mobileList.textContent).toContain("Labs");
     expect(mobileList.textContent).not.toContain("More settings");
+  });
+
+  it("finds '在导航中显示 Agents' in Settings search, jumps to its row, and highlights it", async () => {
+    await initI18n("zh-Hans");
+    history.replaceState(null, "", "/settings?tab=agents");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    const input = host.querySelector<HTMLInputElement>("[data-settings-search-input]")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "在导航中显示 Agents");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+
+    const results = [...host.querySelectorAll<HTMLButtonElement>(".sv2-search-result")];
+    const match = results.find((btn) => btn.textContent?.includes("在导航中显示 Agents"));
+    expect(match).toBeDefined();
+
+    await act(async () => match!.click());
+    await flush();
+    expect(location.hash).toBe("#sidebar-agents-always-show");
+    const row = host.querySelector<HTMLElement>('[data-settings-row="sidebar-agents-always-show"]');
+    expect(row).not.toBeNull();
+    expect(row!.style.boxShadow).toContain("var(--accent)");
   });
 });

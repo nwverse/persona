@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/push"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -13,9 +15,9 @@ import (
 // Devices without a push route keep their selected notifications until a legacy socket takes them or a replay-capable
 // device acknowledges them. The ring is in memory and bounded by device count, age and number of subsequent deliveries.
 const (
-	notifyRingMax     = 50               // events kept per device; the oldest goes first
-	notifyRingMaxAge  = 30 * time.Minute // an older one is news no more: its card is in the lists
-	notifyRingDevices = 32               // devices remembered; the one whose last client_hello is oldest goes first
+	notifyRingMax     = 50           // events kept per device; the oldest goes first
+	notifyRingMaxAge  = push.AwayFor // an older one is news no more: its card is in the lists
+	notifyRingDevices = 32           // devices remembered; the one whose last client_hello is oldest goes first
 )
 
 // notifyRings are the devices whose last client_hello declared ws_notify, by device credential, with what is kept for
@@ -120,12 +122,14 @@ func (h *Hub) rememberNotify(c *client, features map[string]bool) *notifyRing {
 }
 
 func (h *Hub) replayNotifyRing(c *client, d *notifyRing, features map[string]bool) {
-	if d == nil {
-		return
-	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.rings.devices[c.device] != d {
+	c.mu.Lock()
+	held := c.meta.notifyHold
+	c.meta.notifyHold = nil
+	c.mu.Unlock()
+	defer held.Drain(c.queue)
+	if d == nil || h.rings.devices[c.device] != d {
 		return
 	}
 	now := h.rings.clock()
@@ -141,7 +145,7 @@ func (h *Hub) replayNotifyRing(c *client, d *notifyRing, features map[string]boo
 			continue
 		}
 		if e.card != "" {
-			ix, open := h.pendingInteraction(e.card)
+			ix, open := h.reported.cards.Find(e.card)
 			if !open {
 				continue
 			}
@@ -157,7 +161,7 @@ func (h *Hub) replayNotifyRing(c *client, d *notifyRing, features map[string]boo
 			if e.deliveryID == "" {
 				e.deliveryID = rand.Text()
 			}
-			msg = e.frame(msg)
+			msg = pushburst.DeliveryFrame(e.deliveryID, msg, true)
 		}
 		accepted := c.queue(msg)
 		if !accepted || replay {
@@ -184,16 +188,6 @@ func (h *Hub) hasNotifyReplaySocket(device, required string) bool {
 	return false
 }
 
-func (e ringedNotify) frame(msg []byte) []byte {
-	if e.deliveryID == "" {
-		return msg
-	}
-	head := `{"delivery_id":"` + e.deliveryID + `",`
-	out := make([]byte, 0, len(head)+len(msg)-1)
-	out = append(out, head...)
-	return append(out, msg[1:]...)
-}
-
 func (h *Hub) ackNotify(c *client, deliveryID string) {
 	if deliveryID == "" || !c.has("ws_notify") || !c.has(proto.FeatureNotifyReplay) {
 		return
@@ -214,15 +208,8 @@ func (h *Hub) notifyRingCandidates(capability string, replaySockets map[string]b
 		if capability != "" && !d.features[capability] && !replaySockets[device] {
 			continue
 		}
-		if p := h.push; p != nil && routed == nil {
-			routed = make(map[string]bool)
-			p.mu.Lock()
-			for _, route := range p.devices {
-				if p.reachable(route) {
-					routed[route.DeviceID], routed[route.CredentialID] = true, true
-				}
-			}
-			p.mu.Unlock()
+		if routed == nil {
+			routed = h.push.RoutedIDs()
 		}
 		if device != "" && routed[device] {
 			continue

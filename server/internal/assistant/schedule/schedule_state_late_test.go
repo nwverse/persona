@@ -191,7 +191,14 @@ func TestLateStateSavedAfterNeedsYou(t *testing.T) {
 		r.setSession(func(s *proto.Session) {
 			s.Status, s.State, s.AwaitsReply, s.Rev = proto.StatusWorking, proto.StateWorking, false, s.Rev+1
 		})
+		if !r.record().WaitingAtExit {
+			t.Fatal("missing evidence of the earlier wait")
+		}
 		r.mustSaveLate("cursor-answered")
+		rows := historyResponse([]ScheduleRun{r.record()})["run_states"].([]ScheduleRun)
+		if !rows[0].ProgressSaved || !rows[0].WaitingAtExit || rows[0].StateClaim.Bound {
+			t.Fatal("late save must be visible without exposing the claim or resolving the run")
+		}
 	})
 }
 
@@ -256,7 +263,7 @@ func TestLateStateSavedAfterRestartPastTwoHours(t *testing.T) {
 		r.host.runCtxMu.Lock()
 		r.host.runCtx = ctx
 		r.host.runCtxMu.Unlock()
-		r.c = NewWithFeatures(r.host, nil, nil, r.host.PushRoutine) // a new hub process: no drafts, no rounds
+		r.c = NewWithFeatures(r.host, nil, nil, r.host.PushRoutine, WithTestPorts()) // a new hub process: no drafts, no rounds
 		if !r.c.RestoreDelayedWaits(ctx) {
 			t.Fatal("the restarted hub did not recover the stored watch")
 		}

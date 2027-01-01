@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -99,6 +100,10 @@ type Connector struct {
 	status    connector.Status
 	accountID int64
 	poke      chan struct{}
+	watchPoke chan struct{}
+	// scopeChanged, when set by the serve layer, tells the hub to refresh actions
+	// after the OAuth scopes (and thus write capability) changed.
+	scopeChanged func()
 	// authGen increments when the sign-in changes so in-flight polls/fetches from a previous account
 	// cannot resurrect tokens or repopulate caches.
 	authGen uint64
@@ -137,10 +142,29 @@ type Connector struct {
 
 	lists listCache // pagedata.go: the page's lists
 
+	people peopleCache // people_lookup.go: cached /users/{login} profiles
+
 	// Running as an extension (extension.go): the user's triage rules, and how a computer's gh login is asked for.
 	rules    string
 	filter   InboxFilter // filter.go: the repositories and kinds the inbox takes
 	hubFetch func(ctx context.Context, machine, host string) (string, error)
+
+	// gate admits background work (Watch polls, Run's sign-in check and cursor migration); nil admits all.
+	gate connector.WorkGate
+}
+
+// WithWorkGate shares the program's package-replacement drain gate with the connector's background loops. It must
+// be called before Run and Watch start.
+func (c *Connector) WithWorkGate(g connector.WorkGate) {
+	c.gate = g
+}
+
+// beginWork admits one background unit; a nil gate always admits.
+func (c *Connector) beginWork() (func(), bool) {
+	if c.gate == nil {
+		return func() {}, true
+	}
+	return c.gate.Begin()
 }
 
 // noteRate records how many requests GitHub still allows this hour, keeping the core and search quotas apart.
@@ -208,8 +232,8 @@ func (c *Connector) notePauseFor(gen uint64, h http.Header, err error) {
 	}
 	now := time.Now()
 	var until time.Time
-	if seconds, parseErr := strconv.Atoi(h.Get("Retry-After")); parseErr == nil && seconds > 0 {
-		until = now.Add(time.Duration(seconds) * time.Second)
+	if delay, ok := parseRetryAfterSeconds(h.Get("Retry-After")); ok {
+		until = now.Add(delay)
 	} else if date, parseErr := http.ParseTime(h.Get("Retry-After")); parseErr == nil && date.After(now) {
 		until = date
 	} else if epoch, parseErr := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64); parseErr == nil && usedUp && time.Unix(epoch, 0).After(now) {
@@ -235,19 +259,66 @@ func (c *Connector) notePauseFor(gen uint64, h http.Header, err error) {
 	}
 }
 
+const maxRetryAfterSeconds = math.MaxInt64 / int64(time.Second)
+
+func parseRetryAfterSeconds(raw string) (time.Duration, bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0, false
+	}
+	secs, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(v, "-") {
+			return time.Duration(math.MaxInt64), true
+		}
+		return 0, false
+	}
+	if secs <= 0 {
+		return 0, false
+	}
+	if secs > maxRetryAfterSeconds {
+		return time.Duration(math.MaxInt64), true
+	}
+	return time.Duration(secs) * time.Second, true
+}
+
+// rateLimitLocked is the single judgement of an active GitHub rate limit, shared by Status and the snapshot
+// tool's retry hint: until is when all request windows end (the later of the core quota reset and the explicit
+// pause), message is the Status sentence for the window that currently holds the connector. Callers hold c.mu.
+func (c *Connector) rateLimitLocked(now time.Time) (until time.Time, message string) {
+	paused := now.Before(c.pausedUntil)
+	low := c.rateLow && now.Before(c.rateReset)
+	if low {
+		until = c.rateReset
+	}
+	if paused && c.pausedUntil.After(until) {
+		until = c.pausedUntil
+	}
+	switch {
+	case paused:
+		message = fmt.Sprintf("GitHub 请求暂时受限，约 %d 分钟后自动重试", int(time.Until(c.pausedUntil).Minutes())+1)
+	case low:
+		// minutes, not a clock time: the hub's clock is not in the user's time zone
+		message = fmt.Sprintf("这个小时的 GitHub 请求额度快用完了，约 %d 分钟内只看通知", int(time.Until(c.rateReset).Minutes())+1)
+	}
+	return until, message
+}
+
 // limitedUntil is when the core quota's low state or the connector-wide pause stops holding requests back, zero
 // when neither is active.
 func (c *Connector) limitedUntil(now time.Time) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var until time.Time
-	if c.rateLow && now.Before(c.rateReset) {
-		until = c.rateReset
-	}
-	if c.pausedUntil.After(now) && c.pausedUntil.After(until) {
-		until = c.pausedUntil
-	}
+	until, _ := c.rateLimitLocked(now)
 	return until
+}
+
+// RateLimit reports the active limit's end and the human sentence Status shows for it; the zero time means no
+// limit is active. tools.call uses it to answer retry_after without keeping a second rate-limit state.
+func (c *Connector) RateLimit() (time.Time, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rateLimitLocked(time.Now())
 }
 
 // pauseLeft is how long the explicit GitHub-requested pause still holds, independent of the core quota's low state.
@@ -277,7 +348,7 @@ func New(cfg Config, machine string, fetch TokenSource) *Connector {
 	return &Connector{cfg: cfg, machine: machine, machineID: cfg.Auth.FromMachine, fetch: fetch, source: source, api: api,
 		authGen: 1, etags: etagCache{gen: 1}, lists: listCache{gen: 1},
 		web: "https://" + cfg.host(), client: httpClient(cfg), opts: cfg.Inbox, now: time.Now,
-		status: connector.Status{State: connector.StateNotSignedIn, Error: waiting}, poke: make(chan struct{}, 1)}
+		status: connector.Status{State: connector.StateNotSignedIn, Error: waiting}, poke: make(chan struct{}, 1), watchPoke: make(chan struct{}, 1)}
 }
 
 func (c *Connector) ID() string   { return "github" }
@@ -311,13 +382,11 @@ func (c *Connector) Status(context.Context) connector.Status {
 	case c.source == SourceMachine && c.fetch != nil:
 		st.Via = "来自 " + c.machine + " 的 gh 登录"
 	}
-	if st.State == connector.StateOK && c.pausedUntil.After(time.Now()) {
-		st.State = connector.StateRateLimited
-		st.Error = fmt.Sprintf("GitHub 请求暂时受限，约 %d 分钟后自动重试", int(time.Until(c.pausedUntil).Minutes())+1)
-	} else if st.State == connector.StateOK && c.rateLow && time.Now().Before(c.rateReset) {
-		st.State = connector.StateRateLimited
-		// minutes, not a clock time: the hub's clock is not in the user's time zone
-		st.Error = fmt.Sprintf("这个小时的 GitHub 请求额度快用完了，约 %d 分钟内只看通知", int(time.Until(c.rateReset).Minutes())+1)
+	if st.State == connector.StateOK {
+		if until, message := c.rateLimitLocked(time.Now()); !until.IsZero() {
+			st.State = connector.StateRateLimited
+			st.Error = message
+		}
 	}
 	return st
 }
@@ -433,6 +502,10 @@ func (c *Connector) clearAccountCaches() {
 	c.inbox.mu.Lock()
 	c.inbox.clear()
 	c.inbox.mu.Unlock()
+
+	c.people.mu.Lock()
+	c.syncPeopleCacheGenLocked()
+	c.people.mu.Unlock()
 }
 
 // Run checks the sign-in now and then until ctx ends: again soon while it fails, and when the machine connects.
@@ -467,6 +540,13 @@ func (c *Connector) check(ctx context.Context) {
 		gen = reqGen
 	}
 	if err == nil && c.dataDir != "" {
+		// The migration rewrites the data directory (legacy device secrets and message cursors), so it is the one
+		// unit of this loop the drain gate counts; the /user read above stays free.
+		finish, ok := c.beginWork()
+		if !ok {
+			return
+		}
+		defer finish()
 		c.saving.Lock()
 		defer c.saving.Unlock()
 		c.migrateMessageCursors(ctx, user.Login, user.ID, gen)
@@ -485,12 +565,22 @@ func (c *Connector) check(ctx context.Context) {
 			c.clearRateStateLocked()
 			accountChanged = true
 		}
+		wasSignedIn := c.status.State == connector.StateOK
+		wasWrite := CanWrite(c.scopes, c.scopesKnown)
 		c.scopes, c.scopesKnown = scopesOf(h)
+		writeChanged := wasWrite != CanWrite(c.scopes, c.scopesKnown)
+		hook := c.scopeChanged
 		c.status = connector.Status{State: connector.StateOK, Account: user.Login, LastSync: time.Now().UTC(), LastEvent: c.status.LastEvent}
 		c.accountID = user.ID
 		c.mu.Unlock()
 		if accountChanged {
 			c.clearAccountCaches()
+		}
+		if !wasSignedIn || accountChanged {
+			c.kickWatch()
+		}
+		if writeChanged && hook != nil {
+			hook()
 		}
 		return
 	}

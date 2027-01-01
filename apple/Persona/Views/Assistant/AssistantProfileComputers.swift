@@ -1,4 +1,6 @@
 #if os(iOS)
+import PersonaModuleAPI
+import PersonaWire
 import SwiftUI
 
 struct AssistantProfileComputers: View {
@@ -20,6 +22,10 @@ struct AssistantProfileComputers: View {
             AssistantProfileHeading("Computers & Live Screen")
             screenCard(target: target, fallback: highlighted, connected: connected, capability: capability)
             computerRows(computers, highlighted: highlighted?.ref)
+            if AssistantMigrationPlacement.move.shows(in: model.hub?.uiPlacementProjection(in: AssistantMigrationPlacement.region.id)) {
+                AssistantProfileLink(route: .assistantMigration, title: "Move to another computer", symbol: Theme.Icon.machines)
+                    .accessibilityIdentifier("assistant-migration-open")
+            }
             runtimeDetails
         }
     }

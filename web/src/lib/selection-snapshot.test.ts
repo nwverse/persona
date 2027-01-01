@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from "vitest";
-import { captureSelectionSnapshot } from "./selection-snapshot";
+import { describe, expect, it, vi } from "vitest";
+import { captureSelectionSnapshot, copySelection } from "./selection-snapshot";
 
 function makeBox(html: string): HTMLDivElement {
   const box = document.createElement("div");
@@ -663,5 +663,423 @@ describe("captureSelectionSnapshot (#26108)", () => {
     expect(imgs[0]?.hasAttribute("srcset")).toBe(false);
     expect(imgs[1]?.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
     expect(snap.html).not.toMatch(/onerror|evil\.example|<template|<script|data:image\/svg\+xml/i);
+  });
+
+  it("preserves inline person pills (image avatar and monogram fallback) as static non-interactive spans, snaps partial boundaries atomically, and keeps clean plainText", () => {
+    const box = makeBox(`
+      <p>
+        Approved by (
+        <button type="button" data-person-pill="" data-person-query="alice_chen" data-person-id="u_alice" aria-haspopup="dialog" aria-expanded="false" role="button" class="person-pill">
+          <img src="/api/v1/avatars/larkx/YWxpY2U?size=32&amp;sig=abc" alt="" width="16" height="16" class="person-pill-avatar inline-block shrink-0 rounded-full object-cover shadow-hairline" style="width: 16px; height: 16px;">
+          <span class="person-pill-name">Alice Chen</span>
+        </button>,
+        <button type="button" data-person-pill="" data-person-query="bob_lin" data-person-id="u_bob" aria-haspopup="dialog" aria-expanded="false" class="person-pill">
+          <span aria-hidden="true" data-person-mono="green" class="person-pill-avatar person-pill-mono inline-flex shrink-0 items-center justify-center rounded-full font-semibold select-none" style="width: 16px; height: 16px; font-size: 9px; line-height: 1; color: var(--green); background: var(--green-tint);">B</span>
+          <span class="person-pill-name">Bob Lin</span>
+        </button>
+        ) and ignore <button type="button">Copy</button>.
+      </p>
+    `);
+    const p = box.querySelector("p")!;
+    const pills = box.querySelectorAll<HTMLButtonElement>("[data-person-pill]");
+    const aliceName = pills[0]!.querySelector(".person-pill-name")!.firstChild as Text;
+    const bobName = pills[1]!.querySelector(".person-pill-name")!.firstChild as Text;
+
+    // 1. Selecting across both pills in a single block keeps both capsules and drops ordinary <button>.
+    const fullRange = document.createRange();
+    fullRange.selectNodeContents(p);
+    const fullSnap = captureSelectionSnapshot(fullRange, { boundary: box })!;
+    expect(fullSnap).not.toBeNull();
+
+    const fullDom = parseHtml(fullSnap.html);
+    expect(fullDom.querySelector("button")).toBeNull();
+    const outPills = fullDom.querySelectorAll<HTMLElement>("[data-person-pill]");
+    expect(outPills).toHaveLength(2);
+    expect(outPills[0]!.tagName).toBe("SPAN");
+    expect(outPills[0]!.hasAttribute("type")).toBe(false);
+    expect(outPills[0]!.hasAttribute("aria-haspopup")).toBe(false);
+    expect(outPills[0]!.hasAttribute("aria-expanded")).toBe(false);
+    expect(outPills[0]!.hasAttribute("role")).toBe(false);
+    expect(outPills[0]!.querySelector("img.person-pill-avatar")?.getAttribute("src")).toBe("/api/v1/avatars/larkx/YWxpY2U?size=32&sig=abc");
+    expect(outPills[0]!.querySelector(".person-pill-name")?.textContent).toBe("Alice Chen");
+
+    expect(outPills[1]!.tagName).toBe("SPAN");
+    const mono = outPills[1]!.querySelector(".person-pill-mono");
+    expect(mono?.textContent).toBe("B");
+    expect(mono?.getAttribute("data-person-mono")).toBe("green");
+    expect(mono?.getAttribute("aria-hidden")).toBe("true");
+    expect(outPills[1]!.querySelector(".person-pill-name")?.textContent).toBe("Bob Lin");
+
+    // Plain text preserves display names without duplicating the decorative monogram initial or leaking ordinary button text.
+    expect(fullSnap.plainText).toContain("Alice Chen");
+    expect(fullSnap.plainText).toContain("Bob Lin");
+    expect(fullSnap.plainText).not.toContain("BBob Lin");
+    expect(fullSnap.plainText).not.toContain("Copy");
+
+    // 2. Starting and ending mid-name inside pills snaps both capsules atomically.
+    const partialSnap = captureSelectionSnapshot(rangeBetween(aliceName, 2, bobName, 3), { boundary: box })!;
+    expect(partialSnap).not.toBeNull();
+    expect(partialSnap.hasPartialEdges).toBe(true);
+    const partialDom = parseHtml(partialSnap.html);
+    expect(partialDom.querySelector("button")).toBeNull();
+    const partialNames = [...partialDom.querySelectorAll("[data-person-pill] .person-pill-name")].map((el) => el.textContent);
+    expect(partialNames).toEqual(["Alice Chen", "Bob Lin"]);
+    expect(partialSnap.plainText).toContain("Alice Chen");
+    expect(partialSnap.plainText).toContain("Bob Lin");
+    expect(partialSnap.plainText).not.toContain("BBob");
+  });
+
+  it("preserves inline person pills across multi-block selections", () => {
+    const box = makeBox(`
+      <ul>
+        <li>Reviewer <button type="button" data-person-pill="" class="person-pill"><img src="/api/v1/avatars/github/a?size=32" width="16" height="16" class="person-pill-avatar"><span class="person-pill-name">Carol Wu</span></button></li>
+        <li>Owner <button type="button" data-person-pill="" class="person-pill"><span aria-hidden="true" data-person-mono="accent" class="person-pill-avatar person-pill-mono">D</span><span class="person-pill-name">David Zhou</span></button></li>
+      </ul>
+    `);
+    const lis = box.querySelectorAll("li");
+    const snap = captureSelectionSnapshot(
+      rangeBetween(lis[0]!.firstChild!, 0, lis[1]!.querySelector(".person-pill-name")!.firstChild!, 5),
+      { boundary: box },
+    )!;
+    expect(snap).not.toBeNull();
+    const dom = parseHtml(snap.html);
+    expect(dom.querySelector("button")).toBeNull();
+    expect([...dom.querySelectorAll("li span[data-person-pill] .person-pill-name")].map((el) => el.textContent)).toEqual([
+      "Carol Wu",
+      "David Zhou",
+    ]);
+    expect(snap.plainText).toContain("Carol Wu");
+    expect(snap.plainText).toContain("David Zhou");
+    expect(snap.plainText).not.toContain("DDavid");
+  });
+});
+
+describe("copySelection", () => {
+  async function blobText(blob: Blob): Promise<string> {
+    const reader = new FileReader();
+    return new Promise((resolve, reject) => {
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(blob);
+    });
+  }
+
+  function installClipboard() {
+    const written: Array<Record<string, Blob>> = [];
+    const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    class FakeClipboardItem {
+      constructor(readonly formats: Record<string, Blob>) {}
+    }
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        write: vi.fn(async (items: FakeClipboardItem[]) => {
+          written.push(...items.map((item) => item.formats));
+        }),
+      },
+    });
+    return {
+      written,
+      restore() {
+        vi.unstubAllGlobals();
+        if (previous) Object.defineProperty(navigator, "clipboard", previous);
+        else Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+      },
+    };
+  }
+
+  it("trims trailing boundary newlines and excludes message footer chrome when selection slips past prose", async () => {
+    const clipboard = installClipboard();
+    const wrap = document.createElement("div");
+    wrap.innerHTML =
+      '<div class="group/msg">' +
+      '<div data-answer="true"><div class="prose-j"><p>Line one</p><p>Line two</p></div></div>' +
+      '<div data-reply-bar class="select-none"><button type="button"><svg></svg></button><time>1m ago</time></div>' +
+      "</div>";
+    document.body.append(wrap);
+    try {
+      const p1 = wrap.querySelectorAll("p")[0]!.firstChild!;
+      const time = wrap.querySelector("time")!.firstChild!;
+      const range = rangeBetween(p1, 0, time, 0);
+
+      const ok = await copySelection("Line one\n\nLine two\n\n\n", range);
+      expect(ok).toBe(true);
+      expect(clipboard.written).toHaveLength(1);
+      const plain = await blobText(clipboard.written[0]!["text/plain"]!);
+      const html = await blobText(clipboard.written[0]!["text/html"]!);
+      expect(plain).toBe("Line one\n\nLine two");
+      expect(html).toBe("<p>Line one</p><p>Line two</p>");
+    } finally {
+      wrap.remove();
+      clipboard.restore();
+    }
+  });
+
+  it("preserves leading code indentation while stripping trailing blank lines", async () => {
+    const clipboard = installClipboard();
+    const box = makeBox("<pre><code>  const x = 1;\n  return x;\n</code></pre><p>Next</p>");
+    document.body.append(box);
+    try {
+      const codeText = box.querySelector("code")!.firstChild!;
+      const nextP = box.querySelector("p")!.firstChild!;
+      const range = rangeBetween(codeText, 0, nextP, 0);
+
+      const ok = await copySelection("  const x = 1;\n  return x;\n\n", range);
+      expect(ok).toBe(true);
+      expect(clipboard.written).toHaveLength(1);
+      const plain = await blobText(clipboard.written[0]!["text/plain"]!);
+      const html = await blobText(clipboard.written[0]!["text/html"]!);
+      expect(plain).toBe("  const x = 1;\n  return x;");
+      expect(html).toContain("  const x = 1;\n  return x;");
+      expect(html).not.toContain("<p>");
+    } finally {
+      box.remove();
+      clipboard.restore();
+    }
+  });
+
+  it("drops excluded footer and model label text from text/plain as well as text/html", async () => {
+    const clipboard = installClipboard();
+    const wrap = document.createElement("div");
+    wrap.innerHTML =
+      '<div class="group/msg">' +
+      '<div data-answer="true"><div class="prose-j"><p>First paragraph</p><p>Second paragraph</p></div></div>' +
+      '<div data-reply-model="" class="select-none"><button type="button"><span>Opus 5.5</span></button></div>' +
+      '<div data-reply-bar class="select-none"><button type="button"><svg></svg></button><time>1m ago</time></div>' +
+      "</div>";
+    document.body.append(wrap);
+    try {
+      const p1 = wrap.querySelectorAll("p")[0]!.firstChild!;
+      const time = wrap.querySelector("time")!.firstChild!;
+      const range = rangeBetween(p1, 0, time, time.textContent!.length);
+
+      const ok = await copySelection("First paragraph\n\nSecond paragraph\nOpus 5.5\n1m ago\n", range);
+      expect(ok).toBe(true);
+      expect(clipboard.written).toHaveLength(1);
+      const plain = await blobText(clipboard.written[0]!["text/plain"]!);
+      const html = await blobText(clipboard.written[0]!["text/html"]!);
+      expect(plain).toBe("First paragraph\n\nSecond paragraph");
+      expect(html).toBe("<p>First paragraph</p><p>Second paragraph</p>");
+    } finally {
+      wrap.remove();
+      clipboard.restore();
+    }
+  });
+
+  it("preserves leading task-list checkboxes and trailing video/audio at selection edges", async () => {
+    const clipboard = installClipboard();
+    const box = makeBox(
+      '<ul><li><input type="checkbox" checked> Done task</li><li><input type="checkbox"> Next task</li></ul>' +
+      '<p><video src="https://example.com/demo.mp4" controls></video></p>',
+    );
+    document.body.append(box);
+    try {
+      const firstLi = box.querySelector("li")!;
+      const videoParagraph = box.querySelector("p")!;
+      const range = rangeBetween(firstLi, 0, videoParagraph, videoParagraph.childNodes.length);
+
+      const ok = await copySelection("Done task\nNext task", range);
+      expect(ok).toBe(true);
+      expect(clipboard.written).toHaveLength(1);
+      const html = await blobText(clipboard.written[0]!["text/html"]!);
+      expect(html).toContain("☑ ");
+      expect(html).toContain("☐ ");
+      expect(html).toContain('<video src="https://example.com/demo.mp4" controls=""></video>');
+    } finally {
+      box.remove();
+      clipboard.restore();
+    }
+  });
+
+  it("does not let excluded button SVGs block range tightening or leak chrome into HTML", async () => {
+    const clipboard = installClipboard();
+    const wrap = document.createElement("div");
+    wrap.innerHTML =
+      '<div class="group/msg">' +
+      '<div data-answer="true"><div class="prose-j"><p>Only prose</p></div></div>' +
+      '<div data-reply-bar class="select-none"><button type="button"><svg viewBox="0 0 16 16"><path d="M0 0"/></svg></button><time>2m ago</time></div>' +
+      "</div>";
+    document.body.append(wrap);
+    try {
+      const p = wrap.querySelector("p")!.firstChild!;
+      const time = wrap.querySelector("time")!.firstChild!;
+      const range = rangeBetween(p, 0, time, time.textContent!.length);
+
+      const ok = await copySelection("Only prose\n2m ago", range);
+      expect(ok).toBe(true);
+      expect(clipboard.written).toHaveLength(1);
+      const plain = await blobText(clipboard.written[0]!["text/plain"]!);
+      const html = await blobText(clipboard.written[0]!["text/html"]!);
+      expect(plain).toBe("Only prose");
+      expect(html).toBe("<p>Only prose</p>");
+    } finally {
+      wrap.remove();
+      clipboard.restore();
+    }
+  });
+
+  it("drops code-bar labels from text/plain while keeping code indentation and preserves trailing audio", async () => {
+    const clipboard = installClipboard();
+    const box = makeBox(
+      '<div class="code-block" data-code-block="">' +
+      '<div data-code-bar=""><span>ts</span><button type="button">Copy</button></div>' +
+      '<pre><code>  const n = 42;\n  return n;\n</code></pre>' +
+      "</div>" +
+      '<p><audio src="https://example.com/clip.mp3" controls></audio></p>',
+    );
+    document.body.append(box);
+    try {
+      const codeBlock = box.querySelector("[data-code-block]")!;
+      const audioP = box.querySelector("p")!;
+      const range = rangeBetween(codeBlock, 0, audioP, audioP.childNodes.length);
+
+      const ok = await copySelection("ts\nCopy\n  const n = 42;\n  return n;\n", range);
+      expect(ok).toBe(true);
+      expect(clipboard.written).toHaveLength(1);
+      const plain = await blobText(clipboard.written[0]!["text/plain"]!);
+      const html = await blobText(clipboard.written[0]!["text/html"]!);
+      expect(plain).toBe("  const n = 42;\n  return n;");
+      expect(html).toContain("<pre><code>  const n = 42;\n  return n;\n</code></pre>");
+      expect(html).toContain('<audio src="https://example.com/clip.mp3" controls=""></audio>');
+      expect(html).not.toContain("Copy");
+    } finally {
+      box.remove();
+      clipboard.restore();
+    }
+  });
+
+  it("preserves pre indentation and newlines when trimmed selection wraps pre as root", async () => {
+    const clipboard = installClipboard();
+    const box = makeBox(
+      '<div class="code-block" data-code-block="">' +
+      '<div data-code-bar=""><span>ts</span><button type="button">Copy</button></div>' +
+      '<pre><code>  const a = 1;\n  const b = 2;\n</code></pre>' +
+      "</div>" +
+      '<div class="code-block" data-code-block="">' +
+      '<div data-code-bar=""><span>js</span><button type="button">Copy</button></div>' +
+      '<pre><code><span class="tok">const</span> x = 1;\n  return x;\n</code></pre>' +
+      "</div>",
+    );
+    document.body.append(box);
+    try {
+      const blocks = box.querySelectorAll("[data-code-block]");
+      const firstBarText = blocks[0]!.querySelector("[data-code-bar] span")!.firstChild!;
+      const firstCodeText = blocks[0]!.querySelector("code")!.firstChild!;
+      const range1 = rangeBetween(firstBarText, 0, firstCodeText, firstCodeText.textContent!.length);
+
+      expect(await copySelection("ts\nCopy\n  const a = 1;\n  const b = 2;\n", range1)).toBe(true);
+      expect(await blobText(clipboard.written[0]!["text/plain"]!)).toBe("  const a = 1;\n  const b = 2;");
+      expect(await blobText(clipboard.written[0]!["text/html"]!)).toBe("<pre><code>  const a = 1;\n  const b = 2;</code></pre>");
+
+      const secondBarText = blocks[1]!.querySelector("[data-code-bar] span")!.firstChild!;
+      const secondCode = blocks[1]!.querySelector("code")!;
+      const secondLastText = secondCode.lastChild!;
+      const range2 = rangeBetween(secondBarText, 0, secondLastText, secondLastText.textContent!.length);
+
+      expect(await copySelection("js\nCopy\nconst x = 1;\n  return x;\n", range2)).toBe(true);
+      expect(await blobText(clipboard.written[1]!["text/plain"]!)).toBe("const x = 1;\n  return x;");
+    } finally {
+      box.remove();
+      clipboard.restore();
+    }
+  });
+
+  it("preserves table row and cell formatting when trimmed selection wraps table as root", async () => {
+    const clipboard = installClipboard();
+    const box = makeBox(
+      '<div class="table-wrap">' +
+      '<div data-table-copy=""><button type="button">Copy</button></div>' +
+      "<table><tbody>" +
+      "<tr><td>Alpha</td><td>Beta</td></tr>" +
+      '<tr><td><button type="button">Hidden</button></td><td></td></tr>' +
+      "<tr><td></td><td>Kept</td></tr>" +
+      "<tr><td>Gamma</td><td>Delta</td></tr>" +
+      "</tbody></table>" +
+      "</div>",
+    );
+    document.body.append(box);
+    try {
+      const copyBtnText = box.querySelector("[data-table-copy] button")!.firstChild!;
+      const rows = box.querySelectorAll("tr");
+      const betaText = rows[0]!.querySelectorAll("td")[1]!.firstChild!;
+      const singleRowRange = rangeBetween(copyBtnText, 0, betaText, betaText.textContent!.length);
+
+      expect(await copySelection("Copy\nAlpha\tBeta", singleRowRange)).toBe(true);
+      expect(await blobText(clipboard.written[0]!["text/plain"]!)).toBe("Alpha\tBeta");
+      expect(await blobText(clipboard.written[0]!["text/html"]!)).toBe("<table><tbody><tr><td>Alpha</td><td>Beta</td></tr></tbody></table>");
+
+      const deltaText = rows[3]!.querySelectorAll("td")[1]!.firstChild!;
+      const multiRowRange = rangeBetween(copyBtnText, 0, deltaText, deltaText.textContent!.length);
+
+      expect(await copySelection("Copy\nAlpha\tBeta\nHidden\n\tKept\nGamma\tDelta", multiRowRange)).toBe(true);
+      expect(await blobText(clipboard.written[1]!["text/plain"]!)).toBe("Alpha\tBeta\n\tKept\nGamma\tDelta");
+    } finally {
+      box.remove();
+      clipboard.restore();
+    }
+  });
+
+  it("preserves list items and nested lists when trimmed selection wraps ul as root", async () => {
+    const clipboard = installClipboard();
+    const wrap = document.createElement("div");
+    wrap.innerHTML =
+      '<div class="group/msg">' +
+      '<div data-answer="true"><div class="prose-j">' +
+      "<ul><li>First<ul><li>Nested</li></ul></li><li>Second</li></ul>" +
+      "</div></div>" +
+      '<div data-reply-bar class="select-none"><time>1m ago</time></div>' +
+      "</div>";
+    document.body.append(wrap);
+    try {
+      const firstText = wrap.querySelector("li")!.firstChild!;
+      const timeText = wrap.querySelector("time")!.firstChild!;
+      const range = rangeBetween(firstText, 0, timeText, timeText.textContent!.length);
+
+      expect(await copySelection("First\nNested\nSecond\n1m ago", range)).toBe(true);
+      expect(await blobText(clipboard.written[0]!["text/plain"]!)).toBe("First\nNested\nSecond");
+      expect(await blobText(clipboard.written[0]!["text/html"]!)).toBe("<ul><li>First<ul><li>Nested</li></ul></li><li>Second</li></ul>");
+    } finally {
+      wrap.remove();
+      clipboard.restore();
+    }
+  });
+
+  it("preserves PersonPill display names in both text/plain and text/html without broken avatar imgs, tokens, or duplicated monogram initials", async () => {
+    const clipboard = installClipboard();
+    const box = makeBox(
+      '<p>Approved (' +
+      '<button type="button" data-person-pill="" class="person-pill">' +
+      '<img src="/api/v1/avatars/larkx/YWxpY2U?size=32&amp;sig=secret-sig" alt="" width="16" height="16" class="person-pill-avatar">' +
+      '<span class="person-pill-name">Alice Chen</span></button>, ' +
+      '<button type="button" data-person-pill="" class="person-pill">' +
+      '<span aria-hidden="true" data-person-mono="green" class="person-pill-avatar person-pill-mono">B</span>' +
+      '<span class="person-pill-name">Bob Lin</span></button>' +
+      ')</p>',
+    );
+    document.body.append(box);
+    try {
+      const p = box.querySelector("p")!;
+      const fullRange = document.createRange();
+      fullRange.selectNodeContents(p);
+
+      // Browser selection text with monogram includes the hidden initial ("BBob Lin"); copySelection must clean it.
+      expect(await copySelection("Approved (Alice Chen, BBob Lin)", fullRange)).toBe(true);
+      expect(await blobText(clipboard.written[0]!["text/plain"]!)).toBe("Approved (Alice Chen, Bob Lin)");
+      const html = await blobText(clipboard.written[0]!["text/html"]!);
+      expect(html).toBe("<p>Approved (Alice Chen, Bob Lin)</p>");
+      expect(html).not.toMatch(/<img|<button|\/api\/v1\/avatars|secret-sig/);
+
+      // Partial selection starting inside a pill name snaps to the full person name.
+      const aliceText = box.querySelectorAll(".person-pill-name")[0]!.firstChild as Text;
+      const bobText = box.querySelectorAll(".person-pill-name")[1]!.firstChild as Text;
+      const partialRange = rangeBetween(aliceText, 2, bobText, 3);
+      expect(await copySelection("ice Chen, Bob", partialRange)).toBe(true);
+      expect(await blobText(clipboard.written[1]!["text/plain"]!)).toBe("Alice Chen, Bob Lin");
+      expect(await blobText(clipboard.written[1]!["text/html"]!)).toBe("<p>Alice Chen, Bob Lin</p>");
+    } finally {
+      box.remove();
+      clipboard.restore();
+    }
   });
 });

@@ -11,6 +11,8 @@ import (
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice/choicetest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/settingshape"
@@ -97,11 +99,32 @@ func TestProfilePreservesOnlyStoredMembers(t *testing.T) {
 	}
 }
 
-func TestProfileUpgradeEditRollback(t *testing.T) {
-	type newerProfile struct {
-		assistant.Settings
+// newerProfile is the profile of a later build that knows one more member.
+type newerProfile struct {
+	assistant.Settings
+	Future []int64 `json:"future_policy"`
+}
+
+func (p newerProfile) MarshalJSON() ([]byte, error) {
+	return settingshape.MarshalFlat(struct {
+		profileFields
+		Future []int64 `json:"future_policy"`
+	}{profileFields(p.Settings), p.Future}, p.SettingSegments())
+}
+
+func (p *newerProfile) UnmarshalJSON(data []byte) error {
+	if err := json.Unmarshal(data, &p.Settings); err != nil {
+		return err
+	}
+	var own struct {
 		Future []int64 `json:"future_policy"`
 	}
+	err := json.Unmarshal(data, &own)
+	p.Future = own.Future
+	return err
+}
+
+func TestProfileUpgradeEditRollback(t *testing.T) {
 	store := &platformtest.MemStore{}
 	store.SetRaw("assistant", []byte(`{"machine_id":"server","launcher":"claude","tasks_kernel":false,"settings_v2":true,"todos_v2":false,"integrations_v2":true,"retired_choice":false}`))
 	var upgrade settingshape.Preserving[newerProfile]
@@ -109,7 +132,7 @@ func TestProfileUpgradeEditRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := upgrade.Value()
-	next.Future, next.Timezone = []int64{42, 9007199254740993}, "UTC"
+	next.Future, next.Zone = []int64{42, 9007199254740993}, timezone.Named("UTC")
 	if err := store.PutSetting(t.Context(), "assistant", upgrade.With(next)); err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +187,7 @@ func TestMenuRollingProfile(t *testing.T) {
 	}
 	s, _ := menuService(store)
 	new(g.Trace).Do(t, s, "PUT", g.Root, `{"main_context_menu":false}`, 200)
-	want.MainContextMenu = w.LabOff
+	want.Features = choicetest.Labs(w.UILabs{MainContextMenu: w.LabOff})
 	check()
 	editOld("older writer")
 	restarted, _ := menuService(store)
@@ -173,10 +196,10 @@ func TestMenuRollingProfile(t *testing.T) {
 	if json.Unmarshal(out.Body.Bytes(), &reply) != nil || reply["client_only"] != nil || reply["future_policy"] != nil {
 		t.Fatal("unknown fields in response")
 	}
-	want.MainContextMenu = w.LabOn
+	want.Features = choicetest.Labs(w.UILabs{MainContextMenu: w.LabOn})
 	check()
 	new(g.Trace).Do(t, restarted, "PATCH", g.Root, `{"main_context_menu":null,"expected_ui_labs":{"main_context_menu":true}}`, 200)
-	want.MainContextMenu = w.LabUnset
+	want.Features = choicetest.Labs(w.UILabs{MainContextMenu: w.LabUnset})
 	check()
 	editOld("rollback")
 }

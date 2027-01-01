@@ -130,6 +130,8 @@ export class ScreenVideoLink {
   private latestFormat: ScreenVideoFormatMessage | undefined = undefined;
   private needsFormatPrefix: boolean = false;
   private pendingFrameQueue: ScreenVideoFrameMessage[] = [];
+  private pendingFramesDropped: boolean = false;
+  private awaitingKeyframe: boolean = true;
   private heardAny: boolean = false;
   private silencePaused: boolean = false;
   private lastHeardAt: number = 0;
@@ -174,8 +176,25 @@ export class ScreenVideoLink {
       this.stopStream();
       return;
     }
-    if (this.pendingHello && this.decoder && !this.decoderOpen && !this.decoderOpening) {
-      void this.ensureSurfaceOpened(this.generation, this.pendingHello);
+    if (this.pendingHello && this.transport) {
+      if (this.decoderOpen || this.decoderOpening) {
+        this.closeDecoder();
+        this.decoder = this.decoderFactory();
+        if (!this.decoder || !this.decoder.isSupported()) {
+          this.handleFailure(this.generation, 'unavailable', '', false);
+          return;
+        }
+        this.needsFormatPrefix = this.latestFormat !== undefined;
+        this.pendingFrameQueue = [];
+        this.pendingFramesDropped = false;
+        this.awaitingKeyframe = true;
+        void this.ensureSurfaceOpened(this.generation, this.pendingHello);
+        this.requestKeyframe();
+        return;
+      }
+      if (this.decoder && !this.decoderOpen && !this.decoderOpening) {
+        void this.ensureSurfaceOpened(this.generation, this.pendingHello);
+      }
     }
     this.reconsider();
   }
@@ -198,11 +217,9 @@ export class ScreenVideoLink {
       target.codecs.join(',') === this.wantTarget.codecs.join(','));
     if (same) return;
     this.wantTarget = target;
-    if (!target) {
-      this.setFallback('none', '');
-      this.stopRetry();
-      this.nextBackoffMs = this.backoffInitialMs;
-    }
+    this.stopRetry();
+    this.nextBackoffMs = this.backoffInitialMs;
+    this.setFallback('none', '');
     this.reconsider();
   }
 
@@ -213,6 +230,8 @@ export class ScreenVideoLink {
     if (same) return;
     this.readyTarget = target;
     this.stopRetry();
+    this.nextBackoffMs = this.backoffInitialMs;
+    this.setFallback('none', '');
     this.reconsider();
   }
 
@@ -283,6 +302,8 @@ export class ScreenVideoLink {
     this.latestFormat = undefined;
     this.needsFormatPrefix = false;
     this.pendingFrameQueue = [];
+    this.pendingFramesDropped = false;
+    this.awaitingKeyframe = true;
 
     const gen = ++this.generation;
     this.openingOpenedKey = key;
@@ -411,6 +432,8 @@ export class ScreenVideoLink {
         this.latestFormat = undefined;
         this.needsFormatPrefix = false;
         this.pendingFrameQueue = [];
+        this.pendingFramesDropped = false;
+        this.awaitingKeyframe = true;
         if (this.surfaceId) {
           void this.ensureSurfaceOpened(gen, msg.hello);
         }
@@ -434,8 +457,13 @@ export class ScreenVideoLink {
           // Hold only latest frames if surface is still opening asynchronously.
           if ((frame.flags & SCREEN_VIDEO_FRAME_FLAG_KEYFRAME) !== 0) {
             this.pendingFrameQueue = [frame];
-          } else if (this.pendingFrameQueue.length > 0 && this.pendingFrameQueue.length < 30) {
-            this.pendingFrameQueue.push(frame);
+            this.pendingFramesDropped = false;
+          } else if (this.pendingFrameQueue.length > 0) {
+            if (this.pendingFrameQueue.length < 30 && !this.pendingFramesDropped) {
+              this.pendingFrameQueue.push(frame);
+            } else {
+              this.pendingFramesDropped = true;
+            }
           }
           if (this.pendingHello && this.surfaceId && !this.decoderOpening) {
             void this.ensureSurfaceOpened(gen, this.pendingHello);
@@ -476,25 +504,39 @@ export class ScreenVideoLink {
   }
 
   private async ensureSurfaceOpened(gen: number, hello: ScreenVideoHelloMessage): Promise<void> {
-    if (gen !== this.generation || !this.decoder || !this.surfaceId || this.decoderOpen || this.decoderOpening) return;
+    const decoder = this.decoder;
+    if (gen !== this.generation || !decoder || !this.surfaceId || this.decoderOpen || this.decoderOpening) return;
     this.decoderOpening = true;
     try {
-      const ok = await Promise.resolve(this.decoder.openSurface(hello.codec, hello.width, hello.height, this.surfaceId));
-      if (gen !== this.generation) return;
+      const ok = await Promise.resolve(decoder.openSurface(hello.codec, hello.width, hello.height, this.surfaceId));
+      if (gen !== this.generation || this.decoder !== decoder) {
+        if (ok) {
+          try { decoder.close(); } catch (_) {}
+        }
+        return;
+      }
       this.decoderOpening = false;
       if (!ok) {
         this.handleFailure(gen, 'lost', 'decoder', true);
         return;
       }
       this.decoderOpen = true;
+      if (this.pendingFramesDropped) {
+        this.pendingFrameQueue = [];
+        this.pendingFramesDropped = false;
+        this.awaitingKeyframe = true;
+        this.needsFormatPrefix = this.latestFormat !== undefined;
+        this.requestKeyframe();
+        return;
+      }
       const queued = this.pendingFrameQueue.slice();
       this.pendingFrameQueue = [];
       for (let i = 0; i < queued.length; i++) {
-        if (gen !== this.generation || !this.decoderOpen) break;
+        if (gen !== this.generation || this.decoder !== decoder || !this.decoderOpen) break;
         this.decodeFrame(gen, queued[i]);
       }
     } catch (_) {
-      if (gen === this.generation) {
+      if (gen === this.generation && this.decoder === decoder) {
         this.decoderOpening = false;
         this.handleFailure(gen, 'lost', 'decoder', true);
       }
@@ -504,6 +546,8 @@ export class ScreenVideoLink {
   private decodeFrame(gen: number, frame: ScreenVideoFrameMessage): void {
     if (gen !== this.generation || !this.decoder || !this.decoderOpen) return;
     const isKeyframe = (frame.flags & SCREEN_VIDEO_FRAME_FLAG_KEYFRAME) !== 0;
+    if (this.awaitingKeyframe && !isKeyframe) return;
+    if (isKeyframe) this.awaitingKeyframe = false;
     const includeFormat = this.latestFormat !== undefined && (isKeyframe || this.needsFormatPrefix);
     const annexB = includeFormat
       ? combineFormatAndSampleToAnnexB(this.latestFormat!.parameterSets, frame.sample)
@@ -600,6 +644,8 @@ export class ScreenVideoLink {
     this.latestFormat = undefined;
     this.needsFormatPrefix = false;
     this.pendingFrameQueue = [];
+    this.pendingFramesDropped = false;
+    this.awaitingKeyframe = true;
     this.show(false);
   }
 

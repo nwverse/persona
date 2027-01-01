@@ -8,24 +8,20 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 type agyTitleBook = panebind.AgyTitleBook
 
-// agyPaneTitle titles s, the row of an agy pane, after conversation, the pane's conversation ("" while not known).
-func (n *Node) agyPaneTitle(s *proto.Session, conversation string) {
-	n.agyPaneTitleIn(s, conversation, nil)
-}
-
-func (n *Node) agyPaneTitleIn(s *proto.Session, conversation string, pass *codexListPass) bool {
+func (n *Node) agyPaneTitleIn(s *proto.Session, conversation string, pass *agyRound) bool {
 	return panebind.ResolvePaneTitle(
 		s,
 		conversation,
 		agyAgent,
 		panebind.StandInTitle,
-		isStartScriptTitle,
+		transcript.IsStartScriptTitle,
 		func(string) (proto.Session, bool) {
-			r, _, ok := n.runtimes.rowOf(cmp.Or(n.agyPrefixForRoot(n.agyRootKnownFor(conversation)), agyAgent+"-") + conversation)
+			r, _, ok := n.runtimes.RowOf(cmp.Or(n.agyPrefixForRoot(n.agyRootKnownFor(conversation)), agyAgent+"-") + conversation)
 			return r, ok
 		},
 		func() string { return n.agyNativeTitleIn(conversation, pass) },
@@ -39,8 +35,8 @@ func (n *Node) agyPaneTitleIn(s *proto.Session, conversation string, pass *codex
 			if n.state == nil {
 				return ""
 			}
-			if st, ok := n.state.get(s.SessionID); ok {
-				return st.StartTitle
+			if st, ok := n.state.Get(s.SessionID); ok {
+				return st.StartTitle()
 			}
 			return ""
 		},
@@ -54,7 +50,7 @@ func (n *Node) syncAgyHerdrTitle(id, pane, conversation string, s proto.Session)
 	if pane == "" || ref.Kind != host.Herdr {
 		return
 	}
-	title := panebind.AgyHerdrSyncTitle(s, panebind.StandInTitle, agyAgent, isStartScriptTitle)
+	title := panebind.AgyHerdrSyncTitle(s, panebind.StandInTitle, agyAgent, transcript.IsStartScriptTitle)
 	if title == "" {
 		return
 	}
@@ -71,7 +67,7 @@ func (n *Node) syncAgyHerdrTitle(id, pane, conversation string, s proto.Session)
 	})
 }
 
-func (n *Node) agyNativeTitleIn(conversation string, pass *codexListPass) string {
+func (n *Node) agyNativeTitleIn(conversation string, pass *agyRound) string {
 	var passBooks *map[string]*agyTitleBook
 	if pass != nil {
 		passBooks = &pass.agyTitleBooks

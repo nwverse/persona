@@ -2,15 +2,22 @@ package assistant
 
 import (
 	"context"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/agentref"
 	"github.com/nwverse/persona/server/internal/agentref/agentrefadapt"
+	"github.com/nwverse/persona/server/internal/assistant/feed"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/defect"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome" // the package's tests declare an outcome
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // inboxModule is the Inbox as a module of the assistant's kernel (kernel/seam): New registers it where its routes
@@ -19,12 +26,59 @@ import (
 // newInboxModule makes one.
 type inboxModule struct{ s *Service }
 
-// newInboxModule is the Inbox of s. A nil s is a defect.
+// newInboxModule is the Inbox of s, its book assembled. A nil s is a defect.
 func newInboxModule(s *Service) inboxModule {
 	if s == nil {
 		defect.Raise("assistant.newInboxModule", "the Service is nil")
 	}
+	s.inbox.assemble(inboxHost{s})
 	return inboxModule{s: s}
+}
+
+// inboxHost is what the Inbox's book asks of the assistant around it: its base, what the flows keep beside the items
+// (Load, Configure, Adopt, Forgotten and the rest of the ledger's flows), and what follows a save.
+type inboxHost struct{ s *Service }
+
+func (h inboxHost) Store() Store                    { return h.s.store() }
+func (h inboxHost) Now() time.Time                  { return time.Now() }
+func (h inboxHost) Lang() i18n.Lang                 { return h.s.lang(context.Background()) }
+func (h inboxHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
+func (h inboxHost) SameMachine(a, b string) bool    { return h.s.sameMachine(a, b) }
+func (h inboxHost) SourceName(source string) string { return h.s.inbox.sourceName(source) }
+func (h inboxHost) MessageTarget(source, thread string) (string, bool) {
+	return h.s.inbox.sources.MessageTarget(source, thread)
+}
+func (h inboxHost) Handoffs(ctx context.Context)    { h.s.refreshInboxMainHandoff(ctx) }
+func (h inboxHost) ItemsLoaded(ctx context.Context) { h.s.inbox.SyncRuleVisibility(ctx) } // extension-created rules are judged by a live snapshot from the start, not an empty one
+func (h inboxHost) Account() int                    { return h.s.inbox.larkDefault() }
+func (h inboxHost) Forgotten(id string)             { h.s.inbox.forgotten(id) }
+func (h inboxHost) RuleVisibility(ctx context.Context, hasExt bool) (inboxcontext.RuleVisSnapshot, bool) {
+	return h.s.inboxAccess().ResolveRuleVis(ctx, hasExt)
+}
+func (h inboxHost) LoadBeside(ctx context.Context) bool {
+	return h.s.inbox.LoadPathConfig(ctx) && h.s.inbox.sources.LoadMailBaselines(ctx)
+}
+
+func (h inboxHost) Configure(ctx context.Context) {
+	cfg, b := h.s.inboxConfig(ctx), &h.s.inbox
+	b.sources.Extends(cfg.Extensions)
+	b.larkAccount.Store(int64(cfg.LarkAccount))
+}
+
+func (h inboxHost) Changed(ctx context.Context, items []assistantwire.InboxChangedItem) {
+	h.s.inboxChanged(ctx, items)
+}
+func (h inboxHost) Filed(ctx context.Context, update feed.FilingUpdate) {
+	h.s.broadcastFiledMessageCards(ctx, update)
+}
+func (h inboxHost) Arrived() { h.s.wakeExternalInbox() }
+func (h inboxHost) Stop(ctx context.Context, conversations []inboxautoagent.HardBrakeTarget) {
+	executeInboxHardBrakes(ctx, h.s, conversations)
+}
+func (h inboxHost) Resume(ctx context.Context)                { h.s.handInbox(ctx) }
+func (h inboxHost) Deliver(ctx context.Context, r ledger.Ref) { h.s.deliverNotes(ctx, r) }
+func (h inboxHost) Counter() ledger.Counter {
+	return inboxNeedsYouCounter{b: &h.s.inbox, hub: h.s.currentHub()}
 }
 
 // Name is the Inbox's name in the kernel.
@@ -37,7 +91,7 @@ func (m inboxModule) Register(k seam.Kernel) {
 		defect.Raise("assistant.inboxModule.Register", "an inboxModule comes from newInboxModule")
 	}
 	s.supervise.inboxReminders = m // supervision rechecks its queued reminders with it (supervise_digest.go)
-	s.background.rounds.breaker.extraProbes.RegisterNamed("inbox", s.inbox.hardBrakes.BreakerSnapshots)
+	s.background.RegisterProbe("inbox", s.inbox.hardBrakes.BreakerSnapshots)
 	s.routesThrough(k, s.inboxRoutes) // its route functions as they are (inbox_api.go)
 	assembly.RegisterInboxTranslationRoutes(k, s.inboxtranslate())
 	// The extension manager's calls about the Inbox (assistantwire.MethodInbox*).
@@ -51,8 +105,8 @@ func (m inboxModule) Register(k seam.Kernel) {
 	k.Bus(seam.NewTypedBusMethod(assistantwire.InboxTriagePreviewMethod, s.inboxTriagePreviewCall))
 	k.Bus(seam.NewTypedBusMethod(assistantwire.InboxUnmuteMethod, s.inboxUnmuteCall))
 	k.Tool(seam.NewTool(inboxreconcile.ToolName, s.toolInboxReconcile))
-	k.Tool(seam.NewTool(inboxreconcile.ListToolName, s.toolInboxList))
-	k.Tool(seam.NewTool(inboxreconcile.GetToolName, s.toolInboxGet))
+	k.Tool(seam.NewTool(inboxreconcile.ListToolName, s.inboxOrganizer().ToolList))
+	k.Tool(seam.NewTool(inboxreconcile.GetToolName, s.inboxOrganizer().ToolGet))
 	k.TurnSettled(s.inboxTurnSettled)
 	k.Connected(s.inboxConnected)
 	k.Snapshot(s.inboxSnapshot)
@@ -75,15 +129,15 @@ func (s *Service) inboxForgetCall(ctx context.Context, p assistantwire.InboxForg
 	return assistantwire.InboxForgetResult{Deleted: n}, err
 }
 
-// inboxRepoMutesCall is inbox.repo_mutes: a source's muted repositories, set first when asked (inbox_mutes.go).
+// inboxRepoMutesCall is inbox.repo_mutes: a source's muted repositories, set first when asked (inbox/organize/mutes.go).
 func (s *Service) inboxRepoMutesCall(ctx context.Context, p assistantwire.InboxRepoMutes) (assistantwire.InboxRepoMutesResult, error) {
-	repos, err := s.InboxRepoMutes(ctx, p)
+	repos, err := s.inboxOrganizer().InboxRepoMutes(ctx, p)
 	return assistantwire.InboxRepoMutesResult{Repos: repos}, err
 }
 
 // inboxMutesCall is inbox.mutes: the mutes, one source's when it names one, for the Inbox Sources pages.
 func (s *Service) inboxMutesCall(ctx context.Context, p assistantwire.InboxMutesParams) (assistantwire.InboxMutesResult, error) {
-	mutes, err := s.InboxSourceMutes(ctx, p.Source)
+	mutes, err := s.inboxOrganizer().InboxSourceMutes(ctx, p.Source)
 	return assistantwire.InboxMutesResult{Mutes: mutes}, err
 }
 
@@ -96,7 +150,7 @@ func (s *Service) inboxPostCall(ctx context.Context, p assistantwire.InboxPostPa
 			return assistantwire.InboxPostResult{}, err
 		}
 	}
-	return assistantwire.InboxPostResult{On: s.inboxPostOn(ctx)}, nil
+	return assistantwire.InboxPostResult{On: s.inbox.posts.On(ctx)}, nil
 }
 
 // inboxTriagePreviewCall is inbox.triage_preview: the triage model's verdicts on a subscription's dry-run items
@@ -107,7 +161,7 @@ func (s *Service) inboxTriagePreviewCall(ctx context.Context, p assistantwire.In
 
 // inboxUnmuteCall is inbox.unmute: the user unmuted one on the Inbox Sources pages; what it filed stays done.
 func (s *Service) inboxUnmuteCall(ctx context.Context, p assistantwire.InboxUnmuteParams) (assistantwire.InboxAck, error) {
-	return assistantwire.InboxAck{}, s.InboxUnmute(ctx, string(p.ID))
+	return assistantwire.InboxAck{}, s.inboxOrganizer().InboxUnmute(ctx, string(p.ID))
 }
 
 // inboxTurnSettled is the Inbox's settled-turn hook: when an open item's agent entry links agent, the Agent's stop is
@@ -124,25 +178,14 @@ func (s *Service) inboxTurnSettled(ctx context.Context, agent agentref.Ref) {
 
 // inboxAgentLinkTo is the session link of an open item's agent entry that names agent, if one does. A link whose ids
 // name no session never matches. Callers have checked inboxReady.
-func (s *Service) inboxAgentLinkTo(agent agentref.Ref) (InboxChainLink, bool) {
-	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, it := range b.items {
-		if !it.Open() {
-			continue
-		}
-		for _, e := range it.Chain {
-			if e.Kind != ChainAgent || e.Link == nil || e.Link.Type != LinkSession {
-				continue
-			}
-			linked, f := kitoutcome.Unpack(agentrefadapt.FromWire(SessionRef{MachineID: e.Link.MachineID, SessionID: e.Link.SessionID}))
-			if f == nil && linked.IsSame(agent) {
-				return *e.Link, true
-			}
+func (s *Service) inboxAgentLinkTo(agent agentref.Ref) (record.InboxChainLink, bool) {
+	for _, link := range s.inbox.OpenAgentLinks() {
+		linked, f := kitoutcome.Unpack(agentrefadapt.FromWire(SessionRef{MachineID: link.MachineID, SessionID: link.SessionID}))
+		if f == nil && linked.IsSame(agent) {
+			return link, true
 		}
 	}
-	return InboxChainLink{}, false
+	return record.InboxChainLink{}, false
 }
 
 // inboxConnected is the Inbox's handshake hook: the "Needs you" count, which the hub keeps of this connection only

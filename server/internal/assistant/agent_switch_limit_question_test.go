@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -40,9 +41,9 @@ func limitQuestionScreen(t *testing.T, choice int) string {
 }
 
 // limitCard is card id of kind on session: a screen card showing text, or a Bash permission.
-func limitCard(kind, id, session, text string) *pending {
+func limitCard(kind, id, session, text string) cardbooktest.Card {
 	at := time.Now().UTC()
-	return &pending{ix: proto.Interaction{ID: id, MachineID: "mac", SessionID: session, Kind: kind, Screen: text,
+	return cardbooktest.Card{Ix: proto.Interaction{ID: id, MachineID: "mac", SessionID: session, Kind: kind, Screen: text,
 		ToolName: map[string]string{proto.IxPermission: "Bash"}[kind], CreatedAt: at, ExpiresAt: at.Add(time.Hour)}}
 }
 
@@ -53,21 +54,21 @@ func eachLimitQuestionCase(t *testing.T, session string, check func(t *testing.T
 	stop := limitQuestionScreen(t, 1)
 	for _, tc := range []struct {
 		name  string
-		cards []*pending
+		cards []cardbooktest.Card
 		goes  bool
 	}{
-		{"stop and wait selected", []*pending{limitCard(proto.IxScreen, "scr_mac_"+session+"_a", session, stop)}, true},
-		{"wait in the terminal selected", []*pending{limitCard(proto.IxScreen, "scr_mac_"+session+"_a", session, limitQuestionScreen(t, 2))}, false},
-		{"usage credits selected", []*pending{limitCard(proto.IxScreen, "scr_mac_"+session+"_a", session, limitQuestionScreen(t, 3))}, false},
-		{"another terminal dialog", []*pending{limitCard(proto.IxScreen, "scr_mac_"+session+"_a", session, "Do you trust the files in this folder?\n\n ❯ 1. Yes, proceed\n   2. No, exit\n")}, false},
-		{"a permission card beside the question", []*pending{limitCard(proto.IxScreen, "scr_mac_"+session+"_a", session, stop), limitCard(proto.IxPermission, "perm1", session, "")}, false},
-		{"a permission card", []*pending{limitCard(proto.IxPermission, "perm1", session, "")}, false},
+		{"stop and wait selected", []cardbooktest.Card{limitCard(proto.IxScreen, "scr_mac_"+session+"_a", session, stop)}, true},
+		{"wait in the terminal selected", []cardbooktest.Card{limitCard(proto.IxScreen, "scr_mac_"+session+"_a", session, limitQuestionScreen(t, 2))}, false},
+		{"usage credits selected", []cardbooktest.Card{limitCard(proto.IxScreen, "scr_mac_"+session+"_a", session, limitQuestionScreen(t, 3))}, false},
+		{"another terminal dialog", []cardbooktest.Card{limitCard(proto.IxScreen, "scr_mac_"+session+"_a", session, "Do you trust the files in this folder?\n\n ❯ 1. Yes, proceed\n   2. No, exit\n")}, false},
+		{"a permission card beside the question", []cardbooktest.Card{limitCard(proto.IxScreen, "scr_mac_"+session+"_a", session, stop), limitCard(proto.IxPermission, "perm1", session, "")}, false},
+		{"a permission card", []cardbooktest.Card{limitCard(proto.IxPermission, "perm1", session, "")}, false},
 		{"blocked with no card yet", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ft, _ := switchRig(t)
-			for _, p := range tc.cards {
-				putPending(ft.s, p)
+			for _, c := range tc.cards {
+				pendCard(ft.s, c)
 			}
 			c := agentRow(session, "sub", proto.StatusBlocked)
 			c.State = proto.StateNeedsYou
@@ -109,7 +110,7 @@ func TestAgentsSwitchPastTheUsageLimitQuestion(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !goes {
-			if !strings.Contains(res, "unresolved approval") || len(nodeCalls(ft.f)) != 0 || ft.s.queuedSwitchOf("mac", "s1limitq02") != "" {
+			if !strings.Contains(res, "unresolved approval") || len(nodeCalls(ft.f)) != 0 || switchComponent(ft).QueuedLauncher("mac", "s1limitq02") != "" {
 				t.Fatalf("not refused: %q, calls %+v", res, nodeCalls(ft.f))
 			}
 			return
@@ -130,9 +131,9 @@ func TestQueuedAgentsSwitchPastTheUsageLimitQuestion(t *testing.T) {
 		k := switchKey("mac", "s1limitq03")
 		items := map[string]agentswitch.QueuedSwitchForTest{k: {Machine: "mac", Session: "s1limitq03", From: "sub", Launcher: "work", At: time.Now().UTC()}}
 		ft.s.switchQ.SeedQueueForTest(true, items, nil, nil) // nothing was carried out or tried: no store, no list ran the queue
-		ft.s.agentSwitch().RunQueueForTest(context.Background(), "mac")
+		switchComponent(ft).RunQueueForTest(context.Background(), "mac")
 		if !goes {
-			if still := ft.s.queuedSwitchOf("mac", "s1limitq03") != ""; still || len(nodeCalls(ft.f)) != 0 {
+			if still := switchComponent(ft).QueuedLauncher("mac", "s1limitq03") != ""; still || len(nodeCalls(ft.f)) != 0 {
 				t.Fatalf("not dropped: queued %v, calls %+v", still, nodeCalls(ft.f))
 			}
 			return
@@ -145,7 +146,9 @@ func TestQueuedAgentsSwitchPastTheUsageLimitQuestion(t *testing.T) {
 				t.Errorf("continuation: %v", p)
 			}
 		}
-		waitFor(t, "the queued switch to finish", func() bool { return ft.s.queuedSwitchOf("mac", "s1limitq03") == "" })
+		waitFor(t, "the queued switch to finish", func() bool {
+			return switchComponent(ft).QueuedLauncher("mac", "s1limitq03") == ""
+		})
 	})
 }
 

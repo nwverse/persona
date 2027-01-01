@@ -16,8 +16,11 @@ import (
 	"syscall"
 	"time"
 
+	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/federation/ddns"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -27,7 +30,7 @@ import (
 )
 
 type publicState struct {
-	ddns           *ddnsUpdater
+	ddns           *ddns.Updater
 	mu             sync.RWMutex
 	refreshMu      sync.Mutex
 	tlsMu          sync.Mutex
@@ -44,7 +47,8 @@ type publicState struct {
 	// testPlaintext is an already-bound listener injected by a test. serveHTTP takes ownership of it as it does of a
 	// listener it opened itself; nil keeps the production bind unchanged.
 	testPlaintext net.Listener
-	proxy         *proxyPolicy // security.proxy_protocol, read by startPublic
+	proxy         *httpauth.ProxyProtocolPolicy    // security.proxy_protocol, read by startPublic
+	trustedProxy  *httpauth.ProxyAssertionVerifier // security.trusted_proxy, compiled by startPublic
 	proxyLog      proxyLog
 	addresses     addressSource
 	endpoints     []Endpoint
@@ -89,25 +93,35 @@ func (h *Hub) startPublic(ctx context.Context) error {
 	if err := netproxy.CheckPlaintextLoopbackOnly(h.cfg.Security.PlaintextLoopbackOnly, h.cfg.Public.TLSListen); err != nil {
 		return err
 	}
-	if err := h.cfg.checkPreview(); err != nil {
+	if err := h.cfg.originSite().CheckPreview(); err != nil {
 		return err
 	}
-	if err := h.cfg.checkSandboxOrigin(); err != nil {
+	if err := h.cfg.originSite().CheckSandboxOrigin(); err != nil {
 		return err
 	}
-	if err := h.cfg.checkArtifacts(); err != nil {
+	if err := artifactowner.ValidateConfig(h.cfg.Artifacts, artifactHost{h: h}.ConfigView()); err != nil {
 		return err
 	}
-	proxy, err := h.cfg.Security.ProxyProtocol.policy()
+	proxy, err := h.cfg.Security.ProxyProtocol.Policy()
 	if err != nil {
 		return err
 	}
 	h.public.proxy = proxy
 	if proxy != nil {
 		h.logf("hub: PROXY protocol %s", proxy)
-		if proxy.tls && !proxy.http && h.cfg.Public.TLSListen == "" {
+		if proxy.OnTLS() && !proxy.OnHTTP() && h.cfg.Public.TLSListen == "" {
 			h.logf("hub: security.proxy_protocol is for the TLS listener, and public.tls_listen is not set: no header is read")
 		}
+	}
+	trustedProxy, err := httpauth.NewProxyAssertionVerifier(h.cfg.Security.TrustedProxy, h.proofNow)
+	if err != nil {
+		return err
+	}
+	h.public.mu.Lock()
+	h.public.trustedProxy = trustedProxy
+	h.public.mu.Unlock()
+	if trustedProxy != nil {
+		h.logf("hub: trusted proxy assertions enabled (%s)", trustedProxy)
 	}
 	var ln net.Listener
 	var activated bool
@@ -143,7 +157,7 @@ func (h *Hub) startPublic(ctx context.Context) error {
 			}
 		}
 		// The PROXY header comes before the TLS handshake: the TLS server reads through it.
-		ln = h.proxyListener(ln, func(p *proxyPolicy) bool { return p.tls })
+		ln = h.proxyListener(ln, func(p *httpauth.ProxyProtocolPolicy) bool { return p.OnTLS() })
 		h.public.listener = ln
 		h.public.server = newHubHTTPServer(h.cfg.Public.TLSListen, nil)
 		h.public.server.ErrorLog = log.New(&handshakeNoise{logf: h.logf}, "", 0)
@@ -155,7 +169,7 @@ func (h *Hub) startPublic(ctx context.Context) error {
 				if hello != nil && h.public.previewCert != nil && h.previewSNIMatch(hello.ServerName) {
 					return h.public.previewCert, nil
 				}
-				if hello != nil && h.public.artifactsCert != nil && h.artifactsSNIMatch(hello.ServerName) {
+				if hello != nil && h.public.artifactsCert != nil && h.artifactOwner().SNIMatch(hello.ServerName) {
 					return h.public.artifactsCert, nil
 				}
 				return h.public.certificate, nil
@@ -234,35 +248,9 @@ func (h *Hub) refreshTLS(now time.Time) error {
 	return h.refreshArtifactsTLS()
 }
 
-// refreshArtifactsTLS loads or reloads the optional TLS certificate for artifacts.public_origin.
+// refreshArtifactsTLS delegates certificate validation and hostname selection to the artifact owner.
 func (h *Hub) refreshArtifactsTLS() error {
-	if h.cfg == nil || h.cfg.Artifacts == nil {
-		return nil
-	}
-	a := h.cfg.Artifacts
-	if a.CertFile == "" && a.KeyFile == "" {
-		return nil
-	}
-	if a.CertFile == "" || a.KeyFile == "" {
-		return fmt.Errorf("artifacts.cert_file and artifacts.key_file must be set together")
-	}
-	origin := h.artifactsOrigin()
-	if origin == "" {
-		return fmt.Errorf("artifacts.public_origin is required for artifacts.cert_file")
-	}
-	cert, _, err := loadTLSFiles(a.CertFile, a.KeyFile)
-	if err != nil {
-		return fmt.Errorf("load artifacts TLS certificate: %w", err)
-	}
-	if host := normalizeArtifactHost(origin); host != "" {
-		if err := cert.Leaf.VerifyHostname(host); err != nil {
-			return fmt.Errorf("artifacts TLS certificate does not cover %s: %w", host, err)
-		}
-	}
-	h.public.mu.Lock()
-	h.public.artifactsCert = &cert
-	h.public.mu.Unlock()
-	return nil
+	return h.artifactOwner().RefreshCertificate()
 }
 
 // refreshPreviewTLS loads or reloads the optional wildcard TLS certificate for *.<preview.domain>.
@@ -275,7 +263,7 @@ func (h *Hub) refreshPreviewTLS() error {
 	if p.CertFile == "" || p.KeyFile == "" {
 		return fmt.Errorf("preview.cert_file and preview.key_file must be set together")
 	}
-	domain, err := previewDomainOf(p.Domain)
+	domain, err := previeworigin.DomainOf(p.Domain)
 	if err != nil || domain == "" {
 		return fmt.Errorf("preview.domain is required for preview.cert_file")
 	}
@@ -403,7 +391,7 @@ func (h *Hub) serveHTTP(ctx context.Context) error {
 	handler := hubedge.IdleBodies(h.routes()) // a body that stops coming is answered and let go (bodyidle.go)
 	plain := newHubHTTPServer(h.cfg.Listen, handler)
 	plain.BaseContext = func(net.Listener) context.Context { return requestCtx }
-	if p := h.public.proxy; p != nil && p.public {
+	if p := h.public.proxy; p != nil && p.IsPublic() {
 		plain.ConnContext = publicProxyConnContext
 	}
 	errs := make(chan error, 2)
@@ -426,7 +414,7 @@ func (h *Hub) serveHTTP(ctx context.Context) error {
 	if activated {
 		h.logf("hub: listening on the socket systemd passed (%s): restarts refuse no connection", ln.Addr())
 	}
-	ln = h.proxyListener(ln, func(p *proxyPolicy) bool { return p.http })
+	ln = h.proxyListener(ln, func(p *httpauth.ProxyProtocolPolicy) bool { return p.OnHTTP() })
 	servers = append(servers, plain)
 	h.slot.Serve(plain)
 	listeners = append(listeners, ln)
@@ -507,7 +495,11 @@ func (h *Hub) tlsHandlerDeps() httpauth.TLSHandlerDeps {
 			h.public.certificate, h.public.fp, h.public.fpNext, h.public.tlsRotationErr = cert, newFP, "", ""
 			h.public.mu.Unlock()
 		},
-		OnChanged: func() { h.sendEndpoints(h.endpointList()); h.pushDevicesConfigNow(); h.meshPublish(false) },
+		OnChanged: func() {
+			h.sendEndpoints(h.endpointList())
+			h.pushDevicesConfigNow()
+			h.peerComponent().MeshPublish(false)
+		},
 	}
 }
 
@@ -620,12 +612,12 @@ func addressNotLocal(addr string, interfaceAddrs func() ([]net.Addr, error)) (st
 var containerHost = lazyre.New(`^[0-9a-f]{12}([0-9a-f]{52})?$`)
 
 // hubName is what people see this hub as (docs/archive/operations/plan-hub-mesh.md 2.6; the link sends it to the Mac menu bar,
-// docs/operations/link.md): hub.json's name (as the admin UI last set it: configuredHubName, live); else defaultHubName.
+// docs/operations/link.md): hub.json's name (as the admin UI last set it: Admin.ConfiguredName, live); else defaultHubName.
 func (h *Hub) hubName() string {
 	if h.cfg == nil { // a bare hub in unit tests
 		return "hub"
 	}
-	if n := oneLine(h.configuredHubName()); n != "" {
+	if n := oneLine(h.adminCore().ConfiguredName()); n != "" {
 		return clip(n, 64)
 	}
 	return h.defaultHubName()

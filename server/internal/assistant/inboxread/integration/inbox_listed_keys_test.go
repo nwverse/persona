@@ -4,6 +4,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview/inboxviewtest"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -20,11 +21,11 @@ func TestListedKeys(t *testing.T) {
 	stale := filledInboxItem(t)
 	stale.DoneAt, stale.MergedInto = nil, ""
 	stale.Mail, stale.Suggestion.MailTarget = nil, nil
-	stale.Suggestion.Kind, stale.Suggestion.Handback = assistant.SuggestReply, false
-	mailReply := []string{"suggestion.target_stale"}
+	stale.Suggestion.Kind, stale.Suggestion.Handback = record.SuggestReply, false
+	mailReply := []string{"suggestion.target_stale", "suggestion.target_token"}
 	for _, c := range []struct {
 		name  string
-		it    *assistant.InboxItem
+		it    *record.InboxItem
 		drops []string // past inboxviewtest.ListedDrops
 	}{
 		{"open", open, mailReply},
@@ -42,7 +43,7 @@ func TestListedKeys(t *testing.T) {
 
 func TestInboxVisibilityReview12ListedRedactsVisibilityContentRefs(t *testing.T) {
 	refs := []assistant.InboxMergeRef{{ID: "synthetic-private-member", Source: "synthetic-private", Title: "SYNTHETIC-PRIVATE-TITLE"}}
-	it := &assistant.InboxItem{ID: "synthetic-survivor", VisibilityContentRefs: refs}
+	it := &record.InboxItem{ID: "synthetic-survivor", VisibilityContentRefs: refs}
 	listed := it.Listed()
 	if listed.VisibilityContentRefs != nil {
 		t.Errorf("listed() exposed visibility content refs: %+v", listed.VisibilityContentRefs)
@@ -53,10 +54,13 @@ func TestInboxVisibilityReview12ListedRedactsVisibilityContentRefs(t *testing.T)
 }
 
 // filledInboxItem sets every exported field at every depth (TestListedKeys) plus values listed() reads.
-func filledInboxItem(t *testing.T) *assistant.InboxItem {
+func filledInboxItem(t *testing.T) *record.InboxItem {
 	t.Helper()
-	it := &assistant.InboxItem{}
+	it := &record.InboxItem{}
 	inboxviewtest.FillExported(t, it)
+	// Exercise private storage keys alongside all public keys in this synthetic row.
+	it.Suggestion.SetDraftAttribution(false, "ext-example", "Example")
+	it.Suggestion.PublishedByExtension, it.Suggestion.PublishedByExtensionName = "x", "x"
 	it.Connector.Tags[0].Key = connector.TagRepo // mutesOf offers only a repository, chat or sender
 	if len(it.SuggestionAttempts) > 0 {
 		// An attempt for another version than the current suggestion's: the agent's draft is listed (with a confirmed

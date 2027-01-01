@@ -16,6 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -47,7 +51,7 @@ func TestGoldenUpdateKeepsARealFixtureOnAnIncompleteRender(t *testing.T) {
 
 func TestGoldenSessionTitle(t *testing.T) {
 	f := newFakeHub()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.replies = []string{"改个名字", "修复 | 搜索框和顶栏重叠"}
 	s := newTestService(t, f)
 	started := time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC)
@@ -66,7 +70,7 @@ func TestGoldenSessionTitle(t *testing.T) {
 // A conversation an extension opened and named: the model reads its name as a hint (#3758).
 func TestGoldenSessionTitleHinted(t *testing.T) {
 	f := newFakeHub()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.replies = []string{"探索 | 连通性测试"}
 	s := newTestService(t, f)
 	started := time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC)
@@ -77,17 +81,17 @@ func TestGoldenSessionTitleHinted(t *testing.T) {
 }
 
 func TestGoldenRelay(t *testing.T) {
-	golden(t, "relay", relayText(relayMsg{From: "b2e4d6f8-0000-4000-8000-000000000002", FromTitle: `1101 | 研究 | "示例"<主题>`,
+	golden(t, "relay", relayText(relay.Message{From: "b2e4d6f8-0000-4000-8000-000000000002", FromTitle: `1101 | 研究 | "示例"<主题>`,
 		Tool: "conversation_send", Text: "示例消息：把结果整理一下", Hop: 2}, quoteWords{}))
 }
 
 func TestGoldenRelayQuote(t *testing.T) {
-	q := relayRequest{BriefRequest: BriefRequest{
+	q := quoteverify.Request{BriefRequest: briefs.BriefRequest{
 		Text: "示例原话：周五前把导出修好", At: time.Date(2026, 11, 17, 4, 52, 0, 0, time.UTC),
 		Conversation: "b2e4d6f8-0000-4000-8000-000000000001", MessageID: "msg-1",
 		Via: []string{"b2e4d6f8-0000-4000-8000-000000000001", "b2e4d6f8-0000-4000-8000-000000000003"},
 	}}
-	msg := relayMsg{From: q.Conversation, FromTitle: "主对话", Tool: "conversation_send", Text: "示例消息：这件交给你", Hop: 1, Quote: &q}
+	msg := relay.Message{From: q.Conversation, FromTitle: "主对话", Tool: "conversation_send", Text: "示例消息：这件交给你", Hop: 1, Quote: &q}
 	// What whoever reads the receiving chat reads: the owner's own clock and language, the conversation the owner
 	// wrote in. The zone and the language are passed in, so the output depends on neither the machine's zone nor a
 	// title book. The context block above it stays as it is in every language: the clients match it to hide it.

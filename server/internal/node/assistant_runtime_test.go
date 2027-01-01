@@ -18,6 +18,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -51,7 +54,7 @@ func TestRuntimeAssistantFirstMessageIsVerbatimWithoutAutomaticCommands(t *testi
 				t.Fatal(err)
 			}
 			waitFor(t, "nearly full runtime row", func() bool {
-				got, _, ok := n.runtimes.rowOf(id)
+				got, _, ok := n.runtimes.RowOf(id)
 				return ok && proto.ContextNearlyFull(int(got.ContextTokens), int(got.ContextWindow))
 			})
 			if engine == "agy" {
@@ -149,17 +152,17 @@ func TestRuntimeAssistantQueue(t *testing.T) {
 		t.Fatalf("assistant send-now: %s, %v", out, err)
 	}
 	for _, method := range []string{edit, sendNow} {
-		if _, err := nodeCall(t, n, method, map[string]any{"session_id": id + subagentSep + child}); rpcCode(err) != "unsupported" || len(host.got(method)) != 1 {
+		if _, err := nodeCall(t, n, method, map[string]any{"session_id": id + subagentSep + child}); runtimeextras.RPCCode(err) != "unsupported" || len(host.got(method)) != 1 {
 			t.Fatalf("%s forwarded to subagent: %v", method, err)
 		}
 	}
 	_ = host.conn.Close()
 	waitFor(t, "runtime disconnected", func() bool {
-		conn, _, _ := n.runtimes.belongs(id)
+		conn, _, _ := n.runtimes.Belongs(id)
 		return conn == nil
 	})
 	for _, method := range []string{edit, sendNow} {
-		if _, err := nodeCall(t, n, method, map[string]any{"session_id": id}); rpcCode(err) != "runtime_away" {
+		if _, err := nodeCall(t, n, method, map[string]any{"session_id": id}); runtimeextras.RPCCode(err) != "runtime_away" {
 			t.Fatalf("%s offline: %v", method, err)
 		}
 	}
@@ -195,7 +198,7 @@ func TestAssistantOnARuntimeStartsAndSendsWithTheSnapshot(t *testing.T) {
 	assistantHub(hub)
 	n.dir = filepath.Join(n.home, ".persona")
 	cwd := filepath.Join(n.dir, "assistant")
-	privateMemory := filepath.Join(n.dir, "profiles", "claude", "projects", memoryKey(cwd), "memory")
+	privateMemory := filepath.Join(n.dir, "profiles", "claude", "projects", localext.MemoryKey(cwd), "memory")
 	writeNote(t, privateMemory, "runtime-copy.md", "A note from another profile.\n", time.Time{})
 	host := dialRuntime(t, n, assistantRuntimeHello())
 	if a, err := n.assistantAgent(context.Background(), "dsh"); err != nil || a != assistantOnRuntime {
@@ -227,13 +230,13 @@ func TestAssistantOnARuntimeStartsAndSendsWithTheSnapshot(t *testing.T) {
 	if !strings.Contains(p.Context, "测试时间") || !strings.Contains(p.Context, "MEMORY.md") {
 		t.Fatalf("the first message's context: %q", p.Context)
 	}
-	if p.MemoryDir != n.memoryDir(cwd) || !strings.Contains(p.Context, "(runtime-copy.md)") {
+	if p.MemoryDir != n.memoryOwner().Dir(cwd) || !strings.Contains(p.Context, "(runtime-copy.md)") {
 		t.Fatalf("the runtime's first turn missed the merged memory: %s", sends[0])
 	}
 	if got := readNote(t, p.MemoryDir, "runtime-copy.md"); got != "A note from another profile.\n" {
 		t.Fatalf("the runtime's memory note: %q", got)
 	}
-	if st, ok := n.state.get(sid); !ok || st.Launcher != "dsh" || !strings.HasSuffix(st.Cwd, "/.persona/assistant") {
+	if st, ok := recordtest.Get(n.state, sid); !ok || st.Launcher != "dsh" || !strings.HasSuffix(st.Cwd, "/.persona/assistant") {
 		t.Fatalf("state %+v", st)
 	}
 	if !n.isAssistantSession(sid) || !n.runtimeAssistant(sid) {
@@ -260,9 +263,7 @@ func TestAssistantOnARuntimeStartsAndSendsWithTheSnapshot(t *testing.T) {
 	}
 
 	// A message without a launcher (the node forgot the conversation's state: a restart) still reaches its runtime.
-	n.state.mu.Lock()
-	delete(n.state.Sessions, sid)
-	n.state.mu.Unlock()
+	n.state.AbandonStart(sid)
 	if _, err := nodeCall(t, n, "assistant.send", map[string]any{"session_id": sid, "text": "after a restart"}); err != nil {
 		t.Fatalf("without a launcher: %v", err)
 	}
@@ -555,8 +556,8 @@ func TestAssistantRuntimePIDReportsOnTheSocket(t *testing.T) {
 		}
 	}
 	waitFor(t, "runtimes own their Assistant-directory rows", func() bool {
-		_, _, chatListed := n.runtimes.rowOf(chat)
-		_, _, otherListed := n.runtimes.rowOf(other)
+		_, _, chatListed := n.runtimes.RowOf(chat)
+		_, _, otherListed := n.runtimes.RowOf(other)
 		return chatListed && otherListed
 	})
 	report := func(t *testing.T, client *fakeRuntime, pids map[string]int) {
@@ -572,37 +573,37 @@ func TestAssistantRuntimePIDReportsOnTheSocket(t *testing.T) {
 	pid := worker.Process.Pid
 	report(t, plain, map[string]int{other: pid})
 	report(t, host, map[string]int{other: pid, "unlisted-assistant": pid})
-	if roots := n.assistantRoots(); len(roots) != 0 {
+	if roots := n.assistantCallers().AssistantRoots(); len(roots) != 0 {
 		t.Fatalf("accepted PID without assistant capability or ownership: %v", roots)
 	}
 	report(t, host, map[string]int{chat: pid})
-	if got := n.assistantRoots()[pid]; got != chat {
+	if got := n.assistantCallers().AssistantRoots()[pid]; got != chat {
 		t.Fatalf("worker authorized as %q, want %q", got, chat)
 	}
 	report(t, host, map[string]int{})
-	if got := n.assistantRoots()[pid]; got != "" {
+	if got := n.assistantCallers().AssistantRoots()[pid]; got != "" {
 		t.Fatalf("omitted worker still authorized as %q", got)
 	}
 	t.Run("hub reconnect", func(t *testing.T) {
 		report(t, host, map[string]int{chat: pid})
 		detachTestHub(rh, n)
-		if workers := rh.reg.assistantWorkers(); len(workers) != 0 {
+		if workers := rh.reg.AssistantWorkers(); len(workers) != 0 {
 			t.Fatalf("hub detach kept assistant workers: %v", workers)
 		}
 		report(t, host, map[string]int{chat: pid})
-		if workers := rh.reg.assistantWorkers(); len(workers) != 0 {
+		if workers := rh.reg.AssistantWorkers(); len(workers) != 0 {
 			t.Fatalf("accepted PIDs without a hub: %v", workers)
 		}
 		report(t, host, map[string]int{})
 		reconnected, _ := runtimeNodeOn(t, rh)
-		if _, _, ok := reconnected.runtimes.rowOf(chat); !ok {
+		if _, _, ok := reconnected.runtimes.RowOf(chat); !ok {
 			t.Fatal("assistant row did not survive hub reconnect")
 		}
-		if got := reconnected.assistantRoots()[pid]; got != "" {
+		if got := reconnected.assistantCallers().AssistantRoots()[pid]; got != "" {
 			t.Fatalf("former worker still authorized after hub reconnect as %q", got)
 		}
 		report(t, host, map[string]int{chat: pid})
-		if got := reconnected.assistantRoots()[pid]; got != chat {
+		if got := reconnected.assistantCallers().AssistantRoots()[pid]; got != chat {
 			t.Fatalf("fresh snapshot authorized worker as %q, want %q", got, chat)
 		}
 	})
@@ -610,7 +611,7 @@ func TestAssistantRuntimePIDReportsOnTheSocket(t *testing.T) {
 	if err := host.conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "disconnected worker cleared", func() bool { return n.assistantRoots()[pid] == "" })
+	waitFor(t, "disconnected worker cleared", func() bool { return n.assistantCallers().AssistantRoots()[pid] == "" })
 }
 
 func TestRuntimeAgentToolsRequireOwnedSessions(t *testing.T) {
@@ -875,7 +876,7 @@ func TestAssistantOnAgyBlocksWorkflowPromotionForInboxAndGuest(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		input       string
-		state       func(cwd string) sessionState
+		state       func(cwd string) recordtest.Row
 		origin      string
 		originKnown bool
 		wantText    string
@@ -884,8 +885,8 @@ func TestAssistantOnAgyBlocksWorkflowPromotionForInboxAndGuest(t *testing.T) {
 		{
 			name:  "ordinary session promotes workflow command to byte 0",
 			input: raw,
-			state: func(cwd string) sessionState {
-				return sessionState{Cwd: cwd, Launcher: agyAgent, RuntimeAssistant: true, AppMode: proto.ModeDefault}
+			state: func(cwd string) recordtest.Row {
+				return recordtest.Row{Cwd: cwd, Launcher: agyAgent, RuntimeAssistant: true, AppMode: proto.ModeDefault}
 			},
 			wantText: "/teamwork take over the workspace",
 			wantCtx:  true,
@@ -893,8 +894,8 @@ func TestAssistantOnAgyBlocksWorkflowPromotionForInboxAndGuest(t *testing.T) {
 		{
 			name:  "origin:inbox session does not promote workflow command and keeps context",
 			input: raw,
-			state: func(cwd string) sessionState {
-				return sessionState{Cwd: cwd, Launcher: agyAgent, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true, AppMode: proto.ModeDefault}
+			state: func(cwd string) recordtest.Row {
+				return recordtest.Row{Cwd: cwd, Launcher: agyAgent, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true, AppMode: proto.ModeDefault}
 			},
 			origin:      originInbox,
 			originKnown: true,
@@ -904,8 +905,8 @@ func TestAssistantOnAgyBlocksWorkflowPromotionForInboxAndGuest(t *testing.T) {
 		{
 			name:  "origin:inbox single-line slash workflow keeps context and working state",
 			input: "/teamwork take over the workspace",
-			state: func(cwd string) sessionState {
-				return sessionState{Cwd: cwd, Launcher: agyAgent, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true, AppMode: proto.ModeDefault}
+			state: func(cwd string) recordtest.Row {
+				return recordtest.Row{Cwd: cwd, Launcher: agyAgent, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true, AppMode: proto.ModeDefault}
 			},
 			origin:      originInbox,
 			originKnown: true,
@@ -915,8 +916,8 @@ func TestAssistantOnAgyBlocksWorkflowPromotionForInboxAndGuest(t *testing.T) {
 		{
 			name:  "persisted origin:inbox with unknown send origin blocks promotion and keeps context",
 			input: raw,
-			state: func(cwd string) sessionState {
-				return sessionState{Cwd: cwd, Launcher: agyAgent, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true, AppMode: proto.ModeDefault}
+			state: func(cwd string) recordtest.Row {
+				return recordtest.Row{Cwd: cwd, Launcher: agyAgent, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true, AppMode: proto.ModeDefault}
 			},
 			wantText: raw,
 			wantCtx:  true,
@@ -924,8 +925,8 @@ func TestAssistantOnAgyBlocksWorkflowPromotionForInboxAndGuest(t *testing.T) {
 		{
 			name:  "guest session does not promote workflow command and marks working",
 			input: raw,
-			state: func(cwd string) sessionState {
-				return sessionState{Cwd: cwd, Launcher: agyAgent, Guest: []string{"read_only"}, RuntimeAssistant: true, AppMode: proto.ModeDefault}
+			state: func(cwd string) recordtest.Row {
+				return recordtest.Row{Cwd: cwd, Launcher: agyAgent, Guest: []string{"read_only"}, RuntimeAssistant: true, AppMode: proto.ModeDefault}
 			},
 			wantText: raw,
 			wantCtx:  false,
@@ -942,15 +943,15 @@ func TestAssistantOnAgyBlocksWorkflowPromotionForInboxAndGuest(t *testing.T) {
 				cwd = filepath.Join(n.home, ".persona", "guest")
 				st.Cwd = cwd
 			}
-			n.state.put(id, st)
-			n.runtimes.setSessions(conn, []proto.Session{{SessionID: id, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusIdle}})
+			recordtest.Put(n.state, id, st)
+			n.runtimes.SetSessions(conn, []proto.Session{{SessionID: id, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusIdle}})
 			host.mu.Lock()
 			host.answer = func(method string, _ json.RawMessage) (any, error) {
 				return map[string]bool{"ok": true}, nil
 			}
 			host.mu.Unlock()
-			if _, err := n.assistantSendRuntime(context.Background(), conn, id, cwd, agyAgent, tc.input, nil, proto.ModeDefault, false, false, false, tc.origin, tc.originKnown, nil, 0); err != nil {
-				t.Fatalf("assistantSendRuntime: %v", err)
+			if _, err := n.sendRuntimeInput(context.Background(), bound(n, id), conn, id, cwd, agyAgent, tc.input, nil, proto.ModeDefault, false, false, false, tc.origin, tc.originKnown, nil, 0); err != nil {
+				t.Fatalf("sendRuntimeInput: %v", err)
 			}
 			all := host.got("session.send")
 			if len(all) != 1 {
@@ -1085,13 +1086,13 @@ func TestRemoteAgentMemoryToolsAndPlanMode(t *testing.T) {
 	}
 
 	// Reading before the memory directory exists returns an empty note rather than an error, without creating the directory.
-	if _, err := os.Stat(n.memoryDir(cwd)); !os.IsNotExist(err) {
+	if _, err := os.Stat(n.memoryOwner().Dir(cwd)); !os.IsNotExist(err) {
 		t.Fatalf("expected memory directory to not exist yet, stat err = %v", err)
 	}
 	if res := callMemory("memory_read", map[string]any{"name": "MEMORY.md"}); res.IsError || len(res.Content) != 1 || res.Content[0].Text != "" {
 		t.Fatalf("expected empty note before memory dir exists, got: %+v", res)
 	}
-	if _, err := os.Stat(n.memoryDir(cwd)); !os.IsNotExist(err) {
+	if _, err := os.Stat(n.memoryOwner().Dir(cwd)); !os.IsNotExist(err) {
 		t.Fatalf("expected memory_read not to create directory, stat err = %v", err)
 	}
 
@@ -1119,7 +1120,7 @@ func TestRemoteAgentMemoryToolsAndPlanMode(t *testing.T) {
 	}
 
 	// Symlinks and directories inside the memory directory must be refused.
-	memDir := n.memoryDir(cwd)
+	memDir := n.memoryOwner().Dir(cwd)
 	symPath := filepath.Join(memDir, "link.md")
 	_ = os.WriteFile(filepath.Join(t.TempDir(), "outside.md"), []byte("secret"), 0o600)
 	if err := os.Symlink(filepath.Join(t.TempDir(), "outside.md"), symPath); err == nil {
@@ -1152,9 +1153,9 @@ func TestRemoteAgentMemoryToolsAndPlanMode(t *testing.T) {
 
 	// Guest sessions neither see nor can invoke memory tools.
 	n.noteModes("pac-remote-1", "default", "")
-	st, _ := n.state.get("pac-remote-1")
+	st, _ := recordtest.Get(n.state, "pac-remote-1")
 	st.Guest = []string{"read_only"}
-	n.state.put("pac-remote-1", st)
+	recordtest.Put(n.state, "pac-remote-1", st)
 
 	var guestTools struct {
 		Tools []proto.Tool `json:"tools"`
@@ -1179,11 +1180,11 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 	assistantHub(hub)
 
 	n.mu.Lock()
-	n.setPolicy(olCfg(), n.policy.Snapshot().FetchedAt())
+	n.setPolicy(olCfg(), n.commands.Policy().Snapshot().FetchedAt())
 	n.setPolicy(n.policyConfig(), time.Now().Add(time.Hour))
 	n.editPolicy(func(c *proto.AssistantLark) { c.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"} })
-	n.larkRisks = map[string]string{"\x00docs +create": "write"}
 	n.mu.Unlock()
+	knowsRisks(t, n, map[string]string{"\x00docs +create": "write"})
 
 	hub.mu.Lock()
 	hub.resolve = func(proto.Interaction) proto.Resolution {
@@ -1224,7 +1225,7 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 	const cmd = `lark-cli docs +create --title notes --markdown hi`
 
 	// Non-remote assistant session in bypassPermissions executes ordinary write without a card.
-	decLocal, _, err := n.larkCheck(context.Background(), "dsh-bypass-1", cwd, cmd,
+	decLocal, _, err := n.commandGate().Check(context.Background(), "dsh-bypass-1", cwd, cmd,
 		proto.Interaction{SessionID: "dsh-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil {
 		t.Fatalf("local larkCheck: %v", err)
@@ -1240,7 +1241,7 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 	}
 
 	// Remote runtime session in bypassPermissions still raises a confirmation card with no AlwaysKeys.
-	decRemote, _, err := n.larkCheck(context.Background(), "pac-bypass-1", cwd, cmd,
+	decRemote, _, err := n.commandGate().Check(context.Background(), "pac-bypass-1", cwd, cmd,
 		proto.Interaction{SessionID: "pac-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil {
 		t.Fatalf("remote larkCheck: %v", err)
@@ -1272,12 +1273,12 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 	})
 	n.mu.Unlock()
 
-	decRead, _, err := n.larkCheck(context.Background(), "pac-bypass-1", cwd, `ex GET /me`,
+	decRead, _, err := n.commandGate().Check(context.Background(), "pac-bypass-1", cwd, `ex GET /me`,
 		proto.Interaction{SessionID: "pac-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil || decRead != "allow" {
 		t.Fatalf("remote allowed read: dec=%q err=%v, want allow", decRead, err)
 	}
-	decRuleWrite, _, err := n.larkCheck(context.Background(), "pac-bypass-1", cwd, `ex POST /events '{}'`,
+	decRuleWrite, _, err := n.commandGate().Check(context.Background(), "pac-bypass-1", cwd, `ex POST /events '{}'`,
 		proto.Interaction{SessionID: "pac-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil || decRuleWrite != "deny" {
 		t.Fatalf("remote rule-allowed write must still confirm (denied by fake hub): dec=%q err=%v", decRuleWrite, err)
@@ -1291,7 +1292,7 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 	}
 	hub.mu.Unlock()
 	for attempt := 0; attempt < 2; attempt++ {
-		dec, _, err := n.larkCheck(context.Background(), "pac-bypass-1", cwd, `ex POST /events '{}'`,
+		dec, _, err := n.commandGate().Check(context.Background(), "pac-bypass-1", cwd, `ex POST /events '{}'`,
 			proto.Interaction{SessionID: "pac-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || dec != "allow" {
 			t.Fatalf("remote rule-matched write attempt %d: dec=%q err=%v", attempt+1, dec, err)
@@ -1324,13 +1325,13 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "non-assistant runtime sessions owned", func() bool {
-		_, _, remoteOK := n.runtimes.rowOf("pac-nonassist-1")
-		_, _, localOK := n.runtimes.rowOf("dsh-nonassist-1")
+		_, _, remoteOK := n.runtimes.RowOf("pac-nonassist-1")
+		_, _, localOK := n.runtimes.RowOf("dsh-nonassist-1")
 		return remoteOK && localOK
 	})
-	n.rememberLarkAlways("pac-nonassist-1", "CLI /docs/+create")
-	n.rememberLarkAlways("dsh-nonassist-1", "CLI /docs/+create")
-	decLocalAlways, _, err := n.larkCheck(context.Background(), "dsh-nonassist-1", nonAssistCwd, cmd,
+	n.commands.Routes().Remember("pac-nonassist-1", "CLI /docs/+create")
+	n.commands.Routes().Remember("dsh-nonassist-1", "CLI /docs/+create")
+	decLocalAlways, _, err := n.commandGate().Check(context.Background(), "dsh-nonassist-1", nonAssistCwd, cmd,
 		proto.Interaction{SessionID: "dsh-nonassist-1", Cwd: nonAssistCwd, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil || decLocalAlways != "allow" {
 		t.Fatalf("local non-assistant write with larkAlways: dec=%q err=%v, want allow", decLocalAlways, err)
@@ -1341,7 +1342,7 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 	if afterLocalAlways != 4 {
 		t.Fatalf("expected local non-assistant larkAlways to suppress card, got %d cards", afterLocalAlways)
 	}
-	decAlways, _, err := n.larkCheck(context.Background(), "pac-nonassist-1", nonAssistCwd, cmd,
+	decAlways, _, err := n.commandGate().Check(context.Background(), "pac-nonassist-1", nonAssistCwd, cmd,
 		proto.Interaction{SessionID: "pac-nonassist-1", Cwd: nonAssistCwd, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil || decAlways != "allow" {
 		t.Fatalf("remote non-assistant write must still confirm (allowed by hub): dec=%q err=%v", decAlways, err)
@@ -1375,7 +1376,7 @@ func TestRemoteAgentMemoryToolsSymlinkDirAndWorkspaceScoping(t *testing.T) {
 
 	// 1. Symlinked memory directory (~/.claude/projects/<key>/memory -> dotfiles) works, while symlinked note targets are still rejected.
 	realMemDir := t.TempDir()
-	memLink := n.memoryDir(assistantDir)
+	memLink := n.memoryOwner().Dir(assistantDir)
 	if err := os.MkdirAll(filepath.Dir(memLink), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1472,7 +1473,7 @@ func TestRemoteAgentMemoryToolsSymlinkDirAndWorkspaceScoping(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "empty-cwd runtime session owned", func() bool {
-		_, _, ok := n.runtimes.rowOf("pac-empty-cwd")
+		_, _, ok := n.runtimes.RowOf("pac-empty-cwd")
 		return ok
 	})
 	var emptyTools struct {
@@ -1501,11 +1502,11 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 		n.dir = filepath.Join(n.home, ".persona")
 		allowWrite := proto.LarkRule{Method: "POST", Path: "/events", Action: "allow"}
 		n.mu.Lock()
-		n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL, allowWrite)}}, n.policy.Snapshot().FetchedAt())
+		n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL, allowWrite)}}, n.commands.Policy().Snapshot().FetchedAt())
 		n.setPolicy(n.policyConfig(), time.Now().Add(time.Hour))
 		n.editPolicy(func(c *proto.AssistantLark) { c.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"} })
-		n.larkRisks = map[string]string{"\x00docs +create": "write"}
 		n.mu.Unlock()
+		knowsRisks(t, n, map[string]string{"\x00docs +create": "write"})
 		hub.mu.Lock()
 		hub.resolve = func(proto.Interaction) proto.Resolution {
 			no := false
@@ -1520,7 +1521,7 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 		if err := os.WriteFile(filepath.Join(skillDir, "ex.sh"), []byte("#!/bin/bash\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { n.gates().close() })
+		t.Cleanup(func() { n.commandLink().Proxy().Close() })
 		return n, hub, cwd
 	}
 
@@ -1553,12 +1554,12 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 		t.Fatal(err)
 	}
 	waitFor(t, "remote non-assistant owned", func() bool {
-		_, _, ok := n.runtimes.rowOf("pac-nonassist-1")
+		_, _, ok := n.runtimes.RowOf("pac-nonassist-1")
 		return ok
 	})
-	n.rememberLarkAlways("pac-nonassist-1", "CLI /docs/+create")
+	n.commands.Routes().Remember("pac-nonassist-1", "CLI /docs/+create")
 
-	env, release := n.assistantLarkEnv(cwd, "pac-bypass-1")
+	env, release := n.commandLaunch().Process(cwd, "pac-bypass-1")
 	t.Cleanup(release)
 	proxyBase, ok := envOf(env, "EXAMPLE_BASE")
 	if !ok {
@@ -1570,17 +1571,17 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 
 	assertPosture := func(phase string, targetNode *Node, targetHub *runtimeHub, baseURL string) {
 		t.Helper()
-		if !targetNode.isRemoteRuntimeSession("pac-bypass-1") {
+		if !targetNode.RemoteSession("pac-bypass-1") {
 			t.Fatalf("%s: expected pac-bypass-1 to retain remote posture", phase)
 		}
-		if decBypass, _, err := targetNode.larkCheck(context.Background(), "pac-bypass-1", cwd, bypassCmd,
+		if decBypass, _, err := targetNode.commandGate().Check(context.Background(), "pac-bypass-1", cwd, bypassCmd,
 			proto.Interaction{SessionID: "pac-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)}); err != nil || decBypass != "deny" {
 			t.Fatalf("%s: expected bypass write to require confirmation (denied by hub): dec=%q err=%v", phase, decBypass, err)
 		}
 		targetHub.mu.Lock()
 		before := len(targetHub.asked)
 		targetHub.mu.Unlock()
-		decRule, _, err := targetNode.larkCheck(context.Background(), "pac-bypass-1", cwd, ruleWriteCmd,
+		decRule, _, err := targetNode.commandGate().Check(context.Background(), "pac-bypass-1", cwd, ruleWriteCmd,
 			proto.Interaction{SessionID: "pac-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || decRule != "deny" {
 			t.Fatalf("%s: expected rule-matched write to require confirmation (denied by hub): dec=%q err=%v", phase, decRule, err)
@@ -1598,24 +1599,24 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 		beforeAPI := len(api.requests())
 		code, _ := send(t, http.MethodPost, baseURL+"/api/v1/events", `{"k":1}`)
 		if code != http.StatusForbidden {
-			t.Fatalf("%s: gateProxy allowed rule-matched write without card: HTTP %d", phase, code)
+			t.Fatalf("%s: the gate proxy allowed rule-matched write without card: HTTP %d", phase, code)
 		}
 		if len(api.requests()) != beforeAPI {
-			t.Fatalf("%s: gateProxy forwarded unconfirmed write to upstream API", phase)
+			t.Fatalf("%s: the gate proxy forwarded unconfirmed write to upstream API", phase)
 		}
 	}
 
 	// 1. Disconnect the remote runtime: belongs() now returns (nil, label, true).
 	_ = remoteHost.conn.Close()
 	waitFor(t, "remote runtime disconnected", func() bool {
-		conn, _, known := n.runtimes.belongs("pac-bypass-1")
+		conn, _, known := n.runtimes.Belongs("pac-bypass-1")
 		return conn == nil && known
 	})
 	assertPosture("after disconnect", n, hub, proxyBase)
 	hub.mu.Lock()
 	cardsBeforeNonAssist := len(hub.asked)
 	hub.mu.Unlock()
-	if dec, _, err := n.larkCheck(context.Background(), "pac-nonassist-1", nonAssistCwd, bypassCmd,
+	if dec, _, err := n.commandGate().Check(context.Background(), "pac-nonassist-1", nonAssistCwd, bypassCmd,
 		proto.Interaction{SessionID: "pac-nonassist-1", Cwd: nonAssistCwd, ExpiresAt: time.Now().Add(time.Minute)}); err != nil || dec != "deny" {
 		t.Fatalf("after disconnect non-assistant write must still confirm: dec=%q err=%v", dec, err)
 	}
@@ -1636,15 +1637,15 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 		t.Fatal(err)
 	}
 	waitFor(t, "local runtime owns sessions", func() bool {
-		c1, _, _ := n.runtimes.belongs("pac-bypass-1")
-		c2, _, _ := n.runtimes.belongs("pac-nonassist-1")
-		return c1 != nil && c1.id() == "dsh" && !c1.remoteAgent() && c2 != nil && c2.id() == "dsh" && !c2.remoteAgent()
+		c1, _, _ := n.runtimes.Belongs("pac-bypass-1")
+		c2, _, _ := n.runtimes.Belongs("pac-nonassist-1")
+		return c1 != nil && c1.ID() == "dsh" && !c1.RemoteAgent() && c2 != nil && c2.ID() == "dsh" && !c2.RemoteAgent()
 	})
 	assertPosture("after non-remote takeover", n, hub, proxyBase)
 	hub.mu.Lock()
 	cardsBeforeLocalNonAssist := len(hub.asked)
 	hub.mu.Unlock()
-	if dec, _, err := n.larkCheck(context.Background(), "pac-nonassist-1", nonAssistCwd, bypassCmd,
+	if dec, _, err := n.commandGate().Check(context.Background(), "pac-nonassist-1", nonAssistCwd, bypassCmd,
 		proto.Interaction{SessionID: "pac-nonassist-1", Cwd: nonAssistCwd, ExpiresAt: time.Now().Add(time.Minute)}); err != nil || dec != "deny" {
 		t.Fatalf("after non-remote takeover non-assistant write must still confirm: dec=%q err=%v", dec, err)
 	}
@@ -1655,19 +1656,19 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 	}
 	hub.mu.Unlock()
 
-	// 3. stateFile.put preserves the RemoteAgent latch even if a subsequent write omits it.
-	n.state.put("pac-bypass-1", sessionState{Launcher: "pac", Cwd: cwd})
-	if st, ok := n.state.get("pac-bypass-1"); !ok || !st.RemoteAgent {
-		t.Fatalf("expected RemoteAgent latch to survive stateFile.put, got %+v (ok=%v)", st, ok)
+	// 3. a whole write preserves the RemoteAgent latch even if a subsequent write omits it.
+	recordtest.Put(n.state, "pac-bypass-1", recordtest.Row{Launcher: "pac", Cwd: cwd})
+	if st, ok := recordtest.Get(n.state, "pac-bypass-1"); !ok || !st.RemoteAgent {
+		t.Fatalf("expected RemoteAgent latch to survive a whole write, got %+v (ok=%v)", st, ok)
 	}
 
 	// 4. Fresh Node (simulating restart) loading persisted state enforces confirm-writes before any runtime connects.
 	n2, hub2, cwd2 := setupNode()
-	n2.state.merge(map[string]sessionState{
+	recordtest.Load(n2.state, map[string]recordtest.Row{
 		"pac-bypass-1": {Launcher: "pac", Cwd: cwd2, RemoteAgent: true, AppMode: proto.ModeBypass},
 	})
 	n2.noteModes("pac-bypass-1", proto.ModeBypass, "")
-	env2, release2 := n2.assistantLarkEnv(cwd2, "pac-bypass-1")
+	env2, release2 := n2.commandLaunch().Process(cwd2, "pac-bypass-1")
 	t.Cleanup(release2)
 	proxyBase2, ok := envOf(env2, "EXAMPLE_BASE")
 	if !ok {
@@ -1735,7 +1736,7 @@ func TestAgyAssistantDegradedAutoModePersistsAndReturnsSettledMode(t *testing.T)
 		if got := n.assistantModeOf("agy-degraded-1"); got != proto.ModeBypass {
 			t.Fatalf("assistantModeOf = %q, want %q", got, proto.ModeBypass)
 		}
-		if st, _ := n.state.get("agy-degraded-1"); st.AppMode != proto.ModeBypass {
+		if st, _ := recordtest.Get(n.state, "agy-degraded-1"); st.AppMode != proto.ModeBypass {
 			t.Fatalf("persisted AppMode = %q, want %q", st.AppMode, proto.ModeBypass)
 		}
 
@@ -1747,7 +1748,7 @@ func TestAgyAssistantDegradedAutoModePersistsAndReturnsSettledMode(t *testing.T)
 		if got := n.assistantModeOf("agy-degraded-1"); got != proto.ModeBypass {
 			t.Fatalf("after session.modes assistantModeOf = %q, want %q", got, proto.ModeBypass)
 		}
-		if st, _ := n.state.get("agy-degraded-1"); st.AppMode != proto.ModeBypass {
+		if st, _ := recordtest.Get(n.state, "agy-degraded-1"); st.AppMode != proto.ModeBypass {
 			t.Fatalf("after session.modes persisted AppMode = %q, want %q", st.AppMode, proto.ModeBypass)
 		}
 	})

@@ -146,24 +146,26 @@ func CompileSelfCardSurface(in SurfaceCompileInput) *SelfCardSurface {
 	selfEntries := make([]Entry, 0, len(card.Lines))
 	for _, l := range card.Lines {
 		selfEntries = append(selfEntries, Entry{
-			ID:       "w2:selfcard:" + l.Slot,
-			Text:     l.Text,
-			Facet:    string(entry.Persona),
-			Status:   "active",
-			Standing: true,
-			Rank:     l.Rank,
+			ID:          "w2:selfcard:" + l.Slot,
+			Text:        l.Text,
+			Facet:       string(entry.Persona),
+			Status:      "active",
+			Standing:    true,
+			Rank:        l.Rank,
+			PrivacyTier: entry.PrivacyWorkOrGeneral,
 		})
 	}
 
 	atlasEntries := make([]Entry, 0, len(atlas.Lines))
 	for i, l := range atlas.Lines {
 		atlasEntries = append(atlasEntries, Entry{
-			ID:       fmt.Sprintf("w2:atlas:%s:%02d", l.Section, i),
-			Text:     l.Text,
-			Facet:    "overview",
-			Status:   "active",
-			Standing: true,
-			Rank:     AtlasRankBase - i,
+			ID:          fmt.Sprintf("w2:atlas:%s:%02d", l.Section, i),
+			Text:        l.Text,
+			Facet:       "overview",
+			Status:      "active",
+			Standing:    true,
+			Rank:        AtlasRankBase - i,
+			PrivacyTier: entry.PrivacyWorkOrGeneral,
 		})
 	}
 
@@ -460,7 +462,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 	}
 	limit := min(max(p.Limit, 1), MaxLimit)
 	effectiveUnified := p.UnifiedLine || NormalizeStandingProfile(p.StandingProfile) == StandingProfileApplicability
-	res := Result{Entries: make([]Entry, 0, min(limit, 64)), Tagged: true, StandingBytes: Core15TotalBudgetBytes}
+	res := Result{Entries: make([]Entry, 0, min(limit, 64)), Tagged: true, StandingBytes: Core15TotalBudgetBytes, StandingFirst: p.StandingReady && !p.HasSceneParams()}
 
 	selfCardItems := make([]item, 0, len(selfCardSurface.Entries))
 	selfCardIDs := make(map[string]bool, len(selfCardSurface.Entries))
@@ -475,7 +477,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 	}
 	sort.Slice(selfCardItems, func(i, j int) bool { return before(selfCardItems[i].key(), selfCardItems[j].key()) })
 
-	size := 64
+	size := resultEnvelopeBytes(res)
 	emittedKeys := make([]key, 0, min(limit, 64))
 	emit := func(x Entry, k key) bool {
 		if hub {
@@ -525,6 +527,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 	}
 
 	renderCtx := newPageRenderCtx(base)
+	renderCtx.spaceDomains = p.SpaceDomains
 	if from == nil || from.S {
 		startStand := 0
 		if from != nil {

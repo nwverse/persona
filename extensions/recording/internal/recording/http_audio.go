@@ -30,9 +30,13 @@ const (
 	maxAudioBody    = 10 << 20
 	audioRate       = 16000
 	maxAudioSeconds = 24 * 3600
-	audioSilentMost = 60 * time.Second
 	audioStartWait  = 10 * time.Second
+)
+
+var (
+	audioSilentMost = 60 * time.Second
 	audioPingEvery  = 30 * time.Second
+	audioPingWait   = 10 * time.Second
 )
 
 func (a *recordingAPI) registerAudioRoutes() {
@@ -530,6 +534,7 @@ type phoneAudioSocket struct {
 	stopMu    sync.Mutex
 	stopCode  string
 	lastHeard atomic.Int64
+	heard     *atomic.Int64
 }
 
 func (p *phoneAudioSocket) markStopped(code string) {
@@ -546,14 +551,24 @@ func (p *phoneAudioSocket) stoppedCode() string {
 	return p.stopCode
 }
 
-func newPhoneAudioSocket(conn *websocket.Conn, ctx context.Context) *phoneAudioSocket {
+func (p *phoneAudioSocket) heardSlot() *atomic.Int64 {
+	if p.heard != nil {
+		return p.heard
+	}
+	return &p.lastHeard
+}
+
+func newPhoneAudioSocket(conn *websocket.Conn, ctx context.Context, heard *atomic.Int64) *phoneAudioSocket {
 	c, cancel := context.WithCancel(ctx)
-	p := &phoneAudioSocket{conn: conn, ctx: c, cancel: cancel}
-	p.lastHeard.Store(time.Now().UnixNano())
+	p := &phoneAudioSocket{conn: conn, ctx: c, cancel: cancel, heard: heard}
+	if p.heardAt() == 0 {
+		p.noteHeard()
+	}
 	return p
 }
 
-func (p *phoneAudioSocket) noteHeard() { p.lastHeard.Store(time.Now().UnixNano()) }
+func (p *phoneAudioSocket) noteHeard()     { p.heardSlot().Store(time.Now().UnixNano()) }
+func (p *phoneAudioSocket) heardAt() int64 { return p.heardSlot().Load() }
 
 func (p *phoneAudioSocket) writeJSON(v any) error {
 	raw, err := json.Marshal(v)
@@ -743,7 +758,7 @@ func (app *runtimeApp) checkPhoneStopped(ctx context.Context, id string) {
 	app.phoneMu.Lock()
 	p := app.phones[id]
 	app.phoneMu.Unlock()
-	if p == nil {
+	if p == nil && (app.capture == nil || !app.capture.Transcribing(id)) {
 		unlock()
 		return
 	}
@@ -753,17 +768,29 @@ func (app *runtimeApp) checkPhoneStopped(ctx context.Context, id string) {
 		unlock()
 		return
 	}
-	p.markStopped(code)
-	app.phoneMu.Lock()
-	if app.phones[id] == p {
-		delete(app.phones, id)
-	}
-	app.phoneMu.Unlock()
-	if app.capture != nil {
-		app.capture.ClearInterim(id)
+	if p != nil {
+		p.markStopped(code)
+		app.phoneMu.Lock()
+		if app.phones[id] == p {
+			delete(app.phones, id)
+		}
+		app.phoneMu.Unlock()
+		if app.capture != nil {
+			app.capture.ClearInterim(id)
+		}
 	}
 	unlock()
-	go p.fail(code)
+	if app.capture != nil && code != "hub_failed" {
+		if code == "recording_stopped" || code == "recording_deleted" || code == "transcript_expired" {
+			app.capture.EndFeeds(id, code)
+		}
+		go func() {
+			_ = app.capture.CloseLiveTranscription(context.Background(), id)
+		}()
+	}
+	if p != nil {
+		go p.fail(code)
+	}
 }
 
 func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request) {
@@ -788,8 +815,7 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 	conn.SetReadLimit(audioReadMost)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	p := newPhoneAudioSocket(conn, ctx)
-	p.lastHeard.Store(heard.Load())
+	p := newPhoneAudioSocket(conn, ctx, heard)
 	defer p.closeWith(websocket.StatusNormalClosure)
 
 	id := r.PathValue("id")
@@ -828,7 +854,6 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		p.noteHeard()
-		note()
 		if typ != websocket.MessageText || len(raw) > maxAudioText || json.Unmarshal(raw, &start) != nil {
 			startCancel()
 			p.failBadFrame()
@@ -858,7 +883,12 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 	if gaps == nil {
 		gaps = [][2]float64{}
 	}
+	pingEvery, pingWait, silentMost := audioPingEvery, audioPingWait, audioSilentMost
 	next := a.liveSegmentsCount(ctx, id)
+	if code := p.stoppedCode(); code != "" {
+		p.fail(code)
+		return
+	}
 	if err := p.writeJSON(audioReadyWire{From: fromSec, Gaps: gaps, Next: next, Type: "ready"}); err != nil {
 		return
 	}
@@ -900,7 +930,7 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 	keepWG.Add(1)
 	go func() {
 		defer keepWG.Done()
-		ticker := time.NewTicker(audioPingEvery)
+		ticker := time.NewTicker(pingEvery)
 		defer ticker.Stop()
 		for {
 			select {
@@ -910,14 +940,21 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 				return
 			case <-ticker.C:
 			}
-			if time.Since(time.Unix(0, p.lastHeard.Load())) >= audioSilentMost {
+			if time.Since(time.Unix(0, p.heardAt())) >= silentMost {
 				p.closeNow()
 				return
 			}
-			pingCtx, pingCancel := context.WithTimeout(p.ctx, 10*time.Second)
+			pingCtx, pingCancel := context.WithTimeout(p.ctx, pingWait)
 			err := conn.Ping(pingCtx)
 			pingCancel()
 			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) && p.ctx.Err() == nil {
+					if time.Since(time.Unix(0, p.heardAt())) >= silentMost {
+						p.closeNow()
+						return
+					}
+					continue
+				}
 				return
 			}
 		}
@@ -934,7 +971,6 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		p.noteHeard()
-		note()
 		if typ == websocket.MessageBinary {
 			if len(raw)%2 != 0 || len(raw) > maxAudioFrame {
 				p.failBadFrame()
@@ -1022,27 +1058,63 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 			}
 			pos = seekAudioSample(at)
 		case "role":
+			unlock := a.app.lockPhoneID(id)
+			if code := p.stoppedCode(); code != "" {
+				unlock()
+				p.fail(code)
+				return
+			}
 			if writer, ok := a.app.docs.(audioTranscriptionWriter); hasAt && ok && writer != nil {
 				_ = writer.MergeTranscriptionTimeline(ctx, id, &docwriter.MeetingTimeline{Roles: []docwriter.TimelineRole{{At: at, Attendance: f.Attendance}}})
 			}
 			if f.Attendance == "off" && a.app.capture != nil {
 				a.app.capture.ClearInterim(id)
 			}
+			unlock()
 		case "speaking":
+			unlock := a.app.lockPhoneID(id)
+			if code := p.stoppedCode(); code != "" {
+				unlock()
+				p.fail(code)
+				return
+			}
 			if hasAt && f.On != nil && a.app.capture != nil {
 				a.app.capture.Speaking(ctx, id, p, *f.On, at, f.Text)
 			}
+			unlock()
 		case "end":
 			if !hasAt {
 				at = sampleToSeconds(pos)
+			}
+			unlock := a.app.lockPhoneID(id)
+			if code := p.stoppedCode(); code != "" {
+				unlock()
+				p.fail(code)
+				return
+			}
+			latest, rerr := a.app.readAudioRecord(ctx, id)
+			if code := audioStateRefusalCode(latest, rerr, true); code != "" {
+				unlock()
+				p.fail(code)
+				return
 			}
 			if writer, ok := a.app.docs.(audioTranscriptionWriter); ok && writer != nil {
 				_ = writer.SetTranscriptionEnd(ctx, id, at)
 			}
 			if _, err := a.app.audio.Sync(ctx, id); err != nil {
+				unlock()
 				p.fail(audioSocketWriteErrorCode(err))
 				return
 			}
+			a.app.phoneMu.Lock()
+			if a.app.phones[id] == p {
+				delete(a.app.phones, id)
+				if a.app.capture != nil {
+					a.app.capture.ClearInterim(id)
+				}
+			}
+			a.app.phoneMu.Unlock()
+			unlock()
 			_ = p.writeJSON(map[string]any{"type": "ack", "at": at})
 			if a.app.capture != nil {
 				_ = a.app.capture.CloseLiveTranscription(context.WithoutCancel(ctx), id)
@@ -1056,6 +1128,10 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 }
 
 func (a *recordingAPI) attachPhone(id string, p *phoneAudioSocket) {
+	// Swap active ownership and fence the replaced socket before waiting on
+	// lockPhoneID(id), so the replaced socket cannot barge back into
+	// lockPhoneID(id) for a queued follow-up frame (e.g. end) while this
+	// replacement waits for its in-flight write to finish.
 	a.app.phoneMu.Lock()
 	if a.app.phones == nil {
 		a.app.phones = map[string]*phoneAudioSocket{}
@@ -1063,12 +1139,23 @@ func (a *recordingAPI) attachPhone(id string, p *phoneAudioSocket) {
 	old := a.app.phones[id]
 	a.app.phones[id] = p
 	replaced := old != nil && old != p
-	if replaced && a.app.capture != nil {
-		// The new socket takes over the recording's caption state; the old
-		// socket's detach must not clear it.
-		a.app.capture.ClearInterim(id)
+	if replaced {
+		old.markStopped("replaced")
 	}
 	a.app.phoneMu.Unlock()
+
+	unlock := a.app.lockPhoneID(id)
+	if replaced && a.app.capture != nil {
+		a.app.phoneMu.Lock()
+		stillOwner := a.app.phones[id] == p
+		a.app.phoneMu.Unlock()
+		if stillOwner {
+			// The new socket takes over the recording's caption state; the old
+			// socket's detach must not clear it.
+			a.app.capture.ClearInterim(id)
+		}
+	}
+	unlock()
 	if replaced {
 		// Closing a coder/websocket connection waits for the peer's close
 		// acknowledgement; never block the replacement socket's admission on

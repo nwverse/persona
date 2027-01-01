@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
@@ -67,7 +68,7 @@ func TestClientAdmissionIdentity(t *testing.T) {
 				if p = principalOfPeer(id); p.signed == nil {
 					return "signature lost"
 				}
-				if h.admitClient(w, r, p) != nil {
+				if h.clientAdmission().Admit(w, r, p) != nil {
 					return ""
 				}
 				return errorResponse(t, w)["code"].(string)
@@ -140,7 +141,7 @@ func TestClientAdmissionStandardA2ANeedsNoPersonaHeaders(t *testing.T) {
 		{http.MethodGet, "/api/v1/sessions", true},
 	} {
 		rec := httptest.NewRecorder()
-		got := h.admitClient(rec, httptest.NewRequest(c.m, c.p, nil), who)
+		got := h.clientAdmission().Admit(rec, httptest.NewRequest(c.m, c.p, nil), who)
 		if c.block && (got != nil || rec.Code != http.StatusConflict || errorResponse(t, rec)["code"] != "app_too_old") || !c.block && got == nil {
 			t.Fatalf("%s: admitted=%v code=%d %s", c.p, got != nil, rec.Code, rec.Body)
 		}
@@ -198,14 +199,20 @@ func TestClientAdmissionNoDatabaseSideEffects(t *testing.T) {
 	}
 	waitNoWriteInFlight(t, hub)
 	after, nextRevision, nextCredential := snapshot()
-	if before != after || revision != nextRevision || !reflect.DeepEqual(credential, nextCredential) || hub.events != nil {
-		t.Fatal("rejected traffic changed a setting, device row or event stream")
+	created := false
+	_, beforeSeq, _, _ := hub.replay.Resume("", 0, false, func(int) string {
+		created = true
+		return "probe"
+	})
+	if before != after || revision != nextRevision || !reflect.DeepEqual(credential, nextCredential) || !created || beforeSeq != 0 {
+		t.Fatalf("rejected traffic changed a setting, device row or event stream: created=%v seq=%d", created, beforeSeq)
 	}
 	got := admissionRequest(handler, "PUT", "/api/v1/read-settings", token, admissionHeaders())
 	waitNoWriteInFlight(t, hub)
 	updated, _, _ := snapshot()
-	if got.Code != http.StatusOK || !updated.Manual || hub.events == nil {
-		t.Fatalf("admitted write did not persist and broadcast: %d %s", got.Code, got.Body)
+	_, afterSeq, _, _ := hub.replay.Resume("", 0, false, randomHex)
+	if got.Code != http.StatusOK || !updated.Manual || afterSeq <= beforeSeq {
+		t.Fatalf("admitted write did not persist and broadcast: %d %s seq=%d", got.Code, got.Body, afterSeq)
 	}
 }
 
@@ -214,7 +221,10 @@ func TestClientAdmissionBeforeReplay(t *testing.T) {
 	hub.broadcast(map[string]any{"type": "todos"})
 	server := httptest.NewServer(hub.routes())
 	defer server.Close()
-	endpoint := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/ws?event_seq=0&event_stream=" + hub.events.stream
+	hub.mu.Lock()
+	stream, _, _, _ := hub.replay.Resume("", 0, false, randomHex)
+	hub.mu.Unlock()
+	endpoint := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/ws?event_seq=0&event_stream=" + stream
 	check := func(query string, headers http.Header, code string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -279,7 +289,7 @@ func TestClientAdmissionRecoveryWiring(t *testing.T) {
 	admit := func(method, path string, who principal, hdr http.Header) *http.Request {
 		r := httptest.NewRequest(method, path, nil)
 		r.Header = hdr.Clone()
-		return h.admitClient(httptest.NewRecorder(), r, who)
+		return h.clientAdmission().Admit(httptest.NewRecorder(), r, who)
 	}
 	if admit("POST", "/api/v1/hub/update/check", principal{}, oldHub) == nil {
 		t.Fatal("hub_too_old update check blocked")

@@ -49,7 +49,7 @@ func runtimePage(t *testing.T, h *Hub, query string) listTestPage {
 func TestRuntimeAgentsOnly(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	h.sessionListIndex()
 	m.sessions = []proto.Session{
 		{MachineID: "demo", SessionID: "agent-a", State: "working", ContextRestartRecommended: true},
@@ -60,7 +60,7 @@ func TestRuntimeAgentsOnly(t *testing.T) {
 	}
 
 	indexRows := func() {
-		list := h.shown("demo", m.sessions)
+		list := h.deletions().Shown("demo", m.sessions)
 		h.sessionsMu.Lock()
 		defer h.sessionsMu.Unlock()
 		h.indexSessionsLocked("demo", list, encodeSessions(list))
@@ -134,7 +134,7 @@ func TestRuntimeAgentsOnly(t *testing.T) {
 func TestRuntimeSessionSummaryOmitsUsageDetails(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	const outputTokens = 2400
 	breakdown := &proto.ContextBreakdown{Source: proto.ContextBreakdownEstimated, Conversation: proto.Int(120000)}
@@ -189,7 +189,7 @@ func TestRuntimeSessionSummaryOmitsUsageDetails(t *testing.T) {
 func TestRuntimeExactLookupFullRow(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	var full proto.Session
 	// Include chat-only/task fields summaries omit; compare the entire DTO below,
 	// not merely the subset the active chat currently happens to consume.
@@ -214,7 +214,7 @@ func TestRuntimeExactLookupFullRow(t *testing.T) {
 	}
 	other := newMachine(h, MachineConfig{ID: "other"})
 	other.sessions = []proto.Session{{MachineID: "other", SessionID: full.SessionID, Title: "Other machine"}}
-	h.machines, h.byID["other"] = append(h.machines, other), other
+	h.reg().AddRosterMachine("other", other)
 	q := "summary=0&limit=50&machine_id=demo&session_id=" + neturl.QueryEscape(full.SessionID)
 	exact := runtimePage(t, h, q)
 	legacy := runtimePage(t, h, "machine_id=demo&summary=0&limit=1&session_id="+neturl.QueryEscape(full.SessionID))
@@ -249,10 +249,10 @@ func TestRuntimeExactLookupFullRow(t *testing.T) {
 	m.mu.Lock()
 	m.sessions[0].Status = proto.StatusOffline
 	m.mu.Unlock()
-	h.deleted.mu.Lock()
-	h.deleted.loaded, h.deleted.m = true, map[string]time.Time{"demo/" + full.SessionID: time.Now().UTC()}
-	h.deleted.byMachine = notesByMachine(h.deleted.m)
-	h.deleted.mu.Unlock()
+	h.store = &settingsStore{vals: map[string][]byte{}}
+	if err := h.deletions().Note(t.Context(), "demo", full.SessionID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
 	h.sessionsChanged(m)
 	if page := runtimePage(t, h, q); page.Total != 0 || len(page.Sessions) != 0 {
 		t.Fatalf("deleted row exposed: %+v", page)
@@ -270,7 +270,7 @@ func TestRuntimeExactLookupValidationAndCompatibility(t *testing.T) {
 		}
 	}
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	for n := range 60 {
 		m.sessions = append(m.sessions, proto.Session{MachineID: "demo", SessionID: fmt.Sprintf("s%02d", n)})
 	}
@@ -292,7 +292,7 @@ func TestRuntimeExactLookupValidationAndCompatibility(t *testing.T) {
 func TestRuntimeExactLookupAuthorization(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	m.sessions = []proto.Session{{MachineID: "demo", SessionID: "s"}}
 	mux := h.routes()
 	f := extTokensOf(t, h)
@@ -313,7 +313,7 @@ func TestRuntimeExactLookupAuthorization(t *testing.T) {
 func TestRuntimeListPagesAndSummary(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	m.sessions = []proto.Session{
 		{MachineID: "demo", SessionID: "b", Title: "Second", State: "working", UpdatedAt: time.Unix(100, 0), Cwd: "/demo/app", SpaceID: "work", LastText: strings.Repeat("你", 500), Background: []proto.BackgroundTask{{ID: "task"}}},
 		{MachineID: "demo", SessionID: "a", Title: "First", State: "needs_you", UpdatedAt: time.Unix(100, 0), Cwd: "/demo/app", SpaceID: "work"},
@@ -348,49 +348,56 @@ func TestRuntimeListPagesAndSummary(t *testing.T) {
 	}
 }
 
-// The whole-list answer (no opt-in keys) keeps its exact legacy shape — the keys apps that never opted into the
-// bounded API decode — while its rows are bounded like a summary's: long texts cut, the task arrays left out, none
-// of the summary's own additions (pane_source, the counts scalars) added. A whole fleet's answer was hundreds of KB
-// per pull while every sessions_list hint reread it.
+// TestLegacyListBoundedRows verifies legacy bounded rows, ETag/304, gzip, isolation, and invalidation.
 func TestLegacyListBoundedRows(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	now := time.Now().UTC()
 	m.sessions = []proto.Session{{
 		MachineID: "demo", SessionID: "busy", Title: strings.Repeat("t", 600), Cwd: "/demo/app", Status: proto.StatusWorking,
 		UpdatedAt: now, LastText: strings.Repeat("你", 600), Activity: strings.Repeat("a", 600),
 		Subagents: []proto.Subagent{{ID: "sub", Running: true}}, Background: []proto.BackgroundTask{{ID: "task"}},
 		Workflows: []proto.Workflow{{TaskID: "flow", Running: true}}, Queued: []string{"waiting"}, Ports: []proto.Port{{Port: 3000}},
-	}}
-	w := httptest.NewRecorder()
-	h.listSessions(w, httptest.NewRequest("GET", "/api/v1/sessions", nil))
-	if w.Code != 200 {
-		t.Fatalf("%d %s", w.Code, w.Body.String())
-	}
-	body := w.Body.String()
-	for _, gained := range []string{`"pane_source"`, `"waiting"`, `"background_count"`, `"running_subagents"`, `"background_tasks_count"`} {
-		if strings.Contains(body, gained) {
-			t.Fatalf("legacy answer gained %s: %s", gained, body)
+	}, {MachineID: "demo", SessionID: "sp", Space: "health", Status: proto.StatusIdle, UpdatedAt: now}}
+	srv := gzipResponses(nil, http.HandlerFunc(h.listSessions))
+	get := func(ctx context.Context, hdr ...string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "/api/v1/sessions", nil).WithContext(ctx)
+		for i := 0; i+1 < len(hdr); i += 2 {
+			r.Header.Set(hdr[i], hdr[i+1])
 		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		return w
 	}
-	for _, kept := range []string{`"subagents"`, `"background"`, `"workflows"`, `"queued"`, `"ports"`} {
-		if strings.Contains(body, kept) {
-			t.Fatalf("legacy answer kept the task array %s: %s", kept, body)
-		}
+	w := get(t.Context())
+	body, tag := w.Body.String(), w.Header().Get("ETag")
+	if w.Code != 200 || tag == "" {
+		t.Fatalf("%d tag=%q %s", w.Code, tag, body)
 	}
-	var v struct {
-		Sessions []proto.Session `json:"sessions"`
+	if slices.ContainsFunc([]string{`"pane_source"`, `"waiting"`, `"background_count"`, `"running_subagents"`, `"background_tasks_count"`, `"subagents"`, `"background"`, `"workflows"`, `"queued"`, `"ports"`}, func(k string) bool { return strings.Contains(body, k) }) {
+		t.Fatalf("legacy answer kept/gained disallowed key: %s", body)
 	}
-	if err := json.Unmarshal([]byte(body), &v); err != nil {
-		t.Fatal(err)
+	var v listTestPage
+	if err := json.Unmarshal([]byte(body), &v); err != nil || len(v.Sessions) != 2 || len([]rune(v.Sessions[0].Title)) != 256 || len([]rune(v.Sessions[0].LastText)) != 180 || len([]rune(v.Sessions[0].Activity)) != 120 {
+		t.Fatalf("decode/bounds: err=%v len=%d", err, len(v.Sessions))
 	}
-	if len(v.Sessions) != 1 {
-		t.Fatalf("rows: %d", len(v.Sessions))
+	if r304 := get(t.Context(), "If-None-Match", tag); r304.Code != 304 || r304.Body.Len() != 0 {
+		t.Fatalf("304: %d len=%d", r304.Code, r304.Body.Len())
 	}
-	row := v.Sessions[0]
-	if len([]rune(row.Title)) != 256 || len([]rune(row.LastText)) != 180 || len([]rune(row.Activity)) != 120 {
-		t.Fatalf("texts not bounded: title=%d last_text=%d activity=%d", len([]rune(row.Title)), len([]rune(row.LastText)), len([]rune(row.Activity)))
+	if gz := get(t.Context(), "Accept-Encoding", "gzip"); gz.Code != 200 || gz.Header().Get("Content-Encoding") != "gzip" || gz.Header().Get("ETag") != tag || gunzip(t, gz.Body.Bytes()) != body {
+		t.Fatalf("gzip: %d enc=%q tag=%q", gz.Code, gz.Header().Get("Content-Encoding"), gz.Header().Get("ETag"))
+	}
+	if ro := get(context.WithValue(t.Context(), principalKey{}, principal{Role: roleReadOnly}), "If-None-Match", tag); ro.Code != 200 || ro.Header().Get("ETag") == tag || strings.Contains(ro.Body.String(), `"sp"`) {
+		t.Fatalf("read-only isolation: %d tag=%q body=%s", ro.Code, ro.Header().Get("ETag"), ro.Body.String())
+	}
+	if ja := get(t.Context(), "Accept-Language", "ja", "If-None-Match", tag); ja.Code != 200 || ja.Header().Get("ETag") == tag {
+		t.Fatalf("lang isolation: %d tag=%q", ja.Code, ja.Header().Get("ETag"))
+	}
+	m.sessions[0].Title = "changed"
+	h.sessionsChanged(m)
+	if upd := get(t.Context(), "If-None-Match", tag); upd.Code != 200 || upd.Header().Get("ETag") == tag || !strings.Contains(upd.Body.String(), `"changed"`) {
+		t.Fatalf("invalidation: %d tag=%q", upd.Code, upd.Header().Get("ETag"))
 	}
 }
 
@@ -398,7 +405,7 @@ func TestLegacyListBoundedRows(t *testing.T) {
 func TestRuntimeListSearchesTheBranch(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	m.sessions = []proto.Session{
 		{MachineID: "demo", SessionID: "tree", Title: "Login form", State: "idle", UpdatedAt: time.Unix(100, 0), Cwd: "/demo/app-wt",
 			RepoRoot: "/demo/app", Worktree: "/demo/app-wt", Branch: "fix/123-login"},
@@ -419,7 +426,7 @@ func TestRuntimeListSearchesTheBranch(t *testing.T) {
 func TestRuntimeListDeltaTransitionsAndMachineRemoval(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	m.sessions = []proto.Session{{MachineID: "demo", SessionID: "s/with/slashes", Title: "Waiting", State: "needs_you", UpdatedAt: time.Unix(100, 0)}}
 	first := runtimePage(t, h, "summary=1&state=needs_you")
 	m.mu.Lock()
@@ -433,8 +440,8 @@ func TestRuntimeListDeltaTransitionsAndMachineRemoval(t *testing.T) {
 	}
 	all := runtimePage(t, h, "summary=1")
 	h.mu.Lock()
-	h.machines = nil
-	delete(h.byID, "demo")
+	h.reg().ReplaceRosterOrder(nil)
+	h.reg().RemoveMachineID("demo")
 	h.mu.Unlock()
 	gone := runtimePage(t, h, "summary=1&since="+neturl.QueryEscape(all.Revision))
 	if len(gone.Remove) != 1 || gone.Total != 0 {
@@ -445,7 +452,7 @@ func TestRuntimeListDeltaTransitionsAndMachineRemoval(t *testing.T) {
 func TestRuntimeListCountsAndErrors(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	m.sessions = []proto.Session{{MachineID: "demo", SessionID: "s", State: "unread", Cwd: "/demo/app"}}
 	for _, flag := range []string{"1", "true"} {
 		w := httptest.NewRecorder()
@@ -477,7 +484,7 @@ func TestRuntimeListCountsAndErrors(t *testing.T) {
 func TestRuntimeListSubscriberOnlyReceivesRevision(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	m.sessions = []proto.Session{{MachineID: "demo", SessionID: "s", State: "idle", Title: "Old"}}
 	h.sessionListIndex()
 	c := &client{hub: h, listMode: true, delta: true, out: make(chan []byte, 4), role: roleFull}
@@ -513,7 +520,7 @@ func TestRuntimeListSubscriberOnlyReceivesRevision(t *testing.T) {
 func TestRuntimeListFollowsRevs(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	m.sessions = []proto.Session{{MachineID: "demo", SessionID: "a", Rev: 1}, {MachineID: "demo", SessionID: "b", Rev: 1}}
 	first := runtimePage(t, h, "summary=1")
 	c := &client{hub: h, listMode: true, delta: true, out: make(chan []byte, 4), role: roleFull}
@@ -577,7 +584,7 @@ func fullIndexItems(mid string, list []proto.Session, encoded []sentSession) []s
 		items = append(items, sessionlist.Item{
 			ID: string(id), Machine: mid, Project: cmp.Or(row.RepoRoot, row.WorkspaceCwd, row.Cwd), Group: cmp.Or(row.SpaceID, row.WorkspaceID),
 			PaneSource: sessionorigin.Of(row), State: row.State, BackgroundWaiting: row.BackgroundWaiting, Source: row.SourceKind,
-			Provider: row.Agent, UpdatedAt: row.UpdatedAt, Fold: fold, Private: spaceSession(&row), Assistant: row.Assistant,
+			Provider: row.Agent, UpdatedAt: row.UpdatedAt, Fold: fold, Private: sessionlist.SpaceSession(&row), Assistant: row.Assistant,
 			SearchText: strings.Join([]string{row.Title, row.Cwd, row.RepoRoot, row.Branch, row.SpaceName, row.SlotName, row.AgentName, row.LastText}, "\n"),
 			Summary:    json.RawMessage(summary),
 			Full: sessionlist.ListFields(full[row.SessionID], struct {
@@ -596,7 +603,7 @@ func fullIndexItems(mid string, list []proto.Session, encoded []sentSession) []s
 func TestIndexRowReuseMatchesFullPath(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	base := time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC)
 	for i := range 12 {
 		m.sessions = append(m.sessions, proto.Session{MachineID: "demo", SessionID: fmt.Sprintf("s%02d", i), Title: fmt.Sprintf("needle %d", i),
@@ -604,7 +611,7 @@ func TestIndexRowReuseMatchesFullPath(t *testing.T) {
 	}
 	var ref sessionlist.Index
 	index := func() {
-		list := h.shown("demo", h.decorated(m))
+		list := h.deletions().Shown("demo", h.decorated(m))
 		enc := encodeSessions(list)
 		h.sessionsMu.Lock()
 		h.indexSessionsLocked("demo", list, enc)
@@ -747,14 +754,14 @@ func TestIndexRowReuseMatchesFullPath(t *testing.T) {
 			edit(fmt.Sprint("step ", step, " list edit ", k-len(rowEdits)), func(l []proto.Session) []proto.Session { return listEdits[k-len(rowEdits)](l, n) })
 		default: // the machine goes (RemoveSource) and comes back
 			h.mu.Lock()
-			h.machines = nil
-			delete(h.byID, "demo")
+			h.reg().ReplaceRosterOrder(nil)
+			h.reg().RemoveMachineID("demo")
 			h.mu.Unlock()
 			h.pruneSessionListMachines()
 			ref.RemoveSource("demo")
 			check(fmt.Sprint("step ", step, " machine removed"))
 			h.mu.Lock()
-			h.machines, h.byID["demo"] = []*Machine{m}, m
+			h.reg().SetRosterMachine("demo", m)
 			h.mu.Unlock()
 			edit(fmt.Sprint("step ", step, " machine back"), func(l []proto.Session) []proto.Session { return l })
 		}
@@ -796,12 +803,12 @@ func TestIndexRowReuseMatchesFullPath(t *testing.T) {
 func TestReindexKeptMatchesDecorated(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	h.deleted.mu.Lock()
-	h.deleted.loaded, h.deleted.m = true, map[string]time.Time{"demo/s03": base.Add(time.Hour)}
-	h.deleted.byMachine = notesByMachine(h.deleted.m)
-	h.deleted.mu.Unlock()
+	h.store = &settingsStore{vals: map[string][]byte{}}
+	if err := h.deletions().Note(t.Context(), "demo", "s03", base.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	rows := func() []proto.Session {
 		var out []proto.Session
 		for i := range 8 {
@@ -838,9 +845,9 @@ func TestReindexKeptMatchesDecorated(t *testing.T) {
 		{"a revs naming a session not listed", func() { revs(`{"s01":3,"gone":9}`) }},
 		{"a revs of a hidden session", func() { revs(`{"s02":4,"s03":4}`) }},
 		{"the manager changes", func() {
-			h.devices.mu.Lock()
-			h.devices.kept = map[string]string{"demo": "m-0b0b0b"}
-			h.devices.mu.Unlock()
+
+			h.restoreKeepers(map[string]string{"demo": "m-0b0b0b"})
+
 			revs(`{"s01":5}`)
 		}},
 		{"a session listed twice", func() {
@@ -855,7 +862,7 @@ func TestReindexKeptMatchesDecorated(t *testing.T) {
 	} {
 		before := [2]string{got.Revision(), ref.Revision()}
 		step.do()
-		list := h.shown("demo", h.decorated(m))
+		list := h.deletions().Shown("demo", h.decorated(m))
 		ref.Replace("demo", fullIndexItems("demo", list, encodeSessions(list)))
 		if a, b := got.Items(ids), ref.Items(ids); !reflect.DeepEqual(a, b) {
 			t.Fatalf("%s: the index differs from the full computation\nkept: %+v\nfull: %+v", step.name, a, b)
@@ -985,7 +992,7 @@ func TestSessionsOfOneManager(t *testing.T) {
 
 	// ma moves to B: it leaves A's list (a removal for an app that follows A's with since) and joins B's.
 	mine, theirs := page("summary=1&limit=10&manager=assistant"), page("summary=1&limit=10&manager=m-0b0b0b")
-	if _, err := h.moveMachine(context.Background(), "ma", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "ma", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, 5*time.Second, "A's list is empty after the move", func() bool { return page("limit=10&manager=assistant").Total == 0 })
@@ -1018,11 +1025,11 @@ func TestSessionsOfOneManager(t *testing.T) {
 func TestSessionsOfOneManagerSeveralComputersExtension(t *testing.T) {
 	h, url, _, b := reachHub(t) // A has ma (s3); B has mb (b1)
 	addCfgMachines(h, MachineConfig{ID: "mc", Name: "mc", Kind: "local"})
-	if _, err := h.moveMachine(context.Background(), "mc", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mc", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}}, devicewire.State{Machine: proto.Machine{ID: "mc", Name: "mc"}}) // one report is B's whole share
-	eventually(t, 5*time.Second, "mc", func() bool { return h.localMachine("mc") != nil })
+	eventually(t, 5*time.Second, "mc", func() bool { return h.reg().MachineByID("mc") != nil })
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{{MachineID: "mb", SessionID: "b1", Title: "B-SESSION"}}})
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mc", Sessions: []proto.Session{{MachineID: "mc", SessionID: "c1", Title: "C-SESSION"}}})
 
@@ -1050,7 +1057,7 @@ func TestSessionsOfOneManagerSeveralComputersExtension(t *testing.T) {
 func TestRuntimePageWithCounts(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	for n := range 60 {
 		state := "idle"
 		if n%3 == 0 {

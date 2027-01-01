@@ -1,0 +1,10 @@
+<resources>
+    <string name="chat_people_lookup_profile">Profile</string>
+    <string name="chat_people_lookup_close">Close</string>
+    <string name="chat_people_lookup_loading">Loading profile…</string>
+    <string name="chat_people_lookup_copy_id">Copy ID</string>
+    <string name="chat_people_lookup_copy_handle">Copy handle</string>
+    <string name="chat_people_lookup_copied">Copied</string>
+    <string name="chat_people_lookup_open_profile">Open profile</string>
+    <string name="chat_people_lookup_open_chat_failed">Couldn\'t open chat.</string>
+</resources>

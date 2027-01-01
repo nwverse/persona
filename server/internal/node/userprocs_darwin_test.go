@@ -3,6 +3,7 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"os/exec"
 	"strings"
@@ -58,31 +59,22 @@ func TestDarwinProcessWalkMatchesPs(t *testing.T) {
 		t.Fatalf("claude's environment = %q, %v", env, err)
 	}
 
-	scanned, _ := scanClaudeProcessesCheckedMode(true)
-	fromPS, _ := scanClaudeProcessesPS()
-	want := procEnv{ConfigDir: "/tmp/energy-probe/claude", BaseURL: "http://127.0.0.1:9", Model: "probe", Cmd: true,
-		MCPConfig: "/tmp/energy-probe-mcp.json"}
-	if scanned[claude] != want || fromPS[claude] != want {
-		t.Fatalf("claude: walk %+v, ps %+v, want %+v", scanned[claude], fromPS[claude], want)
-	}
-	if _, listed := scanned[codex]; listed {
-		t.Fatal("the Claude scan listed the codex")
-	}
+	// The Claude process scan walk/ps parity now lives in the machineops owner package.
 
-	find := func(ps []codexProcess) (codexProcess, bool) {
+	find := func(ps []codexdiscovery.Process) (codexdiscovery.Process, bool) {
 		for _, p := range ps {
-			if p.pid == codex {
+			if p.PID == codex {
 				return p, true
 			}
 		}
-		return codexProcess{}, false
+		return codexdiscovery.Process{}, false
 	}
-	walked, _ := scanCodexProcessesChecked()
-	viaPS, _ := scanCodexProcessesPS()
+	walked, _ := codexdiscovery.Scan()
+	viaPS, _ := codexdiscovery.ScanPS()
 	w, ok1 := find(walked)
 	p, ok2 := find(viaPS)
-	if !ok1 || !ok2 || w != p || w.home != "/tmp/energy-probe/codex" || w.pane != "w9:p9" ||
-		w.endpoint != "unix:///tmp/energy-probe.sock" {
+	if !ok1 || !ok2 || w != p || w.Home != "/tmp/energy-probe/codex" || w.Pane != "w9:p9" ||
+		w.Endpoint != "unix:///tmp/energy-probe.sock" {
 		t.Fatalf("codex: walk %+v (%v), ps %+v (%v)", w, ok1, p, ok2)
 	}
 

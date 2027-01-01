@@ -14,6 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -47,11 +50,11 @@ func TestExternalPRParkWakesFromItsBoundObject(t *testing.T) {
 					t.Fatalf("evidence-only PR was not polled exactly once: reads=%v", forge.calls)
 				}
 				if association != "no association" {
-					if facts := prFacts(got, externalPRSource); facts == nil || facts.State != state {
+					if facts := todobook.PrFacts(got, externalPRSource); facts == nil || facts.State != state {
 						t.Fatalf("stage PR facts did not record %s: %+v", state, facts)
 					}
 				}
-				if got.Supervision.State != reviewPending || !pendingReviewSignal(s, task.ID) {
+				if got.Supervision.State != todobook.ReviewPending || !pendingReviewSignal(s, task.ID) {
 					t.Fatalf("bound PR was read as %s but the park did not wake: state=%q queued=%v reads=%v",
 						state, got.Supervision.State, pendingKinds(s, task.ID), forge.calls)
 				}
@@ -68,7 +71,7 @@ func TestExternalPRParkWakesFromItsBoundObject(t *testing.T) {
 					t.Fatal("the independent open PR was displaced by the bound external source")
 				}
 				s.sweepPRStatuses(ctx, now.Add(deployRecheck))
-				if !slices.Equal(pendingKinds(s, task.ID), []string{sigReview}) {
+				if !slices.Equal(pendingKinds(s, task.ID), []string{supervisequeue.SigReview}) {
 					t.Fatal("terminal replay introduced another logical wake")
 				}
 			})
@@ -96,7 +99,7 @@ func TestExternalPRParkIgnoresNonObjectSources(t *testing.T) {
 			forge := &externalPRForge{terminal: "merged"}
 			s.deploy.forge = forge
 			s.sweepPRStatuses(context.Background(), time.Now())
-			if todoNow(s, task.ID).Supervision.State != reviewParked || len(forge.calls) != 0 || pendingReviewSignal(s, task.ID) {
+			if todoNow(s, task.ID).Supervision.State != todobook.ReviewParked || len(forge.calls) != 0 || pendingReviewSignal(s, task.ID) {
 				t.Fatal("a different external object was treated as a GitHub PR")
 			}
 		})
@@ -117,10 +120,10 @@ func TestExternalPRParkContextLinkKeepsTimedRecheck(t *testing.T) {
 	s.deploy.forge = forge
 	s.sweepPRStatuses(context.Background(), time.Now())
 	got := todoNow(s, task.ID)
-	if len(forge.calls) != 0 || got.Supervision.State != reviewParked || externalPRReceipt(t, got) != nil {
+	if len(forge.calls) != 0 || got.Supervision.State != todobook.ReviewParked || externalPRReceipt(t, got) != nil {
 		t.Fatalf("PR used as context started a watch: state=%s reads=%v", got.Supervision.State, forge.calls)
 	}
-	if _, due := parkedDueSignal(got, got.Supervision.parking().Until); !due {
+	if _, due := parkedDueSignal(got, got.Supervision.Parking().Until); !due {
 		t.Fatal("context-only park lost its timed recheck")
 	}
 }
@@ -151,7 +154,7 @@ func TestExternalPRParkWakesOnANewSubmittedReview(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx := context.Background()
-			parkAt := todoNow(s, task.ID).Supervision.parking().At
+			parkAt := todoNow(s, task.ID).Supervision.Parking().At
 			first := parkAt.Add(tc.at).UTC().Format(time.RFC3339)
 			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
@@ -169,7 +172,7 @@ func TestExternalPRParkWakesOnANewSubmittedReview(t *testing.T) {
 			s.deploy.forge = githubForge{base: remote.URL, client: remote.Client()}
 			s.sweepPRStatuses(ctx, parkAt.Add(2*time.Minute))
 			got := todoNow(s, task.ID)
-			if (got.Supervision.State == reviewPending) != tc.wake || pendingReviewSignal(s, task.ID) != tc.wake {
+			if (got.Supervision.State == todobook.ReviewPending) != tc.wake || pendingReviewSignal(s, task.ID) != tc.wake {
 				t.Fatalf("review wake = %s, pending signals = %v, want wake = %v", got.Supervision.State, pendingKinds(s, task.ID), tc.wake)
 			}
 			receipt := externalPRReceipt(t, got)
@@ -233,7 +236,7 @@ func TestExternalPRParkRechecksCapturedWait(t *testing.T) {
 			if len(forge.calls) != 1 {
 				t.Fatal("the source read did not run, so the in-flight fence was not exercised")
 			}
-			if todoNow(s, task.ID).Supervision.State == reviewPending || pendingReviewSignal(s, task.ID) {
+			if todoNow(s, task.ID).Supervision.State == todobook.ReviewPending || pendingReviewSignal(s, task.ID) {
 				t.Fatal("an in-flight response woke a replaced or closed wait")
 			}
 		})
@@ -261,15 +264,15 @@ func TestExternalPRParkRejectsOlderReceiptAndKeepsPollInterval(t *testing.T) {
 		t.Fatalf("open source not durably observed, or woke early: %v", receipt)
 	}
 	if err := s.applyPRStatus(context.Background(), cur,
-		TodoPRStatus{URL: externalPRSource, State: "merged", CheckedAt: now.Add(-time.Second)}); err != nil {
+		stages.TodoPRStatus{URL: externalPRSource, State: "merged", CheckedAt: now.Add(-time.Second)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.applyPRStatus(context.Background(), cur,
-		TodoPRStatus{URL: externalPRSource, State: "merged", CheckedAt: now}); err != nil {
+		stages.TodoPRStatus{URL: externalPRSource, State: "merged", CheckedAt: now}); err != nil {
 		t.Fatal(err)
 	}
 	s.sweepPRStatuses(context.Background(), now.Add(time.Minute))
-	if len(forge.calls) != 1 || todoNow(s, task.ID).Supervision.State != reviewParked {
+	if len(forge.calls) != 1 || todoNow(s, task.ID).Supervision.State != todobook.ReviewParked {
 		t.Fatal("an old receipt or unthrottled source woke the task")
 	}
 	forge.terminal = "merged"
@@ -284,12 +287,12 @@ func TestExternalPRParkRejectsOlderReceiptAndKeepsPollInterval(t *testing.T) {
 func TestPRWaitAdmissionFreshWaitRefusal(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	holdDigest(s)
-	s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{12: {State: "closed"}}}
+	s.deploy.forge = &prsForge{byNumber: map[int]stages.TodoPRStatus{12: {State: "closed"}}}
 	if _, err := reviewErr(s, task.ID, externalPRParkArgs(externalPRSource)); err == nil ||
 		!strings.Contains(err.Error(), "closed without merging") {
 		t.Fatalf("closed-unmerged fresh wait must be refused: %v", err)
 	}
-	if todoNow(s, task.ID).Supervision.parking() != nil {
+	if todoNow(s, task.ID).Supervision.Parking() != nil {
 		t.Fatal("refused wait was parked")
 	}
 }
@@ -326,7 +329,7 @@ func TestExternalPRParkReceiptAndReviewRecoverTogether(t *testing.T) {
 	again.deploy.forge = &externalPRForge{terminal: "merged"}
 	again.sweepPRStatuses(ctx, now.Add(time.Minute))
 	got := todoNow(again, task.ID)
-	if got.DoneAt != nil || got.Supervision.State != reviewPending || !pendingReviewSignal(again, task.ID) ||
+	if got.DoneAt != nil || got.Supervision.State != todobook.ReviewPending || !pendingReviewSignal(again, task.ID) ||
 		externalPRReceipt(t, got)["state"] != "merged" {
 		t.Fatal("reconstruction did not retry and commit the same external source")
 	}
@@ -338,11 +341,11 @@ func TestExternalPRParkReceiptAndReviewRecoverTogether(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded := todoNow(third, task.ID)
-	if loaded.Supervision.State != reviewPending || externalPRReceipt(t, loaded)["state"] != "merged" {
+	if loaded.Supervision.State != todobook.ReviewPending || externalPRReceipt(t, loaded)["state"] != "merged" {
 		t.Fatal("receipt and review did not survive another reconstruction")
 	}
 	signals := watchSignals(loaded, nil, now.Add(2*time.Minute))
-	if len(signals) != 1 || signals[0].Kind != sigReview || signals[0].Key != reviewKey(got.Supervision) {
+	if len(signals) != 1 || signals[0].Kind != supervisequeue.SigReview || signals[0].Key != reviewKey(got.Supervision) {
 		t.Fatalf("lost in-memory wake was not recoverable from the persisted review: %v", signals)
 	}
 	hub.mu.Lock()
@@ -426,9 +429,9 @@ func TestQueuedExternalPRWakeStaysWithMainForLegacySideSupervisor(t *testing.T) 
 	s.deploy.forge = &externalPRForge{terminal: "merged"}
 	s.sweepPRStatuses(ctx, time.Now())
 	s.supervise.mu.Lock()
-	wake, ok := s.supervise.pending[(superviseSignal{Todo: task.ID, Kind: sigReview}).id()]
+	wake, ok := s.supervise.pending[(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigReview}).ID()]
 	s.supervise.mu.Unlock()
-	if !ok || !hasTodoDelivery(wake) {
+	if !ok || !wake.HasTodoDelivery() {
 		t.Fatalf("the merged PR did not raise an Outbox-owned review wake: %+v", wake)
 	}
 	if to := s.digestTarget(ctx, s.settings(ctx), wake); to != "conv1" {
@@ -448,7 +451,7 @@ func TestQueuedExternalPRWakeStaysWithMainForLegacySideSupervisor(t *testing.T) 
 		return n
 	}
 	waitFor(t, "the PR receipt to leave the relay queue", func() bool {
-		return received("conv1")+received("conv2") > 0 && s.queuedFor("conv1") == 0 && s.queuedFor("conv2") == 0
+		return received("conv1")+received("conv2") > 0 && s.relays.QueueCount("conv1") == 0 && s.relays.QueueCount("conv2") == 0
 	})
 	if received("conv1") != 1 || received("conv2") != 0 {
 		t.Fatalf("the receipt reached main %d time(s) and the side conversation %d time(s), want main once",
@@ -475,25 +478,25 @@ func TestExternalPRParkWakesOnMergeConflict(t *testing.T) {
 					t.Fatal(err)
 				}
 				now := time.Now().UTC().Truncate(time.Second)
-				sweep := func(pr12 TodoPRStatus, after time.Duration) {
-					s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{12: pr12, 99: {State: "open", HeadOID: "other-head"}}}
+				sweep := func(pr12 stages.TodoPRStatus, after time.Duration) {
+					s.deploy.forge = &prsForge{byNumber: map[int]stages.TodoPRStatus{12: pr12, 99: {State: "open", HeadOID: "other-head"}}}
 					s.sweepPRStatuses(ctx, now.Add(after))
 				}
 				// Open without conflicts stays parked.
-				sweep(TodoPRStatus{State: "open", HeadOID: "head-clean", Conflicts: false}, 0)
-				if got := todoNow(s, task.ID); got.Supervision.State != reviewParked || pendingReviewSignal(s, task.ID) {
+				sweep(stages.TodoPRStatus{State: "open", HeadOID: "head-clean", Conflicts: false}, 0)
+				if got := todoNow(s, task.ID); got.Supervision.State != todobook.ReviewParked || pendingReviewSignal(s, task.ID) {
 					t.Fatalf("clean open PR woke external park: state=%q pending=%v", got.Supervision.State, pendingKinds(s, task.ID))
 				}
 				// Conflicting without head OID stays parked.
-				sweep(TodoPRStatus{State: "open", Conflicts: true}, deployRecheck)
-				if got := todoNow(s, task.ID); got.Supervision.State != reviewParked || pendingReviewSignal(s, task.ID) {
+				sweep(stages.TodoPRStatus{State: "open", Conflicts: true}, deployRecheck)
+				if got := todoNow(s, task.ID); got.Supervision.State != todobook.ReviewParked || pendingReviewSignal(s, task.ID) {
 					t.Fatalf("conflict without head woke external park: state=%q pending=%v", got.Supervision.State, pendingKinds(s, task.ID))
 				}
-				// Open with conflicts + head wakes the external park once, without duplicating sigPRConflict.
-				sweep(TodoPRStatus{State: "open", HeadOID: "head-conflict-1", Conflicts: true}, 2*deployRecheck)
+				// Open with conflicts + head wakes the external park once, without duplicating supervisequeue.SigPRConflict.
+				sweep(stages.TodoPRStatus{State: "open", HeadOID: "head-conflict-1", Conflicts: true}, 2*deployRecheck)
 				got := todoNow(s, task.ID)
-				if got.Supervision.State != reviewPending || !slices.Equal(pendingKinds(s, task.ID), []string{sigReview}) {
-					t.Fatalf("conflicting bound PR did not wake once via sigReview: state=%q pending=%v", got.Supervision.State, pendingKinds(s, task.ID))
+				if got.Supervision.State != todobook.ReviewPending || !slices.Equal(pendingKinds(s, task.ID), []string{supervisequeue.SigReview}) {
+					t.Fatalf("conflicting bound PR did not wake once via supervisequeue.SigReview: state=%q pending=%v", got.Supervision.State, pendingKinds(s, task.ID))
 				}
 				receipt := externalPRReceipt(t, got)
 				if receipt["conflicts"] != true || receipt["head_oid"] != "head-conflict-1" {
@@ -507,9 +510,9 @@ func TestExternalPRParkWakesOnMergeConflict(t *testing.T) {
 				if !ok || !strings.Contains(entry.Detail, "merge conflicts") || !strings.Contains(entry.Detail, "head-conflict-1") || !strings.Contains(entry.Detail, externalPRSource) || strings.Contains(entry.Detail, "pullrequestreview-0") {
 					t.Fatalf("conflict wake detail = %q (ok=%v)", entry.Detail, ok)
 				}
-				// Repeated sweep on the same conflicting head must not emit a duplicate sigPRConflict.
+				// Repeated sweep on the same conflicting head must not emit a duplicate supervisequeue.SigPRConflict.
 				s.sweepPRStatuses(ctx, now.Add(3*deployRecheck))
-				if !slices.Equal(pendingKinds(s, task.ID), []string{sigReview}) {
+				if !slices.Equal(pendingKinds(s, task.ID), []string{supervisequeue.SigReview}) {
 					t.Fatalf("repeated sweep on same conflicting head added duplicate signal: %v", pendingKinds(s, task.ID))
 				}
 			})
@@ -531,29 +534,29 @@ func TestExternalPRParkConflictRespectsAgentRoutingAndFallback(t *testing.T) {
 				t.Fatal(err)
 			}
 			now := time.Now().UTC().Truncate(time.Second)
-			s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{12: {State: "open", HeadOID: "head-ext-1", Conflicts: true}}}
+			s.deploy.forge = &prsForge{byNumber: map[int]stages.TodoPRStatus{12: {State: "open", HeadOID: "head-ext-1", Conflicts: true}}}
 			before := len(sentToAgent(f))
 			s.sweepPRStatuses(ctx, now)
 			got := todoNow(s, task.ID)
 			if agentOnline {
 				if sent := sentToAgent(f)[before:]; len(sent) != 1 || !strings.Contains(sent[0], "Event: pr_conflict") || !strings.Contains(sent[0], "head-ext-1") ||
-					got.Supervision.State != reviewParked || len(pendingKinds(s, task.ID)) != 0 {
+					got.Supervision.State != todobook.ReviewParked || len(pendingKinds(s, task.ID)) != 0 {
 					t.Fatalf("expected 1 routed conflict to Agent and no supervisor wake, got %q: state=%q pending=%v", sent, got.Supervision.State, pendingKinds(s, task.ID))
 				}
 				// Repeated sweep on the same head must dedup without sending or waking supervisor.
 				s.sweepPRStatuses(ctx, now.Add(deployRecheck))
-				if len(sentToAgent(f))-before != 1 || todoNow(s, task.ID).Supervision.State != reviewParked || len(pendingKinds(s, task.ID)) != 0 {
+				if len(sentToAgent(f))-before != 1 || todoNow(s, task.ID).Supervision.State != todobook.ReviewParked || len(pendingKinds(s, task.ID)) != 0 {
 					t.Fatalf("repeated sweep leaked send or supervisor wake: sends=%d state=%q pending=%v", len(sentToAgent(f))-before, todoNow(s, task.ID).Supervision.State, pendingKinds(s, task.ID))
 				}
 				return
 			}
-			// Agent offline: fallback must wake external park once via sigReview, without duplicate sigPRConflict.
-			if sends := len(sentToAgent(f)) - before; sends != 0 || got.Supervision.State != reviewPending || !slices.Equal(pendingKinds(s, task.ID), []string{sigReview}) {
+			// Agent offline: fallback must wake external park once via supervisequeue.SigReview, without duplicate supervisequeue.SigPRConflict.
+			if sends := len(sentToAgent(f)) - before; sends != 0 || got.Supervision.State != todobook.ReviewPending || !slices.Equal(pendingKinds(s, task.ID), []string{supervisequeue.SigReview}) {
 				t.Fatalf("fallback did not wake external park cleanly: sends=%d state=%q pending=%v", sends, got.Supervision.State, pendingKinds(s, task.ID))
 			}
-			// Repeated sweep on same head does not add a duplicate sigPRConflict.
+			// Repeated sweep on same head does not add a duplicate supervisequeue.SigPRConflict.
 			s.sweepPRStatuses(ctx, now.Add(deployRecheck))
-			if !slices.Equal(pendingKinds(s, task.ID), []string{sigReview}) {
+			if !slices.Equal(pendingKinds(s, task.ID), []string{supervisequeue.SigReview}) {
 				t.Fatalf("fallback repeated sweep added duplicate wake: %v", pendingKinds(s, task.ID))
 			}
 		})
@@ -570,13 +573,13 @@ func TestExplicitMergeParkStaysParkedWhenBoundPRClosesUnmerged(t *testing.T) {
 		t.Fatal(err)
 	}
 	held := todoNow(s, task.ID)
-	at := held.Supervision.parking().At.Add(time.Minute)
-	status := TodoPRStatus{URL: externalPRSource, State: "closed", CheckedAt: at}
+	at := held.Supervision.Parking().At.Add(time.Minute)
+	status := stages.TodoPRStatus{URL: externalPRSource, State: "closed", CheckedAt: at}
 	if err := s.applyPRStatus(ctx, held, status); err != nil {
 		t.Fatal(err)
 	}
 	got := todoNow(s, task.ID)
-	if got.Supervision.State != reviewParked || pendingReviewSignal(s, task.ID) {
+	if got.Supervision.State != todobook.ReviewParked || pendingReviewSignal(s, task.ID) {
 		t.Fatalf("closing without merge ended an explicitly merge-only wait: %s", got.Supervision.State)
 	}
 	if receipt := externalPRReceipt(t, got); receipt["state"] != "closed" {
@@ -587,7 +590,7 @@ func TestExplicitMergeParkStaysParkedWhenBoundPRClosesUnmerged(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = todoNow(s, task.ID)
-	if got.Supervision.State != reviewPending || !pendingReviewSignal(s, task.ID) || got.DoneAt != nil {
+	if got.Supervision.State != todobook.ReviewPending || !pendingReviewSignal(s, task.ID) || got.DoneAt != nil {
 		t.Fatalf("a confirmed merge did not request review of the open task: %s", got.Supervision.State)
 	}
 }

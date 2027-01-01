@@ -126,10 +126,11 @@ func (p *Plugin) findProposals(ctx context.Context, s state) (int, error) {
 		for i := range items {
 			items[i].New = true
 		}
+		today, _ := time.Parse(time.DateOnly, s.day(now))
 		var old []weigh.Item
 		for _, it := range ev.Items {
 			it.New = false
-			if t, err := time.Parse(time.DateOnly, it.Date); err == nil && now.Sub(t) < 180*24*time.Hour {
+			if t, err := time.Parse(time.DateOnly, it.Date); err == nil && today.Sub(t) < 180*24*time.Hour {
 				old = append(old, it)
 			}
 		}
@@ -140,7 +141,7 @@ func (p *Plugin) findProposals(ctx context.Context, s state) (int, error) {
 			if err != nil {
 				return 0, err
 			}
-			out := weigh.Decide(groups, weigh.DefaultPolicy(now))
+			out := weigh.Decide(groups, weigh.DefaultPolicy(now.In(s.tz)))
 			for _, r := range out.Rules {
 				if !hasNew(r.Items) {
 					continue
@@ -186,7 +187,7 @@ func (p *Plugin) findProposals(ctx context.Context, s state) (int, error) {
 		for id, day := range wm.Chats {
 			chatWM.Chats[id] = day
 		}
-		lines, err := collectAsOwner(ctx, s, chatSince, &chatWM, true, rep)
+		lines, _, err := collectAsOwner(ctx, s, chatSince, &chatWM, true, rep) // weekly commits only complete per-chat reads
 		if err != nil {
 			return added, err
 		}
@@ -197,6 +198,7 @@ func (p *Plugin) findProposals(ctx context.Context, s state) (int, error) {
 			ev  asOwnerEvidence
 		}
 		var evUpdates []outwardEv
+		processedSettings := make(map[string]bool, len(cards.Outward))
 		for _, key := range cards.Outward {
 			tier := cards.TierOf(key)
 			if !draftedSettings[tier] {
@@ -204,7 +206,7 @@ func (p *Plugin) findProposals(ctx context.Context, s state) (int, error) {
 			}
 			sample := bySetting[tier]
 			if len(sample) < minNewLines {
-				continue
+				continue // leave this setting's chats uncommitted so the lines accumulate for the next pass
 			}
 			existing, d, _ := currentRules(ctx, s, key)
 			if d == nil {
@@ -214,6 +216,7 @@ func (p *Plugin) findProposals(ctx context.Context, s state) (int, error) {
 			if err != nil {
 				return added, err
 			}
+			processedSettings[tier] = true
 			rules, _ := verifyTraits(scrub, out, sample, tier)
 			for _, r := range rules {
 				if r.Days < 2 || saysAlready(existing, r.Text) {
@@ -240,9 +243,16 @@ func (p *Plugin) findProposals(ctx context.Context, s state) (int, error) {
 		if err != nil {
 			return added, err
 		}
-		committedChats := chatWM.Chats
-		if len(draftedSettings) < len(cards.Outward) {
-			committedChats = chatsForSettings(lines, chatWM.Chats, draftedSettings)
+		committedChats := chatsForSettings(lines, chatWM.Chats, processedSettings)
+		withLines := make(map[string]bool, len(lines))
+		for _, l := range lines {
+			withLines[l.Chat] = true
+		}
+		for id, day := range chatWM.Chats {
+			// A chat with no owner lines has nothing to propose: advance it so silent chats are not re-read weekly.
+			if !withLines[id] && day > committedChats[id] {
+				committedChats[id] = day
+			}
 		}
 		if err := p.mergeWatermarks(s.st, func(cur *watermarks) {
 			for id, day := range committedChats {
@@ -272,7 +282,10 @@ func (p *Plugin) mergeProposals(st *store.Store, incoming []proposal, now time.T
 	}
 	p.propMu.Lock()
 	defer p.propMu.Unlock()
-	all := loadProposals(st)
+	all, err := loadProposalsErr(st)
+	if err != nil {
+		return 0, err
+	}
 	added := 0
 	for _, pr := range incoming {
 		if addProposal(&all, pr, now) {
@@ -353,7 +366,10 @@ func (p *Plugin) reopenProposals(st *store.Store, ids []string) {
 	}
 	p.propMu.Lock()
 	defer p.propMu.Unlock()
-	all := loadProposals(st)
+	all, err := loadProposalsErr(st)
+	if err != nil {
+		return
+	}
 	changed := false
 	for i := range all.Items {
 		if slices.Contains(ids, all.Items[i].ID) && all.Items[i].Status == "accepted" {
@@ -465,7 +481,10 @@ func declineProposals(p *Plugin, s state, ids []string) (string, error) {
 	defer p.pendingMu.Unlock()
 	p.propMu.Lock()
 	defer p.propMu.Unlock()
-	all := loadProposals(s.st)
+	all, err := loadProposalsErr(s.st)
+	if err != nil {
+		return "", err
+	}
 	n := 0
 	for i := range all.Items {
 		if slices.Contains(ids, all.Items[i].ID) && all.Items[i].Status == "pending" {
@@ -494,12 +513,19 @@ func (p *Plugin) acceptProposals(ctx context.Context, s state, ids []string, sco
 	callCtx, cancel := context.WithTimeout(ctx, saveTimeout)
 	defer cancel()
 	p.refreshPendingLocked(callCtx, s)
-	if n := len(waiting(loadPending(s.st))); n >= maxWaiting {
+	pending, err := loadPendingErr(s.st)
+	if err != nil {
+		return "", err
+	}
+	if n := len(waiting(pending)); n >= maxWaiting {
 		return "", coded("tone_busy", s.t("save_busy"))
 	}
 	p.propMu.Lock()
-	all := loadProposals(s.st)
+	all, err := loadProposalsErr(s.st)
 	p.propMu.Unlock()
+	if err != nil {
+		return "", err
+	}
 	var picked []proposal
 	for _, pr := range all.Items {
 		if slices.Contains(ids, pr.ID) && pr.Status == "pending" {
@@ -557,21 +583,24 @@ func (p *Plugin) acceptProposals(ctx context.Context, s state, ids []string, sco
 	reason := s.t("proposal_reason", i18n.Args{"rules": strings.Join(summary, s.t("list_sep"))})
 	text, _, err := p.proposeSaveLocked(callCtx, s, saveArgs{Cards: edits, Reason: clean.Clip(reason, 500)}, acceptedIDs, func(approvalID string) {
 		for key, rules := range acceptedRules {
-			if d, _ := loadDraft(s.st, key); d != nil {
-				if trimmed := strings.TrimSpace(rules); d.RulesText != trimmed {
-					d.RulesText = trimmed
-					_ = s.st.Save(store.Card(key), d)
+			trimmed := strings.TrimSpace(rules)
+			_ = p.mergeDraft(s.st, key, func(d *cards.Draft) (*cards.Draft, bool) {
+				if d == nil || d.RulesText == trimmed {
+					return d, false
 				}
-			}
+				d.RulesText = trimmed
+				return d, true
+			})
 		}
 		p.propMu.Lock()
-		latest := loadProposals(s.st)
-		for i := range latest.Items {
-			if slices.Contains(acceptedIDs, latest.Items[i].ID) && latest.Items[i].Status == "pending" {
-				latest.Items[i].Status, latest.Items[i].ApprovalID, latest.Items[i].Decided = "accepted", approvalID, p.now()
+		if latest, err := loadProposalsErr(s.st); err == nil {
+			for i := range latest.Items {
+				if slices.Contains(acceptedIDs, latest.Items[i].ID) && latest.Items[i].Status == "pending" {
+					latest.Items[i].Status, latest.Items[i].ApprovalID, latest.Items[i].Decided = "accepted", approvalID, p.now()
+				}
 			}
+			_ = s.st.Save(store.Proposals, latest)
 		}
-		_ = s.st.Save(store.Proposals, latest)
 		p.propMu.Unlock()
 	})
 	if err != nil {

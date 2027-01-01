@@ -91,6 +91,14 @@ import PersonaWire
         #expect(PersonalAgentCharge(nil) == nil)
         let resets = PersonalAgentCharge(PersonalAgentQuota(state: "ok", percent: 50, resetsAt: .number(1_800_000_000_000)))
         #expect(resets?.resetsAt == Date(timeIntervalSince1970: 1_800_000_000))
+        let rfcWhole = PersonalAgentCharge(PersonalAgentQuota(state: "ok", percent: 50, resetsAt: .string("2026-12-29T12:30:00Z")))
+        #expect(rfcWhole?.resetsAt == JSON.parseDate("2026-12-29T12:30:00Z"))
+        let rfcNano = PersonalAgentCharge(PersonalAgentQuota(state: "ok", percent: 50, resetsAt: .string("2026-12-29T12:30:00.123456789Z")))
+        #expect(rfcNano?.resetsAt == JSON.parseDate("2026-12-29T12:30:00.123456789Z"))
+        let rfcOffsetNano = PersonalAgentCharge(PersonalAgentQuota(state: "ok", percent: 50, resetsAt: .string("2026-12-29T20:30:00.987654321+08:00")))
+        #expect(rfcOffsetNano?.resetsAt == JSON.parseDate("2026-12-29T12:30:00.987Z"))
+        let badReset = PersonalAgentCharge(PersonalAgentQuota(state: "ok", percent: 50, resetsAt: .string("not-a-timestamp")))
+        #expect(badReset?.resetsAt == nil)
     }
 
     @Test func aQuotaInAnotherShapeNeverBreaksTheList() throws {
@@ -246,6 +254,224 @@ import PersonaWire
         #expect(model.sessions.isEmpty)
     }
 
+    @Test func feedModelPrefsEventReloadsPrefsOnlyWithoutSessionReadAndCoalescesWithNamed() async throws {
+        let hub = FakeHub()
+        let sync = PersonalAgentSync()
+        let suiteName = "persona.test.lark.feed.prefs.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = PersonalAgentPrefsStore(defaults: defaults)
+
+        var prefsJSON = #"{"pins":[],"view":{},"sections":[],"assign":{}}"#
+        var deltaTitle = "A2"
+        var deltaRev = "r2"
+        hub.on("GET", "/api/v1/agents/prefs") { _ in Data(prefsJSON.utf8) }
+        hub.on("GET", "/api/v1/agents/sessions") { req in
+            if req.query["since"] == nil {
+                return Data(#"{"sessions":[\#(self.sessionJSON("example:a", title: "A1"))],"remove":[],"has_more":false,"revision":"r1","total":1}"#.utf8)
+            }
+            return Data(#"{"sessions":[\#(self.sessionJSON("example:a", title: deltaTitle))],"remove":[],"has_more":false,"revision":"\#(deltaRev)","total":1}"#.utf8)
+        }
+
+        let model = LarkAgentFeedModel(sync: sync)
+        let watch = Task { await model.watch(hub.client, prefs: prefs) }
+        defer { watch.cancel() }
+        try await wait { model.sessions.first?.title == "A1" && hub.sent("GET", "/api/v1/agents/prefs").count == 1 }
+        #expect(hub.sent("GET", "/api/v1/agents/sessions").count == 1)
+
+        // Pure agents.prefs event reloads /agents/prefs only — zero /agents/sessions requests.
+        prefsJSON = #"{"pins":["example:a"],"view":{},"sections":[],"assign":{}}"#
+        sync.receivedPrefs()
+        try await wait { prefs.prefs.pins == ["example:a"] }
+        #expect(hub.sent("GET", "/api/v1/agents/prefs").count == 2)
+        #expect(hub.sent("GET", "/api/v1/agents/sessions").count == 1)
+
+        // Pure named session event updates via `since` without touching /agents/prefs.
+        sync.received(["example:a"])
+        try await wait { model.sessions.first?.title == "A2" }
+        #expect(hub.sent("GET", "/api/v1/agents/prefs").count == 2)
+        #expect(hub.sent("GET", "/api/v1/agents/sessions").count == 2)
+
+        // Coalesced prefs + named event updates both prefs and sessions.
+        prefsJSON = #"{"pins":[],"view":{},"sections":[],"assign":{}}"#
+        deltaTitle = "A3"
+        deltaRev = "r3"
+        await model.apply(PersonalAgentChange.prefs.merged(.from(["example:a"])), api: hub.client, prefs: prefs)
+        #expect(prefs.prefs.pins.isEmpty)
+        #expect(model.sessions.first?.title == "A3")
+        #expect(hub.sent("GET", "/api/v1/agents/prefs").count == 3)
+        #expect(hub.sent("GET", "/api/v1/agents/sessions").count == 3)
+
+        // Without a prefs store, pure prefs events are a complete no-op.
+        let headless = LarkAgentFeedModel()
+        await headless.refresh(hub.client)
+        let sessionsBefore = hub.sent("GET", "/api/v1/agents/sessions").count
+        let prefsBefore = hub.sent("GET", "/api/v1/agents/prefs").count
+        await headless.apply(.prefs, api: hub.client)
+        #expect(hub.sent("GET", "/api/v1/agents/sessions").count == sessionsBefore)
+        #expect(hub.sent("GET", "/api/v1/agents/prefs").count == prefsBefore)
+    }
+
+    @Test func feedModelSlowInitialPrefsDoesNotBlockIncomingSessionUpdates() async throws {
+        let hub = FakeHub()
+        let sync = PersonalAgentSync()
+        let suiteName = "persona.test.lark.feed.slowprefs.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = PersonalAgentPrefsStore(defaults: defaults)
+
+        var releasePrefs: CheckedContinuation<Void, Never>?
+        var prefsStarted = false
+        hub.onAsync("GET", "/api/v1/agents/prefs") { _ in
+            prefsStarted = true
+            await withCheckedContinuation { cont in releasePrefs = cont }
+            return Data(#"{"pins":["example:a"],"view":{},"sections":[],"assign":{}}"#.utf8)
+        }
+        hub.on("GET", "/api/v1/agents/sessions") { req in
+            if req.query["since"] == nil {
+                return Data(#"{"sessions":[\#(self.sessionJSON("example:a", title: "A1"))],"remove":[],"has_more":false,"revision":"r1","total":1}"#.utf8)
+            }
+            return Data(#"{"sessions":[\#(self.sessionJSON("example:a", title: "A2"))],"remove":[],"has_more":false,"revision":"r2","total":1}"#.utf8)
+        }
+
+        let model = LarkAgentFeedModel(sync: sync)
+        let watch = Task { await model.watch(hub.client, prefs: prefs) }
+        defer {
+            let cont = releasePrefs
+            releasePrefs = nil
+            cont?.resume()
+            watch.cancel()
+        }
+        try await wait { model.sessions.first?.title == "A1" && prefsStarted }
+
+        // While initial GET /agents/prefs is still blocked, a named session event still lands immediately.
+        sync.received(["example:a"])
+        try await wait { model.sessions.first?.title == "A2" }
+
+        let cont = releasePrefs
+        releasePrefs = nil
+        cont?.resume()
+        try await wait { prefs.prefs.pins == ["example:a"] }
+    }
+
+    @Test func feedModelSlowSubsequentPrefsEventDoesNotBlockSessionUpdates() async throws {
+        let hub = FakeHub()
+        let sync = PersonalAgentSync()
+        let suiteName = "persona.test.lark.feed.slowprefs2.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = PersonalAgentPrefsStore(defaults: defaults)
+
+        var prefsCalls = 0
+        var releaseSecondPrefs: CheckedContinuation<Void, Never>?
+        var secondPrefsStarted = false
+        hub.onAsync("GET", "/api/v1/agents/prefs") { _ in
+            prefsCalls += 1
+            if prefsCalls == 2 {
+                secondPrefsStarted = true
+                await withCheckedContinuation { cont in releaseSecondPrefs = cont }
+                return Data(#"{"pins":["example:a"],"view":{},"sections":[],"assign":{}}"#.utf8)
+            }
+            return Data(#"{"pins":[],"view":{},"sections":[],"assign":{}}"#.utf8)
+        }
+        hub.on("GET", "/api/v1/agents/sessions") { req in
+            if req.query["since"] == nil {
+                return Data(#"{"sessions":[\#(self.sessionJSON("example:a", title: "A1"))],"remove":[],"has_more":false,"revision":"r1","total":1}"#.utf8)
+            }
+            return Data(#"{"sessions":[\#(self.sessionJSON("example:a", title: "A2"))],"remove":[],"has_more":false,"revision":"r2","total":1}"#.utf8)
+        }
+
+        let model = LarkAgentFeedModel(sync: sync)
+        let watch = Task { await model.watch(hub.client, prefs: prefs) }
+        defer {
+            let cont = releaseSecondPrefs
+            releaseSecondPrefs = nil
+            cont?.resume()
+            watch.cancel()
+        }
+        try await wait { model.sessions.first?.title == "A1" && prefsCalls == 1 }
+
+        // Subsequent agents.prefs event starts a slow GET /agents/prefs, but named session updates still land immediately.
+        sync.receivedPrefs()
+        try await wait { secondPrefsStarted }
+
+        sync.received(["example:a"])
+        try await wait { model.sessions.first?.title == "A2" }
+
+        let cont = releaseSecondPrefs
+        releaseSecondPrefs = nil
+        cont?.resume()
+        try await wait { prefs.prefs.pins == ["example:a"] }
+    }
+
+    @Test func feedModelOverlappingWatchExitDoesNotCancelNewerWatchPrefsLoad() async throws {
+        let hub = FakeHub()
+        let sync = PersonalAgentSync()
+        let suiteName = "persona.test.lark.feed.overlap.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = PersonalAgentPrefsStore(defaults: defaults)
+
+        var sessionCalls = 0
+        var releaseFirstSessions: CheckedContinuation<Void, Never>?
+        var firstSessionsStarted = false
+        var prefsCalls = 0
+        var releaseSecondPrefs: CheckedContinuation<Void, Never>?
+        var secondPrefsStarted = false
+
+        hub.onAsync("GET", "/api/v1/agents/sessions") { _ in
+            sessionCalls += 1
+            if sessionCalls == 1 {
+                firstSessionsStarted = true
+                await withCheckedContinuation { cont in releaseFirstSessions = cont }
+            }
+            return Data(#"{"sessions":[\#(self.sessionJSON("example:a", title: "A1"))],"remove":[],"has_more":false,"revision":"r1","total":1}"#.utf8)
+        }
+        hub.onAsync("GET", "/api/v1/agents/prefs") { _ in
+            prefsCalls += 1
+            if prefsCalls == 2 {
+                secondPrefsStarted = true
+                await withCheckedContinuation { cont in releaseSecondPrefs = cont }
+                return Data(#"{"pins":["example:a"],"view":{},"sections":[],"assign":{}}"#.utf8)
+            }
+            return Data(#"{"pins":[],"view":{},"sections":[],"assign":{}}"#.utf8)
+        }
+
+        let model = LarkAgentFeedModel(sync: sync)
+        let oldWatch = Task { await model.watch(hub.client, prefs: prefs) }
+        try await wait { firstSessionsStarted }
+
+        // Cancel oldWatch while its initial sessions fetch is suspended, then start newWatch before oldWatch exits.
+        oldWatch.cancel()
+        let newWatch = Task { await model.watch(hub.client, prefs: prefs) }
+        defer {
+            let c1 = releaseFirstSessions
+            releaseFirstSessions = nil
+            c1?.resume()
+            let c2 = releaseSecondPrefs
+            releaseSecondPrefs = nil
+            c2?.resume()
+            oldWatch.cancel()
+            newWatch.cancel()
+        }
+        try await wait { secondPrefsStarted }
+
+        // Let oldWatch finish exiting; its cleanup must NOT cancel newWatch's in-flight prefs load.
+        let c1 = releaseFirstSessions
+        releaseFirstSessions = nil
+        c1?.resume()
+        await oldWatch.value
+
+        let c2 = releaseSecondPrefs
+        releaseSecondPrefs = nil
+        c2?.resume()
+        try await wait { prefs.prefs.pins == ["example:a"] }
+    }
+
     private func wait(_ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
@@ -313,7 +539,7 @@ import PersonaWire
     }
 
     @Test func codingAgentsPreferenceDefaultsToOff() {
-        let key = LarkHomePreference.codingAgentsKey
+        let key = MessagesPreference.codingAgentsKey
         let previous = UserDefaults.standard.object(forKey: key)
         defer {
             if let previous { UserDefaults.standard.set(previous, forKey: key) }

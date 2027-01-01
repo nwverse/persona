@@ -5,14 +5,15 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/processpolicy"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/db"
 )
 
 // acceptedPair is logicalPair with its target segment active and the switch settled: epoch 2, ordinal 2.
@@ -122,9 +123,9 @@ func TestLogicalTaskFollowupWithItsOwnTierStays(t *testing.T) {
 	for tier, moves := range map[string]bool{"": true, "deep": false} {
 		s, f, d := acceptedPair(t, "codex")
 		f.answerNode("assistant.segment.check", func(string, json.RawMessage) (any, error) {
-			return segmentTarget{Registered: true, Engine: "claude", Prepare: true, SupervisionPolicy: true}, nil
+			return devicewire.SegmentTarget{Registered: true, Engine: "claude", Prepare: true, SupervisionPolicy: true}, nil
 		})
-		setSettings(t, s, func(cfg *Settings) { cfg.FollowDefaultsAcrossAgents = new(true) })
+		setSettings(t, s, func(cfg *Settings) { cfg.Following.Follow(true) })
 		setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude"})
 		setTasks(s, schedule.Task{ID: "routine", Tier: tier, RunMachineID: "server", RunSessionID: "side-chat"})
 		clearErr := d.SetConversationPick(t.Context(), "server", "side-chat", 2, db.ConversationPick{Launcher: "codex"})
@@ -182,7 +183,7 @@ func TestLogicalQueuedInputAfterSwitchCarriesTheDirectSendsFingerprints(t *testi
 		_ = json.Unmarshal(raw, &got)
 		return map[string]bool{"ok": true}, nil
 	})
-	if err := s.drainLogicalInput(ctx, d, c); err != nil {
+	if err := s.logicalHistory().DrainLogicalInput(ctx, d, c); err != nil {
 		t.Fatal(err)
 	}
 	direct := logicalTurn(t, s, nil)
@@ -201,7 +202,8 @@ func TestLogicalPreparedSegmentAndNextSendShareFingerprints(t *testing.T) {
 	setSettings(t, r.s, func(cfg *Settings) {
 		on := true
 		cfg.Leaders = []string{"fresh-chat"}
-		cfg.ClaudeInteractive, cfg.InterjectBackground = &on, &on
+		cfg.Process.Turn(processpolicy.InterjectKey, on)
+		cfg.Process.Turn(processpolicy.InteractiveKey, on)
 	})
 	hub := httptest.NewServer(r.s)
 	defer hub.Close()
@@ -225,7 +227,7 @@ func TestLogicalPreparedSegmentAndNextSendShareFingerprints(t *testing.T) {
 	code, raw := call(http.MethodPost, "/api/v1/assistant/conversation-switches", `{"conversation_ids":["fresh-chat"],"launcher":"fallback","model":"new-model","effort":"low"}`)
 	started := conversationSwitchTestDecode(t, code, raw)
 	waitFor(t, "switched", func() bool {
-		r.s.logicalSweep(context.Background())
+		r.s.logicalHistory().LogicalSweep(context.Background())
 		code, raw := call(http.MethodGet, "/api/v1/assistant/conversation-switches/"+started.BatchID, "")
 		return conversationSwitchTestItemFor(t, conversationSwitchTestDecode(t, code, raw), "fresh-chat").Outcome == "switched"
 	})

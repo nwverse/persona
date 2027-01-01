@@ -57,7 +57,12 @@ func (t *previewTab) resolve(s string) string {
 }
 
 func (t *previewTab) navigate(u string) {
-	if !allowedTop(u) {
+	if t.remote {
+		if err := remoteTopError(u, t.allowPrivate); err != nil {
+			t.sendBlocked(u, err)
+			return
+		}
+	} else if !allowedTop(u) {
 		t.send(map[string]any{"t": "external", "url": u})
 		return
 	}
@@ -83,6 +88,11 @@ func (t *previewTab) fromWeb(in *previewIn) {
 			t.deferredInput = append(t.deferredInput, in)
 			return
 		}
+	}
+	switch in.T {
+	case "mouse", "wheel", "key", "text", "cmd", "nav", "reload", "back", "forward", "select_choose", "dialog":
+		// A real input's next frame is genuine, not a Page.captureScreenshot echo: stream it at once.
+		t.noteUserInput()
 	}
 	switch in.T {
 	case "features":

@@ -231,11 +231,12 @@ func (s *Service) autoRetryStart(ctx context.Context, t *PlanTask, retry bool, m
 			return s.reconcileKeyedOutcome(rctx, t, rerr, true)
 		},
 		func(rctx context.Context, rerr error) (string, string, bool, bool) {
-			return startfailure.RunLegacyAutoRetryCheck(
+			m, sid, found, wait := startfailure.RunLegacyAutoRetryCheck(
 				startfailure.LaunchCouldHaveStarted(t.StartOpID, t.HandoffID, t.startAttemptAt, t.preStartSessionIDs != nil, t.workspaceErrorStage()),
 				unconfirmedStartFailure(rerr), t.StartOpID != "",
 				func() (string, string, bool, bool, bool) { return s.startedMeanwhile(rctx, *t) },
 				func(m, session string) (string, string, error) { return s.adoptReconciled(rctx, t, m, session) })
+			return m, sid, found, wait || t.unansweredAdmission(rerr)
 		},
 		func() (context.Context, context.CancelFunc) {
 			return context.WithTimeout(managerhost.WithAgentStartTime(context.WithoutCancel(ctx), time.Now().UTC()), t.planStartTimeout())
@@ -259,12 +260,7 @@ func (s *Service) autoRetryStart(ctx context.Context, t *PlanTask, retry bool, m
 	return ctx, mid, sid, err
 }
 
-type planTaskSettlementStore interface {
-	FailTodoForPlanTask(context.Context, string, string, time.Time, string, int, string, ...*db.TodoRun) (*db.TodoRow, error)
-	LinkTodoAgentForPlanTask(context.Context, string, string, string, string, string, string, string, string, string, bool, time.Time, string, int, string, ...*db.TodoRun) ([]string, error)
-}
-
-// withTodoWritePlanLock locks todos.writing before planEdits to match authorizeTaskTerminal and DB lock order.
+// Take the to-do write before settling the plan, matching authorizeTaskTerminal and the database.
 func (s *Service) withTodoWritePlanLock(planID string, lock func() error, fn func()) error {
 	if lock != nil {
 		if err := lock(); err != nil {
@@ -274,49 +270,41 @@ func (s *Service) withTodoWritePlanLock(planID string, lock func() error, fn fun
 		s.todos.writing.Lock()
 	}
 	defer s.todos.writing.Unlock()
-	if planID != "" {
-		s.tasks.planEdits.acquire(planID)
-		defer s.tasks.planEdits.release(planID)
-	}
-	fn()
+	s.tasks.planBook.SettleStart(planID, fn)
 	return nil
 }
 
 func (s *Service) failStartAttempt(ctx context.Context, planID string, i int, t PlanTask, reason string) (bool, error) {
 	var superseded bool
 	var storeFail func(time.Time) (*db.TodoRow, error)
-	if fs, ok := s.store().(planTaskSettlementStore); ok && planID != "" {
+	if fs, ok := s.store().(taskapp.PlanTaskSettlementStore); ok && planID != "" {
 		storeFail = func(now time.Time) (*db.TodoRow, error) {
-			return fs.FailTodoForPlanTask(ctx, t.TodoID, reason, now, planID, i, t.startAttempt.KeyString(), t.run)
+			return fs.FailTodoForPlanTask(t.guardAdmission(ctx, false, false), t.TodoID, reason, now, planID, i, t.startAttempt.KeyString(), t.run)
 		}
 	}
 	_, err := s.failTodoWithPlan(ctx, planID, t.TodoID, reason, func(Todo) bool {
 		superseded = storeFail == nil && s.startAttemptSuperseded(ctx, planID, i, t)
 		return !superseded
-	}, storeFail, t.run)
+	}, false, storeFail, t.run)
 	return startfailure.NormalizeSupersededFailure(superseded, err, db.ErrStartAttemptSuperseded)
 }
 
 func patchSettlementTask(s *Service, ctx context.Context, planID string, i int, t PlanTask, what string, edit func(*PlanTask)) {
 	write, stop := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer stop()
-	if err := s.patchPlanTask(write, planID, i, func(pt *PlanTask) {
-		if sameStartSettlement(*pt, t) {
-			edit(pt)
-		}
+	if err := taskapp.SettleAdmission(write, s.runCtx(), t.ordinaryAdmissionClaim(), taskFailTimeout, errPlanNotFound, s.logf, func(attempt context.Context) error {
+		return s.patchPlanTask(attempt, planID, i, func(pt *PlanTask) {
+			if sameStartSettlement(*pt, t) {
+				edit(pt)
+			}
+		})
 	}); err != nil {
 		s.logf("task %s: %s: %v", t.TodoID, what, err)
 	}
 }
 
 func (s *Service) clearSettlementQueue(ctx context.Context, planID string, i int, t PlanTask) {
-	if err := s.patchPlanTask(ctx, planID, i, func(pt *PlanTask) {
-		if sameStartSettlement(*pt, t) && pt.Queue != nil {
-			pt.Queue = nil
-		}
-	}); err != nil {
-		s.logf("task %s: admission queue: clear past the gate: %v", t.TodoID, err)
-	}
+	patchSettlementTask(s, ctx, planID, i, t, "clear past the gate", func(pt *PlanTask) { pt.Queue = nil })
 }
 func autoRetrySummary(r *startAutoRetries) string {
 	if r == nil {
@@ -325,18 +313,25 @@ func autoRetrySummary(r *startAutoRetries) string {
 	return startfailure.AutoRetrySummary(r.Count, r.Reasons)
 }
 func sameStartSettlement(pt, t PlanTask) bool {
-	return startfailure.SameStartSettlement(pt.TodoID, t.TodoID, pt.run, t.run, pt.startAttempt.KeyString(), t.startAttempt.KeyString())
+	return sameAdmissionClaim(pt, t) && startfailure.SameStartSettlement(pt.TodoID, t.TodoID, pt.run, t.run, pt.startAttempt.KeyString(), t.startAttempt.KeyString())
 }
 
 func (s *Service) startAttemptSuperseded(ctx context.Context, planID string, i int, t PlanTask) bool {
+	return s.checkStartSettlement(ctx, planID, i, t, false) != nil
+}
+
+func (s *Service) checkStartSettlement(ctx context.Context, planID string, i int, t PlanTask, linking bool) error {
 	if planID == "" {
-		return false
+		return nil
 	}
-	if p, err := s.loadPlan(ctx, planID); err != nil {
-		return errors.Is(err, errPlanNotFound) && t.startAttempt != nil
-	} else {
-		return i < 0 || i >= len(p.Tasks) || !sameStartSettlement(p.Tasks[i], t)
+	p, err := s.loadPlan(ctx, planID)
+	if err != nil {
+		return taskapp.SettlementReadError(err, errPlanNotFound, t.ordinaryAdmissionClaim(), t.startAttempt != nil)
 	}
+	if i < 0 || i >= len(p.Tasks) || !sameStartSettlement(p.Tasks[i], t) && !(linking && t.matchesClearedLaunch(p.Tasks[i])) {
+		return db.ErrStartAttemptSuperseded
+	}
+	return nil
 }
 
 func (s *Service) clearRecordedStartAttempt(ctx context.Context, t *PlanTask) error {
@@ -345,7 +340,7 @@ func (s *Service) clearRecordedStartAttempt(ctx context.Context, t *PlanTask) er
 	}
 	key := t.startAttempt.Key
 	if t.planID != "" {
-		changed, err := s.patchPlanTaskOptsChecked(ctx, t.planID, t.planIndex, nil, func(pt *PlanTask) error {
+		changed, err := s.editPlanTask(ctx, t.planID, t.planIndex, nil, func(pt *PlanTask) error {
 			if pt.TodoID != t.TodoID || pt.startAttempt == nil || pt.startAttempt.Key != key {
 				return startfailure.ErrAttemptSuperseded
 			}

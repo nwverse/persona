@@ -3,6 +3,7 @@ import PersonaKit
 import Testing
 @testable import Persona
 import PersonaWire
+import PersonaExtensionWire
 
 /// Extensions that install command-line programs and sign in (docs/extensions/extensions.md「Command-line programs」「Sign-in (auth)」):
 /// the sign-in decodes from the hub's views and its `extension_auth` push (a state this app does not know reads as not
@@ -203,7 +204,7 @@ struct ExtensionAuthTests {
 
     @Test func formSignInSequenceEnforcesLinkBoundaryAndNeverPolls() async throws {
         let hub = FakeHub()
-        let base = "/api/v1/plugins/lookup/-/auth"
+        let base = "/api/v1/extensions/lookup/-/auth"
         hub.on("POST", base + "/step") { req in
             let body = (try? JSONSerialization.jsonObject(with: req.body ?? Data())) as? [String: Any]
             let step = body?["step"] as? String ?? ""
@@ -254,7 +255,7 @@ struct ExtensionAuthTests {
 
     @Test func signingInAndOut() async throws {
         let hub = FakeHub()
-        let base = "/api/v1/plugins/lookup/-/auth"
+        let base = "/api/v1/extensions/lookup/-/auth"
         let polls = Counter()
         hub.on("POST", base + "/step") { req in
             let body = (try? JSONSerialization.jsonObject(with: req.body ?? Data())) as? [String: Any]
@@ -281,7 +282,7 @@ struct ExtensionAuthTests {
 
     @Test func aFailedStepSaysWhy() async {
         let hub = FakeHub()
-        hub.on("POST", "/api/v1/plugins/lookup/-/auth/step") { _ in throw APIError(status: 409, message: "扩展停用了") }
+        hub.on("POST", "/api/v1/extensions/lookup/-/auth/step") { _ in throw APIError(status: 409, message: "扩展停用了") }
         let model = ExtensionSignInModel(id: "lookup", deps: .init(api: { hub.client }, store: ExtensionAuthStore()))
         await model.start()
         #expect(model.prompt == nil && model.error == "扩展停用了")

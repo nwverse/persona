@@ -1293,10 +1293,11 @@ func TestModeIMLargeTopicBacklogAdvancesCursorAndNeverStarvesOtherChatsOrSteps(t
 	f.Handle("/open-apis/search/v2/message", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]string
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		items := []string{"om_p2p_1"}
 		if body["chat_type"] != searchChatTypeP2P {
-			t.Errorf("ModeIM unexpected search body %v", body)
+			items = nil // the search over all chats (readRecentSearch) has nothing to add
 		}
-		syncreadtest.WriteData(w, map[string]any{"items": []string{"om_p2p_1"}})
+		syncreadtest.WriteData(w, map[string]any{"items": items})
 	})
 	f.Data("/open-apis/im/v1/messages/om_p2p_1", map[string]any{"items": []any{
 		textMsg("om_p2p_1", "oc_p2p_new", "ou_friend", "hello dm", p2pAt),
@@ -1345,7 +1346,7 @@ func TestModeIMLargeTopicBacklogAdvancesCursorAndNeverStarvesOtherChatsOrSteps(t
 	if _, ok := byID1["om_p2p_1"]; !ok {
 		t.Errorf("run 1 starved readP2PDiscovery")
 	}
-	if len(res1.Docs) != 1 || res1.Docs[0].ObjToken != "boxAfter10000000" || res1.Docs[0].Body != "linked doc body" {
+	if len(res1.Docs) != 1 || res1.Docs[0].ObjToken != "boxAfter10000000" || res1.Docs[0].Body != "" || res1.Docs[0].Note != fileDisabled {
 		t.Fatalf("run 1 starved readLinkedDocs: docs = %+v", res1.Docs)
 	}
 
@@ -1438,7 +1439,7 @@ func TestModeIMReservedSlicesAndRoundRobinRotation(t *testing.T) {
 	f.Handle("/open-apis/drive/v1/metas/batch_query", func(w http.ResponseWriter, _ *http.Request) {
 		linkedMetaRan.Store(true)
 		syncreadtest.WriteData(w, map[string]any{"metas": []any{
-			map[string]any{"doc_token": "boxSlow100000000", "doc_type": "file", "title": "info.bin", "latest_modify_time": syncreadtest.Secs(tSlow1)},
+			map[string]any{"doc_token": "boxSlow100000000", "doc_type": "file", "title": "info.bin", "latest_modify_time": syncreadtest.Secs(tSlow1), "url": "https://personal.example.test/file/boxSlow100000000"},
 		}})
 	})
 
@@ -2163,7 +2164,7 @@ func TestIMRestrictedChatIsSkippedAndDocumentsStillSync(t *testing.T) {
 		t.Errorf("error = %+v, want oc_restricted unreadable with its name", e)
 	}
 	for _, tok := range []string{"obcnM10000000000", "obcnM20000000000"} {
-		if d, ok := docByKey(res.Docs, wire.KeyMinute+tok); !ok || d.Body == "" {
+		if d, ok := docByKey(res.Docs, wire.KeyMinute+tok); !ok || d.Body != "" || d.Note != transcriptDisabled {
 			t.Errorf("minute %s = %+v (found %v), want read despite the restricted chat", tok, d, ok)
 		}
 	}

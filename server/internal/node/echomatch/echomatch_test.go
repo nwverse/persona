@@ -1,9 +1,11 @@
 package echomatch
 
 import (
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -304,4 +306,18 @@ func TestDecoratedSlashAndPlanModeAndClipNoteMatching(t *testing.T) {
 			t.Fatalf("SplitSpans(clipNoteStart) = %v, want [[clip#0] [clip#1]]", spans)
 		}
 	})
+}
+
+func TestEchoWordsIgnoreInterject(t *testing.T) {
+	text := prompts.RenderInterject(prompts.Interject{Background: false}) + "Inspect the test diagram."
+	if got := string(Words(text)); got != "Inspectthetestdiagram." {
+		t.Fatalf("raw runtime input includes model instructions in echo words: %q", got)
+	}
+	if got := Clip(text); got != "Inspect the test diagram." {
+		t.Fatalf("saved echo record includes model instructions: %q", got)
+	}
+	const picked = `<persona-context kind="context" title="Notes">keep this source</persona-context>`
+	if !strings.Contains(Clip(picked), "keep this source") {
+		t.Fatal("ordinary picked context was removed from the echo record")
+	}
 }

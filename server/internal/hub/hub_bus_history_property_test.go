@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/coder/websocket"
 	"io"
 	"log"
 	"maps"
@@ -24,6 +23,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
@@ -185,8 +185,8 @@ func TestHubBusHistoryOwnershipGenerations(t *testing.T) {
 		id, other := ids[r.IntN(len(ids))], ids[r.IntN(len(ids))]
 		before := cut
 		old := h.busConnOf(id)
-		pool := h.relayPool(id)
-		if h.relayPool(id) != pool {
+		pool := h.ext.relays.Pool(id, h.busConnOf(id), h.dialManager)
+		if h.ext.relays.Pool(id, h.busConnOf(id), h.dialManager) != pool {
 			t.Fatal("discarded healthy pool")
 		}
 		if i%2 == 0 {
@@ -201,13 +201,13 @@ func TestHubBusHistoryOwnershipGenerations(t *testing.T) {
 			t.Fatalf("step %d owner %s other %s", i, id, other)
 		}
 		h.letRelayGo(handle)
-		current := h.relayPool(id)
-		if (current == pool) != allowed || pool.retired.Load() == allowed {
+		current := h.ext.relays.Pool(id, h.busConnOf(id), h.dialManager)
+		if (current == pool) != allowed || pool.Retired() == allowed {
 			t.Fatal("wrong transport generation")
 		}
 		if !allowed {
-			h.retireRelays(id, old)
-			if current.retired.Load() {
+			h.ext.relays.Retire(id, old)
+			if current.Retired() {
 				t.Fatal("late teardown retired successor")
 			}
 		}
@@ -328,15 +328,16 @@ func TestHubBusHistoryKeepers(t *testing.T) {
 	h := newTestHub(t)
 	h.store = &historyShareStore{memStore: newMemStore()}
 	h.cfg.Machines = nil
-	h.devices.kept = map[string]string{}
+	kept := map[string]string{}
 	r := rand.New(rand.NewPCG(5235, 10181))
 	for i := range 32 {
 		id := fmt.Sprint("machine-", i)
-		h.devices.kept[id] = []string{busAssistant, "second"}[r.IntN(2)]
+		kept[id] = []string{busAssistant, "second"}[r.IntN(2)]
 	}
+	h.restoreKeepers(kept)
 	for _, owner := range []string{busAssistant, "second"} {
-		cfg := h.devicesConfigFor(owner)
-		for id, actual := range h.devices.kept {
+		cfg := h.reg().ConfigForManager(owner)
+		for id, actual := range h.reg().KeptSnapshot() {
 			_, ok := cfg.ShareAuthorities[id]
 			if ok != (owner == actual) {
 				t.Fatalf("owner=%s machine=%s actual=%s", owner, id, actual)
@@ -396,7 +397,7 @@ func TestHubBusHistoryKeeperHandover(t *testing.T) {
 				stored[fmt.Sprintf("kept-%d", i)] = owners[rng.IntN(len(owners))]
 			}
 			h.cfg.Machines = []MachineConfig{{ID: "ordinary"}, {ID: "overlap"}}
-			h.devices.assign = map[string]string{"overlap": owners[1]}
+			h.restoreOwner("overlap", owners[1])
 			eligible := maps.Clone(configured)
 			handover := func() {
 				got := map[string]string{}
@@ -443,7 +444,7 @@ func TestHubBusHistoryKeeperHandover(t *testing.T) {
 					if err := identities.PutSetting(t.Context(), machinesKeptKey, stored); err != nil {
 						t.Fatal(err)
 					}
-					if err := h.loadMachinesKept(t.Context()); err != nil {
+					if err := h.reg().LoadKept(t.Context(), h); err != nil {
 						t.Fatal(err)
 					}
 					eligible = maps.Clone(stored)
@@ -471,12 +472,12 @@ func TestHubBusHistoryManagerReadiness(t *testing.T) {
 				lostManager, liveManager, down, up = b, a, "mb", "ma"
 			}
 			eventually(t, time.Second, "both machines online", func() bool {
-				m, n := h.machineByID(down), h.machineByID(up)
+				m, n := h.reg().MachineByID(down), h.reg().MachineByID(up)
 				return m != nil && n != nil && m.snapshot().Online && n.snapshot().Online
 			})
 			_ = lostManager.bus.ws.CloseNow()
 			eventually(t, time.Second, "own machines offline", func() bool {
-				m := h.machineByID(down)
+				m := h.reg().MachineByID(down)
 				return h.busConnOf(lost) == nil && m != nil && !m.snapshot().Online
 			})
 			if got := perManagerDevicesList(t, liveManager); len(got.Devices) != 1 || !got.Devices[0].Reachable || got.Devices[0].ID != up {
@@ -572,37 +573,6 @@ func TestHubBusHistoryResponseBoundary(t *testing.T) {
 			}
 		}
 	})
-}
-
-// HUB-MANAGER-RELAY-STALE-POOLED-POST (#12829). A retry body exists only for
-// an eligible bounded POST and reading it leaves the first attempt identical.
-func TestHubBusHistoryReplayablePost(t *testing.T) {
-	for _, size := range []int{0, 1, 131, relayRetryBodyLimit, relayRetryBodyLimit + 1} {
-		data := bytes.Repeat([]byte("f"), size)
-		req := httptest.NewRequest("POST", "/extension", bytes.NewReader(data))
-		req.GetBody = nil
-		copy, err := cloneRelayRequest(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := io.ReadAll(copy.Body)
-		if err != nil || !bytes.Equal(got, data) {
-			t.Fatal(size, err)
-		}
-		if copy.GetBody != nil {
-			again, err := copy.GetBody()
-			if err != nil {
-				t.Fatal(err)
-			}
-			b, err := io.ReadAll(again)
-			again.Close()
-			if err != nil || !bytes.Equal(b, data) || size > relayRetryBodyLimit {
-				t.Fatal(size, err)
-			}
-		} else if size > 0 && size <= relayRetryBodyLimit {
-			t.Fatal("unwritten POST cannot replay", size)
-		}
-	}
 }
 
 // HUB-HTTP-TOKEN-STORE (#4428, #5650). Transient lookup failures and absence

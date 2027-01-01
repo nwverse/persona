@@ -77,9 +77,6 @@ type Manifest struct {
 	// Hubs before them refuse the manifest (strict), so an extension using them asks for a newer hub in engines.
 	Tools []ToolSpec `json:"tools,omitempty"`
 	Auth  *AuthSpec  `json:"auth,omitempty"`
-	// HostIntegrations declares typed, read-only access to a configured host
-	// CLI. Unlike Tools, it never installs a program or accepts a command line.
-	HostIntegrations []HostIntegrationSpec `json:"host_integrations,omitempty"`
 	// Upgrade is what the extension asks of the hub around an automatic upgrade: a backup it may not go without, a
 	// prepare call to the old program, a health check of the new one (docs/extensions/extensions.md "Backup before an
 	// upgrade"). Hubs before it refuse the manifest (strict).
@@ -245,9 +242,97 @@ func Parse(data []byte) (*Manifest, error) {
 	return parseManifest(data, admitPackage)
 }
 
+// ParseStored reads the manifest of an extension that is already installed: like Parse, but keys withdrawn since it was
+// installed are dropped instead of refused.
+func ParseStored(data []byte) (*Manifest, error) {
+	return parseManifest(data, restorePackage)
+}
+
+// withdrawnNodeAgentRuntimes is the node.permissions.agent_runtimes permission withdrawn by #35417: a runtime on
+// a computer connects directly to that computer's runtime.sock, as DSH, Kiro and OpenCode do. New manifests that
+// still declare it are refused; the key is removed only while reading manifests already stored by v0.26/v0.27, so
+// an installed row keeps loading. The field itself never comes back on the struct or the schema.
+const withdrawnNodeAgentRuntimes = "agent_runtimes"
+
+// prepareNodePermissions handles the withdrawn key before strict decoding. A manifest whose node section is not a
+// JSON object is left for the strict decoder to report.
+func prepareNodePermissions(data []byte, installed bool) ([]byte, error) {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(data, &root); err != nil {
+		return data, nil
+	}
+	nodeRaw, ok := root["node"]
+	if !ok {
+		return data, nil
+	}
+	var node map[string]json.RawMessage
+	if err := json.Unmarshal(nodeRaw, &node); err != nil {
+		return data, nil
+	}
+	permsRaw, ok := node["permissions"]
+	if !ok {
+		return data, nil
+	}
+	var perms map[string]json.RawMessage
+	if err := json.Unmarshal(permsRaw, &perms); err != nil {
+		return data, nil
+	}
+	if _, present := perms[withdrawnNodeAgentRuntimes]; !present {
+		return data, nil
+	}
+	if !installed {
+		return nil, fmt.Errorf("node.permissions.%s is no longer supported: the program connects directly to the computer's runtime.sock", withdrawnNodeAgentRuntimes)
+	}
+	delete(perms, withdrawnNodeAgentRuntimes)
+	permsOut, err := json.Marshal(perms)
+	if err != nil {
+		return nil, err
+	}
+	node["permissions"] = permsOut
+	nodeOut, err := json.Marshal(node)
+	if err != nil {
+		return nil, err
+	}
+	root["node"] = nodeOut
+	return json.Marshal(root)
+}
+
+// withdrawnHostIntegrations is the top-level host_integrations manifest key
+// withdrawn by #38391: the host no longer exposes the extension cli.call RPC or
+// the lark.cli.extensions switch. New manifests declaring it are refused; the
+// key is dropped only while reading manifests already stored by older releases
+// so an installed row keeps loading. The field never comes back on the struct
+// or the schema.
+const withdrawnHostIntegrations = "host_integrations"
+
+// prepareHostIntegrations handles the withdrawn top-level key before strict
+// decoding. A manifest that is not a JSON object is left for the strict decoder.
+func prepareHostIntegrations(data []byte, installed bool) ([]byte, error) {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(data, &root); err != nil {
+		return data, nil
+	}
+	if _, present := root[withdrawnHostIntegrations]; !present {
+		return data, nil
+	}
+	if !installed {
+		return nil, fmt.Errorf("%s is no longer supported: extensions call the host through the public SDK and do not declare host CLI integrations", withdrawnHostIntegrations)
+	}
+	delete(root, withdrawnHostIntegrations)
+	return json.Marshal(root)
+}
+
 func parseManifest(data []byte, installed bool) (*Manifest, error) {
 	if len(data) > ManifestMost {
 		return nil, fmt.Errorf("%s: %d bytes, more than %d", ManifestFile, len(data), ManifestMost)
+	}
+	data, err := prepareNodePermissions(data, installed)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", ManifestFile, err)
+	}
+	data, err = prepareHostIntegrations(data, installed)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", ManifestFile, err)
 	}
 	var m Manifest
 	if err := strict(data, &m); err != nil {

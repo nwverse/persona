@@ -8,7 +8,12 @@ import (
 	"sort"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 )
 
@@ -30,18 +35,18 @@ func (n *Node) refreshCodexAppHistoryCtx(ctx context.Context, id string) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	release, err := lockCodexAppHistory(p + ".lock")
+	release, err := codexhistory.LockFileWithWait(p+".lock", codexAppHistoryLockWait)
 	if err != nil {
-		n.logf("codex app history %s: %v", src.thread, err)
+		n.logf("codex app history %s: %v", src.Thread(), err)
 		return err
 	}
 	defer release()
 	mark, size := codexhistory.ReadMark(p)
-	db := codexHistoryDBPath(src.home)
+	db := codexhistory.HistoryDBPath(src.Home(), codexNumberedDBGlob)
 	history := ""
 	if db != "" {
 		history = fileStamp(db) + fileStamp(db+"-wal")
-		if t.rebuildOnChange {
+		if t.RebuildOnChange {
 			history = traex.HistoryStamp(db, t.ID, history, querySQLite)
 		}
 	}
@@ -51,11 +56,8 @@ func (n *Node) refreshCodexAppHistoryCtx(ctx context.Context, id string) error {
 	if db == "" {
 		return nil
 	}
-	segReady := !t.Paginated || !codexContinuationPath(t.RolloutPath) || fileExists(t.RolloutPath) || fileExists(t.RolloutPath+".zst")
-	codexAppHistoryFailed.Lock()
-	f, failed := codexAppHistoryFailed.byPath[p]
-	codexAppHistoryFailed.Unlock()
-	if failed && f.updated == t.UpdatedAtMs && f.segReady == segReady && (time.Since(f.at) < codexAppHistoryRetrySoon || f.history == history && time.Since(f.at) < codexAppHistoryRetry) {
+	segReady := !t.Paginated || !codexdesktop.IsContinuationPath(t.RolloutPath) || fileExists(t.RolloutPath) || fileExists(t.RolloutPath+".zst")
+	if codexhistory.AppHistoryFailures.RetryDue(p, t.UpdatedAtMs, history, segReady, time.Now(), codexAppHistoryRetrySoon) {
 		return errors.New("Codex history is waiting to retry a failed read")
 	}
 	ctx, cancel := context.WithTimeout(ctx, codexAppHistoryWait)
@@ -64,7 +66,7 @@ func (n *Node) refreshCodexAppHistoryCtx(ctx context.Context, id string) error {
 	if t.Paginated {
 		lineage = t.RolloutPath
 	}
-	grow := !t.rebuildOnChange && mark.Version == codexhistory.Version && mark.Size >= 0 && mark.Size == size && mark.TurnID != "" && mark.Lineage == lineage && (!mark.Open || t.includeRunning)
+	grow := !t.RebuildOnChange && mark.Version == codexhistory.Version && mark.Size >= 0 && mark.Size == size && mark.TurnID != "" && mark.Lineage == lineage && (!mark.Open || t.IncludeRunning)
 	res, err := writeCodexAppHistory(ctx, db, t, p, mark, grow)
 	if errors.Is(err, codexhistory.ErrChanged) { // a written turn is not what it was (the App rolled back): anew
 		res, err = writeCodexAppHistory(ctx, db, t, p, codexhistory.Mark{Turn: -1}, false)
@@ -73,28 +75,26 @@ func (n *Node) refreshCodexAppHistoryCtx(ctx context.Context, id string) error {
 		_, size = codexhistory.ReadMark(p)
 		err = codexhistory.WriteMark(p, codexhistory.MarkFromResult(res, t.UpdatedAtMs, history, size, lineage))
 	}
-	codexAppHistoryFailed.Lock()
 	if err != nil {
-		codexAppHistoryFailed.byPath[p] = codexHistoryFailure{t.UpdatedAtMs, history, segReady, time.Now()}
+		codexhistory.AppHistoryFailures.Put(p, codexhistory.NewFailure(t.UpdatedAtMs, history, segReady, time.Now()))
 	} else {
-		delete(codexAppHistoryFailed.byPath, p)
+		codexhistory.AppHistoryFailures.Clear(p)
 	}
-	codexAppHistoryFailed.Unlock()
 	if err != nil {
-		n.logf("codex app history %s: %v", src.thread, err)
+		n.logf("codex app history %s: %v", src.Thread(), err)
 		return err
 	}
 	n.mu.Lock()
-	delete(n.metas, p)
+	n.transcriptMetaCache.Metas().Delete(p)
 	n.mu.Unlock()
-	live := map[string]codexAppThread{}
-	for id, row := range codexAppThreads(src.home) {
+	live := map[string]appdb.Thread{}
+	for id, row := range codexAppThreads(src.Home()) {
 		live[id] = row
 	}
-	for id, row := range codexPaginatedThreads(src.home) {
+	for id, row := range codexPaginatedThreads(src.Home()) {
 		live[id] = row
 	}
-	pruneCodexAppHistory(filepath.Dir(p), codexHomeTag(src.home), live)
+	pruneCodexAppHistory(filepath.Dir(p), codexhome.CodexHomeTag(src.Home()), live)
 	return nil
 }
 
@@ -114,10 +114,8 @@ type codexAppSearchCandidate struct {
 // ("" when it cannot be named), legacy the home whose threads keep their raw ids.
 func (n *Node) codexSearchHome(home string) (canonical, legacy string) {
 	canonical = canonicalCodexHome(home, n.home)
-	if r := n.codices; r != nil {
-		r.mu.Lock()
-		legacy = r.config.LegacyHome
-		r.mu.Unlock()
+	if r := n.codexPool; r != nil {
+		legacy = r.LegacyHome()
 	}
 	return canonical, legacy
 }
@@ -130,7 +128,7 @@ func (n *Node) codexSearchHome(home string) (canonical, legacy string) {
 func (n *Node) codexAppSearchFile(ctx context.Context, id string) (path string, skip, ok bool) {
 	src, _, found := n.codexAppHistoryChat(id)
 	if !found {
-		_, known := n.codexSource(id)
+		_, known := n.codexPool.Source(id)
 		return "", known, false
 	}
 	if err := n.refreshCodexAppHistoryCtx(ctx, id); err != nil {
@@ -146,10 +144,10 @@ func (n *Node) codexAppSearchFile(ctx context.Context, id string) (path string, 
 	return path, false, true
 }
 
-// codexAppSearchCandidates lists every Codex App chat in home, eligible by codexAgentEligible, newest first by the
-// App's own updated_at_ms (never a file's mtime: the history file may not exist yet); one whose rollout is its
-// transcript is left to the codex pass by the scan (codexAppSearchFile). keep spares the sessions the hub keeps
-// from the Agent filter, as every other list and scan does.
+// codexAppSearchCandidates lists every Codex App chat in home, eligible by codexAgentEligible and in no blocked folder
+// (restBlocked), newest first by the App's own updated_at_ms (never a file's mtime: the history file may not exist
+// yet); one whose rollout is its transcript is left to the codex pass by the scan (codexAppSearchFile). keep spares the
+// sessions the hub keeps from the Agent filter and the folder rules, as every other list and scan does.
 func (n *Node) codexAppSearchCandidates(home string, keep map[string]bool) []codexAppSearchCandidate {
 	canonical, legacy := n.codexSearchHome(home)
 	if canonical == "" {
@@ -157,17 +155,17 @@ func (n *Node) codexAppSearchCandidates(home string, keep map[string]bool) []cod
 	}
 	var out []codexAppSearchCandidate
 	seen := map[string]bool{}
-	add := func(thread string, t codexAppThread) {
+	add := func(thread string, t appdb.Thread) {
 		if seen[thread] || !validID(thread) {
 			return
 		}
 		seen[thread] = true
-		id := codexSourceID(canonical, thread, legacy)
-		path := n.codexAppHistoryFile(codexSource{home: canonical, thread: thread})
-		if !n.codexAgentEligible(id, path, t.Cwd, keep) {
+		id := codexhome.SourceID(canonical, thread, legacy)
+		path := n.codexAppHistoryFile(codexdaemon.NewSource(canonical, thread, ""))
+		if !n.codexAgentEligible(id, path, t.Cwd, keep) || n.restBlocked(id, t.Cwd, keep) {
 			return
 		}
-		out = append(out, codexAppSearchCandidate{id: id, cwd: t.Cwd, title: t.Title, updated: t.updated(), path: path})
+		out = append(out, codexAppSearchCandidate{id: id, cwd: t.Cwd, title: t.Title, updated: t.Updated(), path: path})
 	}
 	for id, t := range codexAppThreads(home) {
 		add(id, t)

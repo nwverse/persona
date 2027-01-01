@@ -21,8 +21,8 @@ nonisolated enum SecretRun {
 }
 
 /// Permission-card decision rule shared by Apple Watch (`WatchInteractionView`, `WatchModel.resolve`) and unit tests:
-/// cards requiring in-app input or full-card review (`requires_review: true` or interactive outbound approval) never
-/// allow one-tap approval on the wrist, while Deny stays available.
+/// cards requiring in-app input or full-card review (`requires_review: true`, interactive outbound approval, or any
+/// outward message card) never allow one-tap approval on the wrist, while Deny stays available.
 nonisolated enum WatchPermissionPolicy {
     enum Action: Equatable, Sendable {
         case allow
@@ -34,7 +34,9 @@ nonisolated enum WatchPermissionPolicy {
         let needsInput = interaction.requiresInput || latest?.requiresInput == true
         guard needsInput else { return .allow }
         let reviewOnPhone = interaction.requiresInteractiveApproval || interaction.requiresFullCardReview
+            || interaction.isOutwardCard
             || latest?.requiresInteractiveApproval == true || latest?.requiresFullCardReview == true
+            || latest?.isOutwardCard == true
         return reviewOnPhone ? .reviewOnPhone : .fillOnPhoneOrComputer
     }
 
@@ -221,11 +223,15 @@ nonisolated enum AnswerBlock: Equatable, Sendable {
     case sourceUnavailable
     /// Another app takes the answer (`terminal_only: true` with known `answer_in`, #41220).
     case answerInApp(AnswerApp)
+    /// Its bot's folder is blocked (`BotBlocked`): only Orca shows and answers it.
+    case botBlocked
 
     /// True when the block is a quiet informational line naming the external app that takes the answer.
     var isAnswerInApp: Bool {
-        if case .answerInApp = self { return true }
-        return false
+        switch self {
+        case .answerInApp, .botBlocked: true
+        default: false
+        }
     }
 
     var message: String {
@@ -241,6 +247,8 @@ nonisolated enum AnswerBlock: Equatable, Sendable {
         case .answerInApp(let app):
             let name = MachineEngine.displayName(app.rawValue)
             return String(localized: "This version of \(name) takes the answer only in \(name) itself, on the computer or in its phone app.")
+        case .botBlocked:
+            return BotBlocked.words
         }
     }
 }
@@ -263,6 +271,7 @@ nonisolated extension Interaction {
     }
 
     var codexSourceBlock: AnswerBlock? {
+        if isWithheld { return .botBlocked }
         if questionSourceUnavailable == true { return .sourceUnavailable }
         if let app = readInApp { return .answerInApp(app) }
         if terminalOnly == true { return kind == .screen ? .codexTerminal : .computer }

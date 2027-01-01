@@ -19,11 +19,13 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -145,12 +147,12 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 
 	if caller := principalOf(r.Context()); caller.Role == roleScoped {
 		row, exists := m.session(sid)
-		if !exists || spaceSession(&row) {
+		if !exists || sessionlist.SpaceSession(&row) {
 			writeErr(w, http.StatusNotFound, errors.New("no such session"))
 			return
 		}
 		if !slices.Contains(caller.Scopes, extwire.ScopeAgentsPermissionMode) && scopedSendNeedsPermissionMode(row, p) {
-			scopedPermissionDenied(w, extwire.ScopeAgentsPermissionMode)
+			httpauth.ScopedPermissionDenied(w, extwire.ScopeAgentsPermissionMode)
 			return
 		}
 	} else if caller.Role == roleExtension {
@@ -158,8 +160,8 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 			if rawMode == nil {
 				delete(p, "permission_mode")
 			} else if mode, ok := rawMode.(string); !ok || mode != "" {
-				if why := h.extensionModeRefused(caller, m.cfg.ID, sid, map[string]any{"permission_mode": rawMode}); why != "" {
-					h.refuseExtensionMode(w, r, caller, m.cfg.ID, sid, mode, why)
+				if why := h.modeAccess().ExtensionModeRefused(caller.facts(), m.cfg.ID, sid, map[string]any{"permission_mode": rawMode}); why != "" {
+					h.modeAccess().RefuseExtensionMode(w, r, caller.facts(), m.cfg.ID, sid, mode, why)
 					return
 				}
 			} else {
@@ -174,7 +176,7 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if answerOnly(r) {
 		// Validate this caller's target before joining another request's receipt.
 		s, ok := m.session(sid)
-		if !ok || len(h.shown(m.cfg.ID, []proto.Session{s})) == 0 {
+		if !ok || len(h.deletions().Shown(m.cfg.ID, []proto.Session{s})) == 0 {
 			writeErr(w, http.StatusNotFound, errors.New("no such session"))
 			return
 		}
@@ -268,7 +270,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	if clientMsgID != "" && h.store != nil && h.replaySend(w, r, m, sid, clientMsgID, false) {
 		return
 	}
-	if !terminal && !strict && channel.FromClientMsgID(clientMsgID, []string{"voice"}) == "voice" {
+	if !terminal && !strict && channel.FromClientMsgID(clientMsgID, []string{string(channel.KindVoice)}) == string(channel.KindVoice) {
 		r = h.withVerifiedVoiceOrigin(r)
 	}
 	indirect := viaMarked(p["via"]) // Siri or the share sheet: delivered, but not the owner's own input (project review, user_spoke)
@@ -368,7 +370,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		}
 		asSent = clientop.KeepableMessage(r.Context(), p, personSent(r.Context()))
 		sendCtx := r.Context()
-		if !h.isMember() && !strict && !answerOnly(r) && !indirect && personSent(sendCtx) && !legacyAppOwner(sendCtx) && clientMsgID != "" {
+		if !h.peerComponent().IsMember() && !strict && !answerOnly(r) && !indirect && personSent(sendCtx) && !legacyAppOwner(sendCtx) && clientMsgID != "" {
 			if caller := devicewire.CallerOf(sendCtx); caller.Kind == devicewire.CallerKindDevice &&
 				caller.OwnerSubject != "" && caller.CredentialID != "" && caller.BindingRevision >= 1 && caller.AdmissionID != "" {
 				if shareTurnTok := h.sharing().MintDelegationTurn(db.Send(sendCtx), expectedOwner, m.cfg.ID, sid, clientMsgID, caller); shareTurnTok != "" {
@@ -386,7 +388,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		}
 		var err error
 		note, err = h.assistantSend(sendCtx, expectedOwner, m, sid, p)
-		if h.machineOwner(m.cfg.ID) != expectedOwner {
+		if h.reg().MachineOwner(m.cfg.ID) != expectedOwner {
 			callErr(w, r, h.sendOwnerChanged(r.Context()))
 			return
 		}
@@ -445,7 +447,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		ctx = context.WithValue(ctx, contentTaintAttestedKey{}, true)
 	}
 	id, _ := p["client_msg_id"].(string)
-	if ch := channel.FromClientMsgID(id, []string{"voice"}); ch != "" {
+	if ch := channel.FromClientMsgID(id, []string{string(channel.KindVoice)}); ch != "" {
 		h.channelNoted(ch, m.cfg.ID, sid) // a voice conversation's errand (docs/extensions/channels.md "Source markers")
 	}
 	l := h.requestLang(r)
@@ -617,7 +619,7 @@ func (h *Hub) sendOwnerChanged(ctx context.Context) error {
 // deliverOnce asks the node to send and says what became of it: delivered, unknown (it may have been typed), or ""
 // (nothing typed: refused, offline, failed before typing).
 func (h *Hub) deliverOnce(ctx context.Context, m *Machine, p map[string]any) (int, []byte, string) {
-	if route, ok := ctx.Value(sendRouteKey{}).(sendRoute); ok && h.machineOwner(m.cfg.ID) != route.owner {
+	if route, ok := ctx.Value(sendRouteKey{}).(sendRoute); ok && h.reg().MachineOwner(m.cfg.ID) != route.owner {
 		status, body := callErrBytes(h.contextLang(ctx), h.sendOwnerChanged(ctx))
 		return status, body, ""
 	}
@@ -802,7 +804,7 @@ func (h *Hub) keepUndelivered(ctx context.Context, m *Machine, sid string, msg m
 }
 
 func (h *Hub) keepUndeliveredWithBody(ctx context.Context, owner string, m *Machine, sid string, msg map[string]any, code, why string, errBody []byte) (int, []byte, bool) {
-	if h.machineOwner(m.cfg.ID) != owner {
+	if h.reg().MachineOwner(m.cfg.ID) != owner {
 		return 0, nil, false
 	}
 	kctx, cancel := context.WithTimeout(ctx, 10*time.Second)

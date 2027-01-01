@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdrcore"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // Explicit opt-in only: real CLI credentials, model calls, and an owned core.
@@ -86,7 +88,7 @@ func TestHerdrCoreNativeLive(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			t.Logf("terminal=%s argv=%q", created.Pane.ID, herdrCoreProgramIn(ctx).Argv())
+			t.Logf("terminal=%s argv=%q", created.Pane.ID, termherdr.CoreProgramFromContext(ctx).Argv())
 			// The existing startup-dialog matcher only answers recognized trust dialogs.
 			// No arbitrary permissions, commands, or key sequences are sent.
 			ready := false
@@ -101,11 +103,10 @@ func TestHerdrCoreNativeLive(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Logf("startup wait=%s\nscreen=%s", wait, text)
-				dialogs := codexStartDialogs
+				keys := codexstart.DialogKeys(text)
 				if agent == "claude" {
-					dialogs = claudeStartDialogs
+					_, keys = matchStartDialog(claudeStartDialogs, text, startDialogPolicy{})
 				}
-				_, keys := matchStartDialog(dialogs, text, startDialogPolicy{})
 				if strings.Contains(text, "trust") && keys != nil {
 					changeCtx, stop := context.WithTimeout(ctx, 10*time.Second)
 					started, changed := make(chan struct{}), make(chan struct{}, 1)

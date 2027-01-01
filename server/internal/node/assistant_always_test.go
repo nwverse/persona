@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -30,7 +31,7 @@ func TestPermissionHookAlwaysKeys(t *testing.T) {
 	fh.mu.Unlock()
 	const assistant, agent = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
 	n.mu.Lock()
-	n.processes.Register(assistant, "", &assistantProc{id: assistant, agent: "claude", exited: make(chan struct{})})
+	n.processes.Register(assistant, "", testProc(agentexec.ProcessStart{ID: assistant, Agent: "claude"}))
 	n.mu.Unlock()
 	hook := func(session string) any {
 		t.Helper()
@@ -74,7 +75,7 @@ func TestLarkGateAlwaysKeys(t *testing.T) {
 	fh.mu.Unlock()
 	cwd := t.TempDir()
 	cmd := `ex POST /base/7123/tables/t1/records '{"name":"a"}' && ex POST /base/8456/tables/t2/records '{"name":"b"}'`
-	if d, _, err := n.larkCheck(context.Background(), "s1", cwd, cmd, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)}); err != nil || d != "allow" {
+	if d, _, err := n.commandGate().Check(context.Background(), "s1", cwd, cmd, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)}); err != nil || d != "allow" {
 		t.Fatalf("larkCheck: %q %v", d, err)
 	}
 	ix := fh.interactions()
@@ -82,7 +83,7 @@ func TestLarkGateAlwaysKeys(t *testing.T) {
 		t.Fatalf("cards %d, always keys %q", len(ix), ix[len(ix)-1].AlwaysKeys)
 	}
 	// This node remembers too: the same route is not asked about again while it runs.
-	if d, _, _ := n.larkCheck(context.Background(), "s1", cwd, `ex POST /base/9/tables/t9/records '{"name":"x"}'`, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)}); d != "allow" || len(fh.interactions()) != 1 {
+	if d, _, _ := n.commandGate().Check(context.Background(), "s1", cwd, `ex POST /base/9/tables/t9/records '{"name":"x"}'`, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)}); d != "allow" || len(fh.interactions()) != 1 {
 		t.Fatalf("remembered route asked again: %q, %d cards", d, len(fh.interactions()))
 	}
 }
@@ -101,7 +102,7 @@ func TestLarkGateOwnerSendNeverAlwaysKeys(t *testing.T) {
 	fh.mu.Unlock()
 	cwd := t.TempDir()
 	cmd := `ex POST /conversations/7123/messages '{"text":"hi"}'`
-	if d, _, err := n.larkCheck(context.Background(), "s1", cwd, cmd, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)}); err != nil || d != "allow" {
+	if d, _, err := n.commandGate().Check(context.Background(), "s1", cwd, cmd, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)}); err != nil || d != "allow" {
 		t.Fatalf("larkCheck: %q %v", d, err)
 	}
 	ix := fh.interactions()
@@ -109,7 +110,7 @@ func TestLarkGateOwnerSendNeverAlwaysKeys(t *testing.T) {
 		t.Fatalf("send card must offer no always/family keys: cards=%d keys=%+v family=%+v", len(ix), ix[0].AlwaysKeys, ix[0].FamilyKeys)
 	}
 	// Despite the Always answer, the node must not remember the send route: a second call asks again.
-	if d, _, _ := n.larkCheck(context.Background(), "s1", cwd, `ex POST /conversations/9/messages '{"text":"x"}'`, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)}); d != "allow" || len(fh.interactions()) != 2 {
+	if d, _, _ := n.commandGate().Check(context.Background(), "s1", cwd, `ex POST /conversations/9/messages '{"text":"x"}'`, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)}); d != "allow" || len(fh.interactions()) != 2 {
 		t.Fatalf("owner send was remembered: decision=%q cards=%d, want a second confirmation", d, len(fh.interactions()))
 	}
 }
@@ -133,7 +134,7 @@ func TestLarkGateHealthAsksEachTime(t *testing.T) {
 	write := `ex POST /conversations/7123/messages '{"text":"这周的体检结果"}'`
 	ix := proto.Interaction{SessionID: "h1", ExpiresAt: time.Now().Add(time.Minute)}
 	for i := 1; i <= 2; i++ {
-		if d, _, err := n.larkCheck(context.Background(), "h1", health, write, ix); err != nil || d != "allow" {
+		if d, _, err := n.commandGate().Check(context.Background(), "h1", health, write, ix); err != nil || d != "allow" {
 			t.Fatalf("write %d: %q %v", i, d, err)
 		}
 		cards := fh.interactions()
@@ -141,11 +142,11 @@ func TestLarkGateHealthAsksEachTime(t *testing.T) {
 			t.Fatalf("write %d: %d cards, always keys %q", i, len(cards), cards[len(cards)-1].AlwaysKeys)
 		}
 	}
-	if d, _, _ := n.larkCheck(context.Background(), "h1", health, `ex GET /conversations/7123/messages`, ix); d != "allow" || len(fh.interactions()) != 2 {
+	if d, _, _ := n.commandGate().Check(context.Background(), "h1", health, `ex GET /conversations/7123/messages`, ix); d != "allow" || len(fh.interactions()) != 2 {
 		t.Fatalf("a read was asked about: %q, %d cards", d, len(fh.interactions()))
 	}
 	// Elsewhere the allow rule still lets the same write through unasked.
-	if d, _, _ := n.larkCheck(context.Background(), "s1", t.TempDir(), write, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)}); d != "allow" || len(fh.interactions()) != 2 {
+	if d, _, _ := n.commandGate().Check(context.Background(), "s1", t.TempDir(), write, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)}); d != "allow" || len(fh.interactions()) != 2 {
 		t.Fatalf("the assistant's own allowed write: %q, %d cards", d, len(fh.interactions()))
 	}
 }
@@ -163,7 +164,7 @@ func TestPermissionHookAlwaysFileScope(t *testing.T) {
 	fh.mu.Unlock()
 	const assistant, agent = "33333333-3333-4333-8333-333333333333", "44444444-4444-4444-8444-444444444444"
 	n.mu.Lock()
-	n.processes.Register(assistant, "", &assistantProc{id: assistant, agent: "claude", exited: make(chan struct{})})
+	n.processes.Register(assistant, "", testProc(agentexec.ProcessStart{ID: assistant, Agent: "claude"}))
 	n.mu.Unlock()
 	call := func(session, tool string) string {
 		t.Helper()

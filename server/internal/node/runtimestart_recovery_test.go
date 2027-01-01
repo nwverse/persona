@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -88,13 +90,13 @@ func TestRuntimeRowsSayWhichSessionsPersonaStarted(t *testing.T) {
 	if got := listed(t, n); !got["paseo-mine"].StartedByPersona || got["paseo-theirs"].StartedByPersona {
 		t.Fatalf("started_by_persona: mine %v, theirs %v", got["paseo-mine"].StartedByPersona, got["paseo-theirs"].StartedByPersona)
 	}
-	daemon := &runtimeConn{daemon: "dmn", hello: runtimeHello{Runtime: "dmn"}}
+	daemon := linkDaemon(t, newRuntimeDir(), nil, "dmn", runtimewire.Hello{Runtime: "dmn"})
 	if rows := normalizeRuntimeSessions(daemon, []proto.Session{{SessionID: "dmn.s1", StartedByPersona: true}}); rows[0].StartedByPersona {
 		t.Fatal("a daemon's session said Persona started it")
 	}
 	agy, companion, _ := runtimeCompactFixture(t)
 	const id = "agy-11111111-2222-4333-8444-555555555553"
-	agy.state.put(id, sessionState{Launcher: "agy", Cwd: "/project"})
+	recordtest.Put(agy.state, id, recordtest.Row{Launcher: "agy", Cwd: "/project"})
 	pushAgyRow(t, agy, companion, proto.Session{SessionID: id, Status: proto.StatusDone, Hierarchy: &proto.SessionHierarchy{ScheduledRun: true}})
 	if row := listed(t, agy)[id]; !row.StartedByPersona || row.Hierarchy == nil || !row.Hierarchy.ScheduledRun || row.AgentIntroduced() {
 		t.Fatal("Node must restore launch ownership and preserve scheduler evidence independently of agent origin")
@@ -116,7 +118,7 @@ func TestRuntimeRowsOnlyStartingAreNotRemembered(t *testing.T) {
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{}})
 	waitFor(t, "off the list", func() bool { _, ok := listed(t, n)["paseo-ran"]; return !ok })
 	for id, want := range map[string]bool{sdkSession: false, "paseo-failed": false, "paseo-ran": true} {
-		if _, _, known := n.runtimes.belongs(id); known != want {
+		if _, _, known := n.runtimes.Belongs(id); known != want {
 			t.Errorf("%s remembered as the runtime's: %v, want %v", id, known, want)
 		}
 	}
@@ -186,7 +188,7 @@ func TestRuntimeBranchGoesOnWithItsLauncher(t *testing.T) {
 	host.mu.Lock()
 	branch = id
 	host.mu.Unlock()
-	if st, _ := n.state.get(id); st.Launcher != "my-claude" {
+	if st, _ := recordtest.Get(n.state, id); st.Launcher != "my-claude" {
 		t.Fatalf("the branch's launcher: %q", st.Launcher)
 	}
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "carry on", "client_msg_id": "m-branch"}); err != nil {
@@ -231,14 +233,12 @@ func TestEngineRuntimeWatchesASessionItTookOverWhileOpen(t *testing.T) {
 		t.Fatalf("watched with %v", w)
 	}
 	// The runtime was asked to watch it already, so its list asks for no second watch (setSessions' rewatch).
-	n.runtimes.mu.Lock()
-	h := n.runtimes.byRuntime(proto.EnginePaseo)
-	n.runtimes.mu.Unlock()
+	h := n.runtimes.Runtime(proto.EnginePaseo)
 	n.mu.Lock()
-	before := n.watches[sdkSession]
+	before := n.watchBook.ActiveValue(sdkSession)
 	n.mu.Unlock()
-	if h == nil || !n.runtimes.watchedOn(h, sdkSession) || before == nil {
-		t.Fatalf("before the list: the runtime watches it %v, the transcript followed %v", h != nil && n.runtimes.watchedOn(h, sdkSession), before != nil)
+	if h == nil || !n.runtimes.Book().On(h.Serial(), sdkSession) || before == nil {
+		t.Fatalf("before the list: the runtime watches it %v, the transcript followed %v", h != nil && n.runtimes.Book().On(h.Serial(), sdkSession), before != nil)
 	}
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{row}})
 	// The node takes a runtime's events in order, each before the request that follows it: once this request is
@@ -249,7 +249,7 @@ func TestEngineRuntimeWatchesASessionItTookOverWhileOpen(t *testing.T) {
 		t.Fatal("the runtime's list did not make the session its own")
 	}
 	n.mu.Lock()
-	after := n.watches[sdkSession]
+	after := n.watchBook.ActiveValue(sdkSession)
 	n.mu.Unlock()
 	if got := len(host.got("session.watch")); got != 1 || after != before || len(host.got("session.unwatch")) != 0 {
 		t.Fatalf("after the list: %d watches, %d unwatches, the same transcript watch %v", got, len(host.got("session.unwatch")), after == before)
@@ -300,7 +300,7 @@ func TestEngineRuntimeTakeoverKeepsTheMessageID(t *testing.T) {
 	_ = f.Close()
 	row["transcript"] = sdkSession
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{row}})
-	waitFor(t, "its transcript named", func() bool { return n.runtimes.transcriptOf(sdkSession) == sdkSession })
+	waitFor(t, "its transcript named", func() bool { return n.runtimes.TranscriptOf(sdkSession) == sdkSession })
 	if got := pageTags(t, n, sdkSession); got["carry on"] != "m-tk" || len(host.got("session.items")) != 1 {
 		t.Fatalf("the transcript's page: %v (the runtime asked %d times)", got, len(host.got("session.items")))
 	}

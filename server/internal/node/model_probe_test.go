@@ -10,6 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 )
 
 func TestModelProbeVerifiesForwardingAfterEnvironmentUnset(t *testing.T) {
@@ -33,15 +37,15 @@ fixed_both() { command claude --model requested-model --model fixed-model "$@" }
 		{"fixed_same", true}, {"fixed_same_eq", true},
 		{"fixed_both", false}, // one of its own flags names another model
 	} {
-		out, err := exec.Command(zsh, "-fc", definitions+"\n"+probeScript(tc.name, "--model", "requested-model")).Output()
+		out, err := exec.Command(zsh, "-fc", definitions+"\n"+mprobe.Script(tc.name, "--model", "requested-model")).Output()
 		if err != nil {
 			t.Fatal(err)
 		}
-		probe, ok := parseProbe(string(out))
+		probe, ok := mprobe.ParseProbe(string(out))
 		if !ok {
 			t.Fatal("probe did not run")
 		}
-		if err := forwardedModel(probe, "requested-model"); (err == nil) != tc.valid {
+		if err := modelswitch.ForwardedModel(probe.Agent, probe.Args, "requested-model"); (err == nil) != tc.valid {
 			t.Fatalf("%s: %+v %v", tc.name, probe.Args, err)
 		}
 	}
@@ -75,13 +79,13 @@ func TestModelCheckOfALauncherThroughAScript(t *testing.T) {
 	home := scriptLauncherHome(t)
 	n, _ := testNode(t)
 	n.home = home
-	if _, err := n.launcherProbe(context.Background(), "scriptcc"); !errors.Is(err, errProbeUnseen) {
+	if _, err := n.launcherConfig().Probe(context.Background(), "scriptcc"); !errors.Is(err, usagequota.ErrProbeUnseen) {
 		t.Fatalf("probe: %v", err)
 	}
 	if agent, err := n.launcherModelCheck(context.Background(), "scriptcc", "m-1"); err == nil || agent != "" || !strings.Contains(err.Error(), "probe did not answer") {
 		t.Fatalf("check: %q %v", agent, err)
 	}
-	if d, _ := n.launcherProbeCached(context.Background(), "scriptcc"); d.Agent != "claude" || !strings.Contains(d.Error, "看不出") {
+	if d, _ := n.launcherConfig().ProbeCached(context.Background(), "scriptcc", n.keptProbe); d.Agent != "claude" || !strings.Contains(d.Error, "看不出") {
 		t.Fatalf("page %+v", d)
 	}
 	if _, err := n.launcherModelCheck(context.Background(), "fixedcc", "m-1"); err == nil || !strings.Contains(err.Error(), "固定了模型") {

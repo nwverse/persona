@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
 )
 
 // What codex_terminal_modes.go counts on, against a real Codex TUI (opt-in): the /model line it builds is taken between
@@ -174,7 +176,7 @@ func TestCodexTerminalLive(t *testing.T) {
 	tui.typeLine(t, "say bye")
 	wantTurn("say bye", second, "low")
 
-	if model, effort := readCodexConfigDefault(home); model != first || effort != "medium" {
+	if model, effort := codexmodel.ReadConfigDefault(home); model != first || effort != "medium" {
 		t.Errorf("config.toml now says %q / %q", model, effort)
 	}
 	got, err := os.ReadFile(profilePath)
@@ -182,7 +184,11 @@ func TestCodexTerminalLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The TUI may persist onboarding state while the test runs.
-	if values := tomlTopLevel(string(got)); values["model_provider"] != "gateway" || values["model"] != nil || values["model_reasoning_effort"] != nil {
+	top := map[string]any{}
+	for _, entry := range codexmodel.TomlTopLevel(string(got)) {
+		top[entry.Key()] = entry.Value()
+	}
+	if top["model_provider"] != "gateway" || top["model"] != nil || top["model_reasoning_effort"] != nil {
 		t.Error("the TUI changed the selected profile's provider, model or effort")
 	}
 }

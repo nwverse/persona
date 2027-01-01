@@ -8,12 +8,14 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 )
 
 func TestCriterionRefreshIsBoundToTaskAndRole(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	task = seedCriterionEvidence(t, s, task)
-	forge := &statusForge{status: TodoPRStatus{State: "merged", HeadOID: "merged-head"}}
+	forge := &statusForge{status: stages.TodoPRStatus{State: "merged", HeadOID: "merged-head"}}
 	s.deploy.forge = forge
 	for _, tc := range []struct {
 		url, role string
@@ -23,7 +25,7 @@ func TestCriterionRefreshIsBoundToTaskAndRole(t *testing.T) {
 		{"https://github.com/example/unrelated/pull/99", "", http.StatusBadRequest},
 		{"https://github.com/example/demo/pull/12", "", http.StatusOK},
 	} {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/todos/"+task.ID+"/evidence/refresh", strings.NewReader(`{"url":"`+tc.url+`"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks/"+task.ID+"/evidence/refresh", strings.NewReader(`{"url":"`+tc.url+`"}`))
 		if tc.role != "" {
 			req.Header.Set(RoleHeader, tc.role)
 		}
@@ -45,10 +47,10 @@ func TestCriterionRefreshIsBoundToTaskAndRole(t *testing.T) {
 func TestCriterionRefreshRetriesProviderFailureWithoutChangingClaim(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	task = seedCriterionEvidence(t, s, task)
-	forge := &statusForge{status: TodoPRStatus{State: "merged", HeadOID: "merged-head"}, statusErr: errors.New("private provider detail")}
+	forge := &statusForge{status: stages.TodoPRStatus{State: "merged", HeadOID: "merged-head"}, statusErr: errors.New("private provider detail")}
 	s.deploy.forge = forge
 	for _, want := range []int{http.StatusBadGateway, http.StatusOK} {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/todos/"+task.ID+"/evidence/refresh", strings.NewReader(`{"url":"https://github.com/example/demo/pull/12"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks/"+task.ID+"/evidence/refresh", strings.NewReader(`{"url":"https://github.com/example/demo/pull/12"}`))
 		response := httptest.NewRecorder()
 		s.ServeHTTP(response, req)
 		if response.Code != want || strings.Contains(response.Body.String(), "private provider detail") {

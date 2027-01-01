@@ -39,6 +39,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 PYTHON = sys.executable or "python3"
 TAIL_LINES = 15  # lines of a failed update's output shown in the report
+KILL_DRAIN_TIMEOUT = 5  # bounded wait to drain stdout after SIGKILL on timeout
 
 
 class Ratchet:
@@ -134,7 +135,8 @@ def list_entries(data):
 RATCHETS = (
     Ratchet("sleep", "fixed time.Sleep calls in Go tests", ["scripts/ci/sleep_baseline.json"],
             [PYTHON, "scripts/ci/sleep_ratchet.py", "--update"], timeout=300),
-    Ratchet("web-font", "hard-coded px font sizes in web/src", ["scripts/ci/web_font_baseline.json"],
+    Ratchet("web-font", "hard-coded px font sizes in web/src, and those under 11 px or in rem",
+            ["scripts/ci/web_font_baseline.json", "scripts/ci/web_font_strict_baseline.json"],
             [PYTHON, "scripts/ci/web_font_ratchet.py", "--update"], timeout=300),
     Ratchet("web-tokens", "hex colors, arbitrary radii, shadows and motion past the web tokens",
             ["scripts/ci/web_token_baseline.json"],
@@ -228,6 +230,14 @@ RATCHETS = (
             ["server/internal/archguard/testdata/node_interface_escapes.txt"],
             ["go", "test", "-count=1", "-run", "^TestNodeInterfaceEscapesOnlyShrink$", "./internal/archguard/"],
             cwd="server", env={"NODE_INTERFACE_ESCAPES_UPDATE": "1"}, needs=("go",), parse=list_entries),
+    Ratchet("db-root", "exported *DB methods in server/internal/db",
+            ["server/internal/archguard/testdata/db_root.txt"],
+            ["go", "test", "-count=1", "-run", "^TestDBExportedMethodsOnlyShrink$", "./internal/archguard/"],
+            cwd="server", env={"DB_ROOT_UPDATE": "1"}, needs=("go",), parse=key_counts, partial=True),
+    Ratchet("db-imports", "repository-internal non-test imports of server/internal/db",
+            ["server/internal/archguard/testdata/db_imports.txt"],
+            ["go", "test", "-count=1", "-run", "^TestDBInternalImportsOnlyShrink$", "./internal/archguard/"],
+            cwd="server", env={"DB_IMPORTS_UPDATE": "1"}, needs=("go",), parse=list_entries),
 )
 
 
@@ -307,16 +317,37 @@ def run_command(root, ratchet):
         return 127, str(error)
     try:
         out, _ = process.communicate(timeout=ratchet.timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            if group:
+    except subprocess.TimeoutExpired as timeout_error:
+        if group:
+            try:
                 os.killpg(process.pid, signal.SIGKILL)
-            else:
+            except (ProcessLookupError, PermissionError):
+                try:
+                    process.kill()
+                except (ProcessLookupError, PermissionError):
+                    pass
+        else:
+            try:
                 process.kill()
-        except (ProcessLookupError, PermissionError):
-            process.kill()
-        out, _ = process.communicate()
-        return None, out.decode("utf-8", "replace")
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            out, _ = process.communicate(timeout=KILL_DRAIN_TIMEOUT)
+        except subprocess.TimeoutExpired as drain_error:
+            if process.stdout is not None:
+                try:
+                    process.stdout.close()
+                except OSError:
+                    pass
+            try:
+                process.wait(timeout=KILL_DRAIN_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                pass
+            out = drain_error.output if drain_error.output is not None else timeout_error.output
+        if out is None:
+            out = b""
+        text = out.decode("utf-8", "replace") if isinstance(out, bytes) else out
+        return None, text
     return process.returncode, out.decode("utf-8", "replace")
 
 

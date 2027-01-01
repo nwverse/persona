@@ -41,6 +41,9 @@ type taskFacts struct {
 	// VerificationKey identifies only a verification prompt, never an owner
 	// decision. The matching committed rework may answer its own prompt.
 	VerificationKey string
+	// UserCheck says the supervisor accepted the work and the open task waits for the owner's own look (user_check). The
+	// stored pipeline stays as it is, since the owner's feedback may still send it back to work.
+	UserCheck bool
 	// Reworking says the task's supervision ledger is in its rework state.
 	Reworking bool
 	// SessionActive says a session bound to the pipeline's current stage is actively working now.
@@ -72,9 +75,17 @@ func handoffClaimed(p *assistantwire.RolePipeline) bool {
 // endHandoff takes a pipeline back from its supervisor. A hand-over the manager made then counts as made, confirmed or
 // not: the message may have arrived, and whoever takes the stage knows of it.
 func endHandoff(p *assistantwire.RolePipeline) {
-	if op := currentSupervisorHandoff(p); p.HandedOffToSupervisor && autoHandOverOp(op) {
-		op.Pending, op.Stale = false, false
-		op.ClaimedAt, op.ClaimUntil, op.NudgeRetryAt = time.Time{}, time.Time{}, time.Time{}
+	if p == nil {
+		return
+	}
+	if p.HandedOffToSupervisor {
+		for i := range p.RecoveryOps {
+			op := &p.RecoveryOps[i]
+			if op.Action == assistantwire.RolePipelineRecoveryActionHandoffSupervisor && op.DocCreatedAt.Equal(p.CreatedAt) && (op.Pending || autoHandOverOp(op)) {
+				op.Pending, op.Stale = false, false
+				op.ClaimedAt, op.ClaimUntil, op.NudgeRetryAt = time.Time{}, time.Time{}, time.Time{}
+			}
+		}
 	}
 	p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
 }
@@ -143,6 +154,13 @@ func observeBoundSessions(p *assistantwire.RolePipeline, sessions []proto.Sessio
 	case active:
 		return ""
 	case stopped:
+		// A new worker can look idle before the first turn reaches the session
+		// list. A saved reminder already owns this round, including across a
+		// restart or a clock adjustment. Do not hide its recovery actions.
+		if ss, ok := StageSessionFor(p, p.Current); ok && currentNudge(p) == nil && !parallelStageOf(p) &&
+			!ss.At.IsZero() && now.Before(ss.At.Add(receiptStartupGrace)) {
+			return ""
+		}
 		return assistantwire.RolePipelineEffectiveStateReceiptMissing
 	default:
 		return ""
@@ -199,8 +217,9 @@ func sessionActive(c proto.Session) bool {
 // EffectiveState fuses the stored pipeline state with task facts and an observed bound-session state. A completed
 // pipeline stays completed; a task's acceptance, cancellation, closure or takeover of an active pipeline reads as
 // closed; an external wait (including a parked task) reads as task_waiting without closing the pipeline, so the stages
-// and receipts remain recoverable when the wait ends; a failed start or abnormal bound-session stop keeps its own
-// honest state. Closing never marks an unreceived stage done.
+// and receipts remain recoverable when the wait ends, and so does the owner's check of work the supervisor accepted
+// (checkSupersedes); a failed start or abnormal bound-session stop keeps its own honest state. Closing never marks an
+// unreceived stage done.
 func EffectiveState(p *assistantwire.RolePipeline, facts TaskFacts, observed assistantwire.RolePipelineEffectiveState) assistantwire.RolePipelineEffectiveState {
 	if p == nil {
 		return ""
@@ -230,6 +249,8 @@ func EffectiveState(p *assistantwire.RolePipeline, facts TaskFacts, observed ass
 		// A real open owner decision takes precedence over any stored state, supervisor handoff or live session
 		// observation: the owner must act before the pipeline can continue.
 		return assistantwire.RolePipelineEffectiveStateNeedsUser
+	case checkSupersedes(p, facts):
+		return assistantwire.RolePipelineEffectiveStateTaskWaiting
 	case p.HandedOffToSupervisor:
 		if !handedOffActive(p) {
 			return assistantwire.RolePipelineEffectiveStateBlocked
@@ -267,6 +288,18 @@ func EffectiveState(p *assistantwire.RolePipeline, facts TaskFacts, observed ass
 		}
 		return state
 	}
+}
+
+// checkSupersedes reports that nobody waits for the current stage any more, because the supervisor accepted the work and
+// the task is with the owner: a stage that stopped without its receipt, one reminded of it for the last time, and one no
+// Agent could take. A stage an Agent still works on, or is being given, goes on as it was; so does one the owner holds,
+// and a real block, which is more than a receipt that never came.
+func checkSupersedes(p *assistantwire.RolePipeline, facts TaskFacts) bool {
+	if !facts.UserCheck || facts.OwnerHeld || facts.SessionActive || p.PersonalTurn != nil && p.PersonalTurn.ID != "" {
+		return false
+	}
+	n := currentNudge(p)
+	return ObservesLive(p) || p.State == assistantwire.RolePipelineNeedsUser && n != nil && n.Escalated || mayHandOver(p)
 }
 
 // BaseEffectiveState is EffectiveState with no task facts or live session observation, used by SummaryOf; the manager
@@ -374,10 +407,9 @@ func ReconcileProjectedSummaryIn(sum *assistantwire.RolePipelineSummary, view as
 	}
 	if ProjectedWait(view, wait) {
 		sum.EffectiveState = assistantwire.RolePipelineEffectiveStateTaskWaiting
-		no := false
 		sum.AttentionState = assistantwire.RolePipelineAttentionStateAutoProcessing
-		sum.OwnerActionRequired = &no
-		sum.VisibleInDock = &no
+		sum.OwnerActionRequired = assistantwire.RolePipelineOwnerActionRequiredFalse
+		sum.VisibleInDock = assistantwire.RolePipelineVisibleInDockFalse
 		sum.Handler = &assistantwire.RolePipelineHandler{Kind: assistantwire.RolePipelineHandlerKindExternalWait}
 		sum.SuggestedActions = nil
 		sum.HumanReason = i18n.T(i18n.Lang(lang), "assistant-role_pipeline.reason_task_waiting")
@@ -401,6 +433,23 @@ func CloseForTask(p *assistantwire.RolePipeline, reason string, now time.Time) b
 	p.ClosedAt = now
 	p.UpdatedAt = now
 	return true
+}
+
+// ClosedTodoVerdict returns the pipeline lifecycle verdict for a closed todo, if any.
+func ClosedTodoVerdict(done, cancelled bool) (string, bool) {
+	if cancelled {
+		return TaskReviewCancelled, true
+	}
+	if done {
+		return TaskReviewCompleted, true
+	}
+	return "", false
+}
+
+// LiveMatchesPendingReview reports whether live still matches p in PendingReview with FinalPassed.
+func LiveMatchesPendingReview(live, p *assistantwire.RolePipeline) bool {
+	return live != nil && live.CreatedAt.Equal(p.CreatedAt) && live.Revision == p.Revision &&
+		live.ReworkRounds == p.ReworkRounds && live.State == assistantwire.RolePipelinePendingReview && FinalPassed(live)
 }
 
 // TaskReviewSync reports what task_review did to the pipeline.

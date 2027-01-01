@@ -5,6 +5,8 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/node/localext"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 )
 
 // putMCPCallerCwd attests only the launch directory of a process this node owns.
@@ -16,11 +18,11 @@ func (n *Node) putMCPCallerCwd(c net.Conn, params map[string]any, session string
 }
 
 func (n *Node) mcpCallerCwd(c net.Conn, session string) string {
-	pid, err := peerPID(c)
+	pid, err := localrpc.PeerPID(c)
 	if err != nil {
 		return ""
 	}
-	return n.mcpCallerCwdIn(lineage(pid, parentPID), session)
+	return n.mcpCallerCwdIn(toolgate.Lineage(pid, parentPID), session)
 }
 
 func (n *Node) mcpCallerCwdIn(pids []int, session string) string {
@@ -28,36 +30,18 @@ func (n *Node) mcpCallerCwdIn(pids []int, session string) string {
 		return ""
 	}
 	roots := localext.NewCallerRoots()
-	n.mu.Lock()
-	add := func(id string, p *assistantProc) {
-		if p == nil || p.cmd == nil || p.cmd.Process == nil || !p.attributable() {
-			return
-		}
-		if id == "" {
-			id = p.id
-		}
-		if id == "" && p.cx != nil {
-			id = p.cx.key
-		}
-		roots.Put(p.cmd.Process.Pid, id, p.cwd)
+	for _, r := range n.Assistants().PIDRoots() {
+		roots.AddProcess(r)
 	}
-	for id, p := range n.processes.Active() {
-		add(id, p)
-	}
-	for _, p := range n.processes.Keys() {
-		add("", p)
-	}
-	add("", n.spare)
-	n.mu.Unlock()
 	n.cursor.roots.CollectCallerRoots(n.cursorACPEnabled(), func(pid int, sid, cwd, start string) {
 		if start == "" || procStartMarkOf(pid) == start {
 			roots.PutIfAbsent(pid, sid, cwd)
 		}
 	})
-	for _, w := range n.runtimes.allAssistantWorkers() {
-		lineageOK := slices.Contains(pids, w.pid) && runtimeWorkerLineageValid(w, parentPID)
-		bound := !w.closed && !w.revoked && lineageOK && n.runtimeWorkerBoundToSession(w.host, w.session)
-		roots.AddRuntimeWorker(w.pid, w.session, lineageOK, bound, func() string { return n.recordedRuntimeSessionCwd(w.session) })
+	for _, w := range n.runtimes.AllAssistantWorkers() {
+		lineageOK := slices.Contains(pids, w.PID()) && w.Identity().Valid(parentPID)
+		bound := !w.Closed() && !w.Revoked() && lineageOK && n.assistantCallers().RuntimeWorkerBoundToSession(w.Host(), w.Session())
+		roots.AddRuntimeWorker(w.PID(), w.Session(), lineageOK, bound, func() string { return n.recordedRuntimeSessionCwd(w.Session()) })
 	}
 	return roots.Resolve(pids, session, func(key string) string {
 		return n.canonicalAssistantSession(n.resolveAssistantKey(key))

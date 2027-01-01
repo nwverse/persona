@@ -22,9 +22,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/link"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -75,16 +75,13 @@ func TestSharingDefaultOriginAndPublicViewerThroughEntryHub(t *testing.T) {
 			cfg:     cfg,
 			version: "test",
 			logger:  log.New(io.Discard, "", 0),
-			byID:    map[string]*Machine{},
 			clients: map[*client]struct{}{},
-			calls:   map[string]chan proto.ToolResult{},
-			push:    newPusher(dir, nil, func(string, ...any) {}),
 			store:   st,
 		}
+		testPush(h)
 		h.live = newLiveActivities(h)
-		h.push.hubID = h.hubID
 		h.public.id = id
-		setAdmin(h, AdminConfig{Access: accessAny})
+		setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 
 		srv := httptest.NewTLSServer(h.routes())
 		port := srv.Listener.Addr().(*net.TCPAddr).Port
@@ -124,7 +121,7 @@ func TestSharingDefaultOriginAndPublicViewerThroughEntryHub(t *testing.T) {
 	}
 	const machine = "synthetic-entry-machine"
 	center.h.cfg.Machines = []MachineConfig{{ID: machine, Kind: "local"}}
-	center.h.byID[machine] = &Machine{cfg: MachineConfig{ID: machine}}
+	center.h.reg().PutMachine(machine, &Machine{cfg: MachineConfig{ID: machine}})
 	route, err := centerStore.ShareRouting(ctx, centerID, machine, devicesOwner)
 	if err != nil {
 		t.Fatal(err)
@@ -178,13 +175,13 @@ func TestSharingDefaultOriginAndPublicViewerThroughEntryHub(t *testing.T) {
 	// Pair the entry hub to the private primary hub and wait for sharing origin discovery + propagation.
 	joinCtx, joinCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer joinCancel()
-	code, err := center.h.newPeerCode(joinCtx)
+	code, err := center.h.peerComponent().NewPeerCode(joinCtx)
 	meshNoError(t, err)
-	if _, err := entry.h.joinPeer(joinCtx, code.Code); err != nil {
+	if _, err := entry.h.peerComponent().JoinPeer(joinCtx, code.Code); err != nil {
 		t.Fatalf("joinPeer: %v", err)
 	}
 	eventually(t, 15*time.Second, "entry hub discovers default sharing origin", func() bool {
-		if entry.h.centerID() != centerID || !entry.h.isMember() || !center.h.isCenter() {
+		if entry.h.peerComponent().CenterID() != centerID || !entry.h.peerComponent().IsMember() || !center.h.peerComponent().IsCenter() {
 			return false
 		}
 		if center.h.sharing().SharingOrigin() != entryOrigin {
@@ -194,7 +191,7 @@ func TestSharingDefaultOriginAndPublicViewerThroughEntryHub(t *testing.T) {
 		return origin == entryOrigin && !dedicated
 	})
 
-	if got := center.h.devicesConfigFor(devicesOwner).SharePublicOrigin; got != entryOrigin {
+	if got := center.h.reg().ConfigForManager(devicesOwner).SharePublicOrigin; got != entryOrigin {
 		t.Fatalf("manager SharePublicOrigin = %q, want %q", got, entryOrigin)
 	}
 

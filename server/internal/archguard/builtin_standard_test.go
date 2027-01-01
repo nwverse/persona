@@ -18,13 +18,8 @@ import (
 
 const builtinDir = "internal/builtinext"
 
-// The allowlist is reviewed with Core. New IDs may enter it, but start off. These registrations shipped enabled
-// before the admission rule; recording's default-on state was approved for the Wave C5e cutover in #40037.
-func builtinDefaultOn(id string) bool {
-	switch id {
-	case "briefing", "github", "knowledge-history", "mail", "recording", "second-opinion", "web-publishing":
-		return true
-	}
+// The allowlist is reviewed with Core. New IDs may enter it, but start off.
+func builtinDefaultOn(string) bool {
 	return false
 }
 
@@ -33,27 +28,24 @@ func TestBuiltinStandardRegistrations(t *testing.T) {
 	// Account for each existing nonstandard entry point once, including calls
 	// inside the registry and the bridge from RegisterStandard to AddProgram.
 	remaining := map[string]int{
-		"internal/builtinext/standard.go AddProgram":                                           1,
-		"internal/modules/all/voice.go builtinext.AddProgram":                                  1,
-		"internal/modules/all/voice.go builtinext.ProvideVoice":                                1,
-		"internal/modules/all/executionpools.go execpoolhost.Provide":                          1,
-		"internal/modules/all/captures.go captureshost.Provide":                                1,
-		"internal/modules/all/knowledge_history.go knowledgeuihost.Provide":                    1,
-		"internal/modules/all/lark.go botport.Provide":                                         1,
-		"internal/modules/all/lark.go cliport.Provide":                                         1,
-		"internal/modules/all/lark.go larkhost.Provide":                                        1,
-		"internal/modules/all/collab.go collabport.Provide":                                    1,
-		"internal/modules/all/outbound_style.go outboundcomposeadapt.RegisterModeBridgeTarget": 1,
-		"internal/modules/all/outbound_style.go outboundhook.RegisterAnnotationHints":          1,
-		"internal/modules/all/proposal_brief.go outboundcomposeadapt.RegisterModeBridgeTarget": 1,
-		"internal/modules/all/proposal_brief.go outboundhook.RegisterAnnotationHints":          1,
-		"internal/modules/all/provide.go kernel.Provide":                                       1,
-		"internal/extmgr/standard_builtin.go addStandardBuiltin":                               1,
-		"internal/extmgr/standard_builtin.go AddStandardBuiltin":                               1,
-		"internal/extmgr/extensions.go AddBuiltinTranslated":                                   3,
-		"internal/extmgr/imessage_extension.go AddBuiltinTranslated":                           1,
-		"internal/extmgr/voice_extension.go AddBuiltinTranslated":                              2,
-		"internal/extension/registry.go addBuiltin":                                            3,
+		"internal/builtinext/standard.go AddProgram":                        1,
+		"internal/modules/all/voice.go builtinext.AddProgram":               1,
+		"internal/modules/all/voice.go builtinext.ProvideVoice":             1,
+		"internal/modules/all/executionpools.go execpoolhost.Provide":       1,
+		"internal/modules/all/captures.go captureshost.Provide":             1,
+		"internal/modules/all/knowledge_history.go knowledgeuihost.Provide": 1,
+		"internal/modules/all/lark.go botport.Provide":                      1,
+		"internal/modules/all/lark.go cliport.Provide":                      1,
+		"internal/modules/all/lark.go larkhost.Provide":                     1,
+		"internal/modules/all/mail_recovery.go recovery.Provide":            1,
+		"internal/modules/all/collab.go collabport.Provide":                 1,
+		"internal/modules/all/provide.go kernel.Provide":                    1,
+		"internal/extmgr/standard_builtin.go addStandardBuiltin":            1,
+		"internal/extmgr/standard_builtin.go AddStandardBuiltin":            1,
+		"internal/extmgr/builtin_program_registry.go AddBuiltinTranslated":  1,
+		"internal/extmgr/imessage_extension.go AddBuiltinTranslated":        1,
+		"internal/extmgr/voice_extension.go AddBuiltinTranslated":           2,
+		"internal/extension/registry.go addBuiltin":                         3,
 	}
 	for _, problem := range builtinStandardProblems(t, serverDir, serverGoFiles(t), readList(t, "builtin_standard.txt"), remaining) {
 		t.Error(problem)
@@ -307,23 +299,23 @@ func extensionConstant(tree *sourceTree, pkg *sourcePackage, name string) string
 
 func TestBuiltinStandardPlanted(t *testing.T) {
 	// Use a real extension and manifest with a small, independent composition root.
-	const source = `//go:build !persona_core_only && !persona_without_cache_monitor
+	const source = `//go:build !persona_core_only && !persona_without_lark
 
 package all
 
 import (
-	ext "github.com/nwverse/persona/server/extensions/cache-monitor"
+	ext "github.com/nwverse/persona/server/extensions/lark"
 	be "github.com/nwverse/persona/server/internal/builtinext"
 )
 
 func init() {
 	be.RegisterStandard(be.StandardExtension{
-		Module: "cache-monitor", Subcommand: "cache-monitor", Manifest: ext.Manifest, Run: ext.Run,
+		Module: "lark", Subcommand: "lark", Manifest: ext.Manifest, Run: ext.Run,
 	})
 }
 `
 	const file = modulesAll + "/sample.go"
-	listed := []string{"cache-monitor"}
+	listed := []string{"lark"}
 	for _, tc := range []struct {
 		name, path, body string
 		allowed          []string
@@ -332,8 +324,8 @@ func init() {
 		{"listed", file, source, listed, ""},
 		{"unlisted", file, source, nil, "absent from testdata/builtin_standard.txt"},
 		{"duplicate", file, source + source[strings.Index(source, "func init"):], listed, "already registered"},
-		{"stale", file, source, []string{"cache-monitor", "missing"}, "stale or duplicate"},
-		{"wrong module", file, strings.Replace(source, `Module: "cache-monitor"`, `Module: "other"`, 1), listed, "Module must match"},
+		{"stale", file, source, []string{"lark", "missing"}, "stale or duplicate"},
+		{"wrong module", file, strings.Replace(source, `Module: "lark"`, `Module: "other"`, 1), listed, "Module must match"},
 		{"wrong runner", file, strings.Replace(source, "Run: ext.Run", "Run: other.Run", 1), listed, "Run must come from"},
 		{"default on", file, strings.Replace(source, "Run: ext.Run,", "Run: ext.Run, EnabledByDefault: true,", 1), listed, "EnabledByDefault must be false"},
 		{"core only", file, strings.Replace(source, "!persona_core_only", "persona_core_only", 1), listed, "must be present by default"},

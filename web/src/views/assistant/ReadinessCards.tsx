@@ -6,12 +6,27 @@
 // its own). "Add computer" and "Confirm computer" open the
 // machines page's own flow (views/machines/AddComputer.tsx) in place where the hub has it (machines_add, machine_trust).
 import { useEffect, useRef, useState } from "react";
-import { actionLabel, knownAction, runAction, stepActions, type CodedFailure, type HelpTopic, type ReadinessStep } from "../../lib/readiness";
+import {
+  AGENT_CLI_CATALOG,
+  agentCLICatalogItem,
+  agentCLIErrorText,
+  classifyAgentCLIUnavailable,
+  fetchAgentCLIInstallStatus,
+  startAgentCLIInstall,
+  switchMainChatToInstalledCLI,
+  type AgentCLIInstallState,
+  type InstallableAgentCLIId,
+} from "../../lib/agent-cli-install";
+import { actionLabel, knownAction, refreshReadiness, runAction, stepActions, type CodedFailure, type HelpTopic, type ReadinessStep } from "../../lib/readiness";
 import { Button, cx } from "../../ui/atoms";
 import { ErrorDetailsText, ErrorNotice } from "../../ui/ErrorNotice";
 import { Icon, type IconName } from "../../ui/icons";
 import { t } from "../../i18n";
 import { preloadHelp, STEP_TITLE, type ReadinessGate } from "./Readiness";
+
+const CLAUDE_INSTALL_POLL_MS = 2_000;
+const CARD_ALT_CLIS: readonly InstallableAgentCLIId[] = ["codex", "opencode"];
+const CARD_CLI_ACTION_PREFIX = "install_cli:";
 
 function stepIcon(step: ReadinessStep): IconName {
   if (step.id === "computer") return "machine";
@@ -22,11 +37,157 @@ function stepIcon(step: ReadinessStep): IconName {
 /** The first missing step: its title and line from the hub, its button and the other ways (alt_actions). */
 export function ReadinessCard({ gate }: { gate: ReadinessGate }) {
   const step = gate.step;
+  const machineId = step?.machine || gate.readiness?.machine?.id || "";
+  const canAutoInstallCLI = Boolean(step && step.id === "claude" && step.code === "claude_missing" && machineId);
+  const [installState, setInstallState] = useState<AgentCLIInstallState | null>(null);
+  const [switchedMain, setSwitchedMain] = useState(false);
+  const [installError, setInstallError] = useState("");
+  const [autoUnsupported, setAutoUnsupported] = useState(false);
+  const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    setInstallState(null);
+    setSwitchedMain(false);
+    setInstallError("");
+    setAutoUnsupported(false);
+    return () => {
+      if (pollRef.current) clearTimeout(pollRef.current);
+      abortRef.current?.abort();
+    };
+  }, [machineId, step?.code]);
+
   if (!step) return null;
-  const act = (id: string) => runAction(id, { launcher: step.launcher, onHelp: gate.help, onConfirm: gate.confirm, onPickModel: gate.onPickModel });
-  const [main, alts] = stepActions(step, gate.picked);
+  const runStepAction = (id: string) => runAction(id, { launcher: step.launcher, code: step.code, onHelp: gate.help, onConfirm: gate.confirm, onPickModel: gate.onPickModel });
+  const [main, rawAlts] = stepActions(step, gate.picked);
+  // Defense in depth: on claude_missing, never offer connect_model on the card even if talking to an older hub.
+  const alts = step.code === "claude_missing" ? rawAlts.filter((id) => id !== "connect_model") : rawAlts;
   const problem = step.state === "problem";
   const probe = gate.readiness?.probe;
+  const installing = installState?.state === "installing";
+  const installed = installState?.state === "installed";
+  const activeCli = installState?.cli ?? "claude";
+  const activeCliName = agentCLICatalogItem(activeCli).name;
+
+  const stopInstallPoll = () => {
+    if (pollRef.current) {
+      clearTimeout(pollRef.current);
+      pollRef.current = null;
+    }
+    abortRef.current?.abort();
+    abortRef.current = null;
+  };
+
+  const finishCLIInstall = async (mid: string, cli: InstallableAgentCLIId) => {
+    setInstallError("");
+    const switched = await switchMainChatToInstalledCLI(mid, cli);
+    setSwitchedMain(switched);
+    void refreshReadiness({ changed: true });
+  };
+
+  const pollCLIInstall = (mid: string, cli: InstallableAgentCLIId) => {
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    const tick = async () => {
+      try {
+        const rep = await fetchAgentCLIInstallStatus(mid, { cli, invalidateIfInstalled: true, signal: ctrl.signal });
+        if (ctrl.signal.aborted) return;
+        const cl = rep.clis.find((c) => c.cli === cli);
+        if (!cl) return;
+        setInstallState(cl);
+        if (cl.state === "installing") {
+          pollRef.current = setTimeout(() => void tick(), CLAUDE_INSTALL_POLL_MS);
+          return;
+        }
+        if (cl.state === "installed") {
+          await finishCLIInstall(mid, cli);
+          return;
+        }
+        if (cl.state === "failed") {
+          setInstallError(cl.error || t("assistant-readiness.auto_install_claude_failed", { error: "" }));
+        }
+      } catch (err) {
+        if (ctrl.signal.aborted) return;
+        const unavail = classifyAgentCLIUnavailable(err);
+        if (unavail === "old_node" || unavail === "old_hub") {
+          setAutoUnsupported(true);
+          setInstallState(null);
+          gate.help("install_claude");
+          return;
+        }
+        setInstallError(agentCLIErrorText(err));
+        setInstallState({ cli, state: "failed" });
+      }
+    };
+    pollRef.current = setTimeout(() => void tick(), CLAUDE_INSTALL_POLL_MS);
+  };
+
+  const runAutoInstallCLI = async (cli: InstallableAgentCLIId) => {
+    if (!machineId || installing) return;
+    stopInstallPoll();
+    setInstallError("");
+    setSwitchedMain(false);
+    setInstallState({ cli, state: "installing" });
+    try {
+      const st = await startAgentCLIInstall(machineId, cli);
+      setInstallState(st);
+      if (st.state === "installed") {
+        await finishCLIInstall(machineId, cli);
+      } else if (st.state === "failed") {
+        setInstallError(st.error || "");
+      } else {
+        pollCLIInstall(machineId, cli);
+      }
+    } catch (err) {
+      const unavail = classifyAgentCLIUnavailable(err);
+      if (unavail === "old_node" || unavail === "old_hub") {
+        setAutoUnsupported(true);
+        setInstallState(null);
+        gate.help("install_claude");
+        return;
+      }
+      setInstallState({ cli, state: "failed" });
+      setInstallError(agentCLIErrorText(err));
+    }
+  };
+
+  const showAutoPrimary = canAutoInstallCLI && main === "install_claude" && !autoUnsupported;
+  const MANUAL_HELP_ID = "install_claude_manual";
+  const cliIdOf = (id: string): InstallableAgentCLIId | null =>
+    id.startsWith(CARD_CLI_ACTION_PREFIX) ? (id.slice(CARD_CLI_ACTION_PREFIX.length) as InstallableAgentCLIId) : null;
+  const act = (id: string) => {
+    if (id === MANUAL_HELP_ID) {
+      runStepAction("install_claude");
+      return;
+    }
+    const altCli = cliIdOf(id);
+    if (showAutoPrimary && altCli) {
+      void runAutoInstallCLI(altCli);
+      return;
+    }
+    if (showAutoPrimary && id === "install_claude") {
+      void runAutoInstallCLI("claude");
+      return;
+    }
+    runStepAction(id);
+  };
+  const labelFor = (id: string) => {
+    if (id === MANUAL_HELP_ID) return actionLabel("install_claude");
+    const altCli = cliIdOf(id);
+    if (altCli) {
+      const item = AGENT_CLI_CATALOG.find((x) => x.id === altCli)!;
+      if (installing && activeCli === altCli) return t("assistant-readiness.auto_installing_cli", { name: item.name });
+      return t("assistant-readiness.auto_install_cli", { name: item.name });
+    }
+    if (!showAutoPrimary || id !== "install_claude") return actionLabel(id);
+    if (installing && activeCli === "claude") return t("assistant-readiness.auto_installing_claude");
+    if (installState?.state === "failed" && activeCli === "claude") return t("assistant-readiness.auto_install_claude_retry");
+    return t("assistant-readiness.auto_install_claude");
+  };
+  const shownAlts = showAutoPrimary
+    ? [...CARD_ALT_CLIS.map((cliId) => `${CARD_CLI_ACTION_PREFIX}${cliId}`), MANUAL_HELP_ID, ...alts]
+    : alts;
+
   return (
     <div
       // a new key replays the nudge: Enter while blocked lights the card up (and gives it a small shake)
@@ -45,6 +206,20 @@ export function ReadinessCard({ gate }: { gate: ReadinessGate }) {
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className={STEP_TITLE}>{step.title || t("assistant-readiness.one_more_step")}</span>
         {step.detail && <span className="text-tree-row leading-relaxed text-ink-2">{step.detail}</span>}
+        {installed && (
+          <span data-testid="readiness-claude-installed" className="text-tree-row leading-relaxed text-green">
+            {switchedMain
+              ? t("assistant-readiness.auto_install_cli_switched", { name: activeCliName })
+              : installState?.version
+                ? t("assistant-readiness.auto_install_cli_done", { name: activeCliName, version: installState.version })
+                : t("assistant-readiness.auto_install_cli_done_no_ver", { name: activeCliName })}
+          </span>
+        )}
+        {installError && !installing && (
+          <span data-testid="readiness-claude-install-error" className="text-tree-row leading-relaxed text-red">
+            {t("assistant-readiness.auto_install_claude_failed", { error: installError })}
+          </span>
+        )}
         {gate.probeError && !gate.probing ? (
           <span data-testid="readiness-probe" data-failed="" className="text-tree-row leading-relaxed text-red">
             {t("assistant-readiness.probe_failed", { error: gate.probeError })}
@@ -60,15 +235,32 @@ export function ReadinessCard({ gate }: { gate: ReadinessGate }) {
         {(main || alts.length > 0) && (
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             {main && (
-              <Button tone="primary" busy={main === "test_assistant" && gate.probing} onClick={() => act(main)}>
-                {actionLabel(main)}
+              <Button
+                testId={showAutoPrimary ? "readiness-auto-install-claude" : undefined}
+                tone="primary"
+                busy={(main === "test_assistant" && gate.probing) || (showAutoPrimary && installing && activeCli === "claude")}
+                disabled={showAutoPrimary && (installed || (installing && activeCli !== "claude"))}
+                onClick={() => act(main)}
+              >
+                {labelFor(main)}
               </Button>
             )}
-            {alts.map((id) => (
-              <Button key={id} tone="quiet" busy={id === "test_assistant" && gate.probing} onClick={() => act(id)}>
-                {actionLabel(id)}
-              </Button>
-            ))}
+            {shownAlts.map((id) => {
+              const altCli = cliIdOf(id);
+              const thisBusy = Boolean(altCli && installing && activeCli === altCli);
+              return (
+                <Button
+                  key={id}
+                  testId={altCli ? `readiness-auto-install-${altCli}` : undefined}
+                  tone={altCli ? "secondary" : "quiet"}
+                  busy={(id === "test_assistant" && gate.probing) || thisBusy}
+                  disabled={Boolean(altCli && (installed || (installing && !thisBusy)))}
+                  onClick={() => act(id)}
+                >
+                  {labelFor(id)}
+                </Button>
+              );
+            })}
           </div>
         )}
       </div>
@@ -131,7 +323,7 @@ export function FailureCard({ failure, onClose, onHelp, onConfirm, onRetry }: { 
             </Button>
           )}
           {action && (
-            <Button tone="primary" size="sm" className="touch-hit" onClick={() => runAction(action, { launcher: failure.launcher, onHelp, onConfirm })}>
+            <Button tone="primary" size="sm" className="touch-hit" onClick={() => runAction(action, { launcher: failure.launcher, code: failure.code, onHelp, onConfirm })}>
               {actionLabel(action)}
             </Button>
           )}

@@ -78,7 +78,7 @@ func (p *Plugin) startScan(s state, months int, keys []string) (*scanJob, error)
 	if jobRunning(p.refresh) {
 		return nil, coded("busy", s.t("refresh_running"))
 	}
-	job := &scanJob{done: make(chan struct{}), report: scanReport{Started: p.now(), Months: months, Phase: "starting", Cards: keys}}
+	job := &scanJob{done: make(chan struct{}), report: scanReport{Started: p.now(), Months: months, Phase: "starting", Cards: slices.Clone(keys)}}
 	p.job = job
 	go func() {
 		defer close(job.done)
@@ -140,6 +140,7 @@ func (p *Plugin) runScan(ctx context.Context, s state, job *scanJob, months int,
 	}
 	var committedChats map[string]string
 	allOutwardOK := false
+	chatsComplete := false
 	if len(tiers) > 0 {
 		outRes, err := p.scanOutward(ctx, s, job, scrub, since, now, rep, use, tiers)
 		if err != nil {
@@ -154,6 +155,7 @@ func (p *Plugin) runScan(ctx context.Context, s state, job *scanJob, months int,
 			}
 			committedChats = outRes.chatWM
 			allOutwardOK = outRes.allTiersOK
+			chatsComplete = outRes.chatsComplete
 			drafts = append(drafts, outRes.drafts...)
 		}
 	}
@@ -167,10 +169,13 @@ func (p *Plugin) runScan(ctx context.Context, s state, job *scanJob, months int,
 	}
 	askQuestions(drafts, s.lang, rep.Counts["chats_reach_unknown"] > 0)
 	for _, d := range drafts {
-		if old, _ := loadDraft(s.st, d.Key); old != nil {
-			d.Saved = old.Saved
-		}
-		if err := s.st.Save(store.Card(d.Key), d); err != nil {
+		draft := d
+		if err := p.mergeDraft(s.st, draft.Key, func(old *cards.Draft) (*cards.Draft, bool) {
+			if old != nil {
+				draft.Saved = old.Saved
+			}
+			return draft, true
+		}); err != nil {
 			return err
 		}
 	}
@@ -195,13 +200,13 @@ func (p *Plugin) runScan(ctx context.Context, s state, job *scanJob, months int,
 				cur.Chats[id] = day
 			}
 		}
-		if allOutwardOK && now.After(cur.LastChatsScan) {
+		if allOutwardOK && chatsComplete && now.After(cur.LastChatsScan) {
 			cur.LastChatsScan = now
 		}
 		if cur.FirstScan.IsZero() {
 			cur.FirstScan = now
 		}
-		if toOwnerOK && allOutwardOK && now.After(cur.LastScan) {
+		if toOwnerOK && allOutwardOK && chatsComplete && now.After(cur.LastScan) {
 			cur.LastScan = now
 		}
 	}); err != nil {
@@ -210,12 +215,31 @@ func (p *Plugin) runScan(ctx context.Context, s state, job *scanJob, months int,
 	return nil
 }
 
+// mergeDraft updates cards/<key>.json atomically under cardMu so concurrent scans and save/apply transitions never
+// clobber each other's draft contents or Saved card id.
+func (p *Plugin) mergeDraft(st *store.Store, key string, update func(*cards.Draft) (*cards.Draft, bool)) error {
+	p.cardMu.Lock()
+	defer p.cardMu.Unlock()
+	cur, err := loadDraft(st, key)
+	if err != nil {
+		return err
+	}
+	next, save := update(cur)
+	if !save || next == nil {
+		return nil
+	}
+	return st.Save(store.Card(key), next)
+}
+
 // mergeWatermarks updates watermarks.json atomically under wmMu so concurrent scans or refreshes never clobber
 // each other's per-conversation or per-chat progress.
 func (p *Plugin) mergeWatermarks(st *store.Store, update func(*watermarks)) error {
 	p.wmMu.Lock()
 	defer p.wmMu.Unlock()
-	wm := loadWatermarks(st)
+	wm, err := loadWatermarksErr(st)
+	if err != nil {
+		return err
+	}
 	update(&wm)
 	return st.Save(store.Watermarks, wm)
 }
@@ -251,10 +275,11 @@ func (p *Plugin) scanToOwner(ctx context.Context, s state, job *scanJob, scrub *
 }
 
 type outwardScanResult struct {
-	drafts       []*cards.Draft
-	tierFailures map[string]error
-	chatWM       map[string]string
-	allTiersOK   bool
+	drafts        []*cards.Draft
+	tierFailures  map[string]error
+	chatWM        map[string]string
+	allTiersOK    bool
+	chatsComplete bool
 }
 
 // scanOutward drafts the outward cards named by tiers ("my voice · casual" and "· formal") from the lines the owner
@@ -271,7 +296,7 @@ func (p *Plugin) scanOutward(ctx context.Context, s state, job *scanJob, scrub *
 	}
 	job.phase("reading_chats")
 	wm := watermarks{Chats: map[string]string{}}
-	lines, err := collectAsOwner(ctx, s, since, &wm, false, rep)
+	lines, complete, err := collectAsOwner(ctx, s, since, &wm, false, rep)
 	if err != nil {
 		return outwardScanResult{}, err
 	}
@@ -291,10 +316,11 @@ func (p *Plugin) scanOutward(ctx context.Context, s state, job *scanJob, scrub *
 		committedChats = chatsForSettings(lines, wm.Chats, succeededSettings)
 	}
 	return outwardScanResult{
-		drafts:       ds,
-		tierFailures: tierErrs,
-		chatWM:       committedChats,
-		allTiersOK:   allTiersOK,
+		drafts:        ds,
+		tierFailures:  tierErrs,
+		chatWM:        committedChats,
+		allTiersOK:    allTiersOK,
+		chatsComplete: complete,
 	}, nil
 }
 
@@ -536,6 +562,7 @@ func group(ctx context.Context, s state, scrub *clean.Scrubber, items []weigh.It
 			style = append(style, it)
 		}
 	}
+	sort.SliceStable(style, func(i, j int) bool { return style[i].Date < style[j].Date })
 	if len(style) > maxGroupItems {
 		style = style[len(style)-maxGroupItems:] // the newest
 	}
@@ -637,7 +664,7 @@ func draftToOwner(ctx context.Context, s state, scrub *clean.Scrubber, items []w
 	if err != nil {
 		return nil, usage, err
 	}
-	out := weigh.Decide(groups, weigh.DefaultPolicy(now))
+	out := weigh.Decide(groups, weigh.DefaultPolicy(now.In(s.tz)))
 	d := &cards.Draft{Key: cards.ToOwner, Name: cards.NameOf(cards.ToOwner, s.lang), Lang: string(s.lang), Source: "from_history",
 		DefaultUse: cards.DefaultUseOf(cards.ToOwner), Examples: examples, At: now}
 	for _, r := range out.Rules {

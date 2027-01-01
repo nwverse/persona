@@ -5,18 +5,17 @@ import persona.core.contracts.ExternalDirection
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
 
 /**
  * What a current leader's row shows of its direction (#4352, #6626), from `GET /api/v1/assistant/directions/tree`:
  * [running], anything under it at work (its row's one activity mark), and [needsYou], its tasks waiting on the user (its
- * 「等你 N」). No working count: the mark says it.
+ * 「等你 N」). No working count: the mark says it. [canWait] lists deferred owner decisions neutrally and is never part
+ * of [needsYou].
  */
-@Serializable
 data class LeaderCounts(
     val running: Boolean = false,
-    @SerialName("needs_you") val needsYou: Int = 0,
+    val needsYou: Int = 0,
+    val canWait: Int = 0,
 )
 
 data class AssistantSnapshot(
@@ -69,8 +68,6 @@ data class AssistantSnapshot(
     val intelligentUiV1: Boolean? = null,
     /** The selected assistant's collaboration roles trial. Null until confirmed or on an older hub. */
     val collaborationRoles: Boolean? = null,
-    /** Assistant-scoped Tasks Kernel preference. Absent on older assistants. */
-    val tasksKernel: Boolean? = null,
     /**
      * Ordered ordinary pinned conversations for this manager (newest first, #31269).
      * Independent of direction `leaders` and `preferences.pins.sessions`.
@@ -92,13 +89,12 @@ data class AssistantSnapshot(
      * id: its spinner while anything under it runs, 「等你 N」. The secretary group is not a leader; empty from an older hub.
      */
     val leaderCounts: Map<String, LeaderCounts>
-        get() = directionTree?.leaders.orEmpty().associate { it.id to LeaderCounts(it.running, it.counts.needsYou) }
+        get() = directionTree?.leaders.orEmpty().associate { it.id to LeaderCounts(it.running, it.counts.needsYou, it.counts.canWait) }
 
     /** Explicit outside metadata only; target fields without `external: true` never make a direction visible. */
     fun externalDirection(id: String): ExternalDirection? =
         if (directionTree != null) directionTree.direction(id)?.external else externalDirections[id]
 
-    val tasksKernelEnabled: Boolean get() = tasksKernel == true
     /** Effective chat timeline highlights mode; absent/null on older hubs safely degrades to false. */
     val timelineHighlightsEnabled: Boolean get() = timelineHighlights == true
     /** Effective Agents Highlights tab mode; absent/null on older hubs safely degrades to false. */

@@ -17,8 +17,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const (
@@ -181,18 +181,19 @@ type cuaMCPClient struct {
 	ensureMu sync.Mutex // serializes process start/restart so concurrent callers never double-spawn
 	wmu      sync.Mutex // serializes writes to stdin
 
-	mu        sync.Mutex
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	wait      chan struct{}
-	pending   map[int64]chan cuaMCPMessage
-	next      int64
-	failed    error
-	everReady bool
-	closed    bool
-	inFlight  int
-	lastUsed  time.Time
-	idleTimer *time.Timer
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	wait        chan struct{}
+	pending     map[int64]chan cuaMCPMessage
+	next        int64
+	failed      error
+	everReady   bool
+	unsupported bool
+	closed      bool
+	inFlight    int
+	lastUsed    time.Time
+	idleTimer   *time.Timer
 }
 
 func newCuaMCPClient(bin string, sig cuaBinSig, idleTimeout, handshakeTimeout time.Duration, startCmd func(string) *exec.Cmd) *cuaMCPClient {
@@ -225,6 +226,9 @@ var cuaReadOnlyTools = map[string]bool{
 func (c *cuaMCPClient) acquire() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.unsupported {
+		return errCuaMCPUnsupported
+	}
 	if c.closed {
 		return errCuaMCPEnded
 	}
@@ -326,7 +330,7 @@ func (c *cuaMCPClient) callOnce(ctx context.Context, tool string, input json.Raw
 	select {
 	case msg := <-ch:
 		if msg.Error != nil {
-			return nil, nil, fmt.Errorf("cua-driver %s: %s", tool, nodekit.FirstLine(msg.Error.Message))
+			return nil, nil, fmt.Errorf("cua-driver %s: %s", tool, textfmt.DiagnosticFirstLine(msg.Error.Message))
 		}
 		res, rawImg, err := cuaMCPToolResult(tool, msg.Result)
 		return res, rawImg, err
@@ -336,7 +340,7 @@ func (c *cuaMCPClient) callOnce(ctx context.Context, tool string, input json.Raw
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, nil, fmt.Errorf("cua-driver %s: timed out after %s", tool, computerCallTimeout.String())
 		}
-		return nil, nil, fmt.Errorf("cua-driver %s: %s", tool, nodekit.FirstLine(ctx.Err().Error()))
+		return nil, nil, fmt.Errorf("cua-driver %s: %s", tool, textfmt.DiagnosticFirstLine(ctx.Err().Error()))
 	}
 }
 
@@ -346,6 +350,10 @@ func (c *cuaMCPClient) ensure(ctx context.Context) error {
 	defer c.ensureMu.Unlock()
 
 	c.mu.Lock()
+	if c.unsupported {
+		c.mu.Unlock()
+		return errCuaMCPUnsupported
+	}
 	if c.closed {
 		c.mu.Unlock()
 		return errCuaMCPEnded
@@ -378,6 +386,9 @@ func (c *cuaMCPClient) ensure(ctx context.Context) error {
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		if !everReady {
+			c.mu.Lock()
+			c.unsupported = true
+			c.mu.Unlock()
 			return errCuaMCPUnsupported
 		}
 		return fmt.Errorf("start cua-driver mcp: %w", err)
@@ -439,6 +450,9 @@ func (c *cuaMCPClient) ensure(ctx context.Context) error {
 		// A binary that has never completed initialize and exits immediately, refuses initialize, or prints non-MCP
 		// output does not support `cua-driver mcp`; fall back cleanly to one-shot `cua-driver call`.
 		if !everReady && (errors.Is(err, errCuaMCPEnded) || errors.Is(err, errCuaMCPUnsupported) || errors.Is(rerr, errCuaBadMCPFrame)) {
+			c.mu.Lock()
+			c.unsupported = true
+			c.mu.Unlock()
 			return errCuaMCPUnsupported
 		}
 		return err
@@ -702,7 +716,7 @@ func cuaMCPToolResult(tool string, raw json.RawMessage) (*proto.ComputerResult, 
 		if msg == "" {
 			msg = "tool call failed"
 		}
-		return nil, nil, fmt.Errorf("cua-driver %s: %s", tool, nodekit.FirstLine(msg))
+		return nil, nil, fmt.Errorf("cua-driver %s: %s", tool, textfmt.DiagnosticFirstLine(msg))
 	}
 
 	// Newer Cua Driver releases answer list_windows, list_apps and similar tools with a prose summary in the text

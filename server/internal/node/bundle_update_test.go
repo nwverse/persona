@@ -8,27 +8,32 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/resident/update"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func TestBundleUpdatePrepareParkCancelAndTTLExpiry(t *testing.T) {
-	oldMark := markRestartHook
-	var markCount int
-	var markMu sync.Mutex
-	markRestartHook = func() error {
-		markMu.Lock()
-		markCount++
-		markMu.Unlock()
-		return nil
+// bundleSock runs one bundle_update.* call on reload, as its socket does.
+func bundleSock(t *testing.T, reload *ResidentReload, kind, input string) map[string]any {
+	t.Helper()
+	resp, _, handled := reload.bundleUpdate().HandleSock(t.Context(), kind, json.RawMessage(input))
+	if !handled {
+		t.Fatalf("%s was not handled", kind)
 	}
-	t.Cleanup(func() { markRestartHook = oldMark })
+	return resp.(map[string]any)
+}
 
+// The real resident behind the park: its managers are told, and its admission closes and opens again. The park's own
+// rules and its time limit are nodeupdate's (mac_bundle_park_test.go).
+func TestBundleUpdatePrepareClosesTheResidentUntilCancel(t *testing.T) {
+	t.Setenv("PERSONA_HOME", t.TempDir())
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
@@ -57,21 +62,16 @@ func TestBundleUpdatePrepareParkCancelAndTTLExpiry(t *testing.T) {
 	go func() { _ = peer.Serve(ctx, a) }()
 	go func() { _ = manager.Serve(ctx, b) }()
 
-	reload := &ResidentReload{}
+	reload := &ResidentReload{bundle: nodeupdate.NewBundlePark(nil)}
 	reload.peer(peer, func() { _ = a.Close() })
 
-	token, err := reload.PrepareBundleUpdate(ctx, 2*time.Second, 5*time.Second)
-	if err != nil || token == "" {
-		t.Fatalf("PrepareBundleUpdate = (%q, %v), want non-empty token", token, err)
+	prep := bundleSock(t, reload, "bundle_update.prepare", `{"handoff_grace_seconds":2,"park_ttl_seconds":5}`)
+	token, _ := prep["token"].(string)
+	if prep["ok"] != true || token == "" {
+		t.Fatalf("prepare = %v, want a token", prep)
 	}
-	if !reload.BundleParked() {
-		t.Fatal("expected BundleParked() == true after PrepareBundleUpdate")
-	}
-	markMu.Lock()
-	gotMarks := markCount
-	markMu.Unlock()
-	if gotMarks != 1 {
-		t.Fatalf("MarkRestart calls = %d, want 1", gotMarks)
+	if _, err := os.Stat(nodeclient.RestartMarkPath()); err != nil {
+		t.Fatalf("no restart mark: %v", err)
 	}
 	select {
 	case <-restarting:
@@ -93,22 +93,8 @@ func TestBundleUpdatePrepareParkCancelAndTTLExpiry(t *testing.T) {
 		t.Fatal("enterHeadless() succeeded while parked for bundle update")
 	}
 
-	// Idempotent re-prepare returns the same token without re-draining.
-	again, err := reload.PrepareBundleUpdate(ctx, 2*time.Second, 5*time.Second)
-	if err != nil || again != token {
-		t.Fatalf("idempotent PrepareBundleUpdate = (%q, %v), want %q", again, err, token)
-	}
-	if reload.CancelBundlePark("wrong-token") {
-		t.Fatal("CancelBundlePark accepted wrong token")
-	}
-	if !reload.BundleParked() {
-		t.Fatal("park cleared after wrong token")
-	}
-	if !reload.CancelBundlePark(token) {
-		t.Fatal("CancelBundlePark(token) = false, want true")
-	}
-	if reload.BundleParked() {
-		t.Fatal("expected BundleParked() == false after cancel")
+	if got := bundleSock(t, reload, "bundle_update.cancel", `{"token":"`+token+`"}`); got["canceled"] != true {
+		t.Fatalf("cancel = %v", got)
 	}
 	select {
 	case v := <-barriers:
@@ -120,32 +106,6 @@ func TestBundleUpdatePrepareParkCancelAndTTLExpiry(t *testing.T) {
 	}
 	if leave, err := reload.enter(); err != nil {
 		t.Fatalf("enter() after cancel failed: %v", err)
-	} else {
-		leave()
-	}
-
-	// Bounded park TTL automatically resumes and cancels the restart barrier if swap never finishes.
-	ttlToken, err := reload.PrepareBundleUpdate(ctx, time.Second, 20*time.Millisecond)
-	if err != nil || ttlToken == "" {
-		t.Fatalf("TTL PrepareBundleUpdate = (%q, %v)", ttlToken, err)
-	}
-	<-restarting
-	if v := <-barriers; !v {
-		t.Fatal("expected restart_barrier=true on second prepare")
-	}
-	select {
-	case v := <-barriers:
-		if v {
-			t.Fatal("expected restart_barrier=false after TTL expiry")
-		}
-	case <-ctx.Done():
-		t.Fatal("park TTL did not expire and cancel barrier")
-	}
-	if reload.BundleParked() {
-		t.Fatal("expected BundleParked() == false after TTL expiry")
-	}
-	if leave, err := reload.enter(); err != nil {
-		t.Fatalf("enter() after TTL expiry failed: %v", err)
 	} else {
 		leave()
 	}
@@ -177,13 +137,9 @@ func sendSockLine(t *testing.T, serve func(net.Conn), line string) map[string]an
 }
 
 func TestBundleUpdateCommitExitOverActiveAndStandbySockets(t *testing.T) {
-	oldMark := markRestartHook
-	markRestartHook = func() error { return nil }
-	t.Cleanup(func() { markRestartHook = oldMark })
-
-	reload := &ResidentReload{}
+	t.Setenv("PERSONA_HOME", t.TempDir())
 	exitCh := make(chan struct{}, 2)
-	reload.SetBundleExit(func() { exitCh <- struct{}{} })
+	reload := &ResidentReload{bundle: nodeupdate.NewBundlePark(func() { exitCh <- struct{}{} })}
 
 	n := assistantNode(t)
 	n.Program = nodeproto.ProgramPersonaNode
@@ -240,9 +196,9 @@ func TestBundleUpdateCommitExitOverActiveAndStandbySockets(t *testing.T) {
 		}
 
 		// Busy assistant refuses unparked commit_exit.
-		busyProc := &assistantProc{id: "busy-bundle-check", agent: "claude", busy: true, exited: make(chan struct{})}
-		liveAssistants.Store(busyProc, struct{}{})
-		defer liveAssistants.Delete(busyProc)
+		busyProc := testProcAt(agentexec.ProcessStart{ID: "busy-bundle-check", Agent: "claude"}, agentexec.ProcessRun{Busy: true}, modelExecution{})
+		busyProc.Lives()
+		defer busyProc.Gone()
 
 		refused := sendSockLine(t, func(c net.Conn) { sb.serve(t.Context(), c) }, `{"kind":"bundle_update.commit_exit"}`)
 		if refused["ok"] != false {
@@ -251,53 +207,22 @@ func TestBundleUpdateCommitExitOverActiveAndStandbySockets(t *testing.T) {
 	})
 }
 
-func TestBundleUpdateNodeInfoCapabilitiesAndTriggerRPC(t *testing.T) {
+func TestBundleUpdateNodeInfoAndCapabilities(t *testing.T) {
 	home := t.TempDir()
 	n := assistantNode(t)
 	n.home = home
 	n.dir = filepath.Join(home, ".persona")
-	n.bundleOS = "darwin"
-	n.exe = "/Applications/Persona Link.app/Contents/Helpers/persona-node"
-
-	var gotBundle, gotChannel string
-	n.launchBundleUpdate = func(_ context.Context, bundlePath, channel string) error {
-		gotBundle, gotChannel = bundlePath, channel
-		return nil
-	}
-
-	info := n.info(t.Context())
-	if info.UpdateManagedBy != proto.UpdateManagedByPersonaLinkApp {
-		t.Fatalf("UpdateManagedBy = %q, want %q", info.UpdateManagedBy, proto.UpdateManagedByPersonaLinkApp)
-	}
-	if !slices.Contains(info.Capabilities, nodeproto.MacBundleUpdate) {
-		t.Fatalf("Capabilities missing %q: %v", nodeproto.MacBundleUpdate, info.Capabilities)
-	}
-
-	rawRes, err := n.handleUpdate(t.Context(), nodeproto.MethodUpdateTriggerBundle, json.RawMessage(`{"channel":"beta"}`))
-	if err != nil {
-		t.Fatalf("handleUpdate(trigger_bundle) error: %v", err)
-	}
-	res, ok := rawRes.(proto.NodeUpdateTriggerBundleResult)
-	if !ok || !res.Triggered {
-		t.Fatalf("trigger_bundle result = %#v", rawRes)
-	}
-	if gotBundle != "/Applications/Persona Link.app" || gotChannel != "beta" {
-		t.Fatalf("launch args = (%q, %q), want (/Applications/Persona Link.app, beta)", gotBundle, gotChannel)
-	}
-
-	if _, err := n.handleUpdate(t.Context(), nodeproto.MethodUpdateTriggerBundle, json.RawMessage(`{"channel":"evil://payload"}`)); err == nil {
-		t.Fatal("accepted invalid channel in trigger_bundle")
-	}
-
-	n.exe = "/usr/local/bin/personad"
-	plainInfo := n.info(t.Context())
-	if plainInfo.UpdateManagedBy != "" {
-		t.Fatalf("non-bundle UpdateManagedBy = %q, want empty", plainInfo.UpdateManagedBy)
-	}
-	if slices.Contains(plainInfo.Capabilities, nodeproto.MacBundleUpdate) {
-		t.Fatalf("non-bundle advertised %q", nodeproto.MacBundleUpdate)
-	}
-	if _, err := n.handleUpdate(t.Context(), nodeproto.MethodUpdateTriggerBundle, json.RawMessage(`{}`)); err == nil {
-		t.Fatal("non-bundle node allowed trigger_bundle")
+	for exe, want := range map[string]proto.UpdateManagedBy{
+		"/Applications/Persona Link.app/Contents/Helpers/persona-node": proto.UpdateManagedByPersonaLinkApp,
+		"/usr/local/bin/personad":                                      "",
+	} {
+		n.updater = update.NewService(n, nil, nodeupdate.NewAppBundle("darwin", exe), n.logf)
+		info := n.info(t.Context())
+		if info.UpdateManagedBy != want {
+			t.Fatalf("%s: UpdateManagedBy = %q, want %q", exe, info.UpdateManagedBy, want)
+		}
+		if got := slices.Contains(info.Capabilities, nodeproto.MacBundleUpdate); got != (want != "") {
+			t.Fatalf("%s: %q announced %v: %v", exe, nodeproto.MacBundleUpdate, got, info.Capabilities)
+		}
 	}
 }

@@ -12,6 +12,8 @@ import (
 )
 
 const (
+	// Use the persisted binding time so a restart cannot extend the startup window.
+	receiptStartupGrace = 2 * time.Minute
 	// ReceiptNudgeMax bounds the automatic reminders for one stage round that stopped without a receipt.
 	ReceiptNudgeMax = 2
 	// ReceiptNudgeDelay is the quiet period between reminders before the next observation is due.
@@ -60,6 +62,11 @@ func factsBlockAuto(f TaskFacts) bool {
 		f.Waiting || f.DecisionOpen || f.OwnerHeld
 }
 
+// factsBlockReminder reports whether task facts keep the manager from asking for a missing receipt or a result: also
+// while the owner checks work the supervisor accepted. That check is no reason to hold back a handoff (factsBlockAuto),
+// since the owner's own feedback goes out through one while the check is still open.
+func factsBlockReminder(f TaskFacts) bool { return factsBlockAuto(f) || f.UserCheck }
+
 // Reserve a stable key without spending the send budget. A restart can
 // resume a prepared reminder even if its first observation was deferred.
 func planReceiptNudge(p *assistantwire.RolePipeline, ss assistantwire.RolePipelineStageSession, now time.Time) (receiptNudgeAction, bool) {
@@ -80,8 +87,10 @@ func planReceiptNudge(p *assistantwire.RolePipeline, ss assistantwire.RolePipeli
 	if n.Max <= 0 {
 		n.Max = ReceiptNudgeMax
 	}
-	reserved := n.LastKey != "" && n.SentAt.IsZero()
-	if reserved && (n.Delivery == proto.SessionDeliveryRejected || n.Attempts >= receiptNudgeAttemptsMax) ||
+	// A definite rejection closes this key without confirming delivery. Only a
+	// fresh observation after NextAt can spend another slot or escalate.
+	reserved := n.LastKey != "" && n.SentAt.IsZero() && n.Delivery != proto.SessionDeliveryRejected
+	if reserved && n.Attempts >= receiptNudgeAttemptsMax ||
 		!reserved && n.Count >= n.Max {
 		escalateNudge(p, n, now)
 		return receiptNudgeEscalate, true
@@ -228,7 +237,7 @@ func SelfHealReceiptMissing(ctx context.Context, h DeliveryHost, p *assistantwir
 	if !NeedsReceiptWatch(p) {
 		return nil
 	}
-	if facts := taskFactsOf(h, ctx); factsBlockAuto(facts) {
+	if factsBlockReminder(taskFactsOf(h, ctx)) {
 		return nil
 	}
 	source, ok := h.(SessionSource)
@@ -256,7 +265,7 @@ func SelfHealReceiptMissing(ctx context.Context, h DeliveryHost, p *assistantwir
 			// Reset every attempt's plan: a CAS loser whose retry finds nothing left to do must never reuse an
 			// earlier attempt's action.
 			action, planned = receiptNudgeNone, nil
-			if !sameHealTarget(cur, p, ss) || factsBlockAuto(taskFactsOf(h, ctx)) {
+			if !sameHealTarget(cur, p, ss) || factsBlockReminder(taskFactsOf(h, ctx)) {
 				return assistantwire.RolePipelineDecision{}, false, nil
 			}
 			a, changed := planReceiptNudge(cur, ss, now)

@@ -158,8 +158,8 @@ func TestSendQueuedNowClaudeInvalidatesMetaAndWatchesSettle(t *testing.T) {
 	h := &queueHost{bareHost: bareHost{kind: host.Orca}, queued: testkit.ClaudeQueuedScreen}
 	n, _ := testNode(t)
 	n.hosts = host.NewRegistry(h)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
-	n.agents = map[string]host.Agent{sidA: {Agent: "claude", PaneID: "orca:t1:l1", AgentStatus: proto.StatusWorking}}
+	n.transcriptMetaCache.ClearMetaAndScans()
+	seedLiveAgents(n, map[string]host.Agent{sidA: {Agent: "claude", PaneID: "orca:t1:l1", AgentStatus: proto.StatusWorking}})
 	ctx, cancel := context.WithCancel(context.Background())
 	n.firstPromptParent = ctx
 	t.Cleanup(func() {
@@ -170,7 +170,7 @@ func TestSendQueuedNowClaudeInvalidatesMetaAndWatchesSettle(t *testing.T) {
 
 	p := filepath.Join(t.TempDir(), sidA+".jsonl")
 	writeLines(t, p, []string{`{"type":"queue-operation","operation":"enqueue","content":"Also run the linter at the end."}`})
-	n.paths[sidA] = p
+	n.localTranscripts.Paths().SetNow(sidA, p)
 	st, err := os.Stat(p)
 	if err != nil {
 		t.Fatal(err)

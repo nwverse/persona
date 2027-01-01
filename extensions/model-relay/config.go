@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"net/url"
 	"strconv"
 	"strings"
@@ -65,6 +66,7 @@ func parseDevices(raw string) map[string]struct{} {
 
 // snapshot is the validated, immutable view of the configuration the proxy uses.
 type snapshot struct {
+	gen      uint64
 	cfg      Config
 	devices  map[string]struct{}
 	base     *url.URL
@@ -82,9 +84,14 @@ func (s *snapshot) transportKey() transportKey {
 	if s.base != nil {
 		origin = s.base.Scheme + "://" + s.base.Host
 	}
+	var authDigest [sha256.Size]byte
+	if s.apiKey != "" || s.cfg.AuthMode != "" {
+		authDigest = sha256.Sum256([]byte(s.cfg.AuthMode + "\x00" + s.apiKey))
+	}
 	return transportKey{
-		origin:  origin,
-		timeout: time.Duration(s.cfg.UpstreamTimeoutSeconds) * time.Second,
+		origin:     origin,
+		timeout:    time.Duration(s.cfg.UpstreamTimeoutSeconds) * time.Second,
+		authDigest: authDigest,
 	}
 }
 
@@ -120,6 +127,11 @@ func validateUpstreamURL(raw string) (*url.URL, string) {
 	}
 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return nil, "upstream_base_url must not contain a query string or fragment"
+	}
+	if u.RawPath != "" {
+		if bad := validatePathEncoding(u.RawPath); bad != "" {
+			return nil, "upstream_base_url path is invalid: " + bad
+		}
 	}
 	if bad := validatePathEncoding(u.EscapedPath()); bad != "" {
 		return nil, "upstream_base_url path is invalid: " + bad
@@ -186,8 +198,13 @@ type counters struct {
 	requestsTotal       atomic.Int64
 	requestsDenied      atomic.Int64
 	requestsUpstreamErr atomic.Int64
+	inFlight            atomic.Int64
 }
 
 func (c *counters) snapshot() (total, denied, upstreamErr int64) {
 	return c.requestsTotal.Load(), c.requestsDenied.Load(), c.requestsUpstreamErr.Load()
+}
+
+func (c *counters) activeStreams() int64 {
+	return c.inFlight.Load()
 }

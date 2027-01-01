@@ -151,7 +151,6 @@ type sourceExpectation struct {
 var independentSourceExpectations = map[string]sourceExpectation{
 	"secret_form":                {6, assistantwire.PushGateDecision},
 	"agent_secret_form":          {6, assistantwire.PushGateDecision},
-	"health_tell_failed":         {6, assistantwire.PushGateDecision},
 	"settings_in_person":         {6, assistantwire.PushGateDecision},
 	"owner_in_person":            {6, assistantwire.PushGateDecision},
 	"decision_owner_knows":       {2, assistantwire.PushGateDecision},
@@ -188,6 +187,7 @@ var independentSourceExpectations = map[string]sourceExpectation{
 	"minutes_ready":              {7, assistantwire.PushGateSubscribed},
 	"weekly_review":              {7, assistantwire.PushGateSubscribed},
 	"terminal_cooldown":          {7, assistantwire.PushGateSubscribed},
+	"launcher_terminal_review":   {7, assistantwire.PushGateSubscribed},
 	"external_receipt":           {7, assistantwire.PushGateSubscribed},
 	"day_recap":                  {7, assistantwire.PushGateSubscribed},
 	"brief_fallback":             {7, assistantwire.PushGateSubscribed},

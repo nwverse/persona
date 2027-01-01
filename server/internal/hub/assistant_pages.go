@@ -84,8 +84,8 @@ func (h *Hub) writeAssistantSearchReply(w http.ResponseWriter, r *http.Request, 
 			}
 			continue
 		}
-		m := h.localMachine(result.Machine)
-		if m == nil || h.machineOwner(m.cfg.ID) != manager {
+		m := h.reg().MachineByID(result.Machine)
+		if m == nil || h.reg().MachineOwner(m.cfg.ID) != manager {
 			if isKeyword {
 				writeErr(w, http.StatusBadGateway, errors.New("invalid assistant search response"))
 				return true
@@ -107,7 +107,7 @@ func (h *Hub) writeAssistantSearchReply(w http.ResponseWriter, r *http.Request, 
 	body := res.Body
 	func() {
 		for _, key := range keys {
-			defer targets[key].lockConversationResponse(key[1])()
+			defer targets[key].conversations.LockResponse(key[1])()
 		}
 		for _, key := range keys {
 			if targets[key].conversationDeleted(key[1]) {

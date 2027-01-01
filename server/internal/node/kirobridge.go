@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,9 @@ import (
 	"time"
 
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
 
@@ -126,17 +130,37 @@ func kiroBridgeCommand(ctx context.Context, rh *RuntimeHost, kiroBin, instance s
 	}
 	args := light.KiroBridgeArgs(dir, rh.dialPath(), kiroBin, instance, ownProgram())
 	cmd := exec.Command(js.Path, args...)
-	cmd.Env = withOpGuardEnv(js.env(append(os.Environ(), "PERSONA_RUNTIME_SOCKET="+rh.dialPath())), rh.dataDir)
+	cmd.Env = secgate.WithOpGuardEnv(js.env(append(os.Environ(), "PERSONA_RUNTIME_SOCKET="+rh.dialPath())), rh.dataDir)
 	cmd.Dir = dir
 	return cmd, nil
 }
 
-func isKiroRuntimeHello(hello runtimeHello) bool { return hello.Runtime == kiroRuntimeID }
+// admit: an external Kiro companion takes over from the built-in one.
+func (b *kiroBridge) admit(ctx context.Context, rh *RuntimeHost, h *runtimeowner.Conn, hello runtimewire.Hello) (a companionAdmission, err error) {
+	if h.IsDaemon() || !runtimeowner.IsKiroRuntimeHello(hello) {
+		return a, nil
+	}
+	if instance := rh.builtinKiroInstance(); instance != "" && hello.Instance != instance {
+		a.replaces = replacesInstance(instance)
+		err = a.takeOver(ctx, "Kiro", &b.takeover, func() (*runtimeowner.Conn, bool) { return rh.kiroPeers(instance) }, cmp.Or(b.yieldGrace, kiroYieldGrace), (*runtimeowner.Conn).WaitAgyIdle)
+	}
+	a.registered = func() []string {
+		rh.noteKiroHello(hello.Instance)
+		return nil
+	}
+	return a, err
+}
 
-func (h *runtimeConn) isKiroRuntime() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.daemon == "" && isKiroRuntimeHello(h.hello)
+func (b *kiroBridge) joined(rh *RuntimeHost, h *runtimeowner.Conn, _ runtimewire.Hello) {
+	b.left(rh, h)
+}
+
+func (b *kiroBridge) left(rh *RuntimeHost, h *runtimeowner.Conn) bool {
+	if !h.IsKiroRuntime() {
+		return false
+	}
+	rh.wakeKiroBridge()
+	return true
 }
 
 func (rh *RuntimeHost) kiroConnected() bool {
@@ -168,15 +192,7 @@ func (rh *RuntimeHost) kiroSupervisorLocked(b *kiroBridge) *light.CompanionSuper
 			if builtin == nil {
 				return true, nil
 			}
-			return true, func() {
-				builtin.mu.Lock()
-				drop := builtin.drop
-				builtin.mu.Unlock()
-				builtin.peer.Close(errors.New("kiro runtime yielded to external runtime"))
-				if drop != nil {
-					drop()
-				}
-			}
+			return true, func() { builtin.End(errors.New("kiro runtime yielded to external runtime")) }
 		}),
 		light.WithCompanionHelloHooks(
 			func(instance string) {
@@ -213,31 +229,16 @@ func (rh *RuntimeHost) kiroSupervisorLocked(b *kiroBridge) *light.CompanionSuper
 
 // kiroPeers is the built-in companion's connection (the newest with instance) and whether any other Kiro runtime is
 // connected.
-func (rh *RuntimeHost) kiroPeers(instance string) (builtin *runtimeConn, external bool) {
-	if rh.reg == nil {
-		return nil, false
-	}
-	rh.reg.mu.Lock()
-	defer rh.reg.mu.Unlock()
-	for _, conn := range rh.reg.conns {
-		select {
-		case <-conn.peer.Done():
-			continue
-		default:
+func (rh *RuntimeHost) kiroPeers(instance string) (builtin *runtimeowner.Conn, external bool) {
+	builtin, external, _ = runtimeowner.SplitPeers(rh.reg.Peers(), func(p runtimeowner.Peer) int {
+		hello := p.Hello()
+		switch {
+		case p.Daemon() || !runtimeowner.IsKiroRuntimeHello(hello):
+			return runtimeowner.UnrelatedPeer
+		case instance != "" && hello.Instance == instance:
+			return runtimeowner.BuiltinPeer
 		}
-		conn.mu.Lock()
-		ready, hello, isDaemon := conn.ready, conn.hello, conn.daemon != ""
-		conn.mu.Unlock()
-		if !ready || isDaemon || !isKiroRuntimeHello(hello) {
-			continue
-		}
-		if instance != "" && hello.Instance == instance {
-			if builtin == nil || conn.serial > builtin.serial {
-				builtin = conn
-			}
-		} else {
-			external = true
-		}
-	}
+		return runtimeowner.ExternalPeer
+	})
 	return builtin, external
 }

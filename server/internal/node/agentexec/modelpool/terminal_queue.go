@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -25,7 +26,7 @@ func (n TerminalEdits) busy() error {
 	return n.port.Refuse("agent_busy", i18n.T(i18n.En, "model-queue.busy"), nil)
 }
 
-func (n TerminalEdits) activeOn(q *modelswitch.QueuedModel, id, pane string) bool {
+func (n TerminalEdits) activeOn(q *recordwire.QueuedModel, id, pane string) bool {
 	return q.Error == "" && time.Since(q.At) <= n.maxAge && q.Pane == pane && n.sameTerminalProcess(id, q.PID, q.ProcessStart)
 }
 
@@ -59,12 +60,12 @@ func (r ModelResult) Changed() bool   { return r.changed }
 
 // QueueModel merges the latest request under both write and pane reservations.
 func (n TerminalEdits) QueueModel(ctx context.Context, id, model, effort string, cancel bool) (ModelResult, error) {
-	pending := n.port.QueuedModel(id)
+	pending := n.switches.QueuedModel(id)
 	if cancel {
 		return n.cancelQueuedModel(id, pending), nil
 	}
 	// The apply path refuses guests (model_switch.go): never queue a pick that can only be dropped.
-	if isGuest := n.port.GuestInfo(id).IsGuest(); isGuest {
+	if isGuest := n.port.IsGuest(id); isGuest {
 		return ModelResult{}, errors.New("guest sessions cannot switch models")
 	}
 	model = strings.TrimSpace(model)
@@ -74,7 +75,7 @@ func (n TerminalEdits) QueueModel(ctx context.Context, id, model, effort string,
 	if err := n.port.ValidModes("", effort); err != nil {
 		return ModelResult{}, err
 	}
-	if err := n.port.SwitchingRefusal(id); err != nil {
+	if err := n.switches.Refusal(id); err != nil {
 		return ModelResult{}, err
 	}
 	if err := n.port.AgentsListRefusal(id); err != nil {
@@ -96,7 +97,7 @@ func (n TerminalEdits) QueueModel(ctx context.Context, id, model, effort string,
 	if err != nil {
 		return ModelResult{}, err
 	}
-	q := &modelswitch.QueuedModel{QueuedModel: proto.QueuedModel{Model: model, At: time.Now().UTC()}, Pane: a.PaneID}
+	q := &recordwire.QueuedModel{QueuedModel: proto.QueuedModel{Model: model, At: time.Now().UTC()}, Pane: a.PaneID}
 	q.PID, q.ProcessStart = n.port.LiveProcess(ctx, id)
 	// Field-wise replacement. Never inherit a failed request, or a pick made
 	// for another Claude that happened to run in the same pane.
@@ -136,14 +137,14 @@ func (n TerminalEdits) QueueModel(ctx context.Context, id, model, effort string,
 		return ModelResult{status: "ok", changed: true}, nil
 	}
 	share.SetEffortChange(id, effortChange{})
-	if ModelAtRest(a.AgentStatus) && !n.port.Driving(id) && !n.port.Restarting(id) && !n.port.AwaitingInput(id) {
+	if ModelAtRest(a.AgentStatus) && !n.port.Driving(id) && !n.switches.UnderWay(id) && !n.port.AwaitingInput(id) {
 		if q.ModelApplied {
 			model = ""
 		}
 		changed, applied, err := n.port.ApplyModel(ctx, id, model, effort, q)
 		if !queuedModelWaits(err) {
-			n.port.PutQueuedModel(id, nil)
-			n.port.ClearRetry(id)
+			n.switches.QueueModel(id, nil)
+			n.picks.clearRetry(id)
 			n.port.NotifySoon()
 			if err != nil {
 				return ModelResult{}, err
@@ -152,18 +153,18 @@ func (n TerminalEdits) QueueModel(ctx context.Context, id, model, effort string,
 		}
 		q.ModelApplied = q.ModelApplied || changed
 	}
-	n.port.PutQueuedModel(id, q)
-	n.port.StartRetry(id, q.At, a.AgentStatus)
+	n.switches.QueueModel(id, q)
+	n.picks.startRetry(id, q.At, a.AgentStatus)
 	n.port.NotifySoon()
 	return ModelResult{status: "queued"}, nil
 }
 
-func (n TerminalEdits) cancelQueuedModel(id string, pending *modelswitch.QueuedModel) ModelResult {
+func (n TerminalEdits) cancelQueuedModel(id string, pending *recordwire.QueuedModel) ModelResult {
 	if pending == nil {
 		return ModelResult{status: "applied"}
 	}
-	n.port.PutQueuedModel(id, nil)
-	n.port.ClearRetry(id)
+	n.switches.QueueModel(id, nil)
+	n.picks.clearRetry(id)
 	n.port.NotifySoon()
 	if time.Since(pending.At) > n.maxAge {
 		return ModelResult{status: "applied"}
@@ -188,7 +189,7 @@ func (n TerminalEdits) RefreshAgent(ctx context.Context, id, pane string) (host.
 	return a, nil
 }
 
-func (n TerminalEdits) InputReady(ctx context.Context, id, pane string, q *modelswitch.QueuedModel) (string, error) {
+func (n TerminalEdits) InputReady(ctx context.Context, id, pane string, q *recordwire.QueuedModel) (string, error) {
 	if q.Pane != pane || q.PID > 0 && !n.port.ProcessAlive(q.PID, q.ProcessStart) {
 		return "", ErrQueuedModelGone
 	}
@@ -207,7 +208,7 @@ func (n TerminalEdits) InputReady(ctx context.Context, id, pane string, q *model
 		pid > 0 && q.PID > 0 && (pid != q.PID || q.ProcessStart != "" && start != "" && start != q.ProcessStart) {
 		return "", ErrQueuedModelGone
 	}
-	if !ModelAtRest(a.AgentStatus) || n.port.Driving(id) || n.port.Restarting(id) || n.port.AgentsListRefusal(id) != nil || n.port.TerminalInputHeld(text) {
+	if !ModelAtRest(a.AgentStatus) || n.port.Driving(id) || n.switches.UnderWay(id) || n.port.AgentsListRefusal(id) != nil || n.port.TerminalInputHeld(text) {
 		return "", n.busy()
 	}
 	return text, ctx.Err()
@@ -219,18 +220,18 @@ func (n TerminalEdits) ApplyQueuedModelLocked(ctx context.Context, id string) er
 	if ctx.Err() != nil {
 		return nil
 	}
-	defer n.port.TakeModesInput(id)()
+	defer n.picks.input.Take(id)()
 	n.applyTerminalPermission(ctx, id)
-	q := n.port.QueuedModel(id)
+	q := n.switches.QueuedModel(id)
 	if q == nil || ctx.Err() != nil {
 		return nil
 	}
 	if time.Since(q.At) > n.maxAge {
-		n.port.PutQueuedModel(id, nil)
-		n.port.ClearRetry(id)
+		n.switches.QueueModel(id, nil)
+		n.picks.clearRetry(id)
 		return nil
 	}
-	if q.Error != "" || n.port.Driving(id) || n.port.Restarting(id) {
+	if q.Error != "" || n.port.Driving(id) || n.switches.UnderWay(id) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, queuedModelAttemptWait)
@@ -245,11 +246,11 @@ func (n TerminalEdits) ApplyQueuedModelLocked(ctx context.Context, id string) er
 		return nil
 	}
 	if err != nil {
-		n.port.Backoff(id, q)
+		n.picks.backoff(id, q.At)
 		return nil
 	}
 	if !ModelAtRest(a.AgentStatus) || n.port.AgentsListRefusal(id) != nil || n.port.AwaitingInput(id) {
-		n.port.Backoff(id, q)
+		n.picks.backoff(id, q.At)
 		return nil
 	}
 	if err := n.validateTerminalEffort(ctx, id, q.Model, q.Effort); err != nil {
@@ -258,7 +259,7 @@ func (n TerminalEdits) ApplyQueuedModelLocked(ctx context.Context, id string) er
 	}
 	// Claim the pick before typing. A cancel that acquires the lock after a
 	// successful application sees no queued change.
-	n.port.PutQueuedModel(id, nil)
+	n.switches.QueueModel(id, nil)
 	attempt := *q // a command may add a confirmation offset; published picks are immutable
 	q = &attempt
 	model := q.Model
@@ -270,17 +271,17 @@ func (n TerminalEdits) ApplyQueuedModelLocked(ctx context.Context, id string) er
 	return err
 }
 
-func (n TerminalEdits) settleQueuedModel(id string, q *modelswitch.QueuedModel, changed bool, err error) {
+func (n TerminalEdits) settleQueuedModel(id string, q *recordwire.QueuedModel, changed bool, err error) {
 	if queuedModelWaits(err) {
 		retry := *q
 		retry.ModelApplied = q.ModelApplied || changed
-		n.port.PutQueuedModel(id, &retry)
-		n.port.Backoff(id, q)
+		n.switches.QueueModel(id, &retry)
+		n.picks.backoff(id, q.At)
 	} else {
 		if err != nil {
-			n.port.PutQueuedModel(id, q.Failed(err.Error()))
+			n.switches.QueueModel(id, q.Failed(err.Error()))
 		}
-		n.port.ClearRetry(id)
+		n.picks.clearRetry(id)
 	}
 	n.port.NotifySoon()
 }

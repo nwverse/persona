@@ -7,14 +7,18 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+
 	_ "github.com/nwverse/persona/server/internal/modules/all/node" // the screen-share module, as the node runs it
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/machineops"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/portscan"
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/streams"
@@ -49,12 +53,7 @@ func (m *fakeLinkMedia) EndAll() { m.mu.Lock(); m.ended++; m.mu.Unlock() }
 func (m *fakeLinkMedia) sawObserve(pair string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, p := range m.observed {
-		if p == pair {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(m.observed, pair)
 }
 
 // linkRig is a node with a Media stand-in and a hub Mux wired to its own, holding the phone's stream end per relay.
@@ -112,7 +111,9 @@ func newLinkRig(t *testing.T) *linkRig {
 		r.hub.Event(e, b)
 		return nil
 	})
-	r.n = &Node{streams: nodeMux, links: links, media: r.media}
+	r.n = &Node{streams: nodeMux, media: r.media}
+	r.n.links.Set(links)
+	t.Cleanup(r.n.links.EndAll)
 	return r
 }
 
@@ -129,7 +130,11 @@ func (r *linkRig) dial(id string, params map[string]any) (net.Conn, map[string]a
 	params["id"] = id
 	mustErr(r.t, r.hub.Open(id))
 	body, _ := json.Marshal(params)
-	res, err := r.n.portDial(context.Background(), body)
+	dial, ok := r.n.methods().request("port.dial")
+	if !ok {
+		r.t.Fatal("missing port.dial")
+	}
+	res, err := dial(r.t.Context(), body)
 	if err != nil {
 		r.hub.Abort(id, err)
 		return nil, nil, err
@@ -195,12 +200,18 @@ func TestPortDialWithoutASessionIsTheRawStream(t *testing.T) {
 		t.Run(tc.why, func(t *testing.T) {
 			hubModules.Store(nil)
 			if tc.off {
-				if screenport.New() == nil {
-					t.Skip("the run-time switch case needs the screen-share module in this build")
-				}
+				needsScreenLinkModule(t)
 				setHubModules([]string{moduleswitch.Marker})
 			}
 			r := newLinkRig(t)
+			r.n.links.SetMachine("chosen")
+			_, bound := r.n.BindScreenProvider("chosen", func(context.Context) (net.Conn, error) {
+				t.Fatal("a raw port reached the provider")
+				return nil, nil
+			})
+			if bound != (r.n.screenLinks() != nil) {
+				t.Fatal("provider ignored the module switch")
+			}
 			phone, res, err := r.dial("p1", tc.params)
 			mustErr(t, err)
 			links := r.n.screenLinks()
@@ -254,7 +265,7 @@ func TestPortDialWithLinkCarriesTheSession(t *testing.T) {
 		t.Fatalf("permission ask for K = %v", r.media.asked)
 	}
 
-	if _, _, err := r.dial("p2", map[string]any{"port": termhost.ScreenSharingPort, "pair": "other", "link": true, "attach": true}); rpcCode(err) != "session_gone" {
+	if _, _, err := r.dial("p2", map[string]any{"port": termhost.ScreenSharingPort, "pair": "other", "link": true, "attach": true}); runtimeextras.RPCCode(err) != "session_gone" {
 		t.Fatal("a relay rejoined a session that isn't there")
 	}
 	again, res, err := r.dial("p3", map[string]any{"port": termhost.ScreenSharingPort, "pair": "K", "link": true, "attach": true})
@@ -277,9 +288,7 @@ func TestPortDialWithLinkCarriesTheSession(t *testing.T) {
 // Switching screen-share off ends the live session, closes relay channels, and rejects RFB/video rejoins; screen.dial
 // then answers video_unavailable instead of reaching the module. Module branch coverage lives in nodescreen.
 func TestScreenDialSwitchedOffEndsSessionsAndAnswersUnavailable(t *testing.T) {
-	if screenport.New() == nil {
-		t.Skip("the run-time switch case needs the screen-share module in this build")
-	}
+	needsScreenLinkModule(t)
 	t.Cleanup(func() { hubModules.Store(nil) })
 	hubModules.Store(nil)
 	r := newLinkRig(t)
@@ -290,13 +299,13 @@ func TestScreenDialSwitchedOffEndsSessionsAndAnswersUnavailable(t *testing.T) {
 	ss := r.screenSharing()
 	video, helper := net.Pipe()
 	defer helper.Close()
-	relay, ok := r.n.links.Get("K").Video(video)
+	relay, ok := r.n.links.Raw().Get("K").Video(video)
 	if !ok {
 		t.Fatal("video did not join the session")
 	}
 	defer relay.Close()
 	r.n.applyHubModules([]string{moduleswitch.Marker})
-	if r.n.links.Len() != 0 {
+	if r.n.links.Raw().Len() != 0 {
 		t.Fatal("disabled module kept a live session")
 	}
 	if got := r.media.ended; got != 1 {
@@ -308,12 +317,12 @@ func TestScreenDialSwitchedOffEndsSessionsAndAnswersUnavailable(t *testing.T) {
 			t.Fatalf("channel still open: %v", err)
 		}
 	}
-	if _, err := r.n.reattachScreen("retry", "K", false); err == nil {
+	if _, err := machineops.ReattachScreen(context.Background(), "retry", "K", false, r.n.streams, r.n.screenLinks()); err == nil {
 		t.Fatal("disabled session reattached")
 	}
 	body, _ := json.Marshal(map[string]any{"id": "v", "pair": "K", "link": true})
-	if _, err := r.n.screenMethod(context.Background(), "screen.dial", body); rpcCode(err) != "video_unavailable" {
-		t.Fatalf("screen.dial switched off = %q, want video_unavailable", rpcCode(err))
+	if _, err := r.n.screenMethod(context.Background(), "screen.dial", body); runtimeextras.RPCCode(err) != "video_unavailable" {
+		t.Fatalf("screen.dial switched off = %q, want video_unavailable", runtimeextras.RPCCode(err))
 	}
 }
 
@@ -323,11 +332,11 @@ func TestScreenDispatchWithoutMediaPort(t *testing.T) {
 	n := &Node{}
 	body := []byte(`{"id":"v","pair":"K"}`)
 	err := func() error { _, e := n.screenMethod(context.Background(), "screen.dial", body); return e }()
-	if code, msg := rpcCode(err), err.Error(); code != "video_unavailable" || !strings.Contains(msg, "no live-screen video helper") {
+	if code, msg := runtimeextras.RPCCode(err), err.Error(); code != "video_unavailable" || !strings.Contains(msg, "no live-screen video helper") {
 		t.Fatalf("screen.dial without media: code=%q err=%v", code, err)
 	}
 	err = func() error { _, e := n.screenMethod(context.Background(), "screen.phone", body); return e }()
-	if code, msg := rpcCode(err), err.Error(); code != "unavailable" || !strings.Contains(msg, "phone screen needs a Mac") {
+	if code, msg := runtimeextras.RPCCode(err), err.Error(); code != "unavailable" || !strings.Contains(msg, "phone screen needs a Mac") {
 		t.Fatalf("screen.phone without media: code=%q err=%v", code, err)
 	}
 }
@@ -347,7 +356,7 @@ func TestPortDialSwitchOffDuringConnect(t *testing.T) {
 	phone, res, err := r.dial("p1", map[string]any{"port": termhost.ScreenSharingPort, "pair": "K", "link": true})
 	mustErr(t, err)
 	defer phone.Close()
-	if res["link"] != nil || r.n.links.Len() != 0 {
+	if res["link"] != nil || r.n.links.Raw().Len() != 0 {
 		t.Fatal("dial opened a disabled session")
 	}
 	ss := r.screenSharing()

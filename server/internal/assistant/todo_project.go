@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -61,7 +63,7 @@ func ownProject(e *kb.Engine, t Todo) *kb.Project {
 // setCreatedDirection resolves creation context once and stores even an unassigned direction.
 func (s *Service) setCreatedDirection(ctx context.Context, row *db.TodoRow) {
 	tododir.SetCreatedDirection(row, s.todoNow,
-		func(t Todo) (string, bool) { return t.DirectionID, t.directionStored },
+		func(t Todo) (string, bool) { return t.DirectionID, t.DirectionStored },
 		func(t Todo) string { id, _, _ := s.directionForTodo(ctx, t); return id },
 		Todo{Supervision: &Supervision{Supervisor: row.Origin}},
 		func(id string) bool { return s.isLeader(ctx, id) })
@@ -70,7 +72,7 @@ func (s *Service) setCreatedDirection(ctx context.Context, row *db.TodoRow) {
 // directionForTodo resolves the one current direction above a todo. A worker supervised by a task-leader Agent first
 // goes through leaderAbove; a missing leader, a nested leader ref, the main conversation, or an ended/unknown leader is
 // not a direction. No title, cwd, or map-order inference participates in this decision.
-func (s *Service) directionForTodo(ctx context.Context, t Todo) (string, *direction, bool) {
+func (s *Service) directionForTodo(ctx context.Context, t Todo) (string, *directionowner.Direction, bool) {
 	if t.Supervision == nil || t.Supervision.Supervisor == "" {
 		return "", nil, false
 	}
@@ -88,7 +90,7 @@ func (s *Service) directionForTodo(ctx context.Context, t Todo) (string, *direct
 	if !s.isLeader(ctx, lead) {
 		return "", nil, false
 	}
-	if d := s.directionOf(lead); d != nil && d.EndedAt == nil {
+	if d := s.directions().Of(lead); d != nil && d.EndedAt == nil {
 		return lead, d, true
 	}
 	return "", nil, false
@@ -106,28 +108,13 @@ func (s *Service) uniqueLeaderSupervisorAbove(t Todo) (string, bool) {
 		return "", false
 	}
 	machine = s.canonical(machine)
-	candidate := ""
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, lead := range s.todos.todos {
-		for _, a := range lead.Agents {
-			if a.MachineID != machine || a.SessionID != session || a.Source != sourceLeader {
-				continue
-			}
-			if lead.Supervision == nil || lead.Supervision.Supervisor == "" {
-				continue
-			}
-			supervisor := lead.Supervision.Supervisor
-			if _, _, ref := parseLeaderRef(supervisor); ref {
-				return "", false
-			}
-			if candidate != "" && candidate != supervisor {
-				return "", false
-			}
-			candidate = supervisor
-		}
-	}
-	return candidate, candidate != ""
+	return s.todos.uniqueLeaderSupervisor(machine, session)
+}
+
+func (b *todoBook) uniqueLeaderSupervisor(machine, session string) (string, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.UniqueLeaderSupervisor(b.todos, machine, session)
 }
 
 // projectsForTask is the single ownership rule for dispatch context and worker memory: a live todo.Project wins, then

@@ -8,6 +8,8 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 )
 
@@ -23,7 +25,7 @@ func (p herdrPanes) OwnSession() string { return p.h.OwnSession() }
 // PaneShell takes a pane of a named session that stopped for a pane herdr no longer has.
 func (p herdrPanes) PaneShell(ctx context.Context, pane string) (int, string, bool, error) {
 	t, err := p.h.Target(ctx, pane)
-	if errors.Is(err, errNoSuchSession) {
+	if errors.Is(err, classic.ErrNoSuchSession) {
 		return 0, "", false, nil
 	}
 	if err != nil {
@@ -76,9 +78,9 @@ func (n *Node) handoverHerdr() *herdrHost {
 	return h
 }
 
-func exitHerdr(procs []*assistantProc) *herdrHost {
+func exitHerdr(procs []*nodeassistant.Process) *herdrHost {
 	for _, p := range procs {
-		if owner := p.owner.Load(); owner != nil {
+		if owner := ownerOf(p, nil); owner != nil {
 			return owner.handoverHerdr()
 		}
 	}

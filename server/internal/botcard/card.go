@@ -369,9 +369,11 @@ func (c *Card) JSON() string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
-// StripLinkButtons removes open_url link buttons (and any column / column_set left empty by their removal) from a
-// rendered Card JSON 2.0 payload while preserving prose Markdown, tables, panels, headers, notes, and callback
-// buttons. It returns (cardJSON, false) when the card contains no open_url buttons or cannot be parsed.
+// StripLinkButtons removes open_url link buttons, open_url behaviors on interactive_container rows (such as LinkRow),
+// and any container (column, column_set, collapsible_panel, form, interactive_container) left empty by their removal
+// from a rendered Card JSON 2.0 payload while preserving prose Markdown, tables, panels, headers, notes, and callback
+// actions. It returns (cardJSON, false) when the card contains no open_url elements, cannot be parsed, or would be
+// left with an empty body after stripping.
 func StripLinkButtons(cardJSON string) (string, bool) {
 	var root map[string]any
 	if err := json.Unmarshal([]byte(cardJSON), &root); err != nil {
@@ -386,7 +388,7 @@ func StripLinkButtons(cardJSON string) (string, bool) {
 		return cardJSON, false
 	}
 	next, changed := stripLinkButtonsInElements(els)
-	if !changed {
+	if !changed || len(next) == 0 {
 		return cardJSON, false
 	}
 	body["elements"] = next
@@ -444,18 +446,49 @@ func stripLinkButtonsInElements(els []any) ([]any, bool) {
 				}
 				m["columns"] = keptCols
 			}
-		case "collapsible_panel", "form":
+		case "collapsible_panel", "form", "interactive_container":
 			if sub, ok := m["elements"].([]any); ok {
 				keptSub, subChanged := stripLinkButtonsInElements(sub)
 				if subChanged {
 					changed = true
+					if len(keptSub) == 0 && len(sub) > 0 {
+						continue
+					}
 					m["elements"] = keptSub
 				}
+			}
+			if m["tag"] == "interactive_container" && stripOpenURLBehaviors(m) {
+				changed = true
 			}
 		}
 		out = append(out, m)
 	}
 	return out, changed
+}
+
+func stripOpenURLBehaviors(m map[string]any) bool {
+	behs, ok := m["behaviors"].([]any)
+	if !ok || len(behs) == 0 {
+		return false
+	}
+	kept := make([]any, 0, len(behs))
+	removed := false
+	for _, raw := range behs {
+		if b, ok := raw.(map[string]any); ok && b["type"] == "open_url" {
+			removed = true
+			continue
+		}
+		kept = append(kept, raw)
+	}
+	if !removed {
+		return false
+	}
+	if len(kept) == 0 {
+		delete(m, "behaviors")
+	} else {
+		m["behaviors"] = kept
+	}
+	return true
 }
 
 func isOpenURLButton(m map[string]any) bool {
@@ -514,12 +547,44 @@ func CardMarkdown(s string) string {
 func listIndent(s string) string {
 	lines := strings.Split(s, "\n")
 	var levels []int // the indent width of each open nesting level, outermost first
+	type listDelta struct {
+		col   int
+		delta int
+	}
+	var deltas []listDelta // aligned 1:1 with tracker.listCols
 	tracker := newMarkdownBlockTracker()
 	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if t != "" {
+			indent := leadingIndentColumns(line)
+			stayInFence := tracker.fenceChar != 0 &&
+				(isClosingFenceAt(line, tracker.fenceChar, tracker.fenceLen, tracker.fenceMaxClose) ||
+					tracker.fenceMinIndent == 0 || indent >= tracker.fenceMinIndent)
+			stayInIndented := tracker.inIndentedCode && indent >= tracker.indentedCodeMinIndent
+			if !stayInFence && !stayInIndented {
+				for len(deltas) > 0 && indent < deltas[len(deltas)-1].col {
+					deltas = deltas[:len(deltas)-1]
+				}
+			}
+		}
 		if tracker.step(line) {
+			if len(deltas) > len(tracker.listCols) {
+				deltas = deltas[:len(tracker.listCols)]
+			}
+			if tracker.inIndentedCode && len(deltas) > 0 {
+				if d := deltas[len(deltas)-1].delta; d > 0 {
+					lines[i] = shiftIndentedCodeLine(line, d)
+				}
+			}
 			continue
 		}
-		t := strings.TrimSpace(line)
+		if len(deltas) > len(tracker.listCols) {
+			deltas = deltas[:len(tracker.listCols)]
+		}
+		appended := len(tracker.listCols) > len(deltas)
+		for len(deltas) < len(tracker.listCols) {
+			deltas = append(deltas, listDelta{col: tracker.listCols[len(deltas)]})
+		}
 		m := listItemRe.FindStringSubmatchIndex(line)
 		if m == nil {
 			if t != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
@@ -546,8 +611,24 @@ func listIndent(s string) string {
 			levels = append(levels, w)
 		}
 		lines[i] = strings.Repeat("    ", len(levels)-1) + rest
+		if appended && len(deltas) > 0 {
+			if newCol, ok := listItemContentCol(lines[i]); ok && newCol > deltas[len(deltas)-1].col {
+				deltas[len(deltas)-1].delta = newCol - deltas[len(deltas)-1].col
+			}
+		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+func shiftIndentedCodeLine(line string, delta int) string {
+	if delta <= 0 {
+		return line
+	}
+	idx, cols := leadingIndentPos(line)
+	if strings.ContainsRune(line[:idx], '\t') {
+		return strings.Repeat(" ", cols+delta) + line[idx:]
+	}
+	return strings.Repeat(" ", delta) + line
 }
 
 func alertTitle(kind string) string {
@@ -613,11 +694,24 @@ func cardProse(s string) string {
 var (
 	// A CommonMark autolink a card can open: http(s) or mailto, the scheme in any case.
 	autolinkRe = lazyre.New(`^<((?i:https?://|mailto:)[^\s<>]+)>`)
-	// Percent-encodes what would end a card link's address early. "[" and "]" stay in an http(s) host (IPv6).
-	hostEncoder = strings.NewReplacer("(", "%28", ")", "%29")
-	pathEncoder = strings.NewReplacer("(", "%28", ")", "%29", "[", "%5B", "]", "%5D")
-	// What in a link's text would end it or be read as italics / bold, as entities (the ones EscapeMarkdown uses).
-	labelEscaper = strings.NewReplacer("[", "&#91;", "]", "&#93;", "_", "&#95;", "*", "&#42;")
+	// Percent-encodes what would end or corrupt a card link's address. "[" and "]" stay in an http(s) host (IPv6).
+	// RFC 3986 unreserved "_" and "~" and sub-delim "*" stay unencoded in paths/queries to avoid SPA/git-host 404s.
+	hostEncoder = strings.NewReplacer("(", "%28", ")", "%29", "*", "%2A", "{", "%7B", "}", "%7D", "^", "%5E")
+	pathEncoder = strings.NewReplacer(
+		"(", "%28",
+		")", "%29",
+		"[", "%5B",
+		"]", "%5D",
+		"{", "%7B",
+		"}", "%7D",
+		"^", "%5E",
+		"|", "%7C",
+		`\`, "%5C",
+		`"`, "%22",
+		"`", "%60",
+	)
+	// What in a link's text would end it or be read as italics / bold / code, as entities (the ones EscapeMarkdown uses).
+	labelEscaper = strings.NewReplacer(`\`, "&#92;", "[", "&#91;", "]", "&#93;", "_", "&#95;", "*", "&#42;", "~", "&#126;", "`", "&#96;")
 )
 
 // proseText is prose outside code. Cards have no autolink form and read "<" as the start of their own tags, so an
@@ -641,6 +735,11 @@ func proseText(s string) string {
 		if strings.HasSuffix(strings.TrimRight(b.String(), " \t"), "](") { // [text](<address>): only the address goes in
 			b.WriteString(linkAddress(m[1]))
 		} else {
+			if cur := b.String(); strings.HasSuffix(cur, "!") && !escapedAt(cur[:len(cur)-1]) {
+				b.Reset()
+				b.WriteString(cur[:len(cur)-1])
+				b.WriteString(`\!`)
+			}
 			b.WriteString("[" + labelEscaper.Replace(m[1]) + "](" + linkAddress(m[1]) + ")")
 		}
 		s = s[len(m[0]):]

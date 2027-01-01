@@ -633,6 +633,23 @@ retryButton.addEventListener("click", async () => {
 
 localSettingsButton.addEventListener("click", showLocalSettings);
 
+async function fillPairingLink() {
+  const link = await window.desktopSetup.takePairingLink?.().catch(() => undefined);
+  if (!link || isConnecting) return;
+  if (currentMode === "recovery") showLocalSettings();
+  currentTab = "hub";
+  currentView = "hub";
+  field.value = link;
+  clearError();
+  syncLayout();
+  updateInputDetection();
+  try {
+    inputDetectText.textContent = t("pair_link_opened", { host: new URL(new URL(link).searchParams.get("url")).host });
+  } catch {}
+  connectSubmit.focus();
+}
+window.desktopSetup.onPairingLink?.(() => void fillPairingLink());
+
 for (const tab of railTabs) {
   tab.addEventListener("click", () => {
     currentTab = tab.dataset.tabTarget || "hub";
@@ -707,10 +724,21 @@ usePairedHubButton.addEventListener("click", async () => {
 
 document.querySelector("#link-refresh").addEventListener("click", () => void refreshLink());
 document.querySelector("#link-install").addEventListener("click", async () => {
-  const { address } = await window.desktopSetup.getHub();
+  let address = "";
+  try {
+    const hub = await window.desktopSetup.getHub();
+    address = hub?.address || "";
+  } catch {
+    // Fall back to any suggested hub address when hub IPC is unavailable.
+  }
   const base = address || pairedSuggestedHub || lastSuggestedHub;
-  if (base) window.desktopSetup.openExternal(`${base.replace(/\/$/, "")}/machines`);
-  else if (currentMode === "onboarding") {
+  if (base) {
+    try {
+      await window.desktopSetup.openExternal(`${base.replace(/\/$/, "")}/machines`);
+    } catch {
+      // Ignore OS external-browser failures so renderer clicks do not emit unhandled rejections.
+    }
+  } else if (currentMode === "onboarding") {
     currentView = "hub";
     syncLayout();
     field.focus();
@@ -721,7 +749,7 @@ document.querySelector("#node-install").addEventListener("click", () => void com
 
 document.querySelector("#pair").addEventListener("submit", event => {
   event.preventDefault();
-  if (isPairing) return;
+  if (isPairing || isCommandRunning) return;
   const val = pairInput.value.trim();
   if (!val) {
     showLinkResult(t("pair_hint"), "error");
@@ -746,6 +774,7 @@ loginToggle.addEventListener("change", async () => {
 });
 
 function renderShortcuts(shortcuts) {
+  if (!Array.isArray(shortcuts)) return;
   const card = document.querySelector("#desktop-shortcuts");
   for (const { key, title, hint, enabled } of shortcuts) {
     // Reuse the Desktop option row. Each registered preference owns its own label, ID and change handler.
@@ -776,7 +805,8 @@ function renderShortcuts(shortcuts) {
   }
 }
 
-void window.desktopSetup.getHub().then(async ({ address, connectionFailed, mode, platform, locale, strings, shortcuts }) => {
+void window.desktopSetup.getHub().then(async hub => {
+  const { address, connectionFailed, mode, platform, locale, strings, shortcuts } = hub || {};
   field.value = address || "";
   words = strings || {};
   document.documentElement.lang = locale || "en";
@@ -805,9 +835,16 @@ void window.desktopSetup.getHub().then(async ({ address, connectionFailed, mode,
 
   syncLayout();
   updateInputDetection();
+  await fillPairingLink();
 
-  const login = await window.desktopSetup.getLaunchAtLogin();
-  loginToggle.checked = login.enabled;
-  loginStatus.textContent = login.requiresApproval ? t("launch_requires_approval") : "";
+  try {
+    const login = await window.desktopSetup.getLaunchAtLogin();
+    if (login && typeof login === "object") {
+      loginToggle.checked = Boolean(login.enabled);
+      loginStatus.textContent = login.requiresApproval ? t("launch_requires_approval") : "";
+    }
+  } catch {
+    // Login-item lookup is optional; continue initializing Persona Link status.
+  }
   await refreshLink();
-});
+}).catch(() => {});

@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -321,7 +323,7 @@ func (s *Sharing) BindTurn(ctx context.Context, managerID string, p assistantwir
 	if delStore == nil || issuer == "" || entry.caller.Issuer != issuer {
 		return zero
 	}
-	if !s.host.VerifyDelegationOwner(ctx, issuer, entry.tokenHash, entry.caller) {
+	if !s.verifyDelegationOwner(ctx, issuer, entry.tokenHash, entry.caller) {
 		return zero
 	}
 	rawTok := rand.Text() + rand.Text()
@@ -364,7 +366,7 @@ func (s *Sharing) IssuePlanGrants(ctx context.Context, managerID string, p assis
 	if delStore == nil || issuer == "" || entry.caller.Issuer != issuer {
 		return zero
 	}
-	if !s.host.VerifyDelegationOwner(ctx, issuer, entry.tokenHash, entry.caller) {
+	if !s.verifyDelegationOwner(ctx, issuer, entry.tokenHash, entry.caller) {
 		return zero
 	}
 	// Cross-owner guard (Option B): if the plan recorded an originator and a
@@ -447,6 +449,16 @@ func RawParamsHaveResume(raw json.RawMessage) bool {
 				return true
 			}
 		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return true
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return true
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return true
 	}
 	return false
 }

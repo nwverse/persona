@@ -1,5 +1,9 @@
 name: CI
 on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       full:
@@ -22,12 +26,12 @@ permissions:
   actions: read
   contents: read
 concurrency:
-  group: ci-${{ github.repository }}-${{ github.ref_name }}-${{ inputs.full }}-${{ inputs.lanes }}
-  cancel-in-progress: true
+  group: ci-${{ github.repository }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && format('push-{0}', github.ref_name) || format('{0}-{1}-{2}', github.ref_name, inputs.full, inputs.lanes)) }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 jobs:
   changes:
     name: Manual path selection
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 10
     outputs:
       base: ${{ steps.base.outputs.base }}
@@ -40,26 +44,63 @@ jobs:
       desktop: ${{ steps.paths.outputs.desktop }}
       scripts: ${{ steps.paths.outputs.scripts }}
     steps:
-      # Every branch's history but file contents only at the tip (blob:none): path selection reads commits and trees,
-      # so old contents, screenshot branches' included, are never downloaded.
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          filter: blob:none
-          persist-credentials: false
+      # Minimal shallow sparse checkout without actions/checkout's implicit --filter=blob:none on
+      # alternates-backed runners: actions/checkout@v4 auto-injects --filter=blob:none whenever
+      # sparse-checkout is set, which triggers Git 2.56 promisor local-link repacking against the
+      # runner's local alternates mirror (~22-36s on PR merge commits). Initializing via git init
+      # (inheriting GIT_TEMPLATE_DIR alternates on self-hosted runners) + core.sparseCheckout +
+      # filter-free `git fetch --depth=2` when alternates exist (falling back to --filter=blob:none
+      # on hosted runners without alternates) cuts checkout from 22-36s to ~1-2s while keeping full
+      # compatibility across pull_request (including external forks), push, and workflow_dispatch (#52459).
+      - id: checkout
+        name: Sparse shallow checkout for path selection
+        env:
+          CI_SERVER_URL: ${{ github.server_url }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_SHA: ${{ github.sha }}
+          CI_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git init -q .
+          git config --local gc.auto 0
+          git remote add origin "$CI_SERVER_URL/$CI_REPOSITORY"
+          mkdir -p .git/info
+          printf '%s\n' '/scripts/ci/' '/scripts/mock/mock_domains.py' > .git/info/sparse-checkout
+          git config --local core.sparseCheckout true
+          fetch_args=(-c protocol.version=2)
+          if [ -n "${CI_TOKEN:-}" ]; then
+            auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$CI_TOKEN" | base64 | tr -d '\n')"
+            # Ephemeral per-command auth only: never write credentials into .git/config.
+            fetch_args+=(-c "http.${CI_SERVER_URL}/.extraheader=${auth_header}")
+          fi
+          filter_args=()
+          if [ ! -s .git/objects/info/alternates ]; then
+            filter_args=(--filter=blob:none)
+          fi
+          git "${fetch_args[@]}" fetch --no-tags --prune --no-recurse-submodules \
+            "${filter_args[@]}" --depth=2 origin "$CI_SHA"
+          git checkout --force --quiet FETCH_HEAD
+          if [ "$(git rev-parse --verify HEAD)" != "$CI_SHA" ]; then
+            echo "Checkout HEAD mismatch: expected $CI_SHA" >&2
+            exit 1
+          fi
       - id: base
         name: Resolve comparison base
         env:
-          CI_BASE_INPUT: ${{ inputs.base }}
-        run: python3 scripts/ci/paths.py --print-base --base "$CI_BASE_INPUT"
+          CI_BASE_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.base || '' }}
+        run: python3 scripts/ci/paths.py --print-base --fetch-base --base "$CI_BASE_INPUT"
       - id: paths
         name: Select platforms
         env:
+          CI_EVENT_NAME: ${{ github.event_name }}
           CI_FULL: ${{ inputs.full }}
           CI_LANES: ${{ inputs.lanes || 'auto' }}
           CI_BASE_SHA: ${{ steps.base.outputs.base }}
         run: |
-          if [ "$CI_FULL" = true ]; then
+          if [ "$CI_EVENT_NAME" != "workflow_dispatch" ]; then
+            python3 scripts/ci/paths.py --lanes auto --base "$CI_BASE_SHA" --exclude apple
+          elif [ "$CI_FULL" = true ]; then
             python3 scripts/ci/paths.py --all
           else
             python3 scripts/ci/paths.py --lanes "$CI_LANES" --base "$CI_BASE_SHA"
@@ -69,18 +110,22 @@ jobs:
   guards:
     name: Manual repository guards
     needs: changes
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-heavy
     # The repository privacy scan alone may run up to 900s on the grown tree
     # (issue #39447), plus the remaining fast ratchets.
     timeout-minutes: 25
     steps:
-      # The commit privacy range, the migration freeze and the ratchets read the base, but only a few of its files: Git
-      # fetches each missing one on demand, without the token checkout has dropped by then (the repository is public).
+      # Fetch only the target commit plus bounded local history (depth=20, never all remote branches or tags),
+      # then fetch only any remaining base/range history on demand (--fetch-base --fetch-full-range). Missing
+      # base blobs are fetched on demand without the token checkout has dropped by then (the repository is public).
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-          filter: blob:none
+          fetch-depth: 20
           persist-credentials: false
+      - name: Fetch comparison base history
+        env:
+          CI_BASE_SHA: ${{ needs.changes.outputs.base }}
+        run: python3 scripts/ci/paths.py --print-base --fetch-base --fetch-full-range --base "$CI_BASE_SHA" >/dev/null
       - name: Repository guards
         env:
           CI_BASE_SHA: ${{ needs.changes.outputs.base }}
@@ -90,7 +135,7 @@ jobs:
     if: needs.changes.outputs.server == 'true'
     uses: ./.github/workflows/server-test.yml
     with:
-      tests: ${{ inputs.server_tests }}
+      tests: ${{ github.event_name == 'workflow_dispatch' && inputs.server_tests || false }}
   web:
     needs: changes
     if: needs.changes.outputs.web == 'true'
@@ -120,6 +165,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.desktop == 'true'
     uses: ./.github/workflows/desktop-test.yml
+    with:
+      linux_only: ${{ github.event_name != 'workflow_dispatch' }}
   scripts:
     needs: changes
     if: needs.changes.outputs.scripts == 'true'
@@ -129,13 +176,46 @@ jobs:
     name: CI required
     needs: [changes, guards, server, web, android, apple, core, runtimes, desktop, scripts]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 12
     steps:
-      # required.py reads only the needs JSON and never calls git, so the default shallow checkout is enough.
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      # required.py reads only the needs JSON and never calls git. Use a minimal filter-free
+      # alternates-aware sparse checkout with --depth=2 when local alternates exist (so Git negotiates
+      # delta packs against the runner's main mirror in ~1-2s instead of downloading a full depth-1 pack),
+      # falling back to --depth=1 --filter=blob:none when alternates are absent (#52530).
+      - id: checkout
+        name: Sparse shallow checkout for CI required gate
+        env:
+          CI_SERVER_URL: ${{ github.server_url }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_SHA: ${{ github.sha }}
+          CI_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git init -q .
+          git config --local gc.auto 0
+          git remote add origin "$CI_SERVER_URL/$CI_REPOSITORY"
+          mkdir -p .git/info
+          printf '%s\n' '/scripts/ci/required.py' > .git/info/sparse-checkout
+          git config --local core.sparseCheckout true
+          fetch_args=(-c protocol.version=2)
+          if [ -n "${CI_TOKEN:-}" ]; then
+            auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$CI_TOKEN" | base64 | tr -d '\n')"
+            # Ephemeral per-command auth only: never write credentials into .git/config.
+            fetch_args+=(-c "http.${CI_SERVER_URL}/.extraheader=${auth_header}")
+          fi
+          fetch_opts=(--depth=2)
+          if [ ! -s .git/objects/info/alternates ]; then
+            fetch_opts=(--depth=1 --filter=blob:none)
+          fi
+          git "${fetch_args[@]}" fetch --no-tags --prune --no-recurse-submodules \
+            "${fetch_opts[@]}" origin "$CI_SHA"
+          git checkout --force --quiet FETCH_HEAD
+          if [ "$(git rev-parse --verify HEAD)" != "$CI_SHA" ]; then
+            echo "Checkout HEAD mismatch: expected $CI_SHA" >&2
+            exit 1
+          fi
       - name: Verify selected platform results
         env:
           CI_NEEDS: ${{ toJSON(needs) }}

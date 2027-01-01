@@ -9,6 +9,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -71,8 +77,8 @@ func TestSystemEventLaunchDelivery(t *testing.T) {
 
 	watch.NewConversation = false // each hit waits outside a conversation whose latest turn was refused
 	h.setSessions(machine, proto.Session{SessionID: "conv1", MachineID: machine, Assistant: true, Status: proto.StatusDone, TurnError: "The model's safeguards flagged this request."})
-	if err := s.deliverExternalWatchWake(ctx, watch, work, time.Now()); err != nil || s.queuedFor("conv1") != 1 {
-		t.Fatalf("%v, %d wait", err, s.queuedFor("conv1"))
+	if err := s.deliverExternalWatchWake(ctx, watch, work, time.Now()); err != nil || s.relays.QueueCount("conv1") != 1 {
+		t.Fatalf("%v, %d wait", err, s.relays.QueueCount("conv1"))
 	}
 }
 
@@ -140,7 +146,7 @@ func TestExpandEventRoundTripAfterRestart(t *testing.T) {
 	devices.add("box", "Box")
 	devices.setSessions("server", []proto.Session{{SessionID: "conv1", Assistant: true, Status: proto.StatusIdle}})
 	s, _ := newQuietServiceWithOpts(t, reopened, shortSuperviseTimings, Options{Devices: devices})
-	setSettings(t, s, func(v *Settings) { v.ToolFolding = ptr(false) }) // legacy expand_event fixture (#23568)
+	setSettings(t, s, func(v *Settings) { v.Tools.Fold(false) }) // legacy expand_event fixture (#23568)
 	for _, tc := range []struct {
 		assistant bool
 		toolSet   string
@@ -260,7 +266,7 @@ func TestSystemEventDeliveryBudgets(t *testing.T) {
 		}
 	}
 
-	inbox := &InboxItem{ID: "inbox-1", Title: "Pull request", Source: "github", Context: long}
+	inbox := &record.InboxItem{ID: "inbox-1", Title: "Pull request", Source: "github", Context: long}
 	const link = "https://example.com/pull/42"
 	envelope := formatInboxTodoForwardEnvelope(inbox, Todo{ID: "todo_example"}, link, todoForwardMatchLink)
 	forward, err := s.budgetInboxForward(ctx, machine, session, "forward", inbox, link, envelope)
@@ -271,7 +277,7 @@ func TestSystemEventDeliveryBudgets(t *testing.T) {
 	captured := assistantwire.ExternalInboxEvent{Key: "inbox scoped", Title: inbox.Title, Summary: "Preview", Payload: long, URL: link}
 	assertSpill(s.budgetExternalInboxEvent(ctx, machine, session, captured.Key, "forwarded", captured))
 
-	msg := relayMsg{From: "conv2", FromTitle: "Another conversation", Tool: "conversation_send", Text: long, At: time.Now()}
+	msg := relay.Message{From: "conv2", FromTitle: "Another conversation", Tool: "conversation_send", Text: long, At: time.Now()}
 	if _, _, err := s.sendRelay(ctx, machine, session, msg); err != nil {
 		t.Fatal(err)
 	}
@@ -283,11 +289,11 @@ func TestSystemEventDeliveryBudgets(t *testing.T) {
 	sent, _ := h.sends[len(h.sends)-1]["text"].(string)
 	h.mu.Unlock()
 	assertSpill(sent, nil)
-	if got := prompts.RelayMessageID(sent); got != relayMsgID(session, msg) {
+	if got := prompts.RelayMessageID(sent); got != relay.MessageID(session, msg) {
 		t.Fatalf("relay receipt = %q", got)
 	}
 
-	quote := &relayRequest{BriefRequest: BriefRequest{Text: long, At: time.Now()}}
+	quote := &quoteverify.Request{BriefRequest: briefs.BriefRequest{Text: long, At: time.Now()}}
 	msg.Quote = quote
 	msg.Text = strings.Repeat("x", eventActionBytes)
 	if got, spilled, err := s.budgetRelayEvent(ctx, machine, session, "owner quote", msg); err != nil || spilled || !strings.Contains(got, long) {
@@ -295,17 +301,17 @@ func TestSystemEventDeliveryBudgets(t *testing.T) {
 	}
 
 	digest := prompts.RenderSupervise(prompts.Supervise{Fresh: true, Entries: []prompts.SuperviseEntry{
-		{Title: "Review", Kind: sigReport, Report: upReportDone, Said: long},
+		{Title: "Review", Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportDone, Said: long},
 	}})
-	report := relayMsg{Tool: superviseTool, Text: digest, Signals: encodeDigestSignals([]superviseSignal{{Kind: sigReport, Report: upReportDone}})}
+	report := relay.Message{Tool: relay.SuperviseTool, Text: digest, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{{Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportDone}})}
 	got, _, err := s.budgetRelayEvent(ctx, machine, session, "report", report)
 	assertSpill(got, err)
 	if !prompts.IsSuperviseRound(got) {
 		t.Fatal("supervision spill lost its folded round marker")
 	}
-	report.Signals = encodeDigestSignals([]superviseSignal{{Kind: sigNeedsYou}})
+	report.Signals = supervisequeue.EncodeSignals([]supervisequeue.Signal{{Kind: supervisequeue.SigNeedsYou}})
 	report.Text = prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{
-		{Title: "Decision", Kind: sigNeedsYou, Ask: long, Decision: &prompts.SuperviseDecision{Options: []prompts.SuperviseOption{{Label: "Option A"}, {Label: "Option B"}}}},
+		{Title: "Decision", Kind: supervisequeue.SigNeedsYou, Ask: long, Decision: &prompts.SuperviseDecision{Options: []prompts.SuperviseOption{{Label: "Option A"}, {Label: "Option B"}}}},
 	}})
 	if got, spilled, err := s.budgetRelayEvent(ctx, machine, session, "needs you", report); err != nil || spilled || got != report.Text ||
 		!strings.Contains(got, "Last option") || !strings.Contains(got, "Option B") {
@@ -319,12 +325,12 @@ func TestSystemEventDeliveryBudgets(t *testing.T) {
 		t.Fatal("the card's question or last option was removed before budgeting")
 	}
 
-	a2a := &a2aTask{}
-	to, from := a2aRef{machine, session}, a2aRef{machine, "peer"}
-	receipt := &a2aEvent{Kind: "status", Seq: 1, State: a2aComplete, Text: long}
-	assertSpill(s.budgetA2AReceipt(ctx, a2a, receipt, to, from))
-	receipt.State = a2aInput
-	if got, err := s.budgetA2AReceipt(ctx, a2a, receipt, to, from); err != nil || got != long {
+	a2a := &a2ahop.Task{}
+	to, from := a2ahop.Ref{machine, session}, a2ahop.Ref{machine, "peer"}
+	receipt := &a2ahop.Event{Kind: "status", Seq: 1, State: a2ahop.Complete, Text: long}
+	assertSpill(s.a2aHop.BudgetA2AReceipt(ctx, a2a, receipt, to, from))
+	receipt.State = a2ahop.Input
+	if got, err := s.a2aHop.BudgetA2AReceipt(ctx, a2a, receipt, to, from); err != nil || got != long {
 		t.Fatalf("A2A question was replaced: %v", err)
 	}
 
@@ -341,7 +347,7 @@ func TestSystemEventDeliveryBudgets(t *testing.T) {
 		t.Fatal("extension event lost its folded summary or sent the original body inline")
 	}
 
-	if _, ok := s.keepRelayLater(session, relayMsg{From: "conv2", FromTitle: "From", Text: long, At: time.Now()}); !ok {
+	if _, ok := s.keepRelayLater(session, relay.Message{From: "conv2", FromTitle: "From", Text: long, At: time.Now()}); !ok {
 		t.Fatal("quiet relay was not queued")
 	}
 	owner := "Owner starts here\n" + long

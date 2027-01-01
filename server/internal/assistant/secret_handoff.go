@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
@@ -61,13 +62,6 @@ type nodeAnnouncer interface {
 	NodeAnnounced(id, capability string) bool
 }
 
-// errHandoffElsewhere: an approval of a hand-off card that did not come from a device the hub vouched for.
-var errHandoffElsewhere = i18n.Err("hub-secret_handoff.approve_elsewhere")
-
-// errSecretRunEnv refuses an approval of an env delivery password card whose client did not prove it rendered the env
-// warning (fleet_ix.go returns it, fleet_routes.go answers it with 403); the cards themselves never read it.
-var errSecretRunEnv = i18n.Err("assistant-secret_run.env_elsewhere")
-
 // handoffCardWait is how long a hand-off card waits for its answer.
 var handoffCardWait = 10 * time.Minute
 
@@ -80,7 +74,7 @@ var secretRunCardWait = 10 * time.Minute
 func (s *Service) secretCards() *secrets.Component {
 	return assembly.NewSecrets(s, &s.storeApprovals, assembly.SecretsPorts{
 		AskSecretForm: func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
-			return s.ask(withCard(ctx, cardSecretForm), ix)
+			return s.Ask(withCard(ctx, cardSecretForm), ix)
 		},
 		HandoffApprover: func(id string) (string, bool) {
 			claim, ok := s.takeHandoffClaim(id)
@@ -273,7 +267,7 @@ func (s *Service) handoffApprove(ctx context.Context, convMachine, self string, 
 		Summary:     summary,
 		AlwaysLabel: i18n.T(l, "assistant-secret_handoff.always", i18n.Args{"launcher": h.launcher, "machine": h.machineName}),
 		CreatedAt:   now, ExpiresAt: expires, SeenTTLSeconds: secondsCeil(handoffCardWait)}
-	r, err := s.ask(withCard(ctx, cardSecretForm), ix)
+	r, err := s.Ask(withCard(ctx, cardSecretForm), ix)
 	claim, vouched := s.takeHandoffClaim(ix.ID)
 	push, pushed := s.takeHandoffPush(ix.ID)
 	if err != nil {
@@ -613,8 +607,8 @@ func (h *humanSends) claimReply(session string, owner proto.Item) bool {
 // userOpened: conversation id is one the user opened, as noted when it was started (never a backfill's guess), and no
 // extension's token opened it.
 func (s *Service) userOpened(ctx context.Context, id string) bool {
-	o, _ := s.originOf(ctx, id)
-	return o != nil && o.Origin == OriginUser && o.By == originByStart && o.Ext == ""
+	o, _ := s.origins().Of(ctx, id)
+	return o.Is(conversationhistory.OriginUser) && o.ByStart() && o.Extension() == ""
 }
 
 // handoffClaim is the approval that claimed a hand-off card, with the device the hub vouched for: the answer the
@@ -625,31 +619,43 @@ type handoffClaim struct {
 	at       time.Time
 }
 
-// claimHandoffLocked records, under s.fleet.mu as hand-off card id is claimed with r, whether r is an approval from a
+// handoffReceipts is the secret-handoff claim and push receipts with their own lock, independent of the session list
+// and card locks.
+type handoffReceipts struct {
+	mu   sync.Mutex
+	by   map[string]handoffClaim
+	push map[string]handoffPushOutcome
+}
+
+// noteHandoffClaim records, once hand-off card id is claimed with r and before that is told, whether r is an approval from a
 // device the hub vouched for. Claims left behind by a tool that stopped waiting go after an hour.
-func (s *Service) claimHandoffLocked(id string, r proto.Resolution, approver *assistantwire.HandoffApprover) {
+func (s *Service) noteHandoffClaim(id string, r proto.Resolution, approver *assistantwire.HandoffApprover) {
+	h := &s.fleet.handoff
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	if !approver.AllowsHandoff() || !proto.SecretHandoffApproves(r) || r.AnsweredBy != "" || r.Remembered {
-		delete(s.fleet.handoffBy, id)
+		delete(h.by, id)
 		return
 	}
 	now := time.Now()
-	if s.fleet.handoffBy == nil {
-		s.fleet.handoffBy = map[string]handoffClaim{}
+	if h.by == nil {
+		h.by = map[string]handoffClaim{}
 	}
-	for k, c := range s.fleet.handoffBy {
+	for k, c := range h.by {
 		if now.Sub(c.at) > time.Hour {
-			delete(s.fleet.handoffBy, k)
+			delete(h.by, k)
 		}
 	}
-	s.fleet.handoffBy[id] = handoffClaim{approver: *approver, r: r, at: now}
+	h.by[id] = handoffClaim{approver: *approver, r: r, at: now}
 }
 
 // takeHandoffClaim is the approval that claimed hand-off card id, and forgets it.
 func (s *Service) takeHandoffClaim(id string) (handoffClaim, bool) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	c, ok := s.fleet.handoffBy[id]
-	delete(s.fleet.handoffBy, id)
+	h := &s.fleet.handoff
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c, ok := h.by[id]
+	delete(h.by, id)
 	return c, ok
 }
 
@@ -668,25 +674,27 @@ func (s *Service) noteHandoffPush(id string, res NotifyResult, err error) {
 		return
 	}
 	now := time.Now()
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if s.fleet.handoffPush == nil {
-		s.fleet.handoffPush = map[string]handoffPushOutcome{}
+	h := &s.fleet.handoff
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.push == nil {
+		h.push = map[string]handoffPushOutcome{}
 	}
-	for k, o := range s.fleet.handoffPush {
+	for k, o := range h.push {
 		if now.Sub(o.at) > time.Hour {
-			delete(s.fleet.handoffPush, k)
+			delete(h.push, k)
 		}
 	}
-	s.fleet.handoffPush[id] = handoffPushOutcome{res: res, err: err, at: now}
+	h.push[id] = handoffPushOutcome{res: res, err: err, at: now}
 }
 
 // takeHandoffPush is the hub's answer to hand-off card id's push, and forgets it; false when none came.
 func (s *Service) takeHandoffPush(id string) (handoffPushOutcome, bool) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	o, ok := s.fleet.handoffPush[id]
-	delete(s.fleet.handoffPush, id)
+	h := &s.fleet.handoff
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	o, ok := h.push[id]
+	delete(h.push, id)
 	return o, ok
 }
 

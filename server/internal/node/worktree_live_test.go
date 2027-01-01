@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -57,7 +58,7 @@ func TestLiveWorktree(t *testing.T) {
 	}
 	wsID := base.Workspace.ID
 	home, _ := os.UserHomeDir()
-	n := &Node{hosts: herdrHosts(client), agents: map[string]host.Agent{}, home: home, state: newState()}
+	n := &Node{hosts: herdrHosts(client), panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), home: home, state: newRecords()}
 	if err := n.refreshHosts(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +88,7 @@ func TestLiveWorktree(t *testing.T) {
 	}
 
 	dest := filepath.Join(tmp, "checkouts", "live-checkout")
-	res, err := n.worktreeCreateFixed(ctx, worktreeCreateParams{Kind: host.Herdr, WorkspaceID: proto.PaneWorkspaceID(wsID), Cwd: repo, Branch: "persona-live/worktree", Path: dest})
+	res, err := n.worktreeCreateFixed(ctx, localws.WorktreeCreateParams{Kind: proto.PaneHostKindHerdr, WorkspaceID: proto.PaneWorkspaceID(wsID), Cwd: repo, Branch: "persona-live/worktree", Path: dest})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +110,7 @@ func TestLiveWorktree(t *testing.T) {
 	if err != nil || !strings.Contains(string(out), string(res.WorkspaceID)) || !strings.Contains(string(out), "persona-live/worktree") {
 		t.Errorf("herdr does not list the worktree as open: %v %s", err, out)
 	}
-	if _, err := n.worktreeCreateFixed(ctx, worktreeCreateParams{Kind: host.Herdr, WorkspaceID: proto.PaneWorkspaceID(wsID), Cwd: repo, Branch: "persona-live/other", Path: dest}); err == nil {
+	if _, err := n.worktreeCreateFixed(ctx, localws.WorktreeCreateParams{Kind: proto.PaneHostKindHerdr, WorkspaceID: proto.PaneWorkspaceID(wsID), Cwd: repo, Branch: "persona-live/other", Path: dest}); err == nil {
 		t.Error("created a second worktree over the first one's directory")
 	}
 }
@@ -153,7 +154,7 @@ func TestLiveHerdrWorkspaceActions(t *testing.T) {
 	}
 	childID = child.Workspace.ID
 	home, _ := os.UserHomeDir()
-	n := &Node{hosts: herdrHosts(client), agents: map[string]host.Agent{}, home: home, state: newState()}
+	n := &Node{hosts: herdrHosts(client), panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), home: home, state: newRecords()}
 	w := worktreeFixture{n: n}
 	token := herdrDeletionPreview(t, w, childID, false)
 	res, err := request(t, n, "worktree.delete", map[string]any{"kind": "herdr", "workspace_id": childID, "preview_token": token})

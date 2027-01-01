@@ -2,6 +2,10 @@ package kbwire
 
 import "time"
 
+// RelationKind classifies a knowledge-graph relation edge.
+// Unknown values keep their raw string on JSON round-trips and report Valid() == false.
+type RelationKind string
+
 // Knowledge-graph relation kinds. A kind is directional unless its contract says that the same-kind overlap is
 // symmetric; symmetric edges are stored with the lower reference first.
 const (
@@ -13,6 +17,17 @@ const (
 	RelationDecidesFor   = "decides_for"
 )
 
+// Valid reports whether k is one of the known knowledge-graph relation kinds.
+func (k RelationKind) Valid() bool {
+	switch string(k) {
+	case RelationOwns, RelationReportsTo, RelationDependsOn,
+		RelationConsumesFrom, RelationOverlapsWith, RelationDecidesFor:
+		return true
+	default:
+		return false
+	}
+}
+
 // Relation origins. Human statements outrank agent statements and are never automatically evicted.
 const (
 	RelationOriginHuman = "human"
@@ -23,26 +38,28 @@ const (
 // the conversation space that owns the statement; empty means the shared main knowledge base. Source optionally
 // names the connector or archive source that supplied it.
 type Relation struct {
-	From   string    `json:"from"`
-	Kind   string    `json:"kind"`
-	To     string    `json:"to"`
-	Weight int       `json:"weight,omitempty"`
-	Basis  string    `json:"basis,omitempty"`
-	Source string    `json:"source,omitempty"`
-	Origin string    `json:"origin"`
-	Space  string    `json:"space,omitempty"`
-	At     time.Time `json:"at,omitzero"`
+	From   string       `json:"from"`
+	Kind   RelationKind `json:"kind"`
+	To     string       `json:"to"`
+	Weight int          `json:"weight,omitempty"`
+	Basis  string       `json:"basis,omitempty"`
+	Source string       `json:"source,omitempty"`
+	Origin string       `json:"origin"`
+	Space  string       `json:"space,omitempty"`
+	At     time.Time    `json:"at,omitzero"`
 }
 
 // RelationKey identifies an edge independently of its provenance and weight.
 type RelationKey struct {
 	From string
-	Kind string
+	Kind RelationKind
 	To   string
 }
 
 // Key returns the edge's identity.
-func (r Relation) Key() RelationKey { return RelationKey{From: r.From, Kind: r.Kind, To: r.To} }
+func (r Relation) Key() RelationKey {
+	return RelationKey{From: r.From, Kind: r.Kind, To: r.To}
+}
 
 // RelationCaller carries relation visibility and write policy for the current assistant turn. SpaceDenyMainRead is a
 // policy callback rather than serialized wire data.

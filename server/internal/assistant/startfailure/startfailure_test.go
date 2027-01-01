@@ -229,3 +229,49 @@ func TestAdmissionQueueClaimRecoverableAndExpiry(t *testing.T) {
 		t.Fatal("no-replay queue claim must remain untouched")
 	}
 }
+
+func TestIndependentRetryLeavesPromptsAndSignInToOwner(t *testing.T) {
+	for _, code := range []string{proto.CodeAgentStartStalled, proto.CodeShellWaiting, proto.CodeLauncherMissing, proto.CodeCodexNotLoggedIn, proto.CodeAgyNotLoggedIn,
+		proto.CodeCodexInvalidConfigModel, proto.CodeModelNotOffered, proto.CodeLauncherIncompatible, proto.TurnErrorModelRoute, "readonly_unsupported", "bad_request", "cancelled", "newer_peer_refusal", ""} {
+		if ReviewerCanRetry(code, nil) {
+			t.Errorf("reviewer may repeat %q", code)
+		}
+	}
+	if ReviewerCanRetry("temporarily_unavailable", map[string]string{"reason": "hooks_review"}) || !ReviewerCanRetry("temporarily_unavailable", nil) || !ReviewerCanRetry(proto.TurnErrorUpstreamUnavailable, nil) {
+		t.Fatal("the review boundary lost the distinction between a prompt and a transient failure")
+	}
+}
+
+func TestPlanWaitReceiptFooter(t *testing.T) {
+	ordinary := PlanWaitReceiptFooter("plan_abc123", true)
+	for _, want := range []string{
+		"After the user taps Start, check the task cards or context snapshot for the outcome.",
+		"Ordinary conversations outside Main and direction leaders cannot auto-start writable plans",
+		`task_plan_withdraw(plan_id="plan_abc123", reason=...)`,
+	} {
+		if !strings.Contains(ordinary, want) {
+			t.Fatalf("ordinary footer missing %q:\n%s", want, ordinary)
+		}
+	}
+	privileged := PlanWaitReceiptFooter("plan_xyz789", false)
+	if strings.Contains(privileged, "Ordinary conversations outside Main") {
+		t.Fatalf("non-ordinary footer unexpectedly included ordinary notice:\n%s", privileged)
+	}
+	if !strings.Contains(privileged, `task_plan_withdraw(plan_id="plan_xyz789", reason=...)`) {
+		t.Fatalf("non-ordinary footer missing withdrawal hint:\n%s", privileged)
+	}
+}
+
+// The retry count in the receipt is the start identity. The automatic remedy cap belongs to the supervision
+// entry (RetriesLeft), so explicit supervisor/user retries render no "of N" ceiling; an automatic caller may
+// still pass most > 0 to show it.
+func TestRetryReceiptShowsCapOnlyWhenGiven(t *testing.T) {
+	manual := RetryReceipt("", "claude", 4, 0)
+	if !strings.Contains(manual, "retry 4") || strings.Contains(manual, "of 3") {
+		t.Fatalf("manual receipt must not show a cap: %q", manual)
+	}
+	automatic := RetryReceipt("", "", 2, 3)
+	if !strings.Contains(automatic, "retry 2 of 3") {
+		t.Fatalf("automatic receipt must show the cap: %q", automatic)
+	}
+}

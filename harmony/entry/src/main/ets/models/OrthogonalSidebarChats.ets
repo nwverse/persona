@@ -1,11 +1,10 @@
-import { sortByConversationOrder } from '../core/ConversationOrder';
 import { effectiveConversationPins } from '../core/ConversationPins';
 import type { ConversationPin } from '../core/ConversationPins';
 import {
   AllChatGroup,
   allAssistantChatGroups,
   assistantChatSource,
-  assistantChatState,
+  orderedSidebarRecents,
   ScheduledChatOrigins,
   SidebarChats
 } from './AssistantRecentChats';
@@ -13,24 +12,6 @@ import { ResourceRow, Wire } from './Wire';
 
 function isAside(data: Record<string, Object>): boolean {
   return Wire.text(data, 'origin').trim() === 'aside';
-}
-
-function updatedStamp(row: ResourceRow): number {
-  const value = Wire.text(row.readData(), 'updated_at');
-  const stamp = Date.parse(value);
-  const fraction = value.match(/:\d{2}\.\d{3}(\d+)/);
-  return Number.isFinite(stamp) ? stamp + (fraction ? Number('0.' + fraction[1]) : 0) : Number.NEGATIVE_INFINITY;
-}
-
-function newestFirst(rows: ResourceRow[]): ResourceRow[] {
-  const activity = new Map<ResourceRow, number>();
-  for (const row of rows) activity.set(row, updatedStamp(row));
-  return rows.sort((a: ResourceRow, b: ResourceRow) => {
-    const first = activity.get(a)!, second = activity.get(b)!;
-    if (first !== second) return second - first;
-    const left = a.session || a.id, right = b.session || b.id;
-    return left < right ? -1 : left > right ? 1 : 0;
-  });
 }
 
 /**
@@ -48,11 +29,13 @@ export function orthogonalSidebarChats(
   group: string,
   manager: string,
   order: readonly string[] = [],
-  runningIds?: ReadonlySet<string>
+  runningIds?: ReadonlySet<string>,
+  groupedIds?: ReadonlySet<string>,
+  limit?: number
 ): SidebarChats {
   const result = new SidebarChats();
   const background = Wire.text(options, 'background_supervisor');
-  const pinEntries = effectiveConversationPins(options);
+  const pinEntries = effectiveConversationPins(options, groupedIds);
   const pinnedById = new Map<string, ConversationPin>();
   for (const pin of pinEntries) pinnedById.set(pin.conversation_id, pin);
   const showScheduled = Wire.bool(options, 'recent_task_chats');
@@ -81,11 +64,7 @@ export function orthogonalSidebarChats(
       pinnedRows.delete(pin.conversation_id);
     }
   }
-  const ordered = sortByConversationOrder(newestFirst(result.recent), order, (row: ResourceRow): string => row.session || row.id);
-  result.recent = runningIds ? ordered.filter((row: ResourceRow, index: number) => {
-    const state = assistantChatState(row);
-    return index < 5 || runningIds.has(row.session || row.id) || state === 'working' || state === 'running';
-  }) : ordered.slice(0, 5);
+  result.recent = orderedSidebarRecents(result.recent, order, runningIds, limit);
   return result;
 }
 

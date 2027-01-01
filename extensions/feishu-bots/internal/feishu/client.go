@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -276,13 +277,36 @@ func (c *Client) callAsUser(ctx context.Context, userToken, op, method, path str
 	return c.callWithToken(ctx, strings.TrimSpace(userToken), op, method, path, in, out)
 }
 
+// RequestNotSent marks failures before dispatch, including token acquisition.
+type RequestNotSent struct{ Err error }
+
+func (e *RequestNotSent) Error() string { return e.Err.Error() }
+func (e *RequestNotSent) Unwrap() error { return e.Err }
+
+func joinPreflightError(op string, err error) error {
+	if op == "bot_join_meeting" {
+		return &RequestNotSent{Err: err}
+	}
+	return err
+}
+
+// refusedStatus lists HTTP statuses that mean the request was turned away
+// unprocessed. Others, such as 408 and 5xx, leave the outcome unknown.
+func refusedStatus(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests:
+		return true
+	}
+	return false
+}
+
 func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, path string, in, out any) error {
 	var payload []byte
 	if in != nil {
 		var err error
 		payload, err = json.Marshal(in)
 		if err != nil {
-			return err
+			return joinPreflightError(op, err)
 		}
 	}
 
@@ -293,7 +317,7 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 			var err error
 			tok, lastGen, err = c.tenantTokenGen(ctx, attempt > 0, lastGen)
 			if err != nil {
-				return err
+				return joinPreflightError(op, err)
 			}
 		}
 
@@ -303,7 +327,7 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 		}
 		req, err := http.NewRequestWithContext(ctx, method, c.domain+path, bodyReader)
 		if err != nil {
-			return redactFeishuError(err, c.appSecret, tok)
+			return joinPreflightError(op, redactFeishuError(err, c.appSecret, tok))
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		if len(payload) > 0 {
@@ -311,10 +335,25 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 		}
 		resp, err := c.http.Do(req)
 		if err != nil {
+			var opErr *net.OpError
+			if errors.As(err, &opErr) && opErr.Op == "dial" {
+				return joinPreflightError(op, redactFeishuError(err, c.appSecret, tok))
+			}
 			return redactFeishuError(err, c.appSecret, tok)
+		}
+		if op == "bot_join_meeting" && (resp.StatusCode < 200 || resp.StatusCode >= 300) && !refusedStatus(resp.StatusCode) {
+			resp.Body.Close()
+			return fmt.Errorf("feishu %s: HTTP %d: %s", op, resp.StatusCode, http.StatusText(resp.StatusCode))
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
 		resp.Body.Close()
+		// A refusing status settles a join even when the body is unusable or has no
+		// Feishu code.
+		refused := op == "bot_join_meeting" && refusedStatus(resp.StatusCode)
+		refusal := &APIError{Op: op, Code: resp.StatusCode, Msg: "HTTP " + http.StatusText(resp.StatusCode)}
+		if refused && (readErr != nil || len(raw) > responseLimit) {
+			return refusal
+		}
 		if readErr != nil {
 			return redactFeishuError(readErr, c.appSecret, tok)
 		}
@@ -331,7 +370,11 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 			Data json.RawMessage `json:"data"`
 			Bot  json.RawMessage `json:"bot"`
 		}
-		if err := json.Unmarshal(raw, &env); err != nil {
+		err = json.Unmarshal(raw, &env)
+		if refused && (err != nil || env.Code == 0) {
+			return refusal
+		}
+		if err != nil {
 			return fmt.Errorf("feishu %s: HTTP %d: %w", op, resp.StatusCode, err)
 		}
 		if env.Code != 0 {
@@ -702,11 +745,16 @@ func (c *Client) PollMeetingActivities(ctx context.Context, meetingID, pageToken
 	if err := c.call(ctx, "bot_meeting_events", http.MethodGet, path, nil, &raw); err != nil {
 		return nil, pageToken, false, err
 	}
+	if len(raw) > maxActivityPayloadBytes {
+		return nil, pageToken, false, fmt.Errorf("feishu bot_meeting_events: payload exceeds %d bytes", maxActivityPayloadBytes)
+	}
 	var data struct {
 		Meeting struct {
 			Status json.RawMessage `json:"status"`
+			Ended  json.RawMessage `json:"ended"`
 		} `json:"meeting"`
 		Status    json.RawMessage      `json:"status"`
+		Ended     json.RawMessage      `json:"ended"`
 		PageToken string               `json:"page_token"`
 		Events    []activityPayloadRaw `json:"events"`
 		Items     []activityPayloadRaw `json:"items"`
@@ -724,7 +772,16 @@ func (c *Client) PollMeetingActivities(ctx context.Context, meetingID, pageToken
 	if len(entries) == 0 && len(data.Items) > 0 {
 		entries = data.Items
 	}
-	ended := IsEndedMeetingStatus(firstNonEmptyStr(rawJSONString(data.Meeting.Status), rawJSONString(data.Status)))
+	// A meeting-level status is authoritative for its own ended/live verdict. A bare
+	// meeting-level `ended` boolean is honored only when no explicit status is present,
+	// so sub-activity flags can never override a live meeting status. Item-level bare
+	// `ended` fields are deliberately ignored: only normalized meeting-level events and
+	// statuses can signal an end.
+	meetingStatus := firstNonEmptyStr(rawJSONString(data.Meeting.Status), rawJSONString(data.Status))
+	ended := IsEndedMeetingStatus(meetingStatus)
+	if meetingStatus == "" && (rawJSONBool(data.Meeting.Ended) || rawJSONBool(data.Ended)) {
+		ended = true
+	}
 	var out []MeetingActivityEvent
 	for _, entry := range entries {
 		for _, act := range normalizeActivityPayload("", meetingID, "poll", entry) {
@@ -759,23 +816,45 @@ type rawMeetingParticipant struct {
 // using c.call (tenant token, no 3xx redirects). It tolerates both nested
 // data.meeting.participants and top-level data.participants response layouts.
 func (c *Client) GetMeetingParticipants(ctx context.Context, meetingID string) ([]MeetingParticipant, error) {
+	participants, _, err := c.GetMeetingRoster(ctx, meetingID)
+	return participants, err
+}
+
+// GetMeetingRoster fetches the meeting participant roster and reports whether the
+// response explicitly carried a participants array. A missing or null participants
+// field yields known=false so callers never mistake an absent roster for an empty room.
+func (c *Client) GetMeetingRoster(ctx context.Context, meetingID string) ([]MeetingParticipant, bool, error) {
 	mid := strings.TrimSpace(meetingID)
 	if mid == "" {
-		return nil, errors.New("feishu get_meeting_participants: meeting_id is required")
+		return nil, false, errors.New("feishu get_meeting_participants: meeting_id is required")
 	}
 	path := "/open-apis/vc/v1/meetings/" + url.PathEscape(mid) + "?with_participants=true&user_id_type=open_id"
 	var out struct {
 		Meeting *struct {
-			Participants []rawMeetingParticipant `json:"participants"`
+			Participants *json.RawMessage `json:"participants"`
 		} `json:"meeting"`
-		Participants []rawMeetingParticipant `json:"participants"`
+		Participants *json.RawMessage `json:"participants"`
 	}
 	if err := c.call(ctx, "get_meeting_participants", http.MethodGet, path, nil, &out); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	rawList := out.Participants
-	if out.Meeting != nil && len(out.Meeting.Participants) > 0 {
-		rawList = out.Meeting.Participants
+	raw := out.Participants
+	if out.Meeting != nil && out.Meeting.Participants != nil {
+		nested := bytes.TrimSpace(*out.Meeting.Participants)
+		if len(nested) > 0 && !bytes.Equal(nested, []byte("null")) {
+			raw = out.Meeting.Participants
+		}
+	}
+	if raw == nil {
+		return nil, false, nil
+	}
+	trimmed := bytes.TrimSpace(*raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, false, nil
+	}
+	var rawList []rawMeetingParticipant
+	if err := json.Unmarshal(trimmed, &rawList); err != nil {
+		return nil, false, err
 	}
 	participants := make([]MeetingParticipant, 0, len(rawList))
 	for _, p := range rawList {
@@ -791,7 +870,7 @@ func (c *Client) GetMeetingParticipants(ctx context.Context, meetingID string) (
 			IsBot:  p.IsBot || isBotSenderType(uType),
 		})
 	}
-	return participants, nil
+	return participants, true, nil
 }
 
 // CalendarMeeting represents one upcoming Feishu VC meeting on the user's primary calendar.

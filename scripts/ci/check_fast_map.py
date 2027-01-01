@@ -113,6 +113,8 @@ TABLE = (
         (("spec/fixtures/*",), ()),
         # test_gen_tokens.py and test_gen_icon_meanings.py, in the suites below.
         (("spec/tokens/*", "spec/icons/*"), ()),
+        # Shared compressed Mermaid bundle (spec/render/mermaid.min.js.gz), checked by test_extract_mermaid.py below.
+        (("spec/render/*",), ()),
         # test_cross_client_tracking.py, in the suites below.
         (("spec/cross-client-tracking.yaml",), ()),
         (("server/internal/*/*", "server/cmd/*/*", "server/scripts/*/*"), ("go-package",)),
@@ -237,6 +239,12 @@ TABLE = (
           "native/iphone-bridge/build.sh"), ("scripts/test/test_apple_dev_build.py",)),
         (("native/app-core/scripts/build-apple.sh",), ("scripts/test/test_app_core_apple_build.py",)),
     ),
+    # Shared Mermaid bundle (spec/render/mermaid.min.js.gz): verified by extract_mermaid and bundle privacy tests.
+    (
+        (("spec/render/*", "scripts/assets/extract_mermaid.py", "apple/project.yml",
+          "android/core/designsystem/build.gradle.kts", "harmony/entry/hvigorfile.ts"),
+         ("scripts/assets/test_extract_mermaid.py", "scripts/release/test_check_bundle_privacy.py")),
+    ),
     # test_gen_tokens.py checks the token sources against the iOS values and the committed Android Tokens.kt (#4209).
     (
         (("spec/tokens/*", "apple/Shared/Design/*",
@@ -291,7 +299,7 @@ TABLE = (
           "scripts/ci/test_web_font_ratchet.py", "scripts/ci/test_everyday_copy_ratchet.py",
           "scripts/test/test_prompt_language_ratchet.py",
           "scripts/ci/test_web_module_boundary_ratchet.py", "scripts/ci/test_wire_types_ratchet.py",
-          "scripts/ci/test_web_token_ratchet.py",
+          "scripts/ci/test_web_token_ratchet.py", "scripts/ci/test_extension_name_ratchet.py",
           "scripts/ci/test_migration_enum_check.py", "scripts/ci/test_docs_english_ratchet.py",
           "scripts/ci/test_claude_md_size_ratchet.py", "scripts/test/test_prompt_english_ratchet.py")),
         (("scripts/ci/prompt_language_ratchet.py",), ("scripts/test/test_prompt_language_ratchet.py",)),
@@ -299,6 +307,7 @@ TABLE = (
          ("scripts/test/test_prompt_english_ratchet.py", "scripts/ci/test_changed_ratchets.py",
           "scripts/test/test_merge_pr_sh.py")),
         (("scripts/ci/web_module_boundary_ratchet.py",), ("scripts/ci/test_web_module_boundary_ratchet.py",)),
+        (("scripts/ci/extension_name_ratchet.py",), ("scripts/ci/test_extension_name_ratchet.py",)),
         (("scripts/ci/web_token_ratchet.py", "scripts/ci/web_e2e_wait_ratchet.py"),
          ("scripts/ci/test_web_token_ratchet.py",)),
         (("scripts/ci/wire_types_ratchet.py", "scripts/ci/merge_wire_types.py", "scripts/ci/wire_types_baseline.json",
@@ -379,14 +388,18 @@ TABLE = (
         (("schema/wire/*", "spec/fixtures/*", "scripts/gen/extension_schema.py", "scripts/gen/wiregen/*",
           "scripts/test/test_extension_schema.py"), ("scripts/test/test_wire_schema.py",)),
     ),
+    # The U1 outbound preview contract fixtures: the stdlib validator reads schema.json and cases.json.
+    (
+        (("spec/fixtures/outbound-preview/*",), ("scripts/test/test_outbound_preview_u1_fixtures.py",)),
+    ),
     # test_todo_fixtures.py holds the to-do page and window fixtures to their READMEs' rules; it also reads the view
     # schema, the todo-view line keys, the agent names and the row fields of the hub's Todo and listedTodo, and imports
     # the wire and extension schema tests.
     (
         (("spec/fixtures/todo-detail/*", "spec/fixtures/todo-layout/*", "spec/fixtures/todo-view/README.md",
-          "spec/fixtures/agent-names/*", "schema/wire/todo-view.schema.json", "server/internal/assistant/todos.go",
-          "server/internal/assistant/todo_ask.go", "scripts/test/test_wire_schema.py",
-          "scripts/test/test_extension_schema.py"), ("scripts/test/test_todo_fixtures.py",)),
+          "spec/fixtures/agent-names/*", "schema/wire/todo-view.schema.json",
+          "server/internal/assistant/task/book/todos.go", "server/internal/assistant/todo_ask.go",
+          "scripts/test/test_wire_schema.py", "scripts/test/test_extension_schema.py"), ("scripts/test/test_todo_fixtures.py",)),
     ),
     # The counts surface table (#11900): its guard reads the table, its README, the needs-you cases its replays report
     # on, the plan's decisions and every file the table names; the lane differ's tests read the table and those cases.
@@ -395,6 +408,16 @@ TABLE = (
          ("scripts/test/test_counts_surfaces.py", "scripts/test/test_counts_agreement.py")),
         (("docs/plans/plan-derived-counts.md", "schema/wire/counts.schema.json", *_counts_table_files()),
          ("scripts/test/test_counts_surfaces.py",)),
+    ),
+    # Cross-client contract validators for U7/U8/U1 (W0 drift ratchets): a fixture or validator change runs its
+    # pure-Python validator in check-fast.
+    (
+        (("spec/fixtures/needs-you/u8/*", "scripts/test/test_needs_you_u8_fixtures.py"),
+         ("scripts/test/test_needs_you_u8_fixtures.py",)),
+        (("spec/fixtures/chat-timeline/*", "scripts/test/test_chat_timeline_fixtures.py"),
+         ("scripts/test/test_chat_timeline_fixtures.py",)),
+        (("spec/fixtures/counterexamples/*", "scripts/test/test_counterexample_fixtures.py"),
+         ("scripts/test/test_counterexample_fixtures.py",)),
     ),
     # Cross-client tracking matrix (#21633): validates spec/cross-client-tracking.yaml and byte-exact generation of
     # docs/cross-client-tracking.md without binding unrelated Web files.

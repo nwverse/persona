@@ -11,9 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -248,7 +251,7 @@ func TestBeginLogicalSwitchRefusesUnhealthyTargetLauncher(t *testing.T) {
 	f.mu.Unlock()
 	f.setSessions("server", proto.Session{SessionID: "switch-chat", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Rev: 1})
 	f.answerNode("assistant.segment.check", func(_ string, _ json.RawMessage) (any, error) {
-		return segmentTarget{Registered: true, Engine: "codex", SupervisionPolicy: true, Prepare: true}, nil
+		return devicewire.SegmentTarget{Registered: true, Engine: "codex", SupervisionPolicy: true, Prepare: true}, nil
 	})
 
 	now := time.Now().UTC()
@@ -274,7 +277,7 @@ func TestBeginLogicalSwitchRefusesUnhealthyTargetLauncher(t *testing.T) {
 	}
 	s.models().HealthState().Mu.Unlock()
 
-	_, err := s.beginLogicalSwitch(t.Context(), "server", "switch-chat", logicalSwitchRequest{
+	_, err := s.logicalHistory().Begin(t.Context(), "server", "switch-chat", convswitch.LogicalSwitchRequest{
 		MachineID:     "server",
 		Launcher:      "broken-codex",
 		OperationID:   "op-unhealthy-1",
@@ -295,24 +298,24 @@ func TestBeginLogicalSwitchRefusesUnhealthyTargetLauncher(t *testing.T) {
 	}
 }
 
-// A permanent RPC failure backs off exponentially and is retired at relayPermanentMaxRetries instead of being retried
+// A permanent RPC failure backs off exponentially and is retired at the third one instead of being retried
 // every relayRetryGap forever; the main conversation then hears of it. Both cases: an archived Codex thread (its
 // sender is told) and a node's code-less `invalid session id "<id>"` (#33164; the card answer moves there). Which
 // errors are permanent is supervisequeue's TestPermanentRPCError.
 func TestRelayPermanentRPCErrorBackoffAndCap(t *testing.T) {
-	gap, capRetries := relayRetryGap, relayPermanentMaxRetries
-	relayRetryGap, relayPermanentMaxRetries = time.Hour, 3 // no hold timer fires: each try below is one explicit drain
-	t.Cleanup(func() { relayRetryGap, relayPermanentMaxRetries = gap, capRetries })
+	gap := relayRetryGap
+	relayRetryGap = time.Hour // no hold timer fires: each try below is one explicit drain
+	t.Cleanup(func() { relayRetryGap = gap })
 	at := time.Now().UTC()
 	for _, tc := range []struct {
 		name, to string
 		refusal  error
-		msg      relayMsg
+		msg      relay.Message
 	}{
 		{"archived thread", "target1", errors.New("codex: session 11111111-2222-3333-4444-555555555555 is archived. Run `codex unarchive 11111111-2222-3333-4444-555555555555` to unarchive it first. (-32600)"),
-			relayMsg{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "hello archived", At: at}},
+			relay.Message{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "hello archived", At: at}},
 		{"code-less invalid session id", "agy-1a2b3c4d", &rpc.Error{Message: `invalid session id "agy-1a2b3c4d"`},
-			relayMsg{From: "todo_1", FromTitle: "Todo", Tool: askAnswerTool, Text: "the owner chose A", At: at, Owner: true}},
+			relay.Message{From: "todo_1", FromTitle: "Todo", Tool: relay.AskAnswerTool, Text: "the owner chose A", At: at, Owner: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := newQuietService(t)
@@ -326,23 +329,22 @@ func TestRelayPermanentRPCErrorBackoffAndCap(t *testing.T) {
 			tries := relayTries(f, tc.to)
 			refuseSendsTo(f, tc.to, tc.refusal)
 			s.queueRelay(tc.to, tc.msg)
-			msgID := relayMsgID(tc.to, tc.msg)
+			msgID := relay.MessageID(tc.to, tc.msg)
 			// drain drains the target with its last failure age ago (0: as it is) and checks tries, queue and backoff.
 			drain := func(age time.Duration, wantTries, wantQueued int, wantBackoff time.Duration) {
 				t.Helper()
-				s.relays.mu.Lock()
 				if past := time.Now().Add(-age); age > 0 {
-					s.relays.failedAt[tc.to] = past
-					if per := s.relays.msgFailedAt[tc.to]; per != nil {
-						per[msgID] = past
-					}
+					editRelayMemory(t, s, func(m *relayMemory) {
+						m.Failed[tc.to] = past
+						if m.MsgFail[tc.to] == nil {
+							m.MsgFail = map[string]map[string]time.Time{tc.to: {}}
+						}
+						m.MsgFail[tc.to][msgID] = past
+					})
 				}
-				s.relays.mu.Unlock()
 				drainSettled(t, s, target)
-				s.relays.mu.Lock()
-				backoff := s.relays.msgBackoff[tc.to][msgID]
-				s.relays.mu.Unlock()
-				if n, q := len(triesOf(f, tries)), s.queuedFor(tc.to); n != wantTries || q != wantQueued || q > 0 && backoff != wantBackoff {
+				backoff := relayFacts(s).MsgBack[tc.to][msgID]
+				if n, q := len(triesOf(f, tries)), s.relays.QueueCount(tc.to); n != wantTries || q != wantQueued || q > 0 && backoff != wantBackoff {
 					t.Fatalf("drain %s after the last failure: %d tries, %d queued, backoff %s; want %d, %d, %s", age, n, q, backoff, wantTries, wantQueued, wantBackoff)
 				}
 			}

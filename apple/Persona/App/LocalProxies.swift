@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Observation
+import PersonaClientInfo
 import PersonaWire
 
 /// A loopback listener that carries every connection made to it through a SOCKS5 proxy to the hub
@@ -315,7 +316,7 @@ final class LocalProxies {
             let port = try await forward.listen(preferring: ports[id] ?? 0)
             guard current(), forwards[id]?.forward === forward, let url = forward.localURL else { throw CancellationError() }
             ports[id] = port
-            HubTransport.route(hub, via: url)
+            HubTransport.route(hub, via: url, pairing: id)
             routed.insert(id)
             recent.insert(id)
             states[id] = .up
@@ -350,8 +351,9 @@ final class LocalProxies {
         if forget { recent.remove(id) }
         states[id] = nil
         guard let o = forwards.removeValue(forKey: id) else { return }
+        let local = o.forward.localURL
         o.forward.stop()
-        if let url = o.forward.localURL { HubTransport.unroute(o.hub, from: url) }
+        if let local { HubTransport.unroute(o.hub, from: local, pairing: id) }
     }
 
     /// Every forward closes (the app went to the background on the phone: iOS would cut them anyway; back in front,
@@ -392,7 +394,7 @@ final class LocalProxies {
         let data: Data, resp: URLResponse
         do {
             // A redirect is not followed: it would leave the proxy (an http port that sends to https).
-            (data, resp) = try await APIClient.uncachedSession.data(for: req, delegate: NoRedirects())
+            (data, resp) = try await APIClient.uncachedSession.data(for: req, delegate: HubRedirectPolicyDelegate.blockAllSilent)
         } catch {
             // The proxy said yes to the CONNECT, but many say so before they try the address.
             if let e = dialFailure.value { throw e }
@@ -416,15 +418,6 @@ final class LocalProxies {
         private var error: SOCKS5Error?
         var value: SOCKS5Error? { lock.withLock { error } }
         func set(_ e: SOCKS5Error) { lock.withLock { error = e } }
-    }
-
-    /// Answers a redirect with the redirect itself. The completion-handler form: the async one crashes the compiler
-    /// (Xcode 27.1) emitting its Objective-C thunk (#1378, as `PushRelay`'s did).
-    private nonisolated final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
     }
 
     /// `/api/v1/health` under the hub's address (its path kept, as every request through the forward has it), on the

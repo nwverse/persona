@@ -12,15 +12,20 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
-	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/quotaroute"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -120,12 +125,19 @@ func (s *Engine) A2AProcess(ctx context.Context, st a2aStore, cfg assistantwire.
 		t.Fail("The collaboration turn is no longer authorized.", false)
 		return s.A2ASave(ctx, st, t)
 	}
+	pending := t.Launch != nil && t.Launch.Pending && !relaypriority.A2ATerminal(t.State)
 	if t.SourceSession != "" && !s.A2ATaskEndpointAllowed(ctx, cfg, t.Source(), t) {
 		if !relaypriority.A2ATerminal(t.State) && s.A2AEndpointClosed(ctx, cfg, t.Source()) {
 			t.Fail("The sending session was closed.", false)
 			return s.A2ASave(ctx, st, t)
 		}
-		return nil
+		if relaypriority.A2ATerminal(t.State) {
+			return s.A2AExpireUnreachableReceipts(ctx, st, t)
+		}
+		// An admitted launch can outlive a temporary loss of contact with its sender.
+		if !pending {
+			return nil
+		}
 	}
 	if !s.A2ATaskEndpointAllowed(ctx, cfg, t.Target(), t) {
 		if !t.TargetClosed && s.A2AEndpointClosed(ctx, cfg, t.Target()) {
@@ -145,7 +157,7 @@ func (s *Engine) A2AProcess(ctx context.Context, st a2aStore, cfg assistantwire.
 	// If A2A subagent launches were disabled while a launch was still queued (never sent to a node),
 	// fail it explicitly even before the target computer comes back online. Already-attempted launches
 	// keep reconciling normally, and ordinary peer messages or dispatches are unaffected.
-	if t.Launch != nil && t.Launch.Pending && !t.Launch.Dispatch && !relaypriority.A2ATerminal(t.State) &&
+	if pending && !t.Launch.Dispatch &&
 		len(t.Events) > 0 && t.Events[0].Delivery == a2aQueued && !cfg.LaunchAllowed() {
 		t.Fail("Starting new A2A subagent sessions is disabled by configuration.", true)
 		s.forgetA2ASubagent(t.ID)
@@ -165,7 +177,7 @@ func (s *Engine) A2AProcess(ctx context.Context, st a2aStore, cfg assistantwire.
 			return err
 		}
 	}
-	if !offline && t.Launch != nil && t.Launch.Pending && !relaypriority.A2ATerminal(t.State) {
+	if !offline && pending {
 		return s.A2ALaunch(ctx, st, t)
 	}
 	for i, e := range t.Events {
@@ -222,7 +234,7 @@ func (s *Engine) A2AProcess(ctx context.Context, st a2aStore, cfg assistantwire.
 		}
 		return nil
 	}
-	if t.State == a2aInput && t.SourceSession != "" {
+	if t.State == Input && t.SourceSession != "" {
 		return s.A2AObserveAnswer(ctx, st, t)
 	}
 	if offline {
@@ -245,6 +257,34 @@ func (s *Engine) A2AEndpointClosed(ctx context.Context, cfg assistantwire.A2ACon
 	return err == nil && ok && (row.Archived || row.IsDeleted() || row.HiddenByDirectory() || s.hiddenByDirectory(ref.Machine, row))
 }
 
+// A2AExpireUnreachableReceipts bounds the receipts a finished task still owes a sender that may no longer receive them
+// (A2ATaskEndpointAllowed refuses it, #29537). Nothing else would ever end them: the task is terminal, so no failure
+// discards them, and delivery never starts. A queued receipt waits one confirmation window from the first refusal,
+// one already sent waits as long after its attempt, and then it is expired; it stays in the task's history. A sender
+// allowed again within the window takes the receipt as usual, and the delivery that lists it clears the wait.
+func (s *Engine) A2AExpireUnreachableReceipts(ctx context.Context, st a2aStore, t *a2aTask) error {
+	now, changed := time.Now(), false
+	for i := range t.Events {
+		e := &t.Events[i]
+		if e.Kind == "message" || !a2aActiveDelivery(*e) {
+			continue
+		}
+		expired := !e.Attempted.IsZero() && now.Sub(e.Attempted) >= a2aConfirmFor
+		if e.Delivery == a2aQueued {
+			var started bool
+			started, expired = relaypriority.NoteUnlistedWait(&e.WaitingSince, now, a2aConfirmFor)
+			changed = changed || started
+		}
+		if expired {
+			e.Delivery, changed = a2aExpired, true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return s.A2ASave(ctx, st, t)
+}
+
 func (s *Engine) A2AExpireDelivery(ctx context.Context, st a2aStore, t *a2aTask, i int) (bool, error) {
 	e := &t.Events[i]
 	since := e.Attempted
@@ -257,18 +297,24 @@ func (s *Engine) A2AExpireDelivery(ctx context.Context, st a2aStore, t *a2aTask,
 	if since.IsZero() || time.Since(since) < a2aConfirmFor {
 		return false, nil
 	}
+	failedLaunch := false
 	if e.Kind == "message" && !relaypriority.A2ATerminal(t.State) {
 		reason := "Persona could not confirm delivery of the request."
 		if e.Delivery == a2aQueued {
 			reason = "The request could not be delivered within ten minutes of becoming active. " + a2aWaitingReason(*e)
 		}
+		failedLaunch = t.Launch != nil && t.Launch.Pending && i == 0 && e.Delivery == a2aQueued
 		t.Fail(reason, true)
 	} else {
 		e.Delivery = a2aExpired
 	}
 	keep, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	return true, s.A2ASave(keep, st, t)
+	err := s.A2ASave(keep, st, t)
+	if err == nil && failedLaunch {
+		s.forgetA2ASubagent(t.ID)
+	}
+	return true, err
 }
 
 func (t *a2aTask) Fail(message string, wake bool) {
@@ -294,7 +340,7 @@ func (t *a2aTask) Fail(message string, wake bool) {
 // it. The event ID makes recovery idempotent across Manager restarts.
 func (s *Engine) A2AObserveAnswer(ctx context.Context, st a2aStore, t *a2aTask) error {
 	idx := len(t.Events) - 1
-	for idx >= 0 && t.Events[idx].State != a2aInput {
+	for idx >= 0 && t.Events[idx].State != Input {
 		idx--
 	}
 	if idx < 0 || t.Events[idx].Delivery != a2aDelivered {
@@ -399,13 +445,13 @@ func (s *Engine) A2AProcessQueued(ctx context.Context, st a2aStore, cfg assistan
 		return nil
 	}
 	sess = s.A2ADecorated(sess)
-	rows, err := st.A2AList(ctx, "", t.TargetMachine, t.TargetSession, "", a2aWorking, "", true, nil, 5)
+	rows, err := st.A2AList(ctx, "", t.TargetMachine, t.TargetSession, "", Working, "", true, nil, 5)
 	if err != nil {
 		return err
 	}
 	canPreempt := false
 	for _, row := range rows {
-		if row.ID == t.ID || row.State != a2aWorking {
+		if row.ID == t.ID || row.State != Working {
 			continue
 		}
 		if other, decErr := DecodeA2A(&row, nil); decErr == nil && other != nil && !relaypriority.IsUrgent(other.Priority, other.OwnerAuthorized) {
@@ -436,6 +482,12 @@ func (s *Engine) A2AProcessQueued(ctx context.Context, st a2aStore, cfg assistan
 func (s *Engine) A2ADeliver(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, t *a2aTask, i int, to, from a2aRef) (bool, error) {
 	e := &t.Events[i]
 	id := DeliveryID(t.ID, e.Seq)
+	// A receipt goes to the sender's conversation, which may have moved on to a new segment: the public root takes it
+	// for that segment, which session.get hides. A sender session.get hides for good waits only a bounded time (#29537).
+	hidden := false
+	if e.Kind != "message" {
+		to, hidden = s.receiptRoute(to)
+	}
 	// Seq gate (C): defer a queued event while an earlier same-task event is queued/sending, keeping receipts ordered.
 	// Exempt the one-shot sender-side queue-wait alert, which intentionally fires while the original message is still queued.
 	if e.Delivery == a2aQueued && e.Seq != t.QueueAlertSeq && EarlierDeliveryPending(t, i) {
@@ -476,7 +528,7 @@ func (s *Engine) A2ADeliver(ctx context.Context, st a2aStore, cfg assistantwire.
 			if _, setErr := s.A2ASetWaitingReason(ctx, st, t, i, a2aComputerOfflineWaitingReason); setErr != nil {
 				return false, setErr
 			}
-		} else if err == nil && !ok && e.Kind != "message" && s.probeUnlistedSession(ctx, to.Machine, to.Session, false).absent {
+		} else if err == nil && !ok && e.Kind != "message" && (hidden || s.probeUnlistedSession(ctx, to.Machine, to.Session, false).absent) {
 			started, expired := relaypriority.NoteUnlistedWait(&e.WaitingSince, time.Now(), a2aConfirmFor)
 			if expired {
 				e.Delivery = a2aExpired
@@ -524,7 +576,7 @@ func (s *Engine) A2ADeliver(ctx context.Context, st a2aStore, cfg assistantwire.
 		}
 		if revoked {
 			e.Delivery = a2aDiscarded
-			t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: a2aCanceled})
+			t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: Canceled})
 			return true, s.A2ASave(ctx, st, t)
 		}
 	}
@@ -689,7 +741,7 @@ func (s *Engine) BudgetA2AReceipt(ctx context.Context, t *a2aTask, e *a2aEvent, 
 	// Requests can carry the owner's own text. A question must go out with
 	// every option visible to its recipient on the first turn.
 	state := firstNonEmpty(e.State, t.State)
-	if e.Kind == "message" || state == a2aInput || state == a2aAuth {
+	if e.Kind == "message" || state == Input || state == a2aAuth {
 		return e.Text, nil
 	}
 	budget := eventA2ABytes
@@ -788,6 +840,68 @@ func (s *Engine) A2ALaunchAgent(ctx context.Context, machine, launcher string) (
 	return models.StartAgent{}, false
 }
 
+type physicalLaunchDevices interface {
+	Summary(id string) (devices.Summary, bool)
+	MachineResources(id string) (*proto.Machine, *proto.MetricSample, *bool)
+	ConnectedAt(id string) time.Time
+}
+
+const (
+	launchTargetReady = iota
+	launchTargetOffline
+	launchTargetUnresponsive
+)
+
+func (s *Engine) launchClockNow() time.Time {
+	if s.a2aWakes != nil {
+		return s.a2aWakes.clock()
+	}
+	return time.Now()
+}
+
+func (s *Engine) launchTargetState(ctx context.Context, target string, now time.Time) (Device, int) {
+	dev, ok := s.machineByName(ctx, target)
+	if !ok {
+		return Device{}, launchTargetUnresponsive
+	}
+	if now.IsZero() {
+		now = s.launchClockNow()
+	}
+	if phys, ok := s.d.PhysicalDevices().(physicalLaunchDevices); ok && phys != nil {
+		physID := cmp.Or(dev.ID, target)
+		sum, found := phys.Summary(physID)
+		if !found {
+			return dev, launchTargetOffline
+		}
+		dev.Online = dev.Online && sum.Online
+		dev.Reachable = dev.Reachable && sum.Reachable
+		if !dev.Reachable && sum.StatusTimedOut {
+			dev.StatusTimedOut = true
+		}
+		if dev.Reachable {
+			_, sample, _ := phys.MachineResources(physID)
+			if stale, _ := placement.SilentNode(dev, sample, phys.ConnectedAt(physID), now); stale {
+				return dev, launchTargetUnresponsive
+			}
+		}
+	}
+	if dev.StatusTimedOut && !dev.Reachable {
+		return dev, launchTargetUnresponsive
+	}
+	if !dev.Reachable {
+		return dev, launchTargetOffline
+	}
+	return dev, launchTargetReady
+}
+
+func isLaunchOfflineErr(err error) bool {
+	if err == nil || !callerror.A2ANoDelivery(err) {
+		return false
+	}
+	var re *rpc.Error
+	return errors.Is(err, apierr.ErrOffline) || (errors.As(err, &re) && re.Code == devicewire.CodeMachineOffline)
+}
+
 // Reserve a launch before handing it to a node. An ambiguous startup stays
 // discoverable by its reserved session ID and is never started a second time.
 func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
@@ -809,17 +923,38 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 		s.forgetA2ASubagent(t.ID)
 		return s.A2ASave(ctx, st, t)
 	}
-	dev, ok := s.machineByName(ctx, t.TargetMachine)
-	if !ok || !dev.Online && !dev.Reachable {
+	if !e.WaitingSince.IsZero() {
+		if expired, err := s.A2AExpireDelivery(ctx, st, t, 0); expired || err != nil {
+			return err
+		}
+	}
+	dev, state := s.launchTargetState(ctx, t.TargetMachine, s.launchClockNow())
+	if state != launchTargetReady {
+		if e.WaitingSince.IsZero() {
+			e.WaitingSince = time.Now().UTC()
+			if err := s.A2ASave(ctx, st, t); err != nil {
+				return err
+			}
+		}
+		if state == launchTargetOffline {
+			if _, err := s.A2ASetWaitingReason(ctx, st, t, 0, a2aComputerOfflineWaitingReason); err != nil {
+				return err
+			}
+		}
+		if _, err := s.A2AExpireDelivery(ctx, st, t, 0); err != nil {
+			return err
+		}
 		return nil
 	}
 	dev.ID = cmp.Or(dev.ID, t.TargetMachine)
 	e.Delivery, e.Attempted = a2aSending, time.Now().UTC()
+	if a2aIsManagedWaitingReason(e.DeliveryReason) {
+		e.DeliveryReason = ""
+	}
 	if err := s.A2ASave(ctx, st, t); err != nil {
 		return err
 	}
 	taskID, mid, sid := t.ID, t.TargetMachine, t.TargetSession
-	permMode := cmp.Or(t.Launch.PermissionMode, "plan")
 	taskSnap := a2aTask{A2ARow: db.A2ARow{ID: t.ID, State: t.State}}
 	first := *e
 	from := t.Source()
@@ -837,7 +972,6 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 		ctx, cancel := context.WithTimeout(s.runCtx(), agentStartTimeout)
 		defer cancel()
 		var resolved assistantwire.ResolvedLaunchWire
-		var fit models.StartAgent
 		var err error
 		if launchCopy.Resolved != nil {
 			resolved = *launchCopy.Resolved
@@ -845,26 +979,12 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 				err = errors.New(block.QuotaNote)
 			}
 		} else {
-			ceiling, ceilingSource := launchCopy.CallerCeiling, launchCopy.CallerCeilingSource
-			if ceiling == "" {
-				ceiling, ceilingSource = s.callerCapabilityCeiling(ctx, from.Machine, from.Session)
-			}
-			resolved, _, err = s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
-				Draft: assistantwire.LaunchDraftInput{
-					Machine: mid, Workdir: launchCopy.CWD, Branch: launchCopy.Branch, Preset: launchCopy.Tier,
-					Runtime: launchCopy.Runtime, Channel: launchCopy.Channel, Launcher: launchCopy.Launcher, Model: launchCopy.Model,
-					Effort: launchCopy.Effort, Speed: launchCopy.Speed, Capability: launchCopy.Capability, LegacyPermissionMode: permMode,
-				},
-				DraftFn: launchadapt.DraftFromA2ASend, EntryPoint: "a2a_send", Target: &dev,
-				OutAgent:               &fit,
-				IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true,
-				Caller: assistantwire.LaunchCallerInput{Ceiling: ceiling, CeilingSource: ceilingSource, ParentMachine: from.Machine, ParentSession: from.Session, Outbound: "allowed"},
-			})
+			err = errors.New("missing the original admitted launch. Nothing was started. Send a new request with a new message ID")
 		}
 		var started proto.Session
 		definite := err != nil
 		if err == nil {
-			s.models().ApplyResolvedToParams(ctx, resolved, request, fit)
+			s.models().ApplyResolvedToParams(ctx, resolved, request)
 			request["prompt"] = Prompt(&taskSnap, &first, from, lang, s.A2ALaunchExecutable(ctx, dev, request))
 			started, err = s.startResolved(assistantwire.WithPlacementTask(ctx, taskID), resolved, request, launchCustodyMeta{
 				ParentMachine: from.Machine, ParentSession: from.Session, Origin: proto.SubagentOriginA2A, A2ATaskID: taskID,
@@ -876,6 +996,12 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 		}
 		keep, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer stop()
+		if started.SessionID == "" && isLaunchOfflineErr(err) {
+			if recErr := s.A2AReceipt(keep, st, taskID, 1, a2aQueued, a2aComputerOfflineWaitingReason); recErr != nil {
+				s.logf("A2A launch %s offline requeue: %v", taskID, recErr)
+			}
+			return
+		}
 		if started.SessionID == "" && !definite {
 			_ = s.A2AReceipt(keep, st, taskID, 1, a2aUncertain)
 			return
@@ -900,6 +1026,19 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 func (s *Engine) A2ALaunched(ctx context.Context, st a2aStore, t *a2aTask, session proto.Session, failed bool, why string) error {
 	previous := t.TargetSession
 	t.Launch.Pending = false
+	if r := t.Launch.Resolved; r != nil {
+		request := map[string]any{} // as the start named it
+		s.models().ApplyResolvedToParams(ctx, *r, request)
+		// A lost start reply can leave reconciliation as our first observation.
+		if !failed && request["permission_mode"] != nil &&
+			!permconfirm.MatchesWorkerMode(r.LegacyMode, r.Capability, session.PermissionMode, false) {
+			failed, why = true, permconfirm.ErrExecutionPermissionChanged.Error()
+			if err := s.call(ctx, t.TargetMachine, "session.interrupt", map[string]any{"session_id": session.SessionID}, nil); err != nil {
+				why += " (" + err.Error() + ")"
+			}
+		}
+		r.Notices = append(r.Notices, assistantwire.LaunchNoticeWire{Kind: assistantwire.LaunchNoticeNote, Text: dispatchcap.LaunchReceipt(*r, session.PermissionMode)})
+	}
 	if failed {
 		if len(t.Events) > 0 {
 			t.Events[0].Delivery = a2aDiscarded
@@ -1000,6 +1139,9 @@ func (s *Engine) A2AReceipt(ctx context.Context, st a2aStore, id string, seq int
 			e.DeliveryReason = reasons[0]
 		}
 		if e.Delivery == a2aQueued {
+			if t.Launch != nil && t.Launch.Pending && e.Kind == "message" && e.WaitingSince.IsZero() {
+				e.WaitingSince = time.Now().UTC()
+			}
 			if changed, err := s.A2AExpireDelivery(ctx, st, t, idx); changed || err != nil {
 				if errors.Is(err, errA2AConflict) {
 					continue
@@ -1010,7 +1152,7 @@ func (s *Engine) A2AReceipt(ctx context.Context, st a2aStore, id string, seq int
 		if receipt == a2aDelivered && e.Kind == "message" {
 			t.DiscardStaleQueueAlert()
 			if t.State == a2aSubmitted {
-				t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: a2aWorking})
+				t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: Working})
 			}
 		}
 		if err := s.A2ASave(ctx, st, t); !errors.Is(err, errA2AConflict) {
@@ -1053,7 +1195,7 @@ func a2aTrackedAuthPending(ctx context.Context, st a2aStore, t *a2aTask, cards [
 }
 
 func (s *Engine) A2AObserve(ctx context.Context, st a2aStore, t *a2aTask) error {
-	if t.State != a2aWorking && t.State != a2aAuth {
+	if t.State != Working && t.State != a2aAuth {
 		return nil
 	}
 	idx := len(t.Events) - 1
@@ -1085,7 +1227,7 @@ func (s *Engine) A2AObserve(ctx context.Context, st a2aStore, t *a2aTask) error 
 		t.AuthInteractions = relaypriority.AuthCardIDs(items, DeliveryID(t.ID, message.Seq), cards)
 		t.AuthCardsCaptured = true
 	}
-	if state != "" && state != a2aWorking && state != a2aAuth {
+	if state != "" && state != Working && state != a2aAuth {
 		t.AuthInteractions, t.AuthCardsCaptured = nil, false
 	}
 	if state == "" {

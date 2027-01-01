@@ -103,7 +103,7 @@ func TestHubRelayedBodyOutlivesTheAnswer(t *testing.T) {
 	// The center's side of the mesh: the handler the peer server serves the streams other hubs open with (peer_http.go).
 	peerHeld := httptest.NewServer(testkit.HoldBodyEnd(http.HandlerFunc(center.h.servePeerHTTP)))
 	t.Cleanup(peerHeld.Close)
-	fromMember := map[string]string{hdrPeerTTL: strconv.Itoa(meshTTL), hdrPeerSource: "lan 127.0.0.1 tls"}
+	fromMember := map[string]string{hdrPeerTTL: strconv.Itoa(federation.MeshTTL), hdrPeerSource: "lan 127.0.0.1 tls"}
 	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
 	t.Cleanup(client.CloseIdleConnections)
 
@@ -119,14 +119,14 @@ func TestHubRelayedBodyOutlivesTheAnswer(t *testing.T) {
 		cases = append(cases,
 			// memberForward → meshForwardTo (peer_http.go): the mesh's proxy streams every body.
 			relayCase{"a member passes a request on to its center" + where, memberHeld.URL, memberTok, "/api/v1/extensions/voice/stream", 64, nil},
-			// serveMemberVoiceRoute (voice_fallback.go) keeps /speak bodies up to that limit; a larger one streams.
+			// federation.ServeMemberVoiceRoute keeps /speak bodies up to that limit; a larger one streams.
 			relayCase{"a member passes a large /speak on to its center" + where, memberHeld.URL, memberTok, "/api/v1/extensions/voice/speak", federation.VoiceSpeakBodyLimit + 1, nil},
-			// relayTo (extensions_link.go) keeps bodies up to relayRetryBodyLimit for a retry; a larger one streams.
-			relayCase{"a hub relays a large body to its manager" + where, centerHeld.URL, centerTok, "/api/v1/extensions/voice/stream", relayRetryBodyLimit + 1, nil})
+			// relayTo (extensions_link.go) keeps bodies up to federation.RelayRetryBodyLimit for a retry; a larger one streams.
+			relayCase{"a hub relays a large body to its manager" + where, centerHeld.URL, centerTok, "/api/v1/extensions/voice/stream", federation.RelayRetryBodyLimit + 1, nil})
 	}
 	// relayTo again, for a request a member passed on: through the center's peer chain, not its listeners'.
 	cases = append(cases, relayCase{"a center relays a large body a member passed on", peerHeld.URL, centerTok,
-		"/api/v1/extensions/voice/stream", relayRetryBodyLimit + 1, fromMember})
+		"/api/v1/extensions/voice/stream", federation.RelayRetryBodyLimit + 1, fromMember})
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			for i := range 2 {

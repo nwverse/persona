@@ -2,9 +2,10 @@
 // UI v17 rendering: gaps and isolated points, annotations, mixed kinds, dual-axis units, compact cards and touch readouts.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UIItem } from "../../lib/extension-ui";
 import { labelWidth } from "../../lib/extension-ui-presentation";
+import { loadPages } from "../../lib/lazy-page";
 import { ExtensionChart } from "./ExtensionChart";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -12,6 +13,8 @@ const WIDTH = 326;
 let host: HTMLDivElement;
 let root: Root;
 
+// the v17 engine is a chunk of its own (ExtensionChart.tsx): in before the first draw, as a chart already shown
+beforeAll(() => loadPages());
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", class {
     constructor(private cb: ResizeObserverCallback) {}
@@ -384,5 +387,40 @@ describe("narrow screens, a11y and defensive reading", () => {
     const name = [...host.querySelectorAll("span")].find((s) => s.textContent === long && s.children.length === 0);
     expect(name?.className).toContain("truncate");
     expect(name?.className).toContain("min-w-0");
+  });
+
+  it("renders distinct narrow-range ticks on v17 single and dual axes while preserving wide-range abbreviations and axis widths", () => {
+    draw({
+      type: "chart",
+      kind: "line",
+      title: "BTCUSDT",
+      unit: "USDT",
+      reference_lines: [{ value: 49206.3, label: "Mark", tone: "neutral" }],
+      series: [{ name: "Price", points: points([49198.5, 49201.4, 49209.1, 49217.3, 49212.0, 49204.5, 49206.3]) }],
+    });
+    const singleTicks = [...svg().querySelectorAll("[data-right-axis]")].map((n) => n.textContent ?? "");
+    expect(singleTicks).toEqual(["49190", "49200", "49210", "49220", "49230"]);
+    const expectedSingleRightW = Math.max(28, ...singleTicks.map((text) => labelWidth(text, 10.5) + 8));
+    expect(WIDTH - plot().width).toBeCloseTo(expectedSingleRightW, 4);
+
+    // Dual-axis: wide-range left bars keep compact K labels while narrow-range right prices expand cleanly.
+    draw({
+      type: "chart",
+      kind: "bar",
+      unit: "vol",
+      right_unit: "USDT",
+      series: [
+        { name: "Volume", kind: "bar", points: points([12000, 45000, 82000, 61000, 94000, 53000, 77000]) },
+        { name: "Price", kind: "line", axis: "right", points: points([49198.5, 49201.4, 49209.1, 49217.3, 49212.0, 49204.5, 49206.3]) },
+      ],
+    });
+    const leftTicks = [...svg().querySelectorAll("[data-left-axis] text")].map((n) => n.textContent ?? "");
+    const rightTicks = [...svg().querySelectorAll("[data-right-axis]")].map((n) => n.textContent ?? "");
+    expect(leftTicks).toEqual(["0", "25K", "50K", "75K", "100K"]);
+    expect(rightTicks).toEqual(["49190", "49200", "49210", "49220", "49230"]);
+    const expectedLeftW = Math.max(28, ...leftTicks.map((text) => labelWidth(text, 10.5) + 8));
+    const expectedRightW = Math.max(28, ...rightTicks.map((text) => labelWidth(text, 10.5) + 8));
+    expect(plot().x).toBeCloseTo(expectedLeftW, 4);
+    expect(WIDTH - plot().x - plot().width).toBeCloseTo(expectedRightW, 4);
   });
 });

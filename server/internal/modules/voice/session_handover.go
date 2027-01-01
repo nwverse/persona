@@ -1,11 +1,14 @@
 package voice
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 	"slices"
 	"strings"
 	"time"
@@ -69,7 +72,7 @@ func (c *conversation) runTool(gen int, e event) {
 			}
 		}
 		if e.id != "" {
-			if frames := c.w.reply(e.id, `{"status":"silent"}`, false, ""); len(frames) > 0 {
+			if frames := replyFrames(c.w, e.id, `{"status":"silent"}`, false, ""); len(frames) > 0 {
 				go c.sendUp(gen, frames...)
 			}
 		}
@@ -101,6 +104,10 @@ func (c *conversation) runTool(gen int, e event) {
 		// A tool's result goes on its call only (not said once that is gone: the model has moved on).
 		c.deliver(&sentWords{words: plainWords(out), delegation: e.id, gen: gen, onCall: true})
 		c.sendApp(map[string]any{"type": "tool", "id": e.callID, "done": true})
+	}
+	if e.name == "skydive_control" || e.name == "skydive_mode" {
+		go func() { answer(c.skydiveToolOutput(e)) }()
+		return
 	}
 	if e.name == "send_to_agent" {
 		c.whenSpoken("call "+firstNonEmpty(e.callID, "-")+" (send_to_agent)", at, func(spoken bool) {
@@ -385,5 +392,96 @@ func (c *conversation) claim(delegation string, gen int) string {
 func (c *conversation) toolsDone(ids []string) {
 	for _, id := range ids {
 		c.sendApp(map[string]any{"type": "tool", "id": id, "done": true})
+	}
+}
+
+// skydiveTools are the control-plane tools a Skydive call declares in addition to its ordinary tools.
+var skydiveTools = []string{"skydive_control", "skydive_mode"}
+
+func skydiveJSON(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func refusalJSON(code skydivecore.ErrorCode, reason string) string {
+	return skydiveJSON(map[string]any{"ok": false, "code": string(code), "reason": reason})
+}
+
+func skydiveRefusal(err error, fallback skydivecore.ErrorCode) string {
+	var se *skydivecore.Error
+	if errors.As(err, &se) {
+		return refusalJSON(se.Code, se.Message)
+	}
+	return refusalJSON(fallback, err.Error())
+}
+
+// skydiveToolOutput runs skydive_control or skydive_mode. Control batches go through the hub HTTP API and its
+// existing ControlBatch channel with approval_revision, lease_epoch and tree_revision preserved; the voice module
+// never imports the computer-use module and never carries secret material.
+func (c *conversation) skydiveToolOutput(e event) string {
+	sk := c.skydive.Load()
+	if sk == nil {
+		return refusalJSON(skydivecore.CodeSkydiveUnavail, "skydive is not active in this call")
+	}
+	switch e.name {
+	case "skydive_mode":
+		req, err := sk.PrepareMode(e.args)
+		if err != nil {
+			return skydiveRefusal(err, skydivecore.CodeInvalidMode)
+		}
+		if req.Machine != "" {
+			sk.SetMachine(req.Machine)
+		}
+		ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
+		defer cancel()
+		resp, err := c.pl.hub.skydiveMode(ctx, req)
+		if err != nil {
+			var he *hubError
+			if errors.As(err, &he) && he.Code != "" {
+				reconcileHubError(sk, he.Code, he.Message)
+				return refusalJSON(skydivecore.ErrorCode(he.Code), he.Message)
+			}
+			return refusalJSON(skydivecore.CodeSkydiveUnavail, "hub did not accept the mode change")
+		}
+		if resp.Report.State.Mode.Valid() {
+			sk.Reconcile(resp.Report.State)
+		}
+		st := sk.Snapshot()
+		return skydiveJSON(map[string]any{"ok": true, "mode": st.Mode, "phase": st.Phase, "lease_epoch": st.LeaseEpoch, "approval_revision": st.ApprovalRevision})
+	case "skydive_control":
+		machine, req, err := sk.PrepareBatch(e.args)
+		if err != nil {
+			return skydiveRefusal(err, skydivecore.CodeStaleLease)
+		}
+		if machine != "" {
+			sk.SetMachine(machine)
+		}
+		ctx, cancel := context.WithCancel(c.ctx)
+		done := sk.RegisterInFlight(cancel)
+		defer done()
+		defer cancel()
+		resp, err := c.pl.hub.skydiveBatch(ctx, machine, req)
+		if err != nil {
+			var he *hubError
+			if errors.As(err, &he) {
+				reconcileHubError(sk, he.Code, he.Message)
+				code := skydivecore.ErrorCode(he.Code)
+				if code == "" {
+					code = skydivecore.CodeSkydiveUnavail
+				}
+				return refusalJSON(code, he.Message)
+			}
+			if errors.Is(err, context.Canceled) {
+				return refusalJSON(skydivecore.CodeStopped, "control batch cancelled")
+			}
+			return refusalJSON(skydivecore.CodeSkydiveUnavail, "hub did not accept the control batch")
+		}
+		if resp.State.Mode.Valid() {
+			sk.Reconcile(resp.State)
+		}
+		state := sk.Snapshot()
+		return skydiveJSON(map[string]any{"ok": true, "receipt": json.RawMessage(resp.Receipt), "mode": state.Mode, "phase": state.Phase})
+	default:
+		return refusalJSON(skydivecore.CodeSkydiveUnavail, fmt.Sprintf("unknown skydive tool %q", e.name))
 	}
 }

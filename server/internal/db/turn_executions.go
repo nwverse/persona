@@ -2,12 +2,31 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// TurnExecutionConfig is the whitelisted execution configuration resolved for
+// one turn. It is the durable per-turn fact used to resume that turn; it never
+// writes back to the conversation's long-lived pick. Model and Effort are
+// pointers so a present-but-empty value is distinguishable from an absent one.
+type TurnExecutionConfig struct {
+	Launcher               string                    `json:"launcher,omitempty"`
+	Model                  *string                   `json:"model,omitempty"`
+	Effort                 *string                   `json:"effort,omitempty"`
+	PermissionMode         string                    `json:"permission_mode,omitempty"`
+	PermissionModeExplicit bool                      `json:"permission_mode_explicit,omitempty"`
+	ModelFingerprint       string                    `json:"model_fingerprint,omitempty"`
+	ProcFingerprint        string                    `json:"proc_fingerprint,omitempty"`
+	Exec                   *proto.ExecTurn           `json:"exec,omitempty"`
+	Orchestrator           *proto.OrchestratorConfig `json:"orchestrator,omitempty"`
+}
 
 // Turn execution states. Only recoverable rows with a verified transcript
 // boundary and a live claim may be dispatched as an automatic continuation.
@@ -30,14 +49,17 @@ type TurnExecution struct {
 	SegmentMachine, SegmentSession string
 	OwnerGeneration                int64
 	OwnerTextHash                  []byte
+	FirstOwnerInput                bool
 	StopGeneration                 int64
 	InputSeq, CheckpointSeq        int64
 	CheckpointRef                  string
 	ConfigFingerprint              []byte
+	ExecutionConfig                *TurnExecutionConfig
 	State, Reason                  string
 	Attempt, AutoResumeCount       int
 	ClaimToken                     string
 	ClaimExpiresAt                 *time.Time
+	HistoryWaitAt                  *time.Time
 	CreatedAt, UpdatedAt           time.Time
 	DispatchedAt, FinishedAt       *time.Time
 }
@@ -54,6 +76,8 @@ type TurnResumeFence struct {
 	StopGeneration                 int64
 	CheckpointSeq                  int64
 	CheckpointRef                  string
+	// PreviousClaimToken is set only after observing that exact delivery cut by a restart.
+	PreviousClaimToken string
 }
 
 // TurnResumeClaim is a claimed one-shot continuation. Reason is nonempty when
@@ -77,52 +101,71 @@ const (
 	TurnClaimNoCheckpoint = "verified transcript checkpoint missing"
 
 	// TurnResumeRefused marks a turn whose continuation the node refused before starting or
-	// sending anything. It is the only reason that allows another automatic attempt.
+	// sending anything. It permits a single retry without a delivered prompt.
 	TurnResumeRefused = "the continuation was refused before delivery"
-	// TurnResumeLastTry marks the claim of that further attempt, which allows no other.
+	// TurnResumeLastTry records that the first attempt never reached the transcript.
 	TurnResumeLastTry = "last attempt after a refusal before delivery"
 )
 
-// ResumeSpent reports whether the turn may not be continued automatically any more: one
-// continuation, sent again once only after it was refused before delivery.
+// MaxResumeClaims bounds dispatches, including a refusal before delivery.
+const MaxResumeClaims = 3
+
+// ResumeClaims counts reservations, not the initial owner dispatch. Older
+// rows can have the one-shot bit without an attempt recorded by the sender.
+func (t TurnExecution) ResumeClaims() int {
+	n := t.Attempt
+	if t.DispatchedAt != nil {
+		n--
+	}
+	return max(n, t.AutoResumeCount)
+}
+
+// ResumeSpent guards initial recovery. A delivered continuation requires an
+// explicit replacement claim against the previous token, never a reopen.
 func (t TurnExecution) ResumeSpent() bool {
 	return t.AutoResumeCount >= 1 && t.Reason != TurnResumeRefused
 }
 
 func scanTurnExecution(row pgx.Row) (*TurnExecution, error) {
 	var t TurnExecution
-	err := row.Scan(&t.Machine, &t.Session, &t.ClientMsgID, &t.Epoch, &t.SegmentID,
+	err := row.Scan(&t.HistoryWaitAt, &t.Machine, &t.Session, &t.ClientMsgID, &t.Epoch, &t.SegmentID,
 		&t.SegmentMachine, &t.SegmentSession, &t.OwnerGeneration, &t.OwnerTextHash, &t.StopGeneration,
-		&t.InputSeq, &t.CheckpointSeq, &t.CheckpointRef, &t.ConfigFingerprint,
+		&t.InputSeq, &t.CheckpointSeq, &t.CheckpointRef, &t.ConfigFingerprint, &t.ExecutionConfig,
 		&t.State, &t.Reason, &t.Attempt, &t.AutoResumeCount, &t.ClaimToken,
-		&t.ClaimExpiresAt, &t.CreatedAt, &t.UpdatedAt, &t.DispatchedAt, &t.FinishedAt)
+		&t.ClaimExpiresAt, &t.CreatedAt, &t.UpdatedAt, &t.DispatchedAt, &t.FinishedAt, &t.FirstOwnerInput)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	return &t, err
 }
 
-const turnExecutionColumns = `logical_machine,logical_session,client_msg_id,epoch,segment_id,
+const turnExecutionColumns = `history_wait_at,logical_machine,logical_session,client_msg_id,epoch,segment_id,
  segment_machine,segment_session,owner_generation,owner_text_hash,stop_generation,input_seq,checkpoint_seq,
- checkpoint_ref,config_fingerprint,state,reason,attempt,auto_resume_count,claim_token,
- claim_expires_at,created_at,updated_at,dispatched_at,finished_at`
+ checkpoint_ref,config_fingerprint,execution_config,state,reason,attempt,auto_resume_count,claim_token,
+ claim_expires_at,created_at,updated_at,dispatched_at,finished_at,first_owner_input`
 
 // RecordOwnerTurnInput durably vouches for one authenticated owner input.
 // Retrying the same message ID does not advance the generation or reset a
 // terminal/recovery state. A different ID supersedes earlier unfinished turns.
-func (d *DB) RecordOwnerTurnInput(ctx context.Context, machine, session, clientMsgID string, epoch int64, textHash, configHash []byte) error {
-	return d.recordTurnInput(ctx, machine, session, clientMsgID, epoch, textHash, configHash, false)
+func (d *DB) RecordOwnerTurnInput(ctx context.Context, machine, session, clientMsgID string, epoch int64, textHash, configHash []byte, config *TurnExecutionConfig) error {
+	return d.recordTurnInput(ctx, machine, session, clientMsgID, epoch, textHash, configHash, config, false, false)
+}
+
+// RecordFirstOwnerTurnInput records an opening message already sent to a new
+// session. Its transcript timestamp can precede the entire adoption retry loop.
+func (d *DB) RecordFirstOwnerTurnInput(ctx context.Context, machine, session, clientMsgID string, epoch int64, textHash, configHash []byte, config *TurnExecutionConfig) error {
+	return d.recordTurnInput(ctx, machine, session, clientMsgID, epoch, textHash, configHash, config, false, true)
 }
 
 // RecordSystemTurnInput durably vouches for one manager-initiated turn
 // (supervision, scheduled run, inbox auto-processing, or inter-conversation
 // relay). It supersedes earlier unfinished system turns, but never cancels an
 // unfinished foreground owner turn waiting to settle or recover.
-func (d *DB) RecordSystemTurnInput(ctx context.Context, machine, session, clientMsgID string, epoch int64, textHash, configHash []byte) error {
-	return d.recordTurnInput(ctx, machine, session, clientMsgID, epoch, textHash, configHash, true)
+func (d *DB) RecordSystemTurnInput(ctx context.Context, machine, session, clientMsgID string, epoch int64, textHash, configHash []byte, config *TurnExecutionConfig) error {
+	return d.recordTurnInput(ctx, machine, session, clientMsgID, epoch, textHash, configHash, config, true, false)
 }
 
-func (d *DB) recordTurnInput(ctx context.Context, machine, session, clientMsgID string, epoch int64, textHash, configHash []byte, system bool) error {
+func (d *DB) recordTurnInput(ctx context.Context, machine, session, clientMsgID string, epoch int64, textHash, configHash []byte, config *TurnExecutionConfig, system, firstOwner bool) error {
 	if machine == "" || session == "" || clientMsgID == "" || epoch <= 0 {
 		return nil // first starts and unlogged callers are outside this ledger
 	}
@@ -192,6 +235,16 @@ func (d *DB) recordTurnInput(ctx context.Context, machine, session, clientMsgID 
 		 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3),0)`, machine, session, clientMsgID).Scan(&inputSeq); err != nil {
 			return err
 		}
+		if config != nil && len(configHash) != 32 {
+			return fmt.Errorf("turn execution config fingerprint must be 32 bytes")
+		}
+		var configJSON []byte
+		if config != nil {
+			configJSON, err = json.Marshal(config)
+			if err != nil {
+				return err
+			}
+		}
 		if len(textHash) != 32 {
 			textHash = []byte{}
 		}
@@ -200,10 +253,10 @@ func (d *DB) recordTurnInput(ctx context.Context, machine, session, clientMsgID 
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO conversation_turn_executions(
 		  logical_machine,logical_session,client_msg_id,epoch,segment_id,segment_machine,segment_session,
-		  owner_generation,owner_text_hash,stop_generation,input_seq,config_fingerprint)
-		 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		  owner_generation,owner_text_hash,stop_generation,input_seq,config_fingerprint,execution_config,first_owner_input)
+		 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		 ON CONFLICT(logical_machine,logical_session,client_msg_id) DO UPDATE SET updated_at=now()`,
-			machine, session, clientMsgID, epoch, segmentID, segmentMachine, segmentSession, generation, textHash, stopGeneration, inputSeq, configHash)
+			machine, session, clientMsgID, epoch, segmentID, segmentMachine, segmentSession, generation, textHash, stopGeneration, inputSeq, configHash, configJSON, firstOwner)
 		return err
 	})
 }
@@ -337,6 +390,19 @@ func (d *DB) InterruptedTurns(ctx context.Context, started time.Time, after Turn
 	return out, rows.Err()
 }
 
+// StartTurnHistoryWait records only the first failed read of this dispatch.
+// Keep updated_at intact: it dates the claim and orders the recovery scan.
+func (d *DB) StartTurnHistoryWait(ctx context.Context, t TurnExecution) error {
+	_, err := d.pool.Exec(ctx, `UPDATE conversation_turn_executions SET history_wait_at=now()
+	 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3 AND epoch=$4
+	   AND owner_generation=$5 AND stop_generation=$6 AND claim_token=$7 AND state=$8
+	   AND state IN ('pending','running','recoverable','resuming')
+	   AND attempt=$9 AND history_wait_at IS NULL`,
+		t.Machine, t.Session, t.ClientMsgID, t.Epoch, t.OwnerGeneration, t.StopGeneration,
+		t.ClaimToken, t.State, t.Attempt)
+	return err
+}
+
 // HoldTurn records why an unfinished, unclaimed turn is left open. Its update time then says
 // since when, so recording the same reason again changes nothing.
 func (d *DB) HoldTurn(ctx context.Context, t TurnExecution, reason string) (bool, error) {
@@ -367,9 +433,10 @@ func (d *DB) ConversationTurnControls(ctx context.Context, machine, session stri
 // the claim is gone.
 func (d *DB) ReopenRefusedTurn(ctx context.Context, t TurnExecution) (bool, error) {
 	tag, err := d.pool.Exec(ctx, `UPDATE conversation_turn_executions
-	 SET state='recoverable',reason=$5,claim_token='',claim_expires_at=NULL,updated_at=now()
+	 SET state='recoverable',reason=$5,history_wait_at=NULL,claim_token='',claim_expires_at=NULL,updated_at=now()
 	 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3
-	   AND state='resuming' AND claim_token=$4 AND claim_token<>'' AND reason<>$6`,
+	   AND state='resuming' AND claim_token=$4 AND claim_token<>'' AND reason<>$6
+	   AND attempt <= CASE WHEN dispatched_at IS NULL THEN 1 ELSE 2 END`,
 		t.Machine, t.Session, t.ClientMsgID, t.ClaimToken, TurnResumeRefused, TurnResumeLastTry)
 	if err != nil {
 		return false, err
@@ -431,17 +498,22 @@ func (d *DB) ClaimTurnResume(ctx context.Context, f TurnResumeFence, token strin
 		if ownerGen != f.OwnerGeneration || row.OwnerGeneration != ownerGen {
 			return decline(TurnClaimNewInput, TurnCancelled)
 		}
-		if row.State == TurnResuming || row.State == TurnRecoverable && row.ResumeSpent() {
-			// The automatic attempt has already been consumed, including when its
-			// sender crashed before a conclusive dispatch receipt. Only
-			// reconciliation may finish the winning claim.
+		// Rotate a delivered claim under the same lock as the original claim.
+		// A stale scanner must never revoke the winner or consume its budget.
+		replacing := f.PreviousClaimToken != ""
+		if replacing {
+			if row.State != TurnResuming || row.ClaimToken != f.PreviousClaimToken ||
+				token == row.ClaimToken || row.ResumeClaims() >= MaxResumeClaims {
+				return decline(TurnClaimBudget, "")
+			}
+		} else if row.State == TurnResuming || row.State == TurnRecoverable && row.ResumeSpent() {
 			return decline(TurnClaimBudget, "")
 		}
 		if row.State == TurnCancelled || row.State == TurnDone || row.State == TurnNeedsManual {
 			result = &TurnResumeClaim{Turn: row, Reason: row.Reason, Permanent: true}
 			return nil
 		}
-		if row.State != TurnRecoverable {
+		if !replacing && row.State != TurnRecoverable {
 			return decline(TurnClaimNotReady, "")
 		}
 		var latest string
@@ -466,32 +538,37 @@ func (d *DB) ClaimTurnResume(ctx context.Context, f TurnResumeFence, token strin
 			return decline(TurnClaimInputPending, "") // a later scan claims it once the delivery settles
 		}
 		var approval bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(
-		  SELECT 1 FROM interactions i
-		  WHERE i.machine_id=$3 AND i.session_id=$4 AND i.status='pending') OR EXISTS(
-		  SELECT 1 FROM conversation_interaction_routes r JOIN interactions i ON i.id=r.interaction_id
-		  WHERE r.logical_machine=$1 AND r.logical_session=$2 AND r.pending AND i.status='pending')`,
-			f.Machine, f.Session, f.SegmentMachine, f.SegmentSession).Scan(&approval); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT `+turnApprovalPending+`
+		  FROM conversation_turn_executions t
+		  WHERE t.logical_machine=$1 AND t.logical_session=$2 AND t.client_msg_id=$3`,
+			f.Machine, f.Session, f.ClientMsgID).Scan(&approval); err != nil {
 			return err
 		}
 		if approval {
 			return decline(TurnClaimApproval, "")
 		}
 		expires := time.Now().Add(ttl)
-		claimed := "" // the count stays at one: a refused continuation reached nobody
-		if row.AutoResumeCount >= 1 {
+		// Keep the legacy one-shot bit set. Attempt records every reservation.
+		claimed := ""
+		if row.Reason == TurnResumeRefused || row.Reason == TurnResumeLastTry {
 			claimed = TurnResumeLastTry
 		}
+		// Normalize a legacy reservation recorded only in auto_resume_count
+		// before incrementing. The owner dispatch occupies a separate attempt.
+		next := row.ResumeClaims() + 1
+		if row.DispatchedAt != nil {
+			next++
+		}
 		_, err = tx.Exec(ctx, `UPDATE conversation_turn_executions
-		 SET state='resuming',auto_resume_count=1,attempt=attempt+1,
+		 SET state='resuming',auto_resume_count=1,attempt=$7,history_wait_at=NULL,
 		     claim_token=$4,claim_expires_at=$5,updated_at=now(),reason=$6
 		 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3`,
-			f.Machine, f.Session, f.ClientMsgID, token, expires, claimed)
+			f.Machine, f.Session, f.ClientMsgID, token, expires, claimed, next)
 		if err != nil {
 			return err
 		}
-		row.State, row.Reason, row.AutoResumeCount, row.Attempt = TurnResuming, claimed, 1, row.Attempt+1
-		row.ClaimToken, row.ClaimExpiresAt = token, &expires
+		row.State, row.Reason, row.AutoResumeCount, row.Attempt = TurnResuming, claimed, 1, next
+		row.ClaimToken, row.ClaimExpiresAt, row.HistoryWaitAt = token, &expires, nil
 		result = &TurnResumeClaim{Turn: row}
 		return nil
 	})
@@ -500,6 +577,15 @@ func (d *DB) ClaimTurnResume(ctx context.Context, f TurnResumeFence, token strin
 	}
 	return result, nil
 }
+
+// Use the same physical and logical interaction scope at reservation and
+// both dispatch checks. An earlier segment can still own a pending card.
+const turnApprovalPending = `(EXISTS(
+    SELECT 1 FROM interactions i
+    WHERE i.machine_id=t.segment_machine AND i.session_id=t.segment_session AND i.status='pending')
+  OR EXISTS(
+    SELECT 1 FROM conversation_interaction_routes r JOIN interactions i ON i.id=r.interaction_id
+    WHERE r.logical_machine=t.logical_machine AND r.logical_session=t.logical_session AND r.pending AND i.status='pending'))`
 
 // TurnResumeDispatchCurrent re-checks the durable fence immediately before
 // stdin/RPC dispatch without consuming the budget again.
@@ -514,7 +600,8 @@ func (d *DB) TurnResumeDispatchCurrent(ctx context.Context, f TurnResumeFence, t
 	    AND c.epoch=$5 AND c.deleted_at IS NULL AND k.owner_generation=$6 AND k.stop_generation=$7
 	    AND k.latest_owner_input=$3 AND t.segment_id=$8 AND t.checkpoint_ref=$9
 	    AND NOT EXISTS(SELECT 1 FROM conversation_inputs i WHERE i.logical_machine=$1 AND i.logical_session=$2
-	      AND i.state IN ('queued','sending','in_doubt') AND i.position > t.input_seq))`,
+	      AND i.state IN ('queued','sending','in_doubt') AND i.position > t.input_seq)
+	    AND NOT `+turnApprovalPending+`)`,
 		f.Machine, f.Session, f.ClientMsgID, token, f.Epoch, f.OwnerGeneration, f.StopGeneration,
 		f.SegmentID, f.CheckpointRef).Scan(&ok)
 	return ok, err
@@ -611,7 +698,7 @@ func (d *DB) TurnResumeCheckByToken(ctx context.Context, machine, session, input
 	    AND k.latest_owner_input=t.client_msg_id
 	    AND NOT EXISTS(SELECT 1 FROM conversation_inputs i WHERE i.logical_machine=$1 AND i.logical_session=$2
 	      AND i.state IN ('queued','sending','in_doubt') AND i.position > t.input_seq)
-	    AND NOT EXISTS(SELECT 1 FROM interactions x WHERE x.machine_id=t.segment_machine AND x.session_id=t.segment_session AND x.status='pending')
+	    AND NOT `+turnApprovalPending+`
 	)`, machine, session, input, token).Scan(&ok)
 	return ok, err
 }

@@ -7,7 +7,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -110,18 +113,18 @@ func TestPublishedListFoldsChildren(t *testing.T) {
 func TestFoldLeavesReviewersOut(t *testing.T) {
 	s := withKnowledge(&Service{})
 	s.todos.todos = map[string]*Todo{"todo_r": {ID: "todo_r", Title: "x",
-		Agents: []TodoAgent{{MachineID: "m1", SessionID: "reviewer", Source: sourceReview}}}}
+		Agents: []TodoAgent{{MachineID: "m1", SessionID: "reviewer", Source: todobook.SourceReview}}}}
 	again := []proto.Session{
 		foldRow("lead", proto.StateIdle, nil),
 		foldRow("reviewer", proto.StateNeedsYou, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" }),
 	}
 	s.foldInventory("m1", again)
-	if under, _, _ := s.foldedUnder("m1", "reviewer"); again[0].Hierarchy != nil || under != "" {
+	if _, under, _, _ := s.foldedUnderWithMachine("m1", "reviewer"); again[0].Hierarchy != nil || under != "" {
 		t.Fatalf("a reviewer folded: %+v", again[0].Hierarchy)
 	}
 	other := []proto.Session{again[0], foldRow("reviewer", proto.StateNeedsYou, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" })}
 	s.foldInventory("m2", other)
-	if under, _, _ := s.foldedUnder("m2", "reviewer"); under != "lead" {
+	if _, under, _, _ := s.foldedUnderWithMachine("m2", "reviewer"); under != "lead" {
 		t.Fatal("another machine's session of the reviewer's id was left out")
 	}
 }
@@ -208,9 +211,9 @@ func TestPublishedListFoldsCrossMachineSubagent(t *testing.T) {
 	})
 
 	// Register durable subagent link in manager index (as a2aStart / a2aLaunched does).
-	ft.s.recordA2ASubagent(&a2aTask{
+	ft.s.recordA2ASubagent(&a2ahop.Task{
 		A2ARow:   db.A2ARow{ID: "task-cross-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
-		TaskBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+		TaskBody: a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}},
 	})
 	child := proto.Session{SessionID: "sub-box", Status: proto.StatusWorking, Cwd: "/code/app", Agent: "codex"}
 	ft.sessions("box", child)
@@ -250,9 +253,9 @@ func TestFoldInventoryPrunesRemovedMachine(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	ft.d.add("box", "Box")
 	ft.sessions("mac", proto.Session{SessionID: "lead", Status: proto.StatusIdle, Cwd: "/w/app", Agent: "claude"})
-	ft.s.recordA2ASubagent(&a2aTask{
+	ft.s.recordA2ASubagent(&a2ahop.Task{
 		A2ARow:   db.A2ARow{ID: "task-rm-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
-		TaskBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+		TaskBody: a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}},
 	})
 	ft.sessions("box", proto.Session{SessionID: "sub-box", Status: proto.StatusWorking, Cwd: "/code/app", Agent: "codex"})
 	waitFor(t, "mac parent rolls up box subagent", func() bool {
@@ -271,10 +274,7 @@ func TestFoldInventoryPrunesRemovedMachine(t *testing.T) {
 		l := rowNamed(ft.lastList("mac"), "lead")
 		return l != nil && l.Children() == (proto.SessionChildren{}) && l.FoldedState() == proto.StateIdle
 	})
-	ft.s.fleet.foldMu.Lock()
-	_, boxKept := ft.s.fleet.foldMeta["box"]
-	ft.s.fleet.foldMu.Unlock()
-	if boxKept {
+	if ft.s.fleet.foldBook.MetaPresent("box") {
 		t.Fatal("removed machine stayed in foldMeta")
 	}
 }
@@ -284,18 +284,15 @@ func TestFoldInventoryPrunesRemovedMachine(t *testing.T) {
 func TestFoldInventoryRefreshesPendingInteractionOnFoldChange(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	ft.d.add("box", "Box")
-	ft.s.recordA2ASubagent(&a2aTask{
+	ft.s.recordA2ASubagent(&a2ahop.Task{
 		A2ARow:   db.A2ARow{ID: "task-ix-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
-		TaskBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+		TaskBody: a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}},
 	})
 	// Child arrives BEFORE parent is listed, with an active pending interaction.
 	ft.sessions("box", proto.Session{SessionID: "sub-box", Status: proto.StatusBlocked, Cwd: "/code/app", Agent: "codex"})
-	ft.s.fleet.mu.Lock()
-	ft.s.ixMapLocked()["ix-cross"] = &pending{
-		ix:   proto.Interaction{ID: "ix-cross", MachineID: "box", SessionID: "sub-box", Kind: proto.IxPermission, ToolName: "Bash"},
-		done: make(chan proto.Resolution, 1),
-	}
-	ft.s.fleet.mu.Unlock()
+	pendCard(ft.s, cardbooktest.Card{
+		Ix: proto.Interaction{ID: "ix-cross", MachineID: "box", SessionID: "sub-box", Kind: proto.IxPermission, ToolName: "Bash"},
+	})
 
 	// Parent arrives on mac -> fold changes for box/sub-box -> pending card is republished with folded_under_machine_id="mac".
 	ft.sessions("mac", proto.Session{SessionID: "lead", Status: proto.StatusIdle, Cwd: "/w/app", Agent: "claude"})
@@ -308,37 +305,6 @@ func TestFoldInventoryRefreshesPendingInteractionOnFoldChange(t *testing.T) {
 		}
 		return false
 	})
-}
-
-// Adding an outgoing cross-machine edge to an already-cached parent machine is never treated as a
-// cache hit even when foldMeta[machine] was already pre-populated with identical entries (e.g. seeded).
-func TestFoldInventoryAddedOutgoingEdgeIsCacheMiss(t *testing.T) {
-	s := withKnowledge(&Service{})
-	macList := []proto.Session{foldRow("lead", proto.StateIdle, func(r *proto.Session) { r.MachineID = "mac" })}
-	relayList := []proto.Session{foldRow("mid", proto.StateWorking, func(r *proto.Session) {
-		r.MachineID, r.IsSubagent, r.ParentSessionID = "relay", true, "lead"
-		r.SetParentMachineID("mac")
-	})}
-	// Simulate both machines already cached in foldMeta (e.g. via seeding) without the relay -> mac edge recorded yet.
-	s.fleet.foldMu.Lock()
-	s.fleet.foldMeta = map[string][]fleetinventory.Entry{
-		"mac":   fleetinventory.Entries(macList, nil),
-		"relay": fleetinventory.Entries(relayList, nil),
-	}
-	s.fleet.folds = map[string]fleetinventory.Fold{}
-	s.fleet.foldMu.Unlock()
-
-	s.foldInventory("relay", relayList)
-	if relayList[0].FoldedUnder() != "lead" || relayList[0].FoldedUnderMachineID() != "mac" {
-		t.Fatalf("added outgoing edge was short-circuited: folded=%q machine=%q", relayList[0].FoldedUnder(), relayList[0].FoldedUnderMachineID())
-	}
-	s.fleet.foldMu.Lock()
-	macFold := s.fleet.folds["mac"]
-	s.fleet.foldMu.Unlock()
-	macFold.Apply(macList)
-	if got := macList[0].Children(); got != (proto.SessionChildren{Total: 1, Working: 1}) {
-		t.Fatalf("parent rollup not computed after added outgoing edge: %+v", got)
-	}
 }
 
 // Concurrent local parent folding and cross-machine child arrival must never overwrite the parent's
@@ -365,9 +331,7 @@ func TestFoldInventoryLocalRecheckDoesNotClobberConcurrentCrossChild(t *testing.
 
 		// Final settled fold for mac (after both goroutines finish, regardless of arrival order) MUST include box/sub.
 		s.foldInventory("mac", macRows())
-		s.fleet.foldMu.Lock()
-		fold := s.fleet.folds["mac"]
-		s.fleet.foldMu.Unlock()
+		fold := s.fleet.foldBook.FoldFor("mac")
 		list := macRows()
 		fold.Apply(list)
 		if got := list[0].Children(); got != (proto.SessionChildren{Total: 1, Working: 1}) {

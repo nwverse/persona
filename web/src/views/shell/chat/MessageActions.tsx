@@ -13,8 +13,9 @@
 // While the chat picks messages to forward at once (#3838, Forward to's Select messages…), a message with a Forward has a
 // checkbox over it (Picking.tsx PickRow, which comes with Forward to): a click anywhere on it picks it or unpicks it, the
 // tick before it; its menus and bars are off. Not picking, the row is drawn as it always was.
+import { lazy } from "../../LazyPart";
 import { MESSAGE_REACT, projectMessageReactions } from "../../chat/message-reaction-placements";
-import { lazy, Suspense, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { withUse, wrapUseItem } from "../../../lib/ui-placement-activation";
 import { t } from "../../../i18n";
 import { clock } from "../../../lib/format";
@@ -32,7 +33,7 @@ import { copyText, cx, type MenuItem } from "../../../ui/atoms";
 import { Icon, type IconName } from "../../../ui/icons";
 import { NO_HOVER, useMedia } from "../../../ui/media-query";
 import { scrollBehavior } from "../../../ui/stream/motion";
-import { useChatActions, type ChatActions } from "../../chat/chat-actions";
+import { ReadOnlyMessages, useChatActions, type ChatActions } from "../../chat/chat-actions";
 import { messageMoreVisibility, type MessageFooterEntryID } from "../../chat/message-footer-placements";
 import { useMessageOutlineDirection } from "../../chat/message-outline-eligibility";
 import { MESSAGE_ADD_TO_OUTLINE, projectMessageOutline } from "../../chat/message-outline-placements";
@@ -47,20 +48,20 @@ import { lazyDialog, lazyOverlay } from "../../LazyOverlay";
 // Keep the reply controls in a separate chunk, with a reserved row while they load under a finished reply.
 let replyControls: typeof import("./ReplyBar") | undefined;
 const replyBar = () => import("./ReplyBar").then((module) => (replyControls = module));
-const StarAvailability = lazy(() => replyBar().then((m) => ({ default: m.StarAvailability })));
-const MessageMarks = lazy(() => replyBar().then((m) => ({ default: m.MessageMarks })));
-const ReplyBar = lazy(() => replyBar().then((m) => ({ default: m.ReplyBar })));
-const TouchReplyBar = lazy(() => replyBar().then((m) => ({ default: m.TouchReplyBar })));
-const SideBarExtraButton = lazy(() => replyBar().then((m) => ({ default: m.SideBarExtraButton })));
+const StarAvailability = lazy(() => replyBar().then((m) => m.StarAvailability));
+const MessageMarks = lazy(() => replyBar().then((m) => m.MessageMarks));
+const ReplyBar = lazy(() => replyBar().then((m) => m.ReplyBar));
+const TouchReplyBar = lazy(() => replyBar().then((m) => m.TouchReplyBar));
+const SideBarExtraButton = lazy(() => replyBar().then((m) => m.SideBarExtraButton));
 const SelectMessageText = lazyDialog(() => replyBar().then((m) => m.SelectMessageText));
 const MessageMenu = lazyOverlay(() => replyBar().then((m) => m.MessageMenu));
 // A reply's translation in place of it, and what is said under it, with the translation code: loaded once one is
 // asked for. Bilingual draws through the reply's own Markdown (MarkdownOverride), which stays mounted.
-const ReplyTranslationView = lazy(loadTranslationView);
-const ReplyTranslationStatus = lazy(() => loadTranslationView().then((m) => ({ default: m.ReplyTranslationStatus })));
+const ReplyTranslationView = lazy(() => loadTranslationView().then((m) => m.default), true);
+const ReplyTranslationStatus = lazy(() => loadTranslationView().then((m) => m.ReplyTranslationStatus));
 // "+ Add to outline" (#38708, `core/message.add-to-outline`, hidden until placed): its code loads once it is placed.
-const MessageReactionForm = lazy(() => import("../../chat/MessageReactions").then(m => ({ default: m.MessageReactionForm })));
-const MessageOutlineSlot = lazy(() => import("../../chat/MessageOutlineSlot").then((m) => ({ default: m.MessageOutlineSlot })));
+const MessageReactionForm = lazy(() => import("../../chat/MessageReactions").then(m => m.MessageReactionForm), true);
+const MessageOutlineSlot = lazy(() => import("../../chat/MessageOutlineSlot").then((m) => m.MessageOutlineSlot));
 
 
 /** The actions of one message; empty when there is nothing to act on. */
@@ -105,6 +106,7 @@ function messageActions(
     );
   }
   out.push(...messageContextActions(text, chat, forward, loadFull));
+  if (editMeta?.userMessage?.deleteOnly) return { actions: out, inPlaceEdit: false };
   let inPlaceEdit = false;
   if (chat?.canCompose && isUser && !chat.viewingHistory) {
     const um = editMeta?.userMessage;
@@ -181,7 +183,7 @@ export function MessageActions({
   loadFull,
   starSource,
   pinSource,
-  disabled,
+  disabled: disabledBySender,
   children,
   className,
 }: {
@@ -235,6 +237,7 @@ export function MessageActions({
   children: React.ReactNode;
   className?: string;
 }) {
+  const disabled = useContext(ReadOnlyMessages) || disabledBySender;
   const [selecting, setSelecting] = useState(false);
   const canTranslate = bar && !isUser && Boolean(text.trim());
   const translation = useReplyTranslation(text, translationSource, canTranslate && !disabled ? translationId : undefined);
@@ -288,7 +291,7 @@ export function MessageActions({
     {
       key: "translate", label: t(translation.shown ? "chat-messageactions.show_original" : "chat-messageactions.translate"), icon: "translate",
       onSelect: () => {
-        if (!translation.entry) void loadTranslationView();
+        if (!translation.entry) void loadTranslationView().catch(() => {});
         translation.toggle();
       },
     } satisfies Action,
@@ -505,7 +508,7 @@ export function MessageActions({
       {interactive && canTranslate && translation.error && <p role="alert" className="mt-1 text-xs text-red">{translation.error}</p>}
       {interactive && canTranslate && translation.notice && <p role="status" className="mt-1 text-xs text-ink-3">{translation.notice}</p>}
       {!interactive || picking ? null : bar ? (
-        <Suspense fallback={<div data-reply-bar="loading" className="mt-1.5 hidden h-6 [@media(hover:hover)]:block" />}>
+        <Suspense fallback={<div data-reply-bar="loading" className="mt-1.5 hidden h-6 select-none [@media(hover:hover)]:block" />}>
           <ReplyBar text={text} copy={shownText} plain={plain} ts={ts} pinned={pinned} itemId={itemId} isUser={isUser} pick={pick} more={actions} star={starAvailable ? starSource : undefined} pin={pinSource} loadStar={completeText} usage={usage} usageMs={usageMs} ttftMs={ttftMs} persona={chat?.assistant} model={replyModel} onPriced={setPriced} translation={showTranslateButton ? translation : undefined} onSelectText={canSelectText ? () => setSelecting(true) : undefined} onDelete={onDelete} placements={footerPlacements} />
         </Suspense>
       ) : (side || corner) && (
@@ -514,7 +517,7 @@ export function MessageActions({
         data-side-bar={side ? (below ? "below" : "beside") : undefined}
         data-chat-find-skip="true"
         className={cx(
-          "hidden h-6 items-center gap-0.5 opacity-0 transition-opacity duration-200 group-hover/msg:opacity-100 focus-within:opacity-100 [@media(hover:hover)]:flex",
+          "hidden h-6 items-center gap-0.5 opacity-0 transition-opacity duration-200 select-none group-hover/msg:opacity-100 focus-within:opacity-100 [@media(hover:hover)]:flex",
           moreAnchor && "opacity-100", // the ⋯ menu is open: its bar stays while the pointer is in the menu
           side
             ? below

@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,7 +20,7 @@ import (
 func acceptReviewForTest(t *testing.T, s *Service, todoID string, extra map[string]any) {
 	t.Helper()
 	payload := map[string]any{
-		"todo_id": todoID, "verdict": reviewAccepted, "note": "Verified and merged",
+		"todo_id": todoID, "verdict": todobook.ReviewAccepted, "note": "Verified and merged",
 		"checks": []map[string]any{
 			{"criterion": "PR 合并到 master", "met": true, "evidence": "merged"},
 			{"criterion": "浅色 / 深色截图贴进 PR", "met": true, "evidence": "attached"},
@@ -82,7 +84,7 @@ func TestTodosV2AutoSeenOnReviewAccept(t *testing.T) {
 		},
 		{
 			name: "todos_v2 on autonomous with outcome=cannot never auto-sees", todosV2: true, audience: db.AudienceAutonomous,
-			outcome: outcomeCannot, workerStatus: proto.StatusDone, workerState: proto.StateUnread, wantTodoSeen: false,
+			outcome: acceptance.OutcomeCannot, workerStatus: proto.StatusDone, workerState: proto.StateUnread, wantTodoSeen: false,
 			wantWorkerSeen: false,
 		},
 		{
@@ -135,7 +137,7 @@ func TestTodosV2AutoSeenOnReviewAccept(t *testing.T) {
 				t.Fatalf("expected seen_at to remain nil, got %v", got.SeenAt)
 			}
 
-			workerSeen := !s.seenAt("box", "s1").IsZero()
+			workerSeen := !s.fleet.list.SeenAt("box", "s1").IsZero()
 			if workerSeen != tc.wantWorkerSeen {
 				t.Fatalf("worker seen = %t, want %t", workerSeen, tc.wantWorkerSeen)
 			}
@@ -161,7 +163,7 @@ func TestTodosV2AutoSeenUndoProtection(t *testing.T) {
 	if got.SeenAt == nil || got.AutoSeenUndone {
 		t.Fatalf("after first accept: seen_at=%v auto_seen_undone=%t", got.SeenAt, got.AutoSeenUndone)
 	}
-	if s.seenAt("box", "s1").IsZero() {
+	if s.fleet.list.SeenAt("box", "s1").IsZero() {
 		t.Fatal("expected finished worker s1 to be marked seen")
 	}
 
@@ -205,7 +207,7 @@ func TestTodosV2AutoSeenUndoProtection(t *testing.T) {
 	if err != nil || got.DoneAt != nil || got.SeenAt != nil || got.AutoSeenUndone {
 		t.Fatalf("reopen did not clear completion marks: todo=%+v err=%v", got, err)
 	}
-	s.autoSeeAcceptedTodo(ctx, completionOf(prior), outcomeDone, false)
+	s.autoSeeAcceptedTodo(ctx, completionOf(prior), acceptance.OutcomeDone, false)
 	got, _ = s.todoNow(todo.ID)
 	if got.SeenAt != nil {
 		t.Fatalf("late auto-seen marked an open to-do: %v", got.SeenAt)
@@ -248,7 +250,7 @@ func TestTodosV2AutoSeenUndoSurvivesRestart(t *testing.T) {
 	}
 
 	// Re-acceptance after restart still respects persisted AutoSeenUndone.
-	reloaded.autoSeeAcceptedTodo(context.Background(), completionOf(got), outcomeDone, false)
+	reloaded.autoSeeAcceptedTodo(context.Background(), completionOf(got), acceptance.OutcomeDone, false)
 	got, _ = reloaded.todoNow(todo.ID)
 	if got.SeenAt != nil {
 		t.Fatalf("autoSeeAcceptedTodo after restart overwrote Undo: seen_at=%v", got.SeenAt)

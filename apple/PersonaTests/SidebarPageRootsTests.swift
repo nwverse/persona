@@ -1,6 +1,7 @@
 import SwiftUI
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// The Sidebar layout's page: each sidebar item is a root of its own, only drill-downs push (#8359).
 @MainActor struct SidebarPageRootsTests {

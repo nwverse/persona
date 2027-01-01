@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
@@ -187,27 +188,126 @@ func deriveWireLayer(st *store.State, e *entry.Entry, x Entry) string {
 	}
 }
 
+// NormalizeHubSpaceDomain canonicalizes a Hub-resolved space domain into the
+// closed 4-value vocabulary ("work" | "life" | "health" | "general").
+func NormalizeHubSpaceDomain(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case WireDomainWork, "workspace":
+		return WireDomainWork
+	case WireDomainLife, "personal":
+		return WireDomainLife
+	case WireDomainHealth:
+		return WireDomainHealth
+	case WireDomainGeneral:
+		return WireDomainGeneral
+	default:
+		return ""
+	}
+}
+
+// ResolveSpaceDomain returns the Hub-resolved memory domain for space when
+// known in spaceDomains (or "health" for the built-in health space). When
+// spaceDomains omits space (an older Hub), it returns ("", false) so callers
+// can apply interface-layer legacy slug inference.
+func ResolveSpaceDomain(space string, spaceDomains map[string]string) (string, bool) {
+	sp := strings.ToLower(strings.TrimSpace(space))
+	if sp == "" {
+		return "", false
+	}
+	if sp == WireDomainHealth {
+		return WireDomainHealth, true
+	}
+	if len(spaceDomains) == 0 {
+		return "", false
+	}
+	if raw, ok := spaceDomains[sp]; ok {
+		if dom := NormalizeHubSpaceDomain(raw); dom != "" {
+			return dom, true
+		}
+	}
+	for k, v := range spaceDomains {
+		if strings.EqualFold(strings.TrimSpace(k), sp) {
+			if dom := NormalizeHubSpaceDomain(v); dom != "" {
+				return dom, true
+			}
+		}
+	}
+	return "", false
+}
+
+// SpaceDomainsFingerprint returns a deterministic short hash of the normalized
+// Hub-resolved space -> domain map ("" when empty).
+func SpaceDomainsFingerprint(spaceDomains map[string]string) string {
+	if len(spaceDomains) == 0 {
+		return ""
+	}
+	var pairs []string
+	for k, v := range spaceDomains {
+		sp := strings.ToLower(strings.TrimSpace(k))
+		dom := NormalizeHubSpaceDomain(v)
+		if sp != "" && dom != "" {
+			pairs = append(pairs, sp+"="+dom)
+		}
+	}
+	if len(pairs) == 0 {
+		return ""
+	}
+	sort.Strings(pairs)
+	pairs = slices.Compact(pairs)
+	sum := sha256.Sum256([]byte(strings.Join(pairs, "\x1f")))
+	return hex.EncodeToString(sum[:8])
+}
+
+func isLifeSpace(space string, spaceDomains map[string]string) bool {
+	if dom, ok := ResolveSpaceDomain(space, spaceDomains); ok {
+		return dom == WireDomainLife || dom == WireDomainHealth
+	}
+	return isPersonalLifeSpace(space)
+}
+
 // deriveWireDomain maps a curated entry or synthetic wire Entry to the closed
 // 4-value Contract 2 domain vocabulary (work | life | health | general).
 func deriveWireDomain(e *entry.Entry, x Entry) string {
-	if e != nil {
-		switch strings.ToLower(strings.TrimSpace(e.Domain)) {
-		case entry.Work:
-			return WireDomainWork
-		case WireDomainHealth:
-			return WireDomainHealth
-		case entry.Life:
-			if hasHealthEntryCategories(e.Categories) || hasHealthCategoryOrSubject(x.Categories, x.Subjects) {
-				return WireDomainHealth
-			}
-			return WireDomainLife
-		}
-		if hasHealthEntryCategories(e.Categories) {
-			return WireDomainHealth
-		}
+	return deriveWireDomainWithSpaces(e, x, nil)
+}
+
+// deriveWireDomainWithSpaces derives the wire domain honoring Hub-resolved
+// spaceDomains for the item's origin space when present.
+func deriveWireDomainWithSpaces(e *entry.Entry, x Entry, spaceDomains map[string]string) string {
+	originSpace := strings.TrimSpace(x.OriginSpace)
+	if originSpace == "" && e != nil {
+		originSpace = strings.TrimSpace(e.OriginSpace)
+	}
+	hubDom, hasHubDom := ResolveSpaceDomain(originSpace, spaceDomains)
+	if e != nil && hasHealthEntryCategories(e.Categories) {
+		return WireDomainHealth
 	}
 	if hasHealthCategoryOrSubject(x.Categories, x.Subjects) {
 		return WireDomainHealth
+	}
+	if hasHubDom && hubDom == WireDomainHealth {
+		return WireDomainHealth
+	}
+	if e != nil {
+		switch strings.ToLower(strings.TrimSpace(e.Domain)) {
+		case WireDomainHealth:
+			return WireDomainHealth
+		case entry.Life:
+			return WireDomainLife
+		case entry.Work:
+			if hasHubDom && hubDom == WireDomainLife {
+				return WireDomainLife
+			}
+			return WireDomainWork
+		}
+	}
+	if hasHubDom {
+		switch hubDom {
+		case WireDomainLife:
+			return WireDomainLife
+		case WireDomainWork:
+			return WireDomainWork
+		}
 	}
 	hasWork, hasLife := false, false
 	for _, s := range x.Subjects {
@@ -241,13 +341,9 @@ func hasHealthCategoryOrSubject(categories, subjects []string) bool {
 		ClassifyRecallPrivacy(RecallPrivacyInput{Categories: subjects}) == RecallPrivacyBlock
 }
 
-// formatSourceRef derives a compact canonical KB source reference from e's
-// strongest/most recent evidence row (e.g. "chats/conv-1@2026-12-10#n42").
-func formatSourceRef(st *store.State, e *entry.Entry) string {
-	if e == nil {
-		return ""
-	}
-	evs := st.EntryEvidence(e)
+// formatSourceRefFromEvidence derives a compact canonical KB source reference
+// from an entry's evidence rows (e.g. "chats/conv-1@2026-12-10#n42").
+func formatSourceRefFromEvidence(evs []entry.Evidence) string {
 	if len(evs) == 0 {
 		return ""
 	}
@@ -295,6 +391,17 @@ func evidenceSourcePriority(ev entry.Evidence) int {
 		}
 		return 1
 	}
+}
+
+// normalizeWireUpdatedAt promotes YYYY-MM-DD timestamps to RFC3339 UTC midnight.
+func normalizeWireUpdatedAt(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) == len(time.DateOnly) {
+		if _, err := time.Parse(time.DateOnly, s); err == nil {
+			return s + "T00:00:00Z"
+		}
+	}
+	return s
 }
 
 // deriveWireUpdatedAt returns the best available timestamp (RFC3339 or YYYY-MM-DD)
@@ -361,21 +468,37 @@ func cleanWireTopicToken(raw string) string {
 // from its backing entry/metadata without altering any legacy field or where/who/when block.
 // SpeakerVerified remains nil by default (omitted on wire) unless explicitly
 // set by a caller or downstream stance layer.
-func enrichContract2WireEntry(st *store.State, x Entry, e *entry.Entry, last string) Entry {
+func enrichContract2WireEntry(st *store.State, x Entry, e *entry.Entry, last, sourceRef string) Entry {
+	return enrichContract2WireEntryWithSpaces(st, x, e, last, sourceRef, nil)
+}
+
+func enrichContract2WireEntryWithSpaces(st *store.State, x Entry, e *entry.Entry, last, sourceRef string, spaceDomains map[string]string) Entry {
 	if x.Layer == "" {
 		x.Layer = deriveWireLayer(st, e, x)
 	}
 	if x.Domain == "" {
-		x.Domain = deriveWireDomain(e, x)
+		x.Domain = deriveWireDomainWithSpaces(e, x, spaceDomains)
+	} else if len(spaceDomains) > 0 {
+		// Hub-resolved space domain updates (e.g. work -> life or health) apply on the next turn.
+		originSpace := strings.TrimSpace(x.OriginSpace)
+		if originSpace == "" && e != nil {
+			originSpace = strings.TrimSpace(e.OriginSpace)
+		}
+		if hubDom, ok := ResolveSpaceDomain(originSpace, spaceDomains); ok && (hubDom == WireDomainHealth || (hubDom == WireDomainLife && x.Domain != WireDomainHealth)) {
+			x.Domain = hubDom
+		}
 	}
 	if x.Topic == "" {
 		x.Topic = deriveWireTopic(e, x)
 	}
 	if x.SourceRef == "" {
-		x.SourceRef = formatSourceRef(st, e)
+		x.SourceRef = sourceRef
 	}
 	if x.UpdatedAt == "" {
 		x.UpdatedAt = deriveWireUpdatedAt(e, last)
+	}
+	if x.Standing {
+		x.UpdatedAt = normalizeWireUpdatedAt(x.UpdatedAt)
 	}
 	return x
 }
@@ -628,7 +751,15 @@ func cheapBaseItemMayMatchScene(st *store.State, ci compactItem, p Params) bool 
 	if wantDom := strings.ToLower(strings.TrimSpace(p.Domain)); wantDom != "" {
 		gotDom := x.Domain
 		if gotDom == "" {
-			gotDom = deriveWireDomain(e, x)
+			gotDom = deriveWireDomainWithSpaces(e, x, p.SpaceDomains)
+		} else if len(p.SpaceDomains) > 0 {
+			originSpace := strings.TrimSpace(x.OriginSpace)
+			if originSpace == "" && e != nil {
+				originSpace = strings.TrimSpace(e.OriginSpace)
+			}
+			if hubDom, ok := ResolveSpaceDomain(originSpace, p.SpaceDomains); ok && (hubDom == WireDomainHealth || (hubDom == WireDomainLife && gotDom != WireDomainHealth)) {
+				gotDom = hubDom
+			}
 		}
 		switch wantDom {
 		case WireDomainGeneral:

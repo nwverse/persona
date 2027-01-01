@@ -7,6 +7,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
+	skydivectl "github.com/nwverse/persona/server/internal/skydive/controller"
 	"slices"
 	"strings"
 	"sync"
@@ -69,6 +71,10 @@ type conversation struct {
 	// 1), and toneLast what its last session read (under mu).
 	toneConv string
 	toneLast toneStyle
+	// skydive is the call's opt-in co-pilot state; nil for calls that did not negotiate Skydive.
+	skydive atomic.Pointer[skydivectl.Call]
+	// skydivePollDone is closed when the independent hub-state poll goroutine has exited (under mu).
+	skydivePollDone chan struct{}
 	// meeting: a meeting call (meeting.go), set by negotiate before anything else runs; nil for any other. Its fields
 	// are under mu. dictation is an unbound, text-only session (dictation.go): it keeps protocol 1's internal shape so
 	// no target, run, observation, suspension or hold path can run, while ready still negotiates protocol 2's features.
@@ -120,7 +126,7 @@ type conversation struct {
 	ttsCutReply     string
 	ttsCutAt        time.Time
 	ttsTurns        []*ttsCallTurn
-	ttsDone         *ttsCallTurn // the last turn spoken out, which the app may still be playing (tellHeardLocked)
+	ttsDone         []*ttsCallTurn // finished turns whose audio the app may still be playing (tellHeardLocked)
 	// down is the last session the service said it cannot serve (error upstream_unavailable, its model's backend is
 	// down) with its words, clipped: it closes that session right after (docs/lessons/voice.md "Errors"), so the
 	// session's loss is the service's, not the network's.
@@ -255,7 +261,7 @@ type outFrame struct {
 	done  bool // the conversation is over: stop after what was queued before
 }
 
-func (pl *Plugin) converse(ctx context.Context, app *websocket.Conn, role string, lang i18n.Lang, device string) {
+func (pl *Plugin) converse(ctx context.Context, app *websocket.Conn, role string, lang i18n.Lang, device string, calls []string) {
 	ctx, cancel := context.WithCancel(ctx)
 	c := &conversation{pl: pl, app: app, ctx: ctx, cancel: cancel, out: make(chan outFrame, 2048), outSpace: make(chan struct{}, 1),
 		closedCh: make(chan struct{}), role: role, lang: lang, device: device,
@@ -289,8 +295,14 @@ func (pl *Plugin) converse(ctx context.Context, app *websocket.Conn, role string
 		_ = app.CloseNow()
 		<-loopsDone // the conversation is over once its runs and what it says are (GET /health counts it till then)
 		<-loopsDone
+		c.mu.Lock()
+		pollDone := c.skydivePollDone
+		c.mu.Unlock()
+		if pollDone != nil {
+			<-pollDone
+		}
 	}()
-	if err := c.begin(); err != nil {
+	if err := c.begin(calls); err != nil {
 		c.logf("start failed after %v: %s", logDur(time.Since(c.log.opened)), failure(err))
 		c.ending("start failed: " + firstNonEmpty(errCode(err), "no code"))
 		var ce *codedError
@@ -387,7 +399,7 @@ func (c *conversation) failCode(code, msg string, fatal bool) {
 }
 
 // begin reads the app's start and opens the upstream session.
-func (c *conversation) begin() error {
+func (c *conversation) begin(calls []string) error {
 	rctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
 	typ, b, err := c.app.Read(rctx)
 	cancel()
@@ -398,7 +410,7 @@ func (c *conversation) begin() error {
 	if typ != websocket.MessageText || json.Unmarshal(b, &start) != nil || start.Type != "start" {
 		return errors.New("the first frame must be start")
 	}
-	if err := c.negotiate(&start); err != nil {
+	if err := c.negotiate(&start, calls); err != nil {
 		return err
 	}
 	p, model, err := c.pl.cat.resolve(c.ctx, start.Model)
@@ -412,6 +424,17 @@ func (c *conversation) begin() error {
 		return err
 	}
 	w := newWire(p.Dialect)
+	if start.Skydive != nil && start.Skydive.Enabled && !c.dictation && c.meeting == nil {
+		req := skydivecore.Request{Video: start.Skydive.Video, FunctionCalling: true, ToolResult: true, Interruption: true, Mode: true}
+		caps, err := negotiateSkydive(w, req)
+		if err != nil {
+			return err
+		}
+		sk := skydivectl.NewCall(caps, req.Video, start.Skydive.Mode, start.Skydive.LeaseEpoch,
+			start.Skydive.ApprovalRevision, skydivectl.DefaultVideoLimits(), c.handleSkydiveInterrupt)
+		c.skydive.Store(sk)
+		c.startSkydivePolling(sk)
+	}
 	if c.dictation {
 		if _, ok := w.(liveWire); !ok {
 			return errNoLiveUpstream // dictation uses the existing live-dialect text-only negotiation, not another protocol
@@ -466,7 +489,7 @@ func (c *conversation) begin() error {
 // negotiate reads what the app's start asks for: the protocol, the conversation to bind (protocol 2: its binding starts
 // now, while the upstream connects), what it hands back of a call it picks up again. Another extension calling has
 // protocol 1 only (docs/assistant/voice.md "Permissions"): the main conversation, never a target of its choosing.
-func (c *conversation) negotiate(s *startFrame) error {
+func (c *conversation) negotiate(s *startFrame, calls []string) error {
 	c.asked = s.Protocol
 	full := c.role == "" || c.role == roleFull
 	if s.Target != nil && !full {
@@ -488,18 +511,14 @@ func (c *conversation) negotiate(s *startFrame) error {
 		return &codedError{code: codeNotMeetingRoom, msg: i18n.T(c.language(), "voice-meeting.not_meeting_room")}
 	}
 	if s.Mode == modeCall {
-		if !full || s.Protocol < 2 || s.Target == nil || s.Target.MachineID == "" || s.Target.SessionID == "" || strings.TrimSpace(s.CallRef) == "" {
+		if !full || s.Protocol < 2 || s.Target == nil || s.Target.MachineID == "" || s.Target.SessionID == "" {
 			return errors.New("outbound call mode starts with protocol 2, target, and call_id")
 		}
-		var pkt *outboundCallPacket
-		if s.ContextPacket != nil {
-			cp := *s.ContextPacket
-			if cp.Call == "" {
-				cp.Call = strings.TrimSpace(s.CallRef)
-			}
-			pkt = &cp
+		call, err := answerCall(calls, strings.TrimSpace(s.CallRef), s.Target.SessionID, time.Now(), c.language())
+		if err != nil {
+			return err
 		}
-		c.outboundCall = &outboundCallState{callRef: strings.TrimSpace(s.CallRef), packet: pkt}
+		c.outboundCall = call
 	}
 	if s.Protocol < 2 || !full {
 		return nil // protocol 1: its frames, the main conversation
@@ -575,9 +594,6 @@ func (c *conversation) bind(ctx context.Context) func() (online bool, err error)
 			c.target, c.snap = p.target, p.snap
 			if c.meeting != nil && len(p.artifacts) > 0 && len(c.meeting.artifacts) == 0 {
 				c.meeting.artifacts = p.artifacts
-			}
-			if c.outboundCall != nil && c.outboundCall.packet == nil && p.packet != nil {
-				c.outboundCall.packet = p.packet
 			}
 			c.mu.Unlock()
 			online := "online"
@@ -693,6 +709,9 @@ func (c *conversation) shutdown() {
 		c.logf("%s", listened)
 	}
 	c.logf("conversation closed %s", c.summary(lines))
+	if sk := c.skydive.Load(); sk != nil {
+		sk.Stop()
+	}
 	if archive != nil {
 		c.pl.startArchive(archive)
 	}

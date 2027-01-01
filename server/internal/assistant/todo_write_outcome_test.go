@@ -17,6 +17,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -235,7 +238,7 @@ func TestAcceptRouteSaysWhatItTyped(t *testing.T) {
 				if got := askOf(s, todo.ID); got == nil || got.AcceptedAt.IsZero() || got.Answer == nil {
 					t.Fatalf("answer was not recorded: %+v", got)
 				}
-				if state := todoNow(s, todo.ID).Supervision.State; state == reviewNeedsUser {
+				if state := todoNow(s, todo.ID).Supervision.State; state == todobook.ReviewNeedsUser {
 					t.Fatal("supervision still needs_user")
 				}
 			}
@@ -277,8 +280,8 @@ func TestWriteDeliveredReadsEachKind(t *testing.T) {
 		// A message that waited for a new Agent's start in doubt, and typed nothing itself (#11274).
 		{i18n.Err("assistant-tasks.route_waited_unconfirmed"), "none"},
 		{db.ErrTodoCompleted, "none"},
-		{errAcceptStore, "none"},
-		{fmt.Errorf("%w: %w", errAcceptStore, context.DeadlineExceeded), "none"}, // a save that timed out sent nothing
+		{acceptance.ErrStore, "none"},
+		{fmt.Errorf("%w: %w", acceptance.ErrStore, context.DeadlineExceeded), "none"}, // a save that timed out sent nothing
 	} {
 		if got := writeDelivered(c.err); got != c.want {
 			t.Errorf("%v: %s, want %s", c.err, got, c.want)
@@ -321,7 +324,7 @@ func TestConversationRouteAnswerRecordedSaysPendingOrRefused(t *testing.T) {
 				}
 			}
 			at, _ := time.Parse(timeKeyLayout, round)
-			if ref := decisionAnswerSendKey(todo.ID, at); c.want["delivered"] == "pending" && reply["delivery_ref"] != ref {
+			if ref := agentdelivery.SendKey(todo.ID, at); c.want["delivered"] == "pending" && reply["delivery_ref"] != ref {
 				t.Fatalf("delivery_ref %v, want %q", reply["delivery_ref"], ref)
 			}
 		})
@@ -425,7 +428,7 @@ func TestAcceptRecommendationSettlesBeforeDeliveryAndRetriesTheReceipt(t *testin
 		close(release)
 		t.Fatalf("answer not committed while send is in flight: %+v", a)
 	}
-	if state := todoNow(s, todo.ID).Supervision.State; state == reviewNeedsUser {
+	if state := todoNow(s, todo.ID).Supervision.State; state == todobook.ReviewNeedsUser {
 		close(release)
 		t.Fatalf("supervision still needs_user while send is in flight")
 	}
@@ -511,7 +514,7 @@ func TestDecisionRelaySendsStableClientMsgIDAndReconcilesEchoSeen(t *testing.T) 
 				}
 				return &decisionrelay.Ask{AcceptedAt: a.AcceptedAt, Answer: a.Answer}
 			},
-			NeedsUser:      func() bool { return todoNow(s, todo.ID).Supervision.State == reviewNeedsUser },
+			NeedsUser:      func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewNeedsUser },
 			WaitWorkEvents: s.waitWorkEvents,
 		}
 	})

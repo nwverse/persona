@@ -4,6 +4,8 @@ import type { BrowserWindow } from "electron";
 import { parseConnectInput } from "./connect-input.js";
 import type { ShortcutSurface, EntryPreferences } from "./entry-preferences.js";
 import { DesktopIPCOwner } from "./ipc-owner.js";
+import { parseConnectionEdit } from "./connection-settings.js";
+import type { ConnectionEdit, ConnectionEditResult, ConnectionSnapshot } from "./connection-settings.js";
 import type { HubPin } from "./tls-pin.js";
 import { externalBrowserURL } from "./urls.js";
 import type { HubAddress } from "./urls.js";
@@ -50,16 +52,32 @@ export function installSetupIPC(window: BrowserWindow, deps: {
   readonly connectionFailed: () => boolean;
   readonly connect: (raw: string) => Promise<ConnectResponse>;
   readonly onVerifiedLinkPin?: (pin: HubPin) => void;
+  readonly pairingLink?: () => string | undefined;
+  readonly connection?: {
+    readonly snapshot: () => ConnectionSnapshot | undefined;
+    readonly test: () => Promise<ConnectionSnapshot | undefined>;
+    readonly edit: (edit: ConnectionEdit) => Promise<ConnectionEditResult>;
+  };
 }): () => void {
-  const fromSetup = (sender: Electron.WebContents, frame: Electron.WebFrameMain | null): boolean =>
-    !window.isDestroyed() && sender === window.webContents && !sender.isDestroyed() &&
-    !!frame && !frame.detached && frame === sender.mainFrame && sender.getURL() === SETUP_URL;
+  let disposed = false;
+  const fromSetup = (event: Electron.IpcMainInvokeEvent): boolean => {
+    if (disposed) return false;
+    try {
+      if (window.isDestroyed()) return false;
+      const sender = event.sender;
+      if (sender !== window.webContents || sender.isDestroyed()) return false;
+      const frame = event.senderFrame;
+      return !!frame && !frame.detached && frame === sender.mainFrame && sender.getURL() === SETUP_URL;
+    } catch {
+      return false;
+    }
+  };
   // Setup owns separate channels: closing it must not remove the hub window's login-item handlers.
-  const names = ["desktop:hub-get", "desktop:hub-set", "desktop:open-external", "desktop:link-status", "desktop:link-command", "desktop:setup-login-get", "desktop:setup-login-set", "desktop:setup-shortcut-set"];
+  const names = ["desktop:hub-get", "desktop:hub-set", "desktop:open-external", "desktop:link-status", "desktop:link-command", "desktop:setup-login-get", "desktop:setup-login-set", "desktop:setup-shortcut-set", "desktop:setup-pair-link-take", "desktop:connection-get", "desktop:connection-test", "desktop:connection-edit"];
   const releaseOwnership = setupIPCOwner.install();
   for (const name of names) ipcMain.removeHandler(name);
   ipcMain.handle("desktop:hub-get", async event => {
-    if (!fromSetup(event.sender, event.senderFrame)) return { address: "" };
+    if (!fromSetup(event)) return { address: "" };
     const locale = desktopLocale(app.getLocale());
     const strings = await loadStrings(join(import.meta.dirname, "locales"), locale);
     const hub = deps.hub();
@@ -68,12 +86,12 @@ export function installSetupIPC(window: BrowserWindow, deps: {
     return { address: hub?.url.href ?? "", connectionFailed: failed, mode, platform: process.platform, locale, strings, shortcuts: deps.entries.settings() };
   });
   ipcMain.handle("desktop:setup-shortcut-set", async (event, key: unknown, enabled: unknown) => {
-    if (!fromSetup(event.sender, event.senderFrame)) throw new Error("Invalid setup window");
+    if (!fromSetup(event)) throw new Error("Invalid setup window");
     const surface = await deps.entries.setShortcut(key, enabled);
     deps.shortcutChanged(surface);
   });
   ipcMain.handle("desktop:hub-set", async (event, value: unknown): Promise<ConnectResponse> => {
-    if (!fromSetup(event.sender, event.senderFrame) || typeof value !== "string") {
+    if (!fromSetup(event) || typeof value !== "string") {
       return { ok: false, errorCode: "invalid_url", error: "Enter the hub's web address or pairing link." };
     }
     try {
@@ -87,25 +105,32 @@ export function installSetupIPC(window: BrowserWindow, deps: {
     }
     return deps.connect(value);
   });
+  ipcMain.handle("desktop:setup-pair-link-take", event => fromSetup(event) ? deps.pairingLink?.() : undefined);
+  ipcMain.handle("desktop:connection-get", event => fromSetup(event) ? deps.connection?.snapshot() : undefined);
+  ipcMain.handle("desktop:connection-test", event => fromSetup(event) ? deps.connection?.test() : undefined);
+  ipcMain.handle("desktop:connection-edit", async (event, value: unknown): Promise<ConnectionEditResult> => {
+    const edit = fromSetup(event) ? parseConnectionEdit(value) : undefined;
+    return edit && deps.connection ? deps.connection.edit(edit) : { ok: false, error: "invalid" };
+  });
   ipcMain.handle("desktop:open-external", async (event, value: unknown) => {
-    if (!fromSetup(event.sender, event.senderFrame) || typeof value !== "string") return;
+    if (!fromSetup(event) || typeof value !== "string") return;
     const url = externalBrowserURL(value);
     if (url) await shell.openExternal(url);
   });
-  ipcMain.handle("desktop:link-status", async event => fromSetup(event.sender, event.senderFrame) ? linkStatus() : { available: false });
+  ipcMain.handle("desktop:link-status", async event => fromSetup(event) ? linkStatus() : { available: false });
   ipcMain.handle("desktop:setup-login-get", async event => {
-    if (!fromSetup(event.sender, event.senderFrame)) return { enabled: false };
+    if (!fromSetup(event)) return { enabled: false };
     const settings = app.getLoginItemSettings();
     return { enabled: settings.openAtLogin, requiresApproval: process.platform === "darwin" && settings.status === "requires-approval" };
   });
   ipcMain.handle("desktop:setup-login-set", async (event, enabled: unknown) => {
-    if (!fromSetup(event.sender, event.senderFrame) || typeof enabled !== "boolean") return { enabled: false };
+    if (!fromSetup(event) || typeof enabled !== "boolean") return { enabled: false };
     app.setLoginItemSettings({ openAtLogin: enabled });
     const settings = app.getLoginItemSettings();
     return { enabled: settings.openAtLogin, requiresApproval: process.platform === "darwin" && settings.status === "requires-approval" };
   });
   ipcMain.handle("desktop:link-command", async (event, command: LinkCommand) => {
-    if (!fromSetup(event.sender, event.senderFrame) || !command || typeof command !== "object") {
+    if (!fromSetup(event) || !command || typeof command !== "object" || Array.isArray(command)) {
       return { ok: false, stdout: "", stderr: "Unsupported command." };
     }
     const result = await runPersonaLink(command);
@@ -123,6 +148,7 @@ export function installSetupIPC(window: BrowserWindow, deps: {
     return result;
   });
   return () => {
+    disposed = true;
     if (!releaseOwnership()) return;
     for (const name of names) ipcMain.removeHandler(name);
   };

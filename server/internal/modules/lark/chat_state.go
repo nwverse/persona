@@ -44,6 +44,8 @@ type botThread struct {
 	Target botTarget `json:"target"`
 	Title  string    `json:"title,omitempty"`
 	At     time.Time `json:"at"`
+	// Chat-level channel routes keep their top-level reply positions while the built-in owns the bot.
+	ChatRoots []assistantwire.ChannelAnchor `json:"chat_roots,omitempty"`
 }
 
 // botState is the chat's state (botStateKey).
@@ -310,11 +312,18 @@ func (s core) saveBotStateLocked() {
 	pruneBotThreads(b.st.TopicSessions, b.clock())
 	pruneTopicAnchors(b.st.Topics, b.clock())
 	s.trimBotCardsLocked()
+	_ = s.putBotStateLocked(b.st)
+}
+
+// putBotStateLocked writes a prepared snapshot with the chat lock held.
+func (s core) putBotStateLocked(state botState) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := s.h.PutSetting(ctx, botStateKey, b.st); err != nil {
+	err := s.h.PutSetting(ctx, botStateKey, state)
+	if err != nil {
 		s.logf("bots: save state: %v", err)
 	}
+	return err
 }
 
 // pruneBotThreads drops the threads older than botThreadsKeepFor, then the oldest beyond botThreadsKeep. A thread
@@ -848,11 +857,18 @@ func (c chatBook) Companions() []assistantwire.CompanionBot {
 	return append([]assistantwire.CompanionBot(nil), c.s.fbot().st.Companions...)
 }
 
-func (c chatBook) SetCompanions(bots []assistantwire.CompanionBot) {
+// Publish the list only after the write succeeds. A failed update must also
+// leave the live thread and card maps untouched by routine pruning.
+func (c chatBook) SetCompanions(bots []assistantwire.CompanionBot) error {
 	b := c.s.fbot()
 	if !b.loaded {
-		return
+		return errors.New("chat state unavailable")
 	}
-	b.st.Companions = bots
-	c.s.saveBotStateLocked()
+	next := b.st
+	next.Companions = slices.Clone(bots)
+	if err := c.s.putBotStateLocked(next); err != nil {
+		return err
+	}
+	b.st.Companions = next.Companions
+	return nil
 }

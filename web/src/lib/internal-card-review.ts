@@ -28,12 +28,6 @@ export function parseInternalCardReview(user: Pick<UserMessage, "text" | "inject
   return null;
 }
 
-/** Any segment whose prompt is a routed internal card review, regardless of its turn state. Used by the nav rail so an
- *  internal automated turn never becomes a dead target once its row is folded into a group. */
-export function isInternalCardReviewLine(line: ChatLine): boolean {
-  return line.kind === "segment" && parseInternalCardReview(line.seg.user) !== null;
-}
-
 /** A settled, answerable card-review segment that is safe to aggregate into one completed count. It must not be the
  *  live turn, a segment a later turn continues, an unanswered turn still offered Retry (`emptyResponse`, which owns
  *  `retryEmpty`), or an interrupted/error-cut turn (`cut`, whose retry/error card must stay on its own row). Mirrors
@@ -43,15 +37,6 @@ export function completedInternalCardReview(line: ChatLine): InternalCardReview 
   const seg = line.seg;
   if (seg.emptyResponse || seg.cut) return null;
   return parseInternalCardReview(seg.user);
-}
-
-/** Distinct card sources in first-seen order, for the aggregate bar's source summary. */
-export function distinctReviewSources(reviews: readonly InternalCardReview[]): string[] {
-  const sources: string[] = [];
-  for (const review of reviews) {
-    if (review.source && !sources.includes(review.source)) sources.push(review.source);
-  }
-  return sources;
 }
 
 function isErrorLine(line: ChatLine): boolean {
@@ -81,9 +66,12 @@ function isRealAnswer(item: Item | undefined): item is Item {
 
 /** Whether a terminal review-tool receipt explicitly records no disposition. The server's supervision_finish path
  *  for a call that matched no active hold returns a non-error `{"ok":true,"noop":true}` receipt (with no visibility
- *  field): it closes nothing, so it must neither count as positive closure nor exempt the turn from No-response/Retry. */
+ *  field): it closes nothing, so it must neither count as positive closure nor exempt the turn from No-response/Retry.
+ *  An atomic `interaction_answer(..., finish_silent: true)` carries a string `result` proving the card itself was
+ *  answered even when the optional silent-finish disposition was a no-op. */
 export function isNoopReviewReceipt(result: Item | undefined): boolean {
-  return receiptOf(result)?.noop === true;
+  const receipt = receiptOf(result);
+  return receipt?.noop === true && typeof receipt.result !== "string";
 }
 
 function seqOf(item: { seq?: number } | undefined): number {

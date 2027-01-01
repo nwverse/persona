@@ -9,7 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
 
@@ -31,7 +32,7 @@ func TestOtherAgentStartCommand(t *testing.T) {
 func TestOtherAgentStartCommandHasNoControls(t *testing.T) {
 	const prompt = "hi\x15touch pwned\r\x03\x1b[201~\t;touch pwned"
 	cmd := otherAgentCommand("wrapper", "00000000-0000-4000-8000-000000000001", prompt, "/bin/sh")
-	if strings.ContainsFunc(cmd, nodekit.PasteControl) || strings.Contains(cmd, "\t") {
+	if strings.ContainsFunc(cmd, sessionexec.PasteControl) || strings.Contains(cmd, "\t") {
 		t.Fatalf("command %q keeps a control character or a tab", cmd)
 	}
 	out, err := exec.Command("sh", "-c", `wrapper() { printf '%s\n' "$#" "$@"; }; `+cmd).Output()
@@ -140,7 +141,7 @@ func TestOtherAgentResumeKeepsRecordFolderInSpace(t *testing.T) {
 	n, f, home := herdrNode(t)
 	charts := mkdir(t, filepath.Join(home, ".persona", "health", "charts"))
 	elsewhere := mkdir(t, filepath.Join(home, "elsewhere"))
-	n.state.put(run, sessionState{Launcher: "codex-wrap", Cwd: charts, Model: "m1", ModelEffort: "high"})
+	recordtest.Put(n.state, run, recordtest.Row{Launcher: "codex-wrap", Cwd: charts, Model: "m1", ModelEffort: "high"})
 
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
 	f.reply("session.snapshot", snapshot(nil, nil, []any{map[string]any{
@@ -158,7 +159,7 @@ func TestOtherAgentResumeKeepsRecordFolderInSpace(t *testing.T) {
 	if _, err := n.startOtherAgent(ctx, n.hosts.Get(host.Herdr).(*herdrHost), elsewhere, "codex-wrap", "codex", "", run, "w1", ""); err != nil {
 		t.Fatalf("startOtherAgent resume: %v", err)
 	}
-	st, ok := n.state.get(run)
+	st, ok := recordtest.Get(n.state, run)
 	if !ok {
 		t.Fatal("missing session state after resume")
 	}

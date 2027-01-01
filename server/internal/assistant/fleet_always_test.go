@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/donealert"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -101,7 +103,7 @@ func TestInboxWholeBashAlwaysNeverHonoredOrKept(t *testing.T) {
 	ft := newFleetTest(t)
 	s := ft.s
 	ctx := context.Background()
-	s.originSet(ctx, "mac", "inbox-conv", OriginInbox, "item-1", "")
+	s.originSet(ctx, "mac", "inbox-conv", conversationhistory.OriginInbox, "item-1", "")
 	// Case 1: an older node sending whole-tool ["tool:Bash"] on Inbox loses AlwaysKeys/AlwaysHonored; even Always:true clears it and grants no session-wide Bash.
 	yes := true
 	firstDone := make(chan proto.Resolution, 1)
@@ -137,12 +139,12 @@ func TestInboxWholeBashAlwaysNeverHonoredOrKept(t *testing.T) {
 	if r := <-secondDone; r.Remembered {
 		t.Fatalf("second inbox Bash call was auto-allowed: %+v", r)
 	}
-	// Case 2: even a stale pre-existing tool:Bash grant in the store must never match for OriginInbox.
+	// Case 2: even a stale pre-existing tool:Bash grant in the store must never match for conversationhistory.OriginInbox.
 	if err := s.fleetStore().AllowAlways(ctx, "inbox-conv", "Bash", []string{"tool:Bash"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := s.alwaysAllowed(ctx, alwaysIx("ix_inbox_stale", "inbox-conv", "tool:Bash")); ok {
-		t.Fatal("stale tool:Bash grant matched on OriginInbox conversation")
+		t.Fatal("stale tool:Bash grant matched on conversationhistory.OriginInbox conversation")
 	}
 	staleDone := make(chan proto.Resolution, 1)
 	go func() {
@@ -170,7 +172,7 @@ func TestInboxWholeBashAlwaysNeverHonoredOrKept(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-newDone
-	// Case 4: narrow exact-command (Codex) and directory-scoped file keys on OriginInbox remain honored.
+	// Case 4: narrow exact-command (Codex) and directory-scoped file keys on conversationhistory.OriginInbox remain honored.
 	narrowIx := alwaysIx("ix_inbox_codex", "inbox-conv", "codex-command:ls /tmp")
 	narrowDone := make(chan proto.Resolution, 1)
 	go func() {
@@ -196,7 +198,7 @@ func TestInboxWholeBashAlwaysNeverHonoredOrKept(t *testing.T) {
 	if got := ask(t, s, alwaysIx("ix_ord_2", "ordinary-conv", "tool:Bash"), nil); !got.Remembered {
 		t.Fatalf("ordinary assistant tool:Bash grant was not reused: %+v", got)
 	}
-	// Case 6: mixed AlwaysKeys containing tool:Bash on OriginInbox fail closed (stripped, never honored/kept).
+	// Case 6: mixed AlwaysKeys containing tool:Bash on conversationhistory.OriginInbox fail closed (stripped, never honored/kept).
 	mixedDone := make(chan proto.Resolution, 1)
 	go func() {
 		r, _ := s.nodeInteraction(ctx, alwaysIx("ix_inbox_mixed", "inbox-conv", "tool:Bash", "lark:GET /foo"))
@@ -253,7 +255,7 @@ func TestInboxWholeBashHardeningEdgeCases(t *testing.T) {
 			{"old node with tool:Bash", alwaysIx("ix_race_old", "race-inbox-1", "tool:Bash")},
 			{"new node omitting AlwaysKeys", alwaysIx("ix_race_new", "race-inbox-2")},
 		} {
-			params, _ := json.Marshal(map[string]any{"interaction": tc.ix, "origin": OriginInbox})
+			params, _ := json.Marshal(map[string]any{"interaction": tc.ix, "origin": conversationhistory.OriginInbox})
 			done := make(chan proto.Resolution, 1)
 			go func() {
 				out, handled, err := s.NodeRequest(ctx, "mac", "interaction.create", params)
@@ -286,11 +288,9 @@ func TestInboxWholeBashHardeningEdgeCases(t *testing.T) {
 		if err := s.fleetStore().AllowAlways(ctx, "inbox-err", "Bash", []string{"tool:Bash"}); err != nil {
 			t.Fatal(err)
 		}
-		// Force unloaded origins + read error for originsKey (simulates transient DB failure on manager restart).
-		ft.st.FailKey(originsKey, errors.New("origins db down"))
-		s.origins.mu.Lock()
-		s.origins.loaded = false
-		s.origins.mu.Unlock()
+		// Force unloaded origins + read error for origins.Key (simulates transient DB failure on manager restart).
+		ft.st.FailKey(origins.Key, errors.New("origins db down"))
+		s.originsBook.Store(nil)
 
 		if _, ok := s.alwaysAllowed(ctx, alwaysIx("ix_err_stale", "inbox-err", "tool:Bash")); ok {
 			t.Fatal("stale tool:Bash grant matched when origins store failed")
@@ -335,7 +335,7 @@ func TestInboxWholeBashHardeningEdgeCases(t *testing.T) {
 		st := &restoreMem{base}
 		s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Devices: d})
 		ft := &fleetTest{t: t, s: s, d: d, f: f, st: base}
-		s.originSet(ctx, "mac", "inbox-upgrade", OriginInbox, "item-up", "")
+		s.originSet(ctx, "mac", "inbox-upgrade", conversationhistory.OriginInbox, "item-up", "")
 
 		// Seed a pre-upgrade pending resumable Inbox Bash card with AlwaysKeys=["tool:Bash"] and AlwaysHonored=true.
 		oldHonored := true
@@ -343,7 +343,7 @@ func TestInboxWholeBashHardeningEdgeCases(t *testing.T) {
 		preUpgrade.AlwaysHonored = &oldHonored
 		_ = st.InsertInteraction(ctx, preUpgrade)
 
-		s.restoreInteractions(ctx)
+		s.RestoreInteractions(ctx)
 		pending := ft.waitPending(1)
 		if pending[0].AlwaysHonored == nil || *pending[0].AlwaysHonored {
 			t.Fatalf("restored pre-upgrade inbox Bash card honored=%v, want false", pending[0].AlwaysHonored)
@@ -369,7 +369,7 @@ func TestInboxWholeBashHardeningEdgeCases(t *testing.T) {
 		if before[0].AlwaysHonored == nil || !*before[0].AlwaysHonored {
 			t.Fatalf("setup expected pre-originSet card AlwaysHonored=true, got %v", before[0].AlwaysHonored)
 		}
-		s.originSet(ctx, "mac", "inbox-reconnect", OriginInbox, "item-rc", "")
+		s.originSet(ctx, "mac", "inbox-reconnect", conversationhistory.OriginInbox, "item-rc", "")
 		reconnectDone := make(chan proto.Resolution, 1)
 		go func() {
 			r, _ := s.nodeInteraction(ctx, alwaysIx("ix_reconnect_upgrade", "inbox-reconnect", "tool:Bash"))
@@ -404,16 +404,16 @@ func TestAGYRuntimeAlwaysAllowLifecycleAndRevocation(t *testing.T) {
 	yes := true
 
 	const agySid = "antigravity-0c7d2c4e-5b1a-4f3e-9a6d-2f8b1c3d4e5f"
-	m, _ := s.fleetMachine("mac")
+	m, _ := s.fleetMachineByID("mac", false)
 	ft.sessions("mac", proto.Session{
 		SessionID: agySid, Agent: "antigravity", AgentLabel: "Antigravity",
-		Cwd: m.assistantCwd(), Status: proto.StatusWorking,
+		Cwd: m.AssistantCwd(), Status: proto.StatusWorking,
 	})
 
 	agyCard := func(id, tool string, keys ...string) proto.Interaction {
 		return proto.Interaction{
 			ID: id, MachineID: "mac", SessionID: agySid, Kind: proto.IxPermission, OutwardWrite: true,
-			Agent: "antigravity", AgentLabel: "Antigravity", Cwd: m.assistantCwd(),
+			Agent: "antigravity", AgentLabel: "Antigravity", Cwd: m.AssistantCwd(),
 			ToolName: tool, ExpiresAt: time.Now().Add(time.Hour), Resumable: true, AlwaysKeys: keys,
 		}
 	}
@@ -480,13 +480,13 @@ func TestAGYRuntimeAlwaysAllowLifecycleAndRevocation(t *testing.T) {
 
 	// 5. Defense-in-depth: Inbox runtime whole-tool Bash keys (runtime:antigravity:tool:Bash) are stripped and never match.
 	const inboxSid = "antigravity-inbox-99"
-	s.originSet(ctx, "mac", inboxSid, OriginInbox, "item-agy", "")
+	s.originSet(ctx, "mac", inboxSid, conversationhistory.OriginInbox, "item-agy", "")
 	if err := s.fleetStore().AllowAlways(ctx, inboxSid, "Bash", []string{"runtime:antigravity:tool:Bash"}); err != nil {
 		t.Fatal(err)
 	}
 	inboxCard := proto.Interaction{
 		ID: "ix_agy_inbox_rt", MachineID: "mac", SessionID: inboxSid, Kind: proto.IxPermission, OutwardWrite: true,
-		Agent: "antigravity", AgentLabel: "Antigravity", Cwd: m.assistantCwd(),
+		Agent: "antigravity", AgentLabel: "Antigravity", Cwd: m.AssistantCwd(),
 		ToolName: "Bash", ExpiresAt: time.Now().Add(time.Hour), Resumable: true,
 		AlwaysKeys: []string{"runtime:antigravity:tool:Bash"},
 	}
@@ -545,59 +545,28 @@ func TestAGYRuntimeAlwaysAllowLifecycleAndRevocation(t *testing.T) {
 	}
 	nonSpaceSibling := proto.Interaction{
 		ID: "ix_agy_nonspace", MachineID: "mac", SessionID: siblingSid, Kind: proto.IxPermission,
-		Agent: "antigravity", AgentLabel: "Antigravity", Cwd: m.assistantCwd(),
+		Agent: "antigravity", AgentLabel: "Antigravity", Cwd: m.AssistantCwd(),
 		ToolName: "Write", ExpiresAt: time.Now().Add(time.Hour), Resumable: true,
 		AlwaysKeys: []string{"tool:Edit(//tmp/work/**)"},
 	}
 	// Source card under ConfirmOutbound must not record any grant in the store.
-	s.keepAlways(legacyWaiting, proto.Resolution{Allow: &yes, Always: true})
+	s.KeepAlways(legacyWaiting, proto.Resolution{Allow: &yes, Always: true})
 	if _, ok := s.alwaysAllowed(ctx, nonSpaceSibling); ok {
 		t.Fatal("keepAlways persisted a grant from a ConfirmOutbound source card")
 	}
 
-	s.fleet.mu.Lock()
-	mWait := s.ixMapLocked()
-	waitPending := &pending{ix: legacyWaiting, done: make(chan proto.Resolution, 1), resolved: make(chan struct{})}
-	mWait[legacyWaiting.ID] = waitPending
-	s.fleet.mu.Unlock()
-	t.Cleanup(func() { s.finishInteraction(legacyWaiting.ID) })
+	waiting, err := s.fleet.cards.Await(pendCard(s, cardbooktest.Card{Ix: legacyWaiting}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.FinishInteraction(legacyWaiting.ID) })
 
 	// Trigger keepAlways from a non-space sibling card with the same session & key.
-	s.keepAlways(nonSpaceSibling, proto.Resolution{Allow: &yes, Always: true})
+	s.KeepAlways(nonSpaceSibling, proto.Resolution{Allow: &yes, Always: true})
 	select {
-	case <-waitPending.resolved:
+	case <-waiting.Resolved():
 		t.Fatal("keepAlways woke a waiting ConfirmOutbound legacy card")
 	default:
-	}
-}
-
-// The same completion must not push twice: a repeated Stop reply with no new prompt is the same turn end; a new prompt, different reply or no reply is new.
-func TestStopDuplicate(t *testing.T) {
-	ft := newFleetTestNoStore(t)
-	s := ft.s
-	event := func(sid, name, sig string) {
-		ft.event("mac", "hook.event", map[string]any{"session_id": sid, "event": name, "stop_sig": sig})
-	}
-	for _, step := range []struct {
-		name string
-		do   func()
-		sid  string
-		dup  bool
-	}{
-		{"a session without hooks", func() {}, "plain", false},
-		{"the first Stop", func() { event("s1", "Stop", "aaaa") }, "s1", false},
-		{"the same Stop again", func() { event("s1", "Stop", "aaaa") }, "s1", true},
-		{"another session is its own", func() { event("s2", "Stop", "aaaa") }, "s2", false},
-		{"the same reply after a new prompt", func() { event("s1", "UserPromptSubmit", ""); event("s1", "Stop", "aaaa") }, "s1", false},
-		{"and again", func() {}, "s1", true},
-		{"a different reply", func() { event("s1", "Stop", "bbbb") }, "s1", false},
-		{"a Stop with no reply is never held back", func() { event("s1", "Stop", "") }, "s1", false},
-		{"nor again", func() {}, "s1", false},
-	} {
-		step.do()
-		if got := s.stopDuplicate("mac", step.sid); got != step.dup {
-			t.Errorf("%s: duplicate %v, want %v", step.name, got, step.dup)
-		}
 	}
 }
 
@@ -609,23 +578,23 @@ func TestReportOnlyStopDedupesWithoutMarkingHooks(t *testing.T) {
 	if !s.NodeEvent("mac", "hook.event", b) {
 		t.Error("the hub no longer gets the hook event")
 	}
-	if s.hasHooks("mac", proto.Session{SessionID: "s1"}) {
+	if s.fleet.list.HasHooks("mac", proto.Session{SessionID: "s1"}) {
 		t.Error("a report-only event marked the session as having Persona's hooks")
 	}
-	if s.stopDuplicate("mac", "s1") {
+	if s.fleet.done.FinishedDuplicate("mac", proto.Session{SessionID: "s1"}) {
 		t.Error("the first push was held back")
 	}
-	if !s.stopDuplicate("mac", "s1") {
+	if !s.fleet.done.FinishedDuplicate("mac", proto.Session{SessionID: "s1"}) {
 		t.Error("the same reply pushed twice")
 	}
 	ft.event("mac", "hook.event", map[string]any{"session_id": "s-own", "event": "Stop"})
-	if !s.hasHooks("mac", proto.Session{SessionID: "s-own"}) {
+	if !s.fleet.list.HasHooks("mac", proto.Session{SessionID: "s-own"}) {
 		t.Error("a hook event of Persona's own no longer counts")
 	}
 }
 func TestDecorateTodosConversationWork(t *testing.T) {
 	s := &Service{}
-	s.todos.todos = map[string]*Todo{"t1": {Origin: "conv"}}
+	s.accept, s.todos.todos = newAcceptance(s), map[string]*Todo{"t1": {Origin: "conv"}}
 	rows := []proto.Session{{SessionID: "conv", Subagents: []proto.Subagent{{Running: true}}}}
 	s.decorateTodos("machine", rows)
 	s.decorateConversationWork("machine", rows)
@@ -645,15 +614,4 @@ func TestTodosChangedPublishesOriginWork(t *testing.T) {
 	if w.Running != 1 {
 		t.Fatalf("published origin work = %+v, want one running todo", w)
 	}
-}
-
-func (s *Service) completionChildrenRunning(machine string, root proto.Session) bool {
-	return donealert.ChildrenRunning(root, func(keep func(*proto.Session) bool) []proto.Session {
-		running, _ := s.nodeSessionsWhere(machine, keep)
-		return running
-	}, backgroundRunning)
-}
-
-func (s *Service) stopDuplicate(machine, sid string) bool {
-	return s.fleet.stopSigs.StopDuplicate(machine, sid)
 }

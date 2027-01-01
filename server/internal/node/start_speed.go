@@ -6,17 +6,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodels"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Agent start speed is a one-start choice, never a launcher default or a resume
 // setting. Validation and coded refusals live here so every start path agrees.
 func speedRefusal(code, reason string) error {
-	return refusal(code, reason, map[string]any{"reason": reason})
+	return sessionexec.Refusal(code, reason, map[string]any{"reason": reason})
 }
 
 func checkStartSpeedValue(speed, resume string) error {
@@ -47,7 +51,7 @@ func (n *Node) prepareSessionStartSpeed(ctx context.Context, speed, launcher, ag
 	if !n.terminalStartSpeedSupported(withStartHost(ctx, host), launcher) {
 		return "", unsupportedStartSpeed(launcher, speed)
 	}
-	if workAgentKind(launcher, n.startAgentType(launcher, agentType)) == cursorAgent && !proto.SpeedSupported(cursorAgent, speed) {
+	if runtimeextras.WorkAgentKind(launcher, n.startAgentType(launcher, agentType)) == cursorAgent && !proto.SpeedSupported(cursorAgent, speed) {
 		return "", unsupportedStartSpeed(launcher, speed)
 	}
 	return speed, nil
@@ -57,7 +61,7 @@ func (n *Node) terminalStartSpeedSupported(ctx context.Context, launcher string)
 	if proto.IsExternalLauncher(launcher) || isDesktopLauncher(launcher) || isCodexAppLauncher(launcher) {
 		return false
 	}
-	if _, runtime := engineRuntimes[n.startKind(ctx)]; runtime {
+	if runtime := runtimeowner.IsEngine(n.StartKind(ctx)); runtime {
 		return false
 	}
 	h, _ := n.startRuntimeIn(ctx, launcher)
@@ -74,7 +78,7 @@ func (n *Node) checkStartServiceTier(ctx context.Context, tier, speed, launcher,
 	if resume != "" {
 		return speedRefusal("agent_speed_start_only", i18n.T(i18n.From(ctx), "rpc-errors.agent_speed_tier_new"))
 	}
-	if !n.terminalStartSpeedSupported(ctx, launcher) || workAgentKind(launcher, n.startAgentType(launcher, agentType)) == cursorAgent {
+	if !n.terminalStartSpeedSupported(ctx, launcher) || runtimeextras.WorkAgentKind(launcher, n.startAgentType(launcher, agentType)) == cursorAgent {
 		return unsupportedStartSpeed(launcher, tier)
 	}
 	return nil
@@ -111,23 +115,9 @@ func (n *Node) checkCodexStartSpeed(ctx context.Context, launcher, model, tier s
 	catalog, err := n.launcherModels(ctx, launcher, "codex", false)
 	selected := model
 	if selected == "" {
-		selected = n.launcherDefaultModel(launcher)
+		selected = switchSessions{n}.LauncherModel(launcher)
 	}
-	var found *proto.AgentModel
-	if err == nil && catalog.Agent == "codex" {
-		for i := range catalog.Models {
-			m := &catalog.Models[i]
-			if selected != "" && (m.ID == selected || m.Resolved == selected || slices.Contains(m.Aliases, selected)) {
-				found = m
-				break
-			}
-			if selected == "" && m.Default {
-				found = m
-				break
-			}
-		}
-	}
-	if found != nil && slices.ContainsFunc(found.ServiceTiers, func(t proto.ServiceTier) bool { return t.ID == tier }) {
+	if err == nil && codexmodels.AdvertisesTier(catalog, selected, tier) {
 		return nil
 	}
 	name := selected
@@ -142,41 +132,41 @@ func (n *Node) checkCodexStartSpeed(ctx context.Context, launcher, model, tier s
 func (n *Node) claudeFastModeSettings(ctx context.Context, launcher, settings, cwd string) (string, error) {
 	fastBytes, _ := json.MarshalIndent(map[string]any{"fastMode": true}, "", "  ")
 	if settings == "" {
-		if managed, ok := n.managedLauncher(launcher); ok && !managed.Local {
-			ours, err := writeSettings(n.dir, "fast-mode-settings.json", fastBytes)
+		if managed, ok := n.managed.Launcher(launcher); ok && !managed.Local {
+			ours, err := launchers.WriteSettings(n.dir, "fast-mode-settings.json", fastBytes)
 			if err != nil {
 				return "", err
 			}
-			return n.mergeManagedSettings(launcher, managed, ours)
+			return n.launcherConfig().MergeManagedSettings(launcher, managed, ours)
 		}
-		if own := n.launcherOwnSettings(ctx, launcher); own != "" {
-			ours, err := writeSettings(n.dir, "fast-mode-settings.json", fastBytes)
+		if own := n.launcherConfig(ctx).LauncherOwnSettings(ctx, launcher); own != "" {
+			ours, err := launchers.WriteSettings(n.dir, "fast-mode-settings.json", fastBytes)
 			if err != nil {
 				return "", err
 			}
-			return n.mergeLauncherSettings(launcher, own, ours, cwd)
+			return n.launcherConfig().MergeLauncherSettings(launcher, own, ours, cwd)
 		}
-		if launcher != "claude" && !n.localLauncher(launcher) {
+		if launcher != "claude" && !n.launcherConfig().LocalLauncher(launcher) {
 			// A function can append --settings after Persona's. Without seeing it, adding ours would discard the
 			// launcher's own settings because Claude Code keeps only the last one.
-			probe, err := n.launcherProbe(ctx, launcher)
+			probe, err := n.launcherConfig().Probe(ctx, launcher)
 			if err != nil {
 				return "", fmt.Errorf("inspect launcher settings for fast mode: %w", err)
 			}
-			if settingsArg(probe.Args) != "" {
+			if launchers.SettingsArg(probe.Args) != "" {
 				return "", fmt.Errorf("launcher %q has --settings that cannot be merged for fast mode", launcher)
 			}
 		}
-		return writeSettings(n.dir, "fast-mode-settings.json", fastBytes)
+		return launchers.WriteSettings(n.dir, "fast-mode-settings.json", fastBytes)
 	}
-	base, err := readLauncherSettings(settings, cwd, n.home)
+	base, err := launchers.ReadSettings(settings, cwd, n.home)
 	if err != nil {
 		return "", err
 	}
-	out, err := json.MarshalIndent(mergeClaudeSettings(base, map[string]any{"fastMode": true}), "", "  ")
+	out, err := json.MarshalIndent(launchers.MergeClaudeSettings(base, map[string]any{"fastMode": true}), "", "  ")
 	if err != nil {
 		return "", err
 	}
 	name := cmp.Or(launcher, "claude") + "-fast-" + filepath.Base(settings)
-	return writeSettings(n.dir, name, out)
+	return launchers.WriteSettings(n.dir, name, out)
 }

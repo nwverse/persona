@@ -10,7 +10,15 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/modulevalues"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
+	"github.com/nwverse/persona/server/internal/assistant/task/orphans/orphantest"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -58,13 +66,8 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 	}
 	card := func(id, sid, kind, title, question string, private bool, age time.Duration) {
 		t.Helper()
-		e.s.fleet.mu.Lock()
-		if e.s.fleet.interactions == nil {
-			e.s.fleet.interactions = map[string]*pending{}
-		}
-		e.s.fleet.interactions[id] = &pending{ix: proto.Interaction{ID: id, MachineID: "server", SessionID: sid, Kind: kind,
-			TaskTitle: title, Questions: []proto.Question{{Question: question}}, CreatedAt: now.Add(-age), Private: private}}
-		e.s.fleet.mu.Unlock()
+		pendCard(e.s, cardbooktest.Card{Ix: proto.Interaction{ID: id, MachineID: "server", SessionID: sid, Kind: kind,
+			TaskTitle: title, Questions: []proto.Question{{Question: question}}, CreatedAt: now.Add(-age), Private: private}})
 	}
 
 	undispatched := task("Never dispatched")
@@ -74,15 +77,15 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 	needs := task("Owner chooses the rollout")
 	released(needs, now.Add(-3*time.Hour))
 	edit(needs, func(v *Todo) {
-		v.Supervision.State, v.Supervision.UpdatedAt = reviewNeedsUser, now.Add(-2*time.Hour)
-		v.Supervision.Reviews = []TaskReview{{At: now.Add(-2 * time.Hour), Verdict: reviewNeedsUser, Reason: "choose a rollout"}}
+		v.Supervision.State, v.Supervision.UpdatedAt = todobook.ReviewNeedsUser, now.Add(-2*time.Hour)
+		v.Supervision.Reviews = []TaskReview{{At: now.Add(-2 * time.Hour), Verdict: todobook.ReviewNeedsUser, Reason: "choose a rollout"}}
 	})
 
 	review := task("Supervisor reviews the patch")
 	released(review, now.Add(-3*time.Hour))
 	pendingSince := now.Add(-90 * time.Minute)
 	edit(review, func(v *Todo) {
-		v.Supervision.State, v.Supervision.UpdatedAt, v.Supervision.PendingSince = reviewPending, now.Add(-90*time.Minute), &pendingSince
+		v.Supervision.State, v.Supervision.UpdatedAt, v.Supervision.PendingSince = todobook.ReviewPending, now.Add(-90*time.Minute), &pendingSince
 	})
 
 	question := task("Question task actual title")
@@ -103,39 +106,27 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 	released(parked, now.Add(-5*time.Hour))
 	parkedUntil := now.Add(24 * time.Hour)
 	edit(parked, func(v *Todo) {
-		v.Supervision.State = reviewParked
-		v.Supervision.Reviews = []TaskReview{{At: now.Add(-4 * time.Hour), Verdict: reviewParked, Until: parkedUntil,
+		v.Supervision.State = todobook.ReviewParked
+		v.Supervision.Reviews = []TaskReview{{At: now.Add(-4 * time.Hour), Verdict: todobook.ReviewParked, Until: parkedUntil,
 			WaitingOn: "vendor", Reason: "upstream API", Parks: 1}}
 	})
 
 	capacity := task("No execution capacity")
 	queuedAt, nextAt := now.Add(-40*time.Minute), now.Add(5*time.Minute)
-	e.s.tasks.mu.Lock()
-	if e.s.tasks.plans == nil {
-		e.s.tasks.plans = map[string]*TaskPlan{}
-	}
-	e.s.tasks.plans["plan-capacity"] = &TaskPlan{ID: "plan-capacity", State: planStarted, Tasks: []PlanTask{{TodoID: capacity,
-		Queue: &TaskQueue{Reason: "direction cap", QueuedAt: queuedAt, NextAt: nextAt, Attempt: 1}}}}
-	e.s.tasks.mu.Unlock()
+	mustSaveTestPlan(t, e.s, &TaskPlan{ID: "plan-capacity", State: planStarted, Tasks: []PlanTask{{TodoID: capacity,
+		Queue: &TaskQueue{Reason: "direction cap", QueuedAt: queuedAt, NextAt: nextAt, Attempt: 1}}}})
 
 	orphaned := task("Agent closed on a quota error")
 	link(orphaned, "s-orphan", proto.Session{Status: proto.StatusOffline, State: proto.StateOffline, UpdatedAt: now.Add(-time.Hour), TurnError: "quota"})
 	orphanSince := now.Add(-45 * time.Minute)
-	e.s.orphans.mu.Lock()
-	if e.s.orphans.now == nil {
-		e.s.orphans.now, e.s.orphans.seen = map[string]TodoOrphan{}, map[string]time.Time{}
-	}
-	e.s.orphans.now[orphaned] = TodoOrphan{Since: orphanSince}
-	e.s.orphans.seen[orphaned] = orphanSince
-	e.s.orphans.mu.Unlock()
+	orphantest.Look(&e.s.orphans).SetObservation(orphaned, "", orphanSince, time.Time{}, "")
+	orphantest.Look(&e.s.orphans).SetSeen(map[string]time.Time{orphaned: orphanSince})
 
 	overdue := task("Past its expected finish")
 	released(overdue, now.Add(-3*time.Hour))
-	e.s.tbriefs.mu.Lock()
-	e.s.tbriefs.init()
-	e.s.tbriefs.briefs["brief-overdue"] = &taskBrief{rec: briefRecord{ID: "brief-overdue", CreatedAt: now.Add(-25 * time.Hour), ExpectMinutes: 30}}
-	e.s.tbriefs.links[overdue] = taskBriefLink{Brief: "brief-overdue", At: now.Add(-25 * time.Hour)}
-	e.s.tbriefs.mu.Unlock()
+	if _, err := e.s.tbriefs.Create(ctx, e.s, briefs.BriefRecord{ID: "brief-overdue", CreatedAt: now.Add(-25 * time.Hour), ExpectMinutes: 30}, overdue); err != nil {
+		t.Fatal(err)
+	}
 
 	liveStalled := task("Working session has not moved")
 	link(liveStalled, "s-stalled", proto.Session{Status: proto.StatusWorking, State: proto.StateWorking,
@@ -148,7 +139,7 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 	released(mainWait, now.Add(-3*time.Hour))
 	edit(mainWait, func(v *Todo) {
 		v.Origin = main
-		v.Supervision.State, v.Supervision.UpdatedAt = reviewNeedsUser, now.Add(-time.Hour)
+		v.Supervision.State, v.Supervision.UpdatedAt = todobook.ReviewNeedsUser, now.Add(-time.Hour)
 	})
 
 	e.f.setSessions("server", sessions...)
@@ -231,10 +222,7 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 	}
 
 	// First discovery of an already-closed session uses its actual last activity when no supervisor orphan mark exists.
-	e.s.orphans.mu.Lock()
-	delete(e.s.orphans.now, orphaned)
-	delete(e.s.orphans.seen, orphaned)
-	e.s.orphans.mu.Unlock()
+	orphantest.Look(&e.s.orphans).Delete(orphaned)
 	dirs, _ = e.s.briefDirections(ctx, now, i18n.ZhHans, testWeb)
 	foundOrphan := false
 	for _, d := range dirs {
@@ -261,7 +249,7 @@ func TestBriefDirectionsUseHubZoneNamesAndTaskLinks(t *testing.T) {
 	until := time.Date(2030, 1, 3, 1, 30, 0, 0, time.UTC)
 	e := newTodoEventEnv(t, nil)
 	const main, lead = "conv_main", "conv_lead_a"
-	setSettings(t, e.s, func(v *Settings) { v.Main, v.Leaders, v.Timezone = main, []string{lead}, "Asia/Shanghai" })
+	setSettings(t, e.s, func(v *Settings) { v.Main, v.Leaders, v.Zone = main, []string{lead}, timezone.Named("Asia/Shanghai") })
 	e.title(lead, "Platform")
 	parked := e.leaderTask("Parked until tomorrow", lead)
 	linkedAt, releasedAt := now.Add(-2*time.Hour), now.Add(-time.Hour)
@@ -269,8 +257,8 @@ func TestBriefDirectionsUseHubZoneNamesAndTaskLinks(t *testing.T) {
 	todo := e.s.todos.todos[parked]
 	todo.Origin = lead
 	todo.Agents = []TodoAgent{{MachineID: "server", SessionID: "released-parked", LinkedAt: linkedAt, ReleasedAt: &releasedAt}}
-	todo.Supervision.State = reviewParked
-	todo.Supervision.Reviews = []TaskReview{{At: releasedAt, Verdict: reviewParked, Until: until, WaitingOn: "vendor"}}
+	todo.Supervision.State = todobook.ReviewParked
+	todo.Supervision.Reviews = []TaskReview{{At: releasedAt, Verdict: todobook.ReviewParked, Until: until, WaitingOn: "vendor"}}
 	e.s.todos.mu.Unlock()
 
 	dirs, _ := e.s.briefDirections(ctx, now, i18n.ZhHans, testWeb)
@@ -314,6 +302,10 @@ func TestBriefTaskWaitUsesLatestAgentActivity(t *testing.T) {
 	if w, stopped := s.briefTaskWait(context.Background(), Todo{ID: "todo-live", Title: "Still active"}, agents, nil, nil,
 		now, waits, nil, nil); stopped {
 		t.Fatalf("an old agent hid the newer agent's activity: %+v", w)
+	}
+	task := Todo{ID: "unknown", Agents: []TodoAgent{{MachineID: "box", SessionID: "session"}}}
+	if w, _ := s.briefTaskWait(context.Background(), task, nil, nil, nil, now, waits, nil, nil); w.Kind != "status_unknown" {
+		t.Fatalf("missing inventory must leave status unknown: %+v", w)
 	}
 	agents[1].UpdatedAt = now.Add(-2 * time.Hour)
 	w, stopped := s.briefTaskWait(context.Background(), Todo{ID: "todo-stopped", Title: "Both stopped"}, agents, nil, nil,
@@ -384,7 +376,7 @@ func TestBriefingWaitsSettingUsesSupervisionDefaultsAndApprovalChange(t *testing
 			break
 		}
 	}
-	if registered == nil || settingTitles["assistant.briefing_waits"] != "title_briefing_waits" {
+	if registered == nil || settings.CardTitleKey("assistant.briefing_waits") != "title_briefing_waits" {
 		t.Fatal("assistant.briefing_waits is not registered in persona_settings")
 	}
 	inForce := func() briefingWaitsJSON {
@@ -401,11 +393,11 @@ func TestBriefingWaitsSettingUsesSupervisionDefaultsAndApprovalChange(t *testing
 	}
 	defaults := inForce()
 	if defaults.StalledMinutes != int(superviseStallMin/time.Minute) || defaults.SilentMinutes != int(superviseSilentMin/time.Minute) ||
-		defaults.OrphanMinutes != int(orphanOfflineAfter/time.Minute) || defaults.CardMinutes != int(superviseNeedsAfter/time.Minute) || defaults.MaxRows != 15 {
+		defaults.OrphanMinutes != int(orphans.OfflineAfter/time.Minute) || defaults.CardMinutes != int(superviseNeedsAfter/time.Minute) || defaults.MaxRows != 15 {
 		t.Fatalf("defaults no longer come from supervision: %+v", defaults)
 	}
 	w := defaultTestWaits(t, s)
-	if w.StalledAfter(0) != superviseStallMin || w.SilentAfter(0) != superviseSilentMin || w.OrphanAfter() != orphanOfflineAfter ||
+	if w.StalledAfter(0) != superviseStallMin || w.SilentAfter(0) != superviseSilentMin || w.OrphanAfter() != orphans.OfflineAfter ||
 		w.CardAfter() != superviseNeedsAfter || w.StalledAfter(40) != stallAfter(40) || w.SilentAfter(100) != silentAfter(100) {
 		t.Fatalf("the default wait rules differ from supervision's floors")
 	}
@@ -436,8 +428,8 @@ func TestBriefingWaitsSettingUsesSupervisionDefaultsAndApprovalChange(t *testing
 	if got := inForce(); got != custom {
 		t.Fatalf("applied = %+v, want %+v", got, custom)
 	}
-	if string(s.settings(ctx).BriefingWaits) != string(raw) {
-		t.Fatalf("stored %s, want %s", s.settings(ctx).BriefingWaits, raw)
+	if string(s.settings(ctx).Modules.Of(modulevalues.BriefingWaitsKey)) != string(raw) {
+		t.Fatalf("stored %s, want %s", s.settings(ctx).Modules.Of(modulevalues.BriefingWaitsKey), raw)
 	}
 	if again, err := registered.set(ctx, raw); err != nil || again.apply != nil {
 		t.Fatalf("unchanged value prepared another approval: %+v, %v", again, err)
@@ -449,8 +441,8 @@ func TestBriefingWaitsSettingUsesSupervisionDefaultsAndApprovalChange(t *testing
 	if _, err := reset.apply(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := inForce(); got != defaults || s.settings(ctx).BriefingWaits != nil {
-		t.Fatalf("null reset = %+v, saved %s", got, s.settings(ctx).BriefingWaits)
+	if got := inForce(); got != defaults || s.settings(ctx).Modules.Of(modulevalues.BriefingWaitsKey) != nil {
+		t.Fatalf("null reset = %+v, saved %s", got, s.settings(ctx).Modules.Of(modulevalues.BriefingWaitsKey))
 	}
 }
 

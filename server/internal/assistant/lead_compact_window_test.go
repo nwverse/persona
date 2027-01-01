@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -66,7 +69,7 @@ func TestMainCompactWindowGoesWithLeaderConversations(t *testing.T) {
 			t.Fatalf("assistant.model: %v %v %v", out, handled, err)
 		}
 		got["assistant.model"] = m["main_compact_window"]
-		if err := s.deliverRelay(ctx, "server", id, relayMsg{Tool: noticeTool, Text: "A task finished.", At: time.Now().UTC()}); err != nil {
+		if err := s.deliverRelay(ctx, "server", id, relay.Message{Tool: relay.NoticeTool, Text: "A task finished.", At: time.Now().UTC()}); err != nil {
 			t.Fatal(err)
 		}
 		got["relay"] = f.lastSend(t)["main_compact_window"]
@@ -89,7 +92,7 @@ func TestMainCompactWindowGoesWithLeaderConversations(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			setSettings(t, s, func(v *Settings) {
-				v.Main, v.Leaders, v.BackgroundSupervisor, v.MainCompactWindow = main, []string{lead}, background, tt.set
+				v.Main, v.Leaders, v.BackgroundSupervisor, v.MainCompact = main, []string{lead}, background, savedtest.Window(tt.set)
 			})
 			for path, got := range window(t, lead) {
 				// What SendParams and assistant.model answer is the map itself; what went to the node was JSON.
@@ -107,7 +110,7 @@ func TestMainCompactWindowGoesWithLeaderConversations(t *testing.T) {
 		})
 	}
 	// Unpinned, it is an ordinary side conversation again: its next message carries no window.
-	setSettings(t, s, func(v *Settings) { v.Leaders, v.MainCompactWindow = nil, nil })
+	setSettings(t, s, func(v *Settings) { v.Leaders, v.MainCompact = nil, maincompact.Settings{} })
 	for path, got := range window(t, lead) {
 		if got != nil {
 			t.Errorf("a conversation that no longer leads, %s: main_compact_window %v, want none", path, got)

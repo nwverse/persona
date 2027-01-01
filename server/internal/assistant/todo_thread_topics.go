@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/task/decisionbridge"
 	"github.com/nwverse/persona/server/internal/assistant/threadguard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -20,9 +21,7 @@ type threadPoster struct {
 }
 
 func (s *Service) threadOf(id string) *TodoThread {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	if t, ok := s.todos.todos[id]; ok && t.Thread != nil {
+	if t, ok := s.todos.resident(id); ok && t.Thread != nil {
 		th := *t.Thread
 		return &th
 	}
@@ -39,6 +38,7 @@ func (s *Service) insertDecision(ctx context.Context, st todoStore, row db.TodoD
 }
 
 func (s *Service) decisionInserted(ctx context.Context, row db.TodoDecisionRow) {
+	s.dbridge.Decision(ctx, decisionbridge.Created, row)
 	s.todoDecisionEvent(row)
 	if row.Source == db.DecisionManual {
 		s.askTodoDecided(context.WithoutCancel(ctx), row)
@@ -111,7 +111,7 @@ func (s *Service) postThreadEventInSpace(ctx context.Context, todoID, sourceMach
 }
 
 func (s *Service) threadAgentDone(machine string, sess proto.Session) {
-	if id := s.activeTodoOf(machine, sess.SessionID); id != "" {
+	if id := s.ActiveTodoOf(machine, sess.SessionID); id != "" {
 		s.postThreadEventInSpace(nil, id, machine, sess.SessionID, runSpace(sess), larkhost.ThreadEvent{Kind: larkhost.ThreadAgentFinished, Agent: threadName(agentLabel(sess))})
 	}
 }
@@ -120,7 +120,7 @@ func (s *Service) threadAgentAsks(ix proto.Interaction) {
 	if f := s.tposts.asked; f != nil {
 		defer f()
 	}
-	id := s.activeTodoOf(ix.MachineID, ix.SessionID)
+	id := s.ActiveTodoOf(ix.MachineID, ix.SessionID)
 	th := s.threadOf(id)
 	if th == nil {
 		return
@@ -132,7 +132,7 @@ func (s *Service) threadAgentAsks(ix proto.Interaction) {
 	}
 	private, topic := s.interactionRuns(ix)
 	if topic != nil {
-		if ext := s.runExts(topic, "chat", "thread"); ext["chat"] == th.ChatID && ext["thread"] == th.ThreadID {
+		if ext := s.channels().Exts(topic, "chat", "thread"); ext["chat"] == th.ChatID && ext["thread"] == th.ThreadID {
 			return
 		}
 	}
@@ -141,10 +141,9 @@ func (s *Service) threadAgentAsks(ix proto.Interaction) {
 
 func threadName(s string) string { return threadguard.AgentName(s) }
 
-func (s *Service) activeTodoOf(machine, session string) string {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	return s.todos.activeBySession[[2]string{machine, session}]
+func (s *Service) ActiveTodoOf(machine, session string) string {
+	id, _ := s.todos.activeTodoForSession(machine, session)
+	return id
 }
 
 func (p *threadPoster) clock() time.Time {

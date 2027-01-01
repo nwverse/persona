@@ -3,12 +3,13 @@
 // related entries by kind, code directories, a chat's last 7 days (a row an Inbox item holds opens it) and the folder (docs/apple/ios.md "Information
 // architecture", knowledge base). "Tag" in the header.
 import { useCallback, useId, type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { api, ApiError, credentialOwner, enc, errorText, getToken, isAbort, subscribeCredentialOwner } from "../../lib/api";
-import { MANAGER_HEADER, shownManager, useChosenManager, useKnownDefault } from "../../lib/manager-choice";
+import { api, ApiError, credentialOwner, enc, getToken, isAbort, subscribeCredentialOwner } from "../../lib/api";
+import { plainErrorText } from "./plain-error";
+import { MANAGER_HEADER, shownManager, useChosenManager, useConfirmedDefault, useKnownDefault } from "../../lib/manager-choice";
 import { useProjectWorkspace } from "../../lib/project-workspace";
 import { Tabs, TabPanel } from "../../ui/Tabs";
 import { DisclosureSection } from "../../ui/DisclosureSection";
-import { ProjectWorkspace, RenameProject, useProjectDesks } from "./ProjectWorkspace";
+import { hasProjectDesks, ProjectWorkspace, RenameProject, useProjectDesks } from "./ProjectWorkspace";
 import { ConfirmedFacts } from "./ConfirmedFacts";
 // A meeting's and an all-day recording's own sections come from the recording module through the `kb.detail` slot.
 import { ModuleKBDetail, useKBKindShown } from "../../core/ModuleKBDetail";
@@ -57,7 +58,7 @@ import { Icon } from "../../ui/icons";
 import { BrandMark } from "../../ui/BrandMark";
 import { connectorBrand } from "../../lib/connectors";
 import { Markdown } from "../../ui/Markdown";
-import { currentKBScope, known, remember } from "./cache";
+import { known, remember } from "./cache";
 import {
   canDeleteRecordingDetail,
   isRecordingHidden,
@@ -146,11 +147,11 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, listCollapsed, onToggleL
   const [token] = useState(getToken);
   const current = useCallback(() => credentialOwner() === owner && shownManager() === manager, [owner, manager]);
   const auth = useMemo(() => ({ token, tokenOwner: owner, headers: { [MANAGER_HEADER]: manager } }), [token, owner, manager]);
-  // A project's lessons from finished tasks (#12295): read by the section itself, drawn only when there are some.
+  // A project's lessons from finished tasks (#12295): read by the section itself, drawn when there are some or a read failed.
   const lessonsDeps = useMemo(() => {
     const deps = projectLessonsDeps(id, auth);
-    if (pilot) deps.renderView = (props) => props.list?.lessons.length ? (
-      <DisclosureSection header={t("knowledge-kbdetail.lessons")} lazy chevron="end"
+    if (pilot) deps.renderView = (props) => ((Array.isArray(props.list?.lessons) && props.list.lessons.length > 0) || props.loadError) ? (
+      <DisclosureSection header={t("knowledge-kbdetail.lessons")} defaultOpen={Boolean(props.loadError)} lazy chevron="end"
         headerClassName="flex w-full items-center justify-between py-2 text-sm font-medium text-ink-2 hover:text-ink">
         <ProjectLessonsView {...props} />
       </DisclosureSection>
@@ -170,7 +171,10 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, listCollapsed, onToggleL
   const [confirmDeleteRecording, setConfirmDeleteRecording] = useState(false);
   const [asking, setAsking] = useState(false);
   const deleteVersion = useRecordingDeleteVersion();
-  const cacheScope = currentKBScope();
+  const picked = useChosenManager();
+  const recordingScope = picked ?? "";
+  const confirmedDefault = useConfirmedDefault();
+  const detailCacheScope = picked ?? (confirmedDefault ? manager : "");
   const [allLog, setAllLog] = useState(false);
   const [allMatches, setAllMatches] = useState(false);
   const [allMoments, setAllMoments] = useState(false);
@@ -201,7 +205,7 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, listCollapsed, onToggleL
       if (!valid()) return false;
       const missing = err instanceof ApiError && err.status === 404;
       setGone(missing);
-      if (!isAbort(err)) setError(errorText(err));
+      if (!isAbort(err)) setError(plainErrorText(err));
       throw err;
     }
   }, [kind, id, query, auth, current]);
@@ -211,7 +215,7 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, listCollapsed, onToggleL
     setReloadError("");
     const ac = new AbortController();
     void load(ac.signal).catch((err) => {
-      if (!ac.signal.aborted && !isAbort(err)) setReloadError(err instanceof ApiError && err.status === 404 ? t("not-found.kb_gone") : errorText(err));
+      if (!ac.signal.aborted && !isAbort(err)) setReloadError(err instanceof ApiError && err.status === 404 ? t("not-found.kb_gone") : plainErrorText(err));
     });
     return () => { ac.abort(); request.current++; };
   }, [load, reloadKey, retry]);
@@ -221,6 +225,7 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, listCollapsed, onToggleL
   useEffect(() => (failed ? onHubEvent("hello", () => setRetry((x) => x + 1)) : undefined), [failed]);
   const d = resp?.detail;
   const workspace = useProjectDesks(pilot && d ? id : "", auth, current);
+  const hasWorkspace = pilot && hasProjectDesks(workspace);
   // Project memory (#33599): the effective outcome/decision/pitfall records the owner can retire. The section
   // reads itself and stays hidden on a hub without the route (404/405/501).
   const projectCanonicalId = useRef(id);
@@ -228,12 +233,14 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, listCollapsed, onToggleL
   const memoryDeps = useMemo(() => {
     const deps = projectMemoryDeps(id, auth, { canonicalId: () => projectCanonicalId.current });
     if (pilot) deps.renderView = (props) => (
-      props.records.length > 0
+      props.phase === "ready"
       || props.phase === "error"
-      // Retiring the last record empties the optimistic list; keep the disclosure and its confirm dialog mounted until
-      // the DELETE settles, so the busy state stays visible and a failure can roll back in place.
+      // Retiring the last record empties the optimistic list; keep the disclosure, its reader and its confirm dialog
+      // mounted until the DELETE settles, so the busy state stays visible and a failure can roll back in place.
       || props.retiring !== null
       || props.retireBusy
+      || props.selectedRecord != null
+      || props.selectedId != null
     ) ? (
       <DisclosureSection header={t("knowledge-kbdetail.memory")} lazy chevron="end"
         headerClassName="flex w-full items-center justify-between py-2 text-sm font-medium text-ink-2 hover:text-ink">
@@ -245,29 +252,29 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, listCollapsed, onToggleL
 
   // Refresh projects, entries linking the deleted recording, or a reopened deleted recording once committed on the hub.
   useEffect(() => subscribeRecordingDeleteCommitted((event) => {
-    if (event.scope !== cacheScope) return;
+    if (event.cacheScope !== detailCacheScope) return;
     const lower = event.id.toLowerCase();
     const linked = Boolean(d?.links?.some((link) => link.kind === "recordings" && link.id.toLowerCase() === lower));
     if (kind === "projects" || linked || (kind === "recordings" && id.toLowerCase() === lower)) {
       setRetry((x) => x + 1);
     }
-  }), [cacheScope, kind, id, d]);
+  }), [detailCacheScope, kind, id, d]);
 
   const base = known(kind, id);
   const e: KBEntry = d ? entryFromDetail(base, d) : (base ?? { kind, id, name: id, relevance: 0 });
   const canDeleteRecording = useMemo(
-    () => canDeleteRecordingDetail(d, e, { scope: cacheScope }),
+    () => canDeleteRecordingDetail(d, e, { scope: recordingScope, cacheScope: detailCacheScope }),
     // deleteVersion tracks live running state from RecordingDetail as well as pending/in-flight deletions.
-    [d, e, cacheScope, deleteVersion],
+    [d, e, recordingScope, detailCacheScope, deleteVersion],
   );
   useEffect(() => {
     if (!canDeleteRecording) setConfirmDeleteRecording(false);
   }, [canDeleteRecording]);
   const detailWithVisibleLinks = useMemo(() => {
     if (!d?.links?.length) return d;
-    const links = d.links.filter((link) => !(link.kind === "recordings" && isRecordingHidden(link.id, cacheScope)));
+    const links = d.links.filter((link) => !(link.kind === "recordings" && isRecordingHidden(link.id, detailCacheScope)));
     return links.length === d.links.length ? d : { ...d, links };
-  }, [d, cacheScope, deleteVersion]);
+  }, [d, detailCacheScope, deleteVersion]);
   const status = statusLabel(projectInfo(e)?.status);
 
   // the main conversation opens at once with the message on its way (no main one yet: this starts it)
@@ -276,7 +283,7 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, listCollapsed, onToggleL
     try {
       await askPersona(askPersonaText(e, d));
     } catch (err) {
-      toast(t("knowledge-kbdetail.send_failed", { error: errorText(err) }), "error");
+      toast(t("knowledge-kbdetail.send_failed", { error: plainErrorText(err) }), "error");
     } finally {
       setAsking(false);
     }
@@ -329,6 +336,7 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, listCollapsed, onToggleL
     // A topic's summary is its points as Markdown (for search and Persona): the page shows the points themselves. A
     // module that shows the summary itself (an all-day recording's recap) leaves it out too.
     const prof = d?.kind === "topics" || parts.hideProfile ? "" : profile(d?.summary, e.one_line, e.name);
+    const demoteOneLine = Boolean(hasWorkspace && e.one_line);
     return (
       <div className="flex min-h-0 flex-1 flex-col">
         <header className="flex h-14 shrink-0 items-center gap-1.5 border-b border-line px-3 sm:px-4">
@@ -353,13 +361,13 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, listCollapsed, onToggleL
               <div className="flex items-center gap-3.5">
                 <Tile entry={e} size={48} />
                 <div className="min-w-0 flex-1">
-                  <h1 className="line-clamp-3 text-[20px] font-semibold leading-snug tracking-tight text-ink">{e.name}</h1>
+                  <h1 className="line-clamp-3 text-xl font-semibold leading-snug tracking-tight text-ink">{e.name}</h1>
                   {!pilot && <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                     <Badges entry={e} status={status} asProject />
                   </div>}
                 </div>
               </div>
-              {e.one_line && <p className="mt-3.5 text-[14px] leading-relaxed text-ink">{e.one_line}</p>}
+              {e.one_line && !demoteOneLine && <p className="mt-3.5 text-[14px] leading-relaxed text-ink">{e.one_line}</p>}
               {!pilot && e.tags && e.tags.length > 0 && (
                 <div className="mt-3 flex flex-wrap gap-1.5">
                   {e.tags.map((t) => (
@@ -503,10 +511,12 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, listCollapsed, onToggleL
                 </>)}
                 {panel("overview", <>
                 {pilot && tab === "overview" && <ProjectWorkspace workspace={workspace} current={current} expanded={false} />}
-                {pilot && prof && (
+                {pilot && (prof || demoteOneLine) && (
                   <DisclosureSection header={t("knowledge-kbdetail.profile")} chevron="end" lazy
-                    headerClassName="flex w-full items-center justify-between py-2 text-sm font-medium text-ink">
-                    <Markdown text={prof} />
+                    headerClassName="flex w-full items-center justify-between py-2 text-sm font-medium text-ink"
+                    bodyClassName={demoteOneLine ? (prof ? "space-y-3 pt-1" : "pt-1") : undefined}>
+                    {demoteOneLine && <p className="text-sm leading-relaxed text-ink-2">{e.one_line}</p>}
+                    {prof && <Markdown text={prof} />}
                   </DisclosureSection>
                 )}
                 {isKind(kind) && <ConfirmedFacts
@@ -681,7 +691,8 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, listCollapsed, onToggleL
                 tone="danger"
                 onClick={() => {
                   setConfirmDeleteRecording(false);
-                  if (scheduleRecordingDelete({ entry: e, scope: cacheScope, auth })) {
+                  const deleteAuth = detailCacheScope ? auth : { token, tokenOwner: owner };
+                  if (scheduleRecordingDelete({ entry: e, scope: recordingScope, cacheScope: detailCacheScope, auth: deleteAuth })) {
                     navigate({ name: "kb", kind: "meetings" }, true);
                   }
                 }}

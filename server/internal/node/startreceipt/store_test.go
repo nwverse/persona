@@ -176,3 +176,23 @@ func TestStartIdempotencyReplaysOnlyRefusalsThatMayHaveRun(t *testing.T) {
 		})
 	}
 }
+
+// A computer that could not hold an Agent to read-only and started nothing frees the key, so the hub can start the same
+// review on instructions. One that may have started it keeps the answer: another start under the key runs nothing.
+func TestReadonlyRefusalFreesTheKeyOnlyWhenNothingRan(t *testing.T) {
+	for data, freed := range map[string]bool{`{"delivered":"none"}`: true, `{"delivered":"unknown"}`: false, `{}`: false, ``: false} {
+		dir, key := t.TempDir(), proto.NewStartIdempotencyKey(time.Now())
+		_, finish, err := (&Store{}).begin(t.Context(), dir, key)
+		if finish == nil || err != nil {
+			t.Fatal(err)
+		}
+		refusal := error(&rpc.Error{Code: "readonly_unsupported", Message: "cannot", Data: json.RawMessage(data)})
+		if err := finish(nil, &refusal); err != nil {
+			t.Fatal(err)
+		}
+		replayed, again, err := (&Store{}).begin(t.Context(), dir, key)
+		if err != nil || (again != nil) != freed || (replayed == nil) != freed {
+			t.Errorf("%q: replay=%+v fresh=%t err=%v, want freed=%t", data, replayed, again != nil, err, freed)
+		}
+	}
+}

@@ -73,7 +73,9 @@ type handoverBook struct {
 	M       map[string]Handover
 	Pending map[string]Handover
 	// Replying: by hand-over, when a reply being sent now named it, in memory.
-	Replying map[string]time.Time
+	Replying   map[string]time.Time
+	replySeq   uint64
+	replyClaim map[string]uint64
 
 	deps atomic.Pointer[bookDeps]
 }
@@ -323,13 +325,13 @@ func (b *HandoverBook) MovedLocked(ids []string, to, title string) {
 	}
 }
 
-// ToAnswer returns the oldest open hand-over from to to from that a reply may answer, and a release for the claim.
-func (b *HandoverBook) ToAnswer(from, to string,
-	marks func(asker, replier string) (map[string][]time.Time, map[string]bool)) (string, func()) {
-	b.Mu.Lock()
-	defer b.Mu.Unlock()
+type handoverMarks func(asker, replier string) (answered map[string][]time.Time, inDoubt map[string]bool)
+
+// openToAnswerLocked selects the oldest eligible hand-over, preferring delivered requests to those in doubt.
+// The caller holds Mu through selection and any subsequent claim.
+func (b *HandoverBook) openToAnswerLocked(from, to string, marks handoverMarks) string {
 	if !b.LoadLocked(context.Background()) {
-		return "", func() {}
+		return ""
 	}
 	now := time.Now().UTC()
 	var open []Handover
@@ -340,7 +342,7 @@ func (b *HandoverBook) ToAnswer(from, to string,
 		}
 	}
 	if len(open) == 0 {
-		return "", func() {}
+		return ""
 	}
 	var answered map[string][]time.Time
 	var inDoubt map[string]bool
@@ -361,17 +363,44 @@ func (b *HandoverBook) ToAnswer(from, to string,
 		if claimed || e.State == HandoverQueued && !inDoubt[e.ID] {
 			continue
 		}
-		if b.Replying == nil {
-			b.Replying = map[string]time.Time{}
-		}
-		b.Replying[e.ID] = now
-		return e.ID, func() {
-			b.Mu.Lock()
-			delete(b.Replying, e.ID)
-			b.Mu.Unlock()
-		}
+		return e.ID
 	}
-	return "", func() {}
+	return ""
+}
+
+// HasOpen reports whether a reply from this sender to this recipient could answer a hand-over without claiming it.
+func (b *HandoverBook) HasOpen(from, to string, marks handoverMarks) bool {
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	return b.openToAnswerLocked(from, to, marks) != ""
+}
+
+// ToAnswer claims the hand-over a reply would answer and returns its ID and a release for the claim.
+func (b *HandoverBook) ToAnswer(from, to string, marks handoverMarks) (string, func()) {
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	id := b.openToAnswerLocked(from, to, marks)
+	if id == "" {
+		return "", func() {}
+	}
+	if b.Replying == nil {
+		b.Replying = map[string]time.Time{}
+	}
+	if b.replyClaim == nil {
+		b.replyClaim = map[string]uint64{}
+	}
+	b.replySeq++
+	claim := b.replySeq
+	b.Replying[id] = time.Now().UTC()
+	b.replyClaim[id] = claim
+	return id, func() {
+		b.Mu.Lock()
+		if b.replyClaim[id] == claim {
+			delete(b.Replying, id)
+			delete(b.replyClaim, id)
+		}
+		b.Mu.Unlock()
+	}
 }
 
 // ClaimHolds reports whether a reply at at still answers e: one before e was sent again or moved does not.

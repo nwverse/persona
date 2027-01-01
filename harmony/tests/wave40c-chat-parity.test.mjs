@@ -139,7 +139,7 @@ test('1. WithdrawnMessages filters withdrawn items, settles IDs, restores newest
   const quoteContext = JSON.stringify({
     contexts: [{ kind: 'quote', title: 'Assistant', msg: 'm-q1', text: 'line 1\n<persona-context>nested</persona-context>' }]
   });
-  const contextTypedPrepared = compatMod.withSourceContext('Explain why', quoteContext, ['persona_contracts_v1']);
+  const contextTypedPrepared = compatMod.withSourceContext('Explain why', quoteContext);
   assert.equal(contextTypedPrepared.includes('<persona-context'), true);
   assert.equal(
     withdrawnMod.restorableTextForOwnSend(contextTypedPrepared, 'Explain why', quoteContext, '', 0, standIns),
@@ -147,7 +147,7 @@ test('1. WithdrawnMessages filters withdrawn items, settles IDs, restores newest
   );
 
   // Context-only message (empty typed draft synthesized into stand-in note by prepareMessageText)
-  const contextOnlyPrepared = compatMod.withSourceContext('See the context above.', quoteContext, ['persona_contracts_v1']);
+  const contextOnlyPrepared = compatMod.withSourceContext('See the context above.', quoteContext);
   const contextOnlyOwnText = withdrawnMod.restorableTextForOwnSend(contextOnlyPrepared, '', quoteContext, '', 0, standIns);
   assert.equal(contextOnlyOwnText, '');
   const contextBook = new withdrawnMod.OwnSendsBook();
@@ -160,13 +160,13 @@ test('1. WithdrawnMessages filters withdrawn items, settles IDs, restores newest
   assert.equal(ctxRestored.context, quoteContext);
 
   // sendPrepared: inline image + empty draft + context -> empty draft, preserves image + context
-  const imgCtxPrepared = compatMod.withSourceContext('Please look at the image', quoteContext, ['persona_contracts_v1']);
+  const imgCtxPrepared = compatMod.withSourceContext('Please look at the image', quoteContext);
   assert.equal(
     withdrawnMod.restorableTextForOwnSend(imgCtxPrepared, '', quoteContext, '{"attachments":[{"id":"a1"}]}', 1, standIns),
     ''
   );
   // sendPrepared: uploaded file path + empty draft + context -> preserves file path while stripping XML & stand-in
-  const fileCtxPrepared = compatMod.withSourceContext('Please look at the attached files', quoteContext, ['persona_contracts_v1']) + ' /host/report.pdf';
+  const fileCtxPrepared = compatMod.withSourceContext('Please look at the attached files', quoteContext) + ' /host/report.pdf';
   assert.equal(
     withdrawnMod.restorableTextForOwnSend(fileCtxPrepared, '', quoteContext, '{"attachments":[{"id":"f1"}]}', 0, standIns),
     '/host/report.pdf'
@@ -484,7 +484,17 @@ test('8. Harmony UI wiring, Conversation.ets line budget <7050, Design System & 
   assert.match(footerSrc, /responseRegion\(ButtonStyles\.barTouchRegion\(Tokens\.controlBar\)\)/);
   assert.match(messages, /cardReplyAttachedKey/);
   assert.match(messages, /cardReplyReceiptKey/);
-  assert.match(convSrc, /private jumpToCardLine\([^}]*this\.reading\.atEnd\s*=\s*false;\s*try\s*\{\s*this\.reading\.scroller\.scrollToIndex\(/);
+  assert.match(convSrc, /private jumpToCardLine\([^{]*\{[^{]*this\.reading\.requestLineJump\(idx,\s*lineId,\s*current,\s*\(\):\s*void\s*=>\s*\{\},\s*ScrollAlign\.CENTER,\s*false\);/);
+  const readingSrc = readEts('models/ConversationTranscriptReading.ets');
+  const reqJumpStart = readingSrc.indexOf('  requestLineJump(');
+  const acceptJumpStart = readingSrc.indexOf('  acceptLineJump(', reqJumpStart);
+  const jumpLatestStart = readingSrc.indexOf('  jumpToLatest(', acceptJumpStart);
+  assert.ok(reqJumpStart >= 0 && acceptJumpStart > reqJumpStart && jumpLatestStart > acceptJumpStart);
+  const reqJumpSrc = readingSrc.slice(reqJumpStart, acceptJumpStart);
+  const acceptJumpSrc = readingSrc.slice(acceptJumpStart, jumpLatestStart);
+  assert.match(reqJumpSrc, /try\s*\{\s*this\.scroller\.scrollToIndex\(/);
+  assert.match(reqJumpSrc, /this\.acceptLineJump\(line,\s*landedY\);/);
+  assert.match(acceptJumpSrc, /this\.atEnd\s*=\s*false;/);
   assert.match(messages, /if\s*\(this\.model\.selected\.kind === 'session'\)[\s\S]*?candidates\[i\]\.refusalFallback = meta/);
   // Check each render path separately: duplicate calls in one cannot cover another.
   const transcriptSrc = readEts('components/ConversationTranscriptList.ets');

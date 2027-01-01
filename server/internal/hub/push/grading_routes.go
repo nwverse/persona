@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -20,6 +22,7 @@ import (
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/hub/push/rules"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -55,6 +58,40 @@ type heldPush struct {
 	// Also holds the titles of P1 conclusion pushes that merged into this one: several conclusion cards arriving in
 	// the same minute become one intercepted entry instead of a stack.
 	Also []string `json:"also,omitempty"`
+	// InOrca: it is about a card of a bot in a blocked folder, which is asked in Orca alone (LeaveToOrca).
+	InOrca bool `json:"in_orca,omitempty"`
+}
+
+// Listed is e as somebody who asks gets it: without the words of a card that is asked in Orca alone.
+func (e heldPush) Listed() HeldPush {
+	if e.Also = slices.Clone(e.Also); e.InOrca {
+		e.Title, e.Body, e.Also = "", "", nil
+	}
+	return e
+}
+
+// LeaveToOrca marks in list what was held back about ix when that is told as the card of a bot in a blocked folder (#51007), and takes
+// the mark off when the same card is told as another again. The words stay with the record.
+func LeaveToOrca(list []HeldPush, ix proto.Interaction) (changed bool) {
+	inOrca := ix.Bot != nil && ix.Bot.Blocked
+	for i := range list {
+		e := &list[i] // an entry may have several cards of one chat in it (Also)
+		about := e.RelatedKey == "ix:"+ix.ID || strings.HasPrefix(e.RelatedKey, "ix:") && e.MachineID == ix.MachineID && e.SessionID == ix.SessionID
+		if about && e.InOrca != inOrca {
+			e.InOrca, changed = inOrca, true
+		}
+	}
+	return changed
+}
+
+// CloneHeld is a copy of list to write away.
+func CloneHeld(list []HeldPush) []HeldPush {
+	out := make([]HeldPush, len(list))
+	for i, e := range list {
+		e.Also = slices.Clone(e.Also)
+		out[i] = e
+	}
+	return out
 }
 
 // DayStats is one UTC calendar day's delivery counts for one manager.
@@ -704,11 +741,11 @@ func CheckUniqueObjectKeys(raw []byte) error {
 				continue
 			}
 			k, _ := tok.(string)
-			lower := strings.ToLower(k)
-			if stack[n-1].keys[lower] {
+			folded := foldObjectKey(k)
+			if stack[n-1].keys[folded] {
 				return fmt.Errorf("duplicate key %q", textfmt.Clip(k, 64))
 			}
-			stack[n-1].keys[lower] = true
+			stack[n-1].keys[folded] = true
 			stack[n-1].wantKey = false
 			continue
 		}
@@ -728,4 +765,35 @@ func CheckUniqueObjectKeys(raw []byte) error {
 		return errors.New("request body must be a JSON object")
 	}
 	return nil
+}
+
+// foldObjectKey maps s to its canonical Unicode simple-case-folding key so two
+// keys produce the same map key if and only if strings.EqualFold(a, b) is true
+// (matching Go's encoding/json struct-field matching).
+func foldObjectKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		b.WriteRune(canonicalFoldRune(r))
+	}
+	return b.String()
+}
+
+func canonicalFoldRune(r rune) rune {
+	if r < utf8.RuneSelf {
+		if 'A' <= r && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}
+	minR := r
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		if f < minR {
+			minR = f
+		}
+	}
+	if 'A' <= minR && minR <= 'Z' {
+		return minR + ('a' - 'A')
+	}
+	return minR
 }

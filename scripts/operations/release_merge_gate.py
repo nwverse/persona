@@ -156,6 +156,10 @@ def verified_run(repository, number, head, merge, title, branch, *, merged=False
     channel = "beta" if beta else "release"
     descriptor = release_pr.release_descriptor(version, channel, merge, read=read_descriptor)
     target = descriptor["commit"]
+    expected_supersedes = release_pr.validate_supersedes(descriptor.get("supersedes"), channel, version, commit=target)
+    proof_supersedes = release_pr.validate_supersedes(proof.get("supersedes"), channel, version, commit=target)
+    if release_pr.supersedes_set(proof_supersedes) != release_pr.supersedes_set(expected_supersedes):
+        raise ReleaseMergeError("release receipt supersedes differs from PR descriptor")
     if (proof["repository"] != repository or proof["pr"] != int(number)
             or (proof["source_commit"], proof["merge_commit"], proof["commit"]) != (head, merge, target)
             or (proof["version"], proof["channel"], proof["bridge"]) != (version, channel, descriptor["bridge"])

@@ -3,6 +3,7 @@ package strength
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -71,7 +72,7 @@ func (m *MemoryStore) ListExercises(_ context.Context, includeDeleted bool) ([]E
 	defer m.mu.Unlock()
 	out := make([]Exercise, 0, len(m.exercises))
 	for _, exercise := range m.exercises {
-		if !includeDeleted && exercise.DeletedAt != nil {
+		if !includeDeleted && !exercise.selectable() {
 			continue
 		}
 		out = append(out, cloneExercise(exercise))
@@ -138,10 +139,25 @@ func (m *MemoryStore) UpdateExercise(_ context.Context, id ExerciseID, patch fun
 		ID: id, Name: input.Name, Aliases: input.Aliases,
 		PrimaryMuscles: input.PrimaryMuscles, SecondaryMuscles: input.SecondaryMuscles,
 		Equipment: input.Equipment, WeightRule: input.WeightRule, Setting: input.Setting,
-		CatalogKey: key, CreatedAt: created, UpdatedAt: at,
+		CatalogKey: key, CreatedAt: created, UpdatedAt: at, ArchivedAt: exercise.ArchivedAt,
 	}
 	m.exercises[id] = cloneExercise(exercise)
 	return cloneExercise(exercise), nil
+}
+
+func (m *MemoryStore) SetExerciseArchived(_ context.Context, id ExerciseID, archived bool, at time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	exercise, ok := m.exercises[id]
+	if !ok || exercise.DeletedAt != nil {
+		return false, ErrNotFound
+	}
+	if (exercise.ArchivedAt != nil) == archived {
+		return false, nil
+	}
+	exercise.setArchived(archived, at)
+	m.exercises[id] = exercise
+	return true, nil
 }
 
 func (m *MemoryStore) DeleteExercise(_ context.Context, id ExerciseID, at time.Time) (Exercise, error) {
@@ -156,6 +172,13 @@ func (m *MemoryStore) DeleteExercise(_ context.Context, id ExerciseID, at time.T
 		exercise.DeletedAt = &deleted
 		exercise.UpdatedAt = at
 		m.exercises[id] = cloneExercise(exercise)
+	}
+	for i := range m.sets {
+		set := &m.sets[i]
+		if set.ExerciseID == id && set.DeletedAt == nil {
+			m.seq++
+			set.DeletedAt, set.Seq = &at, m.seq
+		}
 	}
 	return cloneExercise(exercise), nil
 }
@@ -179,39 +202,24 @@ func (m *MemoryStore) LinkExerciseCatalog(_ context.Context, id ExerciseID, expe
 func (m *MemoryStore) ListSets(_ context.Context, filter SetFilter) ([]Set, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]Set, 0, len(m.sets))
-	for _, set := range m.sets {
-		if filter.ActiveOnly && set.DeletedAt != nil {
-			continue
-		}
-		if filter.ExerciseID != "" && set.ExerciseID != filter.ExerciseID {
-			continue
-		}
-		if filter.WorkoutID != "" && set.WorkoutID != filter.WorkoutID {
-			continue
-		}
-		if filter.DraftID != "" && set.DraftID != filter.DraftID {
-			continue
-		}
-		if !filter.From.IsZero() && set.At.Before(filter.From) {
-			continue
-		}
-		if !filter.Until.IsZero() && !set.At.Before(filter.Until) {
-			continue
-		}
-		cloned := set
-		out = append(out, cloned)
+	return selectSets(m.orderedSets(), filter), nil
+}
+
+func (m *MemoryStore) orderedSets() []*Set {
+	rows := make([]*Set, 0, len(m.sets))
+	for i := range m.sets {
+		rows = append(rows, &m.sets[i])
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].At.Equal(out[j].At) {
-			return out[i].Seq < out[j].Seq
-		}
-		return out[i].At.Before(out[j].At)
-	})
-	if filter.Limit > 0 && len(out) > filter.Limit {
-		out = out[len(out)-filter.Limit:]
-	}
-	return out, nil
+	slices.SortFunc(rows, compareSets)
+	return rows
+}
+
+func (m *MemoryStore) ExerciseHistory(_ context.Context, q historyQuery) (exerciseHistory, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rows := m.orderedSets()
+	rows = slices.DeleteFunc(rows, func(row *Set) bool { return row.ExerciseID != q.id || row.DeletedAt != nil })
+	return buildHistory(rows, q), nil
 }
 
 // AddSets implements SetWriter for direct logging. Existing IDs are returned
@@ -226,7 +234,7 @@ func (m *MemoryStore) AddSets(_ context.Context, incoming []Set) ([]Set, error) 
 			continue
 		}
 		exercise, ok := m.exercises[set.ExerciseID]
-		if !ok || exercise.DeletedAt != nil {
+		if !ok || !exercise.selectable() {
 			return nil, ErrInvalidSet
 		}
 		m.seq++
@@ -282,6 +290,10 @@ func (m *MemoryStore) setByIDLocked(id SetID) (Set, bool) {
 
 func cloneSet(set Set) Set {
 	out := set
+	if set.WeightHundredths != nil {
+		v := *set.WeightHundredths
+		out.WeightHundredths = &v
+	}
 	if set.DeletedAt != nil {
 		deleted := *set.DeletedAt
 		out.DeletedAt = &deleted
@@ -290,19 +302,22 @@ func cloneSet(set Set) Set {
 }
 
 func (m *MemoryStore) WorkoutsBetween(_ context.Context, from, until time.Time, limit int) ([]Workout, error) {
+	return m.workoutWindow(from, until, 0, limit), nil
+}
+
+func (m *MemoryStore) WorkoutPage(_ context.Context, until time.Time, offset, limit int) ([]Workout, error) {
+	return m.workoutWindow(time.Time{}, until, offset, limit), nil
+}
+
+func (m *MemoryStore) workoutWindow(from, until time.Time, offset, limit int) []Workout {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := []Workout{}
-	for _, workout := range m.workouts {
-		if !workout.Start.Before(from) && workout.Start.Before(until) {
-			out = append(out, workout)
-		}
+	rows := make([]*Workout, 0, len(m.workouts))
+	for _, w := range m.workouts {
+		rows = append(rows, &w)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Start.After(out[j].Start) })
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
+	slices.SortFunc(rows, compareWorkouts)
+	return selectWorkouts(rows, from, until, offset, limit)
 }
 
 func (m *MemoryStore) Workout(_ context.Context, id WorkoutID) (*Workout, error) {
@@ -328,22 +343,25 @@ func (m *MemoryStore) ListPlans(_ context.Context) ([]Plan, error) {
 	return out, nil
 }
 
-func (m *MemoryStore) Summary(_ context.Context, since time.Time) (Summary, error) {
+func (m *MemoryStore) revisePlan(_ context.Context, update PlanUpdate, at time.Time, save bool) (PlanChange, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	workouts := map[WorkoutID]bool{}
-	summary := Summary{}
-	for _, set := range m.sets {
-		if set.DeletedAt != nil || set.At.Before(since) {
-			continue
-		}
-		summary.Sets++
-		if set.WorkoutID != "" {
-			workouts[set.WorkoutID] = true
-		}
+	current, found := m.plans[update.ID]
+	if err := checkPlanRevision(current, found, update.ExpectedRevision); err != nil {
+		return PlanChange{}, err
 	}
-	summary.Workouts = len(workouts)
-	return summary, nil
+	current.Entries = slices.Clone(current.Entries)
+	change, err := preparePlanChange(current, update, m.exercises, at)
+	if err == nil && save && change.Changed() {
+		stored := change.After
+		stored.Entries = slices.Clone(stored.Entries)
+		m.plans[stored.ID] = stored
+	}
+	return change, err
+}
+
+func (m *MemoryStore) Summary(ctx context.Context, since time.Time) (Summary, error) {
+	return summaryBetween(ctx, m, since, time.Time{})
 }
 
 func (m *MemoryStore) Draft(_ context.Context, id DraftID) (*Draft, error) {
@@ -358,6 +376,9 @@ func (m *MemoryStore) Draft(_ context.Context, id DraftID) (*Draft, error) {
 }
 
 func (m *MemoryStore) DraftByCard(_ context.Context, cardID CardID) (*Draft, error) {
+	if cardID == "" {
+		return nil, nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, draft := range m.drafts {
@@ -447,14 +468,16 @@ func (m *MemoryStore) SettleDraft(_ context.Context, command SettlementCommand) 
 	defer m.mu.Unlock()
 
 	if receipt, ok := m.receipts[command.CommandID]; ok {
+		draft, draftOK := m.drafts[receipt.DraftID]
+		if command.ConversationID != "" && (!draftOK || draft.Card.ConversationID != command.ConversationID) {
+			return SettlementResult{Outcome: SettlementNotFound}, nil
+		}
 		if receipt.DraftID == command.DraftID && receipt.Action == command.Action && receipt.CardVersion == command.ExpectedCardVersion {
-			draft := m.drafts[receipt.DraftID]
 			return SettlementResult{
 				Outcome: SettlementReplayed, Receipt: cloneReceipt(&receipt),
 				Draft: draftPtr(draft), Sets: m.setsForDraftLocked(receipt.DraftID),
 			}, nil
 		}
-		draft := m.drafts[receipt.DraftID]
 		return SettlementResult{
 			Outcome: SettlementCommandConflict, Receipt: cloneReceipt(&receipt), Draft: draftPtr(draft),
 		}, nil
@@ -468,9 +491,12 @@ func (m *MemoryStore) SettleDraft(_ context.Context, command SettlementCommand) 
 		return SettlementResult{Outcome: SettlementNotFound}, nil
 	}
 	if draft.Status.Settled() {
-		receipt := m.receipts[draft.SettlementCommand]
+		var receiptPtr *Receipt
+		if receipt, ok := m.receipts[draft.SettlementCommand]; ok {
+			receiptPtr = cloneReceipt(&receipt)
+		}
 		return SettlementResult{
-			Outcome: SettlementAlreadySettled, Receipt: cloneReceipt(&receipt), Draft: draftPtr(draft),
+			Outcome: SettlementAlreadySettled, Receipt: receiptPtr, Draft: draftPtr(draft),
 		}, nil
 	}
 	if draft.Revision != command.ExpectedRevision || draft.Card.Version != command.ExpectedCardVersion || draft.Card.ID != command.CardID {

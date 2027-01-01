@@ -18,13 +18,15 @@ import { backToInboxList } from "../../lib/inbox-nav";
 import { canAddInboxTodo, useInboxWorkScope } from "../../lib/inbox-work";
 import { InboxViewMemoryContext, useInboxViewMemory } from "../../lib/inbox-view-memory";
 import { t } from "../../i18n";
-import { Button, cx, IconButton, PageLoading, Spinner } from "../../ui/atoms";
+import { triageBanner, triageUnread } from "../../lib/inbox-page";
+import { Button, cx, IconButton, PageLoading } from "../../ui/atoms";
 import { Segmented } from "../assistant/parts";
 import { navigate } from "../../lib/router";
 import { DetailPlaceholder, InboxDetail } from "./InboxDetail";
 import { LarkWriteGate } from "./lark-write-gate";
 import { InboxList } from "./InboxList";
 import { InboxSourceBanner } from "./InboxSourceBanner";
+import { useInboxSourceIssues } from "./source-health";
 import { PolicyDialogHost } from "./PolicyDialog";
 import { FolderDialogHost } from "./InboxFolders";
 import { useStore } from "../../lib/store";
@@ -42,6 +44,8 @@ import {
   INBOX_SELECTION_ACTIONS,
   projectInboxListToolbar,
 } from "./inbox-list-toolbar-placements";
+import { NAVIGATION_PIN_TO_SIDEBAR, projectPagePin } from "../page-pin-placements";
+import { PinPageButton } from "../PinPageButton";
 
 const BackgroundActivity = lazyDialog(() => import("../chat/BackgroundActivity").then((m) => m.default));
 // The History tab: a chunk of its own, fetched when it is opened
@@ -83,6 +87,10 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
     () => projectInboxListToolbar(publicPlacements, narrow ? "compact" : "regular"),
     [publicPlacements, narrow],
   );
+  const pagePinPlacement = useMemo(
+    () => projectPagePin(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   // the History tab: never with an item open (an item's address is the list's)
   const history = tab === "history" && !id;
   // its refresh, from the header's button
@@ -94,9 +102,26 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
   const fullPending = useInbox((s) => s.fullPending);
   const loading = useInbox((s) => s.loading);
   const readError = useInbox((s) => s.error);
+  const triage = useInbox((s) => s.triage);
   const storeLoaded = useStore((s) => s.loaded);
+  const scopePick = useInboxScopes((s) => s.pick);
+  const scopeStatus = useInboxScopes((s) => s.status);
   const scopeReady = useInboxScopes((s) => s.pick === null || (s.status === "ok" && s.members !== null));
   const canSelect = loaded && storeLoaded && !fullPending && scopeReady;
+  const sourceIssues = useInboxSourceIssues();
+  const [sourceBannerVisible, setSourceBannerVisible] = useState(false);
+  const hasScopeIssue = Boolean(scopePick) && (scopeStatus === "unavailable" || scopeStatus === "failed");
+  const hasSyncAttention = sourceIssues.length > 0
+    || Boolean(readError)
+    || Boolean(triageBanner(triage))
+    || triageUnread(triage).length > 0
+    || hasScopeIssue;
+  const syncState: "healthy" | "syncing" | "attention" = hasSyncAttention ? "attention" : loading ? "syncing" : "healthy";
+  const syncLabel = syncState === "attention"
+    ? t("inbox-inbox.sync_attention")
+    : syncState === "syncing"
+      ? t("inbox-inbox.sync_syncing")
+      : t("inbox-inbox.sync_healthy");
   // neither has it (a link to an item done past what the list carries): the hub's copy, once
   const routing = useInbox((s) => s.routing.length > 0);
   useEffect(() => {
@@ -222,6 +247,23 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
             </div>
           )}
           {!history && toolbarPlacement.showSourceScopes && <ScopeMenu className={cx(id && "@max-3xl:hidden")} />}
+          {!history && !picking && (
+            <span
+              role="status"
+              data-inbox-sync-status={syncState}
+              aria-label={syncLabel}
+              title={syncLabel}
+              className={cx("inline-flex shrink-0 items-center", id && "@max-3xl:hidden")}
+            >
+              <span
+                aria-hidden
+                className={cx(
+                  "size-2 rounded-full",
+                  syncState === "attention" ? "bg-orange" : syncState === "syncing" ? "busy-motion animate-pulse bg-green" : "bg-green",
+                )}
+              />
+            </span>
+          )}
         </div>
         {history ? (
           toolbarPlacement.showHistoryRefresh && (
@@ -232,7 +274,6 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
           )
         ) : (
           <>
-            {loading && loaded && <Spinner />}
             {/* the list's: not over an opened item that has the list's place */}
             {toolbarPlacement.showSelectionActions && (
               <span data-ui-placement={INBOX_SELECTION_ACTIONS} className={cx("inline-flex", !picking && id && "@max-3xl:hidden")}>
@@ -250,6 +291,7 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
                 {mailbox &&
                   // starts the mailbox compose workflow
                   <IconButton icon="compose" label={accounts.length ? t("inbox-inbox.compose") : t("inbox-inbox.compose_no_account")} onClick={() => setComposing(true)} disabled={!accounts.length} />}
+                {pagePinPlacement.showPin && <PinPageButton pageKey="inbox" data-ui-placement={NAVIGATION_PIN_TO_SIDEBAR} />}
                 {/* refreshes Inbox and the currently selected scope */}
                 <IconButton icon="retry" label={t("inbox-inbox.refresh")} onClick={() => {
                   void refreshInbox();
@@ -268,14 +310,14 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
       ) : (
       <div className="flex min-h-0 flex-1">
         <section ref={listBox} aria-label={t("inbox-inbox.list")} className={cx("relative min-h-0 w-full flex-col @3xl:flex @3xl:w-[380px] @3xl:shrink-0 @3xl:border-r @3xl:border-line", id ? "hidden" : "flex")}>
-          <InboxSourceBanner />
-          <InboxList key={view.revision} selected={item ?? (id ? { id, manager } : undefined)} routed={item} picked={picked} onPicked={setPicked} listBeside={listBeside} onChatStack={setChatStack} />
+          <InboxSourceBanner onVisible={setSourceBannerVisible} />
+          <InboxList key={view.revision} selected={item ?? (id ? { id, manager } : undefined)} routed={item} picked={picked} onPicked={setPicked} listBeside={listBeside} onChatStack={setChatStack} suppressBanners={sourceBannerVisible} />
           {/* a row's Look into it on a narrow page, where the list is all there is; a wide page shows them over the item's pane */}
           {!id && <HandOffToasts className="@3xl:hidden" />}
         </section>
         <section ref={detailBox} tabIndex={-1} aria-label={t("inbox-inbox.detail")} className={cx("relative min-h-0 min-w-0 flex-1 flex-col outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent @3xl:flex", id ? "flex" : "hidden")}>
           {id ? retryRouted ? (
-            <div role="status" className="m-auto flex flex-col items-center gap-3 text-muted">
+            <div role="status" className="m-auto flex flex-col items-center gap-3 text-meta text-ink-3">
               <p>{t("inbox-inboxlist.failed_title")}</p>
               <Button tone="secondary" icon="retry" className="touch-hit" onClick={handleRetry}>{t("inbox-inboxlist.retry")}</Button>
             </div>

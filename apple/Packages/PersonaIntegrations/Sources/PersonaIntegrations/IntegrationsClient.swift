@@ -11,19 +11,15 @@ public actor IntegrationsClient {
     private static let managerHeader = "X-Persona-Manager"
     private static let builtInManager = IntegrationManagerID("assistant")
     private let baseURL: URL
-    private let extensionRoot: String
     private let language: @Sendable () -> String?
     private let transport: Transport
 
-    /// Pass false when the hub hello does not advertise the renamed extension routes.
     public init(
         baseURL: URL,
-        usesExtensionRoutes: Bool,
         language: @escaping @Sendable () -> String? = { nil },
         transport: @escaping Transport
     ) {
         self.baseURL = baseURL
-        self.extensionRoot = usesExtensionRoutes ? "extensions" : "plugins"
         self.language = language
         self.transport = transport
     }
@@ -92,7 +88,7 @@ public actor IntegrationsClient {
         guard !moduleID.rawValue.isEmpty else { throw .unsupportedResource }
         let body: Data
         do {
-            body = try JSONEncoder().encode(ModuleSwitchUpdate(module: moduleID.rawValue, state: enabled ? .enabled : .disabled))
+            body = try JSON.plainEncoder.encode(ModuleSwitchUpdate(module: moduleID.rawValue, state: enabled ? .enabled : .disabled))
         } catch {
             throw .invalidDraft
         }
@@ -132,7 +128,7 @@ public actor IntegrationsClient {
         let route = try settingsRoute(ref, writing: true)
         let body: Data
         do {
-            body = try JSONEncoder().encode(SettingsUpdate(draft: draft, expectedRevision: base.revision))
+            body = try JSON.plainEncoder.encode(SettingsUpdate(draft: draft, expectedRevision: base.revision))
         } catch {
             throw .invalidDraft
         }
@@ -173,13 +169,13 @@ public actor IntegrationsClient {
     private func legacyRows(_ domain: LegacyIntegrationDomain, manager: IntegrationManagerID) async throws(IntegrationFailure) -> [LegacyIntegrationRow] {
         let key: String
         switch domain {
-        case .extensions: key = extensionRoot
+        case .extensions: key = "extensions"
         case .channels: key = "channels"
         case .connectors: key = "connectors"
         case .subscriptions: key = "subscriptions"
         }
         let body: [String: JSONValue] = try await get([key], manager: manager)
-        let collection = domain == .extensions ? body["extensions"] ?? body["plugins"] : body[key]
+        let collection = domain == .extensions ? body["extensions"] : body[key]
         if collection == .null { return [] } // Older Go lists can marshal a nil slice.
         guard let rows = collection?.array else { throw .invalidResponse }
         var result: [LegacyIntegrationRow] = []
@@ -197,7 +193,7 @@ public actor IntegrationsClient {
         case .channel:
             return (["channels", ref.id.rawValue], [])
         case .extension:
-            return ([extensionRoot, ref.id.rawValue, "-", writing ? "config" : ""], [URLQueryItem(name: "entry_lists", value: "1")])
+            return (["extensions", ref.id.rawValue, "-", writing ? "config" : ""], [URLQueryItem(name: "entry_lists", value: "1")])
         default:
             throw .unsupportedResource
         }
@@ -274,18 +270,6 @@ public actor IntegrationsClient {
         return bytes.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
     }
 
-    private static func urlsMatch(_ lhs: URL, _ rhs: URL) -> Bool {
-        guard let lhs = URLComponents(url: lhs, resolvingAgainstBaseURL: false),
-              let rhs = URLComponents(url: rhs, resolvingAgainstBaseURL: false),
-              let scheme = lhs.scheme?.lowercased(), scheme == rhs.scheme?.lowercased(),
-              let host = lhs.host?.lowercased(), host == rhs.host?.lowercased() else { return false }
-        let defaultPort = scheme == "https" ? 443 : 80
-        func normalizedPath(_ path: String) -> String { path.isEmpty ? "/" : path }
-        return (lhs.port ?? defaultPort) == (rhs.port ?? defaultPort)
-            && normalizedPath(lhs.percentEncodedPath) == normalizedPath(rhs.percentEncodedPath)
-            && lhs.percentEncodedQuery == rhs.percentEncodedQuery
-    }
-
     private func get<T: Decodable>(
         _ path: [String], query: [URLQueryItem] = [], manager: IntegrationManagerID?
     ) async throws(IntegrationFailure) -> T {
@@ -296,27 +280,25 @@ public actor IntegrationsClient {
         _ path: [String], method: String, query: [URLQueryItem], manager: IntegrationManagerID?, body: Data?
     ) async throws(IntegrationFailure) -> T {
         if let manager, !Self.validManager(manager) { throw .unknownManager }
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
-              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme), components.host != nil,
-              components.user == nil, components.password == nil, components.query == nil, components.fragment == nil else {
+        guard let url = HubHTTPRequestBuilder.apiURL(
+            baseURL: baseURL,
+            segments: path,
+            query: query,
+            requireCleanBase: true,
+            validateSegments: false,
+            escapePlusInQuery: false
+        ) else {
             throw .invalidHubURL
         }
-        components.scheme = scheme
-        let prefix = components.percentEncodedPath
-        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_~")
-        let segments = path.compactMap { $0.addingPercentEncoding(withAllowedCharacters: allowed) }
-        guard segments.count == path.count else { throw .unsupportedResource }
-        components.percentEncodedPath = (prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix) + "/api/v1/" + segments.joined(separator: "/")
-        components.queryItems = query.isEmpty ? nil : query
-        guard let url = components.url else { throw .invalidHubURL }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-        request.httpMethod = method
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let manager { request.setValue(manager.rawValue, forHTTPHeaderField: Self.managerHeader) }
-        if let body {
-            request.httpBody = body
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
+        let request = HubHTTPRequestBuilder.build(
+            url: url,
+            method: method,
+            body: body,
+            managerID: manager?.rawValue,
+            accept: "application/json",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            contentTypeOnEmptyBody: true
+        )
 
         let response: HTTPURLResponse
         let data: Data
@@ -325,18 +307,17 @@ public actor IntegrationsClient {
         } catch {
             throw .transport
         }
-        guard let responseURL = response.url, Self.urlsMatch(responseURL, url) else { throw .invalidResponse }
+        guard let responseURL = response.url, HubHTTPRequestBuilder.urlsMatch(responseURL, url) else { throw .invalidResponse }
         if let manager, let owner = response.value(forHTTPHeaderField: Self.managerHeader) {
             guard !owner.isEmpty else { throw .invalidResponse }
             guard owner == manager.rawValue else { throw .scopeMismatch }
         }
-        let decoder = JSONDecoder()
-        guard (200..<300).contains(response.statusCode) else {
-            let problem = try? decoder.decode(Problem.self, from: data)
+        guard HubHTTPRequestBuilder.isSuccessStatus(response.statusCode) else {
+            let problem = HubHTTPErrorEnvelope.decode(from: data)
             throw .http(status: response.statusCode, code: problem?.code, message: problem?.error)
         }
         do {
-            return try decoder.decode(T.self, from: data)
+            return try JSON.plainDecoder.decode(T.self, from: data)
         } catch {
             throw .invalidResponse
         }
@@ -345,10 +326,5 @@ public actor IntegrationsClient {
     private struct ModuleSwitchUpdate: Encodable {
         let module: String
         let state: ModuleSwitchState
-    }
-
-    private struct Problem: Decodable {
-        let code: String?
-        let error: String?
     }
 }

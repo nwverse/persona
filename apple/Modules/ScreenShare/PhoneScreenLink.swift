@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 /// Phone Screen (#9314, docs/extensions/computer-use.md "Phone Screen"): one live screen's portrait display on its Mac
 /// and the window on it, through the hub. The page starts it for its RFB connection (`pair`) with the picture's size in

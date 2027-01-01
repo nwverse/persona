@@ -13,6 +13,7 @@ export interface EarlierStretchesProjection {
   loading: boolean;
   errorAgent: string;
   hasFailures: boolean;
+  sources?: Map<string, TranscriptItem>;
 }
 
 @ObservedV2
@@ -69,12 +70,21 @@ export class EngineStretchesLoader {
     this.nextLegAgentLabel = loadingLabel || this.errorAgent || moreLabel || fallbackLabel;
   }
 
+  private clientCurrent(client: ClientModel, generation: number, scope: string): boolean {
+    if (client.scope() !== scope || client.connectionGeneration() !== generation) return false;
+    if (typeof client.owns === 'function' && !client.owns(generation, scope)) return false;
+    if (client.connected === false && !client.demo) return false;
+    return true;
+  }
+
   sync(client: ClientModel, row: ResourceRow): void {
     const sid = row.session || row.id;
     const data = row.data();
     const history = parseEngineHistory(data);
     const nextHistoryKey = stretchesKey(history);
-    const nextTargetKey = JSON.stringify([client.scope(), client.connectionGeneration(), row.machine, sid]);
+    const scope = client.scope();
+    const generation = client.connectionGeneration();
+    const nextTargetKey = JSON.stringify([scope, generation, row.machine, sid]);
 
     if (!history.length) {
       if (this.targetKey || this.history.length) {
@@ -96,19 +106,22 @@ export class EngineStretchesLoader {
     this.hasMoreBySession.clear();
     this.loadingSessions.clear();
     this.failedSessions.clear();
+    this.loading = false;
     this.errorAgent = '';
     this.refreshSummary();
     const seq = ++this.sequence;
     this.revision++;
 
-    void this.fetchInitialLegs(client, row, history, seq);
+    void this.fetchInitialLegs(client, row, history, seq, generation, scope);
   }
 
   private async fetchInitialLegs(
     client: ClientModel,
     row: ResourceRow,
     history: readonly EngineLegInfo[],
-    seq: number
+    seq: number,
+    generation: number,
+    scope: string
   ): Promise<void> {
     const liveSid = row.session || row.id;
     const seen = new Set<string>();
@@ -120,45 +133,55 @@ export class EngineStretchesLoader {
       targets.push(leg);
     }
     if (!targets.length) return;
+    if (seq !== this.sequence || !this.clientCurrent(client, generation, scope)) return;
 
     this.loading = true;
-    const repo = client.repo();
-    for (const leg of targets) {
-      if (seq !== this.sequence) return;
-      this.loadingSessions.add(leg.sessionId);
-      this.refreshSummary();
-      try {
-        const path = '/api/v1/sessions/' + segment(row.machine) + '/' + segment(leg.sessionId) +
-          '/items?turns=4&fold_work=1&lazy_images=1';
-        const data = await repo.call(path);
-        if (seq !== this.sequence) return;
-        const items = this.extractItems(data);
-        this.itemsBySession.set(leg.sessionId, items);
-        this.hasMoreBySession.set(leg.sessionId, Wire.bool(data, 'has_more'));
-        this.failedSessions.delete(leg.sessionId);
-      } catch (_) {
-        if (seq !== this.sequence) return;
-        const label = otherEngineName(leg.agent || 'claude');
-        this.failedSessions.set(leg.sessionId, label);
-        if (!this.errorAgent) this.errorAgent = label;
-      } finally {
-        this.loadingSessions.delete(leg.sessionId);
-        if (seq === this.sequence) {
-          this.refreshSummary();
-          this.revision++;
+    const admit = (): boolean => seq === this.sequence && this.clientCurrent(client, generation, scope);
+    try {
+      const repo = client.repo();
+      for (const leg of targets) {
+        if (!admit()) return;
+        this.loadingSessions.add(leg.sessionId);
+        this.refreshSummary();
+        try {
+          const path = '/api/v1/sessions/' + segment(row.machine) + '/' + segment(leg.sessionId) +
+            '/items?turns=4&fold_work=1&lazy_images=1';
+          const data = await repo.call(path, 'GET', {}, '', admit);
+          if (!admit()) return;
+          const items = this.extractItems(data);
+          this.itemsBySession.set(leg.sessionId, items);
+          this.hasMoreBySession.set(leg.sessionId, Wire.bool(data, 'has_more'));
+          this.failedSessions.delete(leg.sessionId);
+        } catch (_) {
+          if (!admit()) return;
+          const label = otherEngineName(leg.agent || 'claude');
+          this.failedSessions.set(leg.sessionId, label);
+          if (!this.errorAgent) this.errorAgent = label;
+        } finally {
+          if (seq === this.sequence) {
+            this.loadingSessions.delete(leg.sessionId);
+            this.refreshSummary();
+            this.revision++;
+          }
         }
       }
-    }
-    if (seq === this.sequence) {
-      this.loading = false;
-      this.refreshSummary();
-      this.revision++;
+    } finally {
+      if (seq === this.sequence) {
+        this.loading = false;
+        this.refreshSummary();
+        this.revision++;
+      }
     }
   }
 
   async loadOlder(client: ClientModel, row: ResourceRow): Promise<boolean> {
     if (!this.history.length || this.loading) return false;
     const liveSid = row.session || row.id;
+    const scope = client.scope();
+    const generation = client.connectionGeneration();
+    const expectedTargetKey = JSON.stringify([scope, generation, row.machine, liveSid]);
+    if (expectedTargetKey !== this.targetKey || !this.clientCurrent(client, generation, scope)) return false;
+
     let targetLeg: EngineLegInfo | undefined = undefined;
     for (let i = this.history.length - 1; i >= 0; i--) {
       const leg = this.history[i];
@@ -170,6 +193,7 @@ export class EngineStretchesLoader {
     }
     if (!targetLeg) return false;
     const seq = this.sequence;
+    const admit = (): boolean => seq === this.sequence && this.clientCurrent(client, generation, scope);
     const currentItems = this.itemsBySession.get(targetLeg.sessionId) || [];
     const firstSeq = currentItems.length ? currentItems[0].seq : 0;
     const query = firstSeq > 0
@@ -180,8 +204,8 @@ export class EngineStretchesLoader {
     this.refreshSummary();
     try {
       const path = '/api/v1/sessions/' + segment(row.machine) + '/' + segment(targetLeg.sessionId) + '/items?' + query;
-      const data = await client.repo().call(path);
-      if (seq !== this.sequence) return false;
+      const data = await client.repo().call(path, 'GET', {}, '', admit);
+      if (!admit()) return false;
       const older = this.extractItems(data);
       const merged = older.concat(currentItems);
       this.itemsBySession.set(targetLeg.sessionId, merged);
@@ -192,7 +216,7 @@ export class EngineStretchesLoader {
       this.revision++;
       return true;
     } catch (_) {
-      if (seq === this.sequence) {
+      if (admit()) {
         const label = otherEngineName(targetLeg.agent || 'claude');
         this.failedSessions.set(targetLeg.sessionId, label);
         this.errorAgent = label;
@@ -201,8 +225,8 @@ export class EngineStretchesLoader {
       }
       return false;
     } finally {
-      this.loadingSessions.delete(targetLeg.sessionId);
       if (seq === this.sequence) {
+        this.loadingSessions.delete(targetLeg.sessionId);
         this.loading = false;
         this.refreshSummary();
         this.revision++;
@@ -241,13 +265,20 @@ export class EngineStretchesLoader {
       splitBySession.set(leg.sessionId, splitStretches(sourceItems, this.history, leg.sessionId));
     }
 
+    const sources = new Map<string, TranscriptItem>();
     for (let i = 0; i < this.history.length; i++) {
       const leg = this.history[i];
       const stretchItems = splitBySession.get(leg.sessionId)?.get(i) || [];
       if (!stretchItems.length) continue;
+      const prefix = 'stretch:' + String(i) + ':' + leg.sessionId + ':';
+      for (const item of stretchItems) {
+        if (item.id && !sources.has(prefix + item.id)) sources.set(prefix + item.id, item);
+      }
       const projected = projectFn(stretchItems, false, true);
       for (const msg of projected) {
-        msg.id = 'stretch:' + String(i) + ':' + leg.sessionId + ':' + msg.id;
+        msg.id = prefix + msg.id;
+        if (msg.processIds?.length) msg.processIds = msg.processIds.map((id: string): string => prefix + id);
+        if (msg.leadIds?.length) msg.leadIds = msg.leadIds.map((id: string): string => prefix + id);
         msg.historical = true;
         messages.push(msg);
       }
@@ -260,7 +291,8 @@ export class EngineStretchesLoader {
       hasMore,
       loading: this.loading,
       errorAgent: this.errorAgent,
-      hasFailures: this.failedSessions.size > 0
+      hasFailures: this.failedSessions.size > 0,
+      sources
     };
   }
 }

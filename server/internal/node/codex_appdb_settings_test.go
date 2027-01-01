@@ -7,6 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,15 +24,15 @@ func TestCodexAppChatModelAndEffortFromTheAppsDatabase(t *testing.T) {
 	}{
 		{"with the columns", codexAppSchema, `ALTER TABLE threads ADD COLUMN model TEXT; ALTER TABLE threads ADD COLUMN reasoning_effort TEXT;` +
 			`UPDATE threads SET model = 'gpt-x', reasoning_effort = 'ultra';`, "gpt-x", "ultra", []string{"low", "ultra"}},
-		{"an older schema", codexAppSchema, "", "", "", codexEffortLevels},
+		{"an older schema", codexAppSchema, "", "", "", codex.EffortLevels},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			home, _ := startFakeCodexBus(t, appChat)
 			project := t.TempDir()
 			writeCodexApp(t, home, project, c.schema+codexAppRow(appChat, "", project, "Alpha chat", time.Now(), 0)+c.set)
 			n := remoteTestNode(t)
-			n.configureCodex(proto.CodexConfig{Homes: []string{home}})
-			withCodexAppModels(t, canonicalCodexHome(home, n.home), map[string]codexModelEfforts{"gpt-x": {levels: []string{"low", "ultra"}}})
+			n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
+			withCodexAppModels(t, n, canonicalCodexHome(home, n.home), map[string]agentexec.CodexModelEfforts{"gpt-x": {Levels: []string{"low", "ultra"}}})
 			var chat proto.Session
 			for _, s := range n.codexSessions(map[string]bool{}) {
 				if s.SourceThreadID == appChat {
@@ -48,23 +52,16 @@ func TestCodexAppChatModelAndEffortFromTheAppsDatabase(t *testing.T) {
 // What the chat's rollout ran with last, and the phone's choice after it, come before the database's.
 func TestCodexAppChatEffortOrder(t *testing.T) {
 	n, id, _, _ := appEffortChat(t) // its last turn: gpt-x at high
-	src, _ := n.codexSource(id)
-	codexAppDBs.Lock()
-	db := &codexAppDB{at: time.Now(), byID: map[string]codexAppThread{appChat: {ID: appChat, Model: "gpt-db", Effort: "low"}}}
-	codexAppDBs.byHome[src.home] = db
-	codexAppDBs.Unlock()
-	t.Cleanup(func() {
-		codexAppDBs.Lock()
-		delete(codexAppDBs.byHome, src.home)
-		codexAppDBs.Unlock()
-	})
+	src, _ := n.codexPool.Source(id)
+	seedCodexAppRows(src.Home(), map[string]appdb.Thread{appChat: {ID: appChat, Model: "gpt-db", Effort: "low"}}, nil, nil)
+	t.Cleanup(func() { appdb.StateRows.Invalidate(src.Home()) })
 	s := proto.Session{SessionID: id, Model: "gpt-x", Capabilities: &proto.SessionCapabilities{Send: true}}
-	n.codexDesktopEffortRow(&s, src, n.metaOf(id))
+	n.codexApp.Decorate(&s, src.Home(), n.metaOf(id).desktopObservation(src, nil))
 	if s.Model != "gpt-x" || s.Effort != "high" {
 		t.Fatalf("rollout over database: %q %q", s.Model, s.Effort)
 	}
 	s = proto.Session{SessionID: id, Capabilities: &proto.SessionCapabilities{Send: true}}
-	n.codexDesktopEffortRow(&s, src, quickMeta{})
+	n.codexApp.Decorate(&s, src.Home(), quickMeta{}.desktopObservation(src, nil))
 	if s.Model != "gpt-db" || s.Effort != "low" {
 		t.Fatalf("nothing else said: %q %q", s.Model, s.Effort)
 	}

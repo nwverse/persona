@@ -1,6 +1,7 @@
 package undelivered
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -25,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -112,6 +114,7 @@ type KeptMessage struct {
 	Session        string           `json:"session"`
 	Params         map[string]any   `json:"params"` // the app's message as it came (text, images, launcher, model)
 	Human          bool             `json:"human,omitempty"`
+	ChannelOwner   bool             `json:"channel_owner,omitempty"`
 	CredentialID   string           `json:"credential_id,omitempty"`
 	OriginDeviceID wireids.DeviceID `json:"origin_device_id,omitempty"`
 	Lang           string           `json:"lang,omitempty"`
@@ -133,6 +136,8 @@ type KeptMessage struct {
 	// OwnerRetry: the owner pressed Retry; tries are made even after one in doubt, each looking for it first, until one
 	// goes in or ends in doubt itself (tries that typed nothing keep it).
 	OwnerRetry bool `json:"owner_retry,omitempty"`
+	// WaitRestart records a refusal before dispatch. A new connection can release its backoff.
+	WaitRestart bool `json:"wait_restart,omitempty"`
 	// WaitIdle: the latest try was refused because the conversation was at work while its task-follow-up role changed
 	// (assistantwire.CodeConversationBusy). A session list that shows it still working does not wake it; one that shows
 	// it settled does, so it goes in right after the work ends, on the new role.
@@ -209,6 +214,7 @@ type undeliveredBook struct {
 
 // seenSession is the latest session-list row for one machine/session.
 type seenSession struct {
+	connected  time.Time
 	state      string // SeenState: status plus compaction/background suffixes, for change detection
 	status     string
 	at         time.Time
@@ -323,8 +329,9 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 			nextAt = now.Add(undeliveredCompactionSettleWait)
 		}
 	}
-	k := KeptMessage{ID: id, Machine: p.MachineID, Session: p.SessionID, Params: params, Human: p.Human, Lang: string(lang), CredentialID: p.CredentialID, OriginDeviceID: p.OriginDeviceID,
-		At: now, State: proto.UndeliveredWaiting, Attempts: 1, NextAt: nextAt, CompactionEndedAt: settleEndedAt,
+	k := KeptMessage{ID: id, Machine: p.MachineID, Session: p.SessionID, Params: params, Human: p.Human, ChannelOwner: p.ChannelOwner, Lang: string(lang), CredentialID: p.CredentialID, OriginDeviceID: p.OriginDeviceID,
+		WaitRestart: p.Code == nodeproto.CodeRestarting,
+		At:          now, State: proto.UndeliveredWaiting, Attempts: 1, NextAt: nextAt, CompactionEndedAt: settleEndedAt,
 		Error: undeliveredbg.Reason(lang, p.Code), WaitIdle: p.Code == assistantwire.CodeConversationBusy && !compacting, WaitBackground: waitBackground, WaitCompaction: waitCompaction}
 	if compacting {
 		k.Error = undeliveredbg.Reason(lang, assistantwire.CodeConversationCompacting)
@@ -525,6 +532,65 @@ func (c *Component) Views(ctx context.Context) (map[string][]KeptMessage, bool) 
 	return out, true
 }
 
+// RetainedViews merges kept and Agent-held records into public-conversation keys for the snapshot. A kept record
+// without a logical root keeps its historical physical key; a held record is added only when its root is known,
+// because ordinary Agent rows already render their own held messages. logicalKeys marks the keys whose MachineID is
+// the durable root, so the caller can keep the fleet view's machine check from discarding them.
+func (c *Component) RetainedViews(
+	ctx context.Context,
+	resolve func(context.Context, string, string) (*db.LogicalConversation, error),
+) (map[[2]string][]proto.UndeliveredMessage, map[[2]string]bool, bool) {
+	kept, ok := c.Views(ctx)
+	if !ok {
+		return nil, nil, false
+	}
+	out := map[[2]string][]proto.UndeliveredMessage{}
+	logicalKeys := map[[2]string]bool{}
+	rootOf := func(machine, session string) *db.LogicalConversation {
+		if resolve == nil {
+			return nil
+		}
+		conv, err := resolve(ctx, machine, session)
+		if err != nil {
+			return nil
+		}
+		return conv
+	}
+	for _, id := range slices.Sorted(maps.Keys(kept)) {
+		for _, k := range kept[id] {
+			key := [2]string{k.Machine, id}
+			if conv := rootOf(k.Machine, cmp.Or(k.Session, id)); conv != nil {
+				key = [2]string{conv.MachineID, conv.SessionID}
+				logicalKeys[key] = true
+			}
+			out[key] = append(out[key], k.Shown())
+		}
+	}
+	if computers := c.host.Computers(); computers != nil {
+		if lister, ok := computers.(interface{ HeldMachines() []string }); ok {
+			lang := c.host.Lang(ctx)
+			for _, machine := range lister.HeldMachines() {
+				for sid, messages := range computers.HeldMessages(machine, lang) {
+					if len(messages) == 0 {
+						continue
+					}
+					conv := rootOf(machine, sid)
+					if conv == nil {
+						continue
+					}
+					key := [2]string{conv.MachineID, conv.SessionID}
+					logicalKeys[key] = true
+					out[key] = append(out[key], messages...)
+				}
+			}
+		}
+	}
+	for key := range out {
+		slices.SortStableFunc(out[key], func(a, b proto.UndeliveredMessage) int { return a.At.Compare(b.At) })
+	}
+	return out, logicalKeys, true
+}
+
 func (c *Component) undeliveredCount(id string) int {
 	b := &c.undelivered
 	b.mu.Lock()
@@ -587,6 +653,108 @@ func (c *Component) KeepsBehind(ctx context.Context, p assistantwire.SendParams)
 	_, text := p.Params["text"]
 	_, images := p.Params["images"]
 	return id != "" && (text || images) && c.undeliveredAhead(ctx, p.SessionID, id)
+}
+
+// KeepForChannel keeps an inbound channel owner message for later delivery when its target conversation is compacting
+// or already has messages waiting ahead in assistant.undelivered.
+func (c *Component) KeepForChannel(ctx context.Context, machine, sid, text, clientMsgID string, images []proto.Image, owner bool, lang, code string, reason assistantwire.BusyReason) error {
+	_, err := c.KeepUndelivered(ctx, assistantwire.KeepUndeliveredParams{
+		MachineID:    machine,
+		SessionID:    sid,
+		Params:       undeliveredbg.ChannelKeepParams(text, clientMsgID, images),
+		ChannelOwner: owner,
+		Lang:         lang,
+		Code:         code,
+		Reason:       reason,
+	})
+	return err
+}
+
+// RunMessageStatus inspects the current kept-message state for a channel run's client_msg_ids:
+//   - waiting is true when at least one message is still UndeliveredWaiting;
+//   - allFailed is true (with failedErr) when every id in ids is present in UndeliveredFailed and none are waiting.
+func (c *Component) RunMessageStatus(ctx context.Context, sid string, ids []string) (waiting bool, allFailed bool, failedErr string) {
+	if sid == "" || len(ids) == 0 {
+		return false, false, ""
+	}
+	b := &c.undelivered
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !c.LoadLocked(ctx) {
+		return false, false, ""
+	}
+	q := b.st[sid]
+	if len(q) == 0 {
+		return false, false, ""
+	}
+	failed := 0
+	for _, id := range ids {
+		for _, k := range q {
+			if k.ID != id {
+				continue
+			}
+			if k.State == proto.UndeliveredWaiting {
+				return true, false, ""
+			}
+			if k.State == proto.UndeliveredFailed {
+				failed++
+				if failedErr == "" {
+					failedErr = k.Error
+				}
+			}
+			break
+		}
+	}
+	return false, failed == len(ids), failedErr
+}
+
+// HasEntry reports whether client_msg_id id is currently present in conversation sid's undelivered queue.
+func (c *Component) HasEntry(ctx context.Context, sid, id string) bool {
+	if sid == "" || id == "" {
+		return false
+	}
+	b := &c.undelivered
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !c.LoadLocked(ctx) {
+		return false
+	}
+	return c.KeptLocked(sid, id) != nil
+}
+
+// DropWaiting removes kept message id from conversation sid when it has not yet been attempted against the node
+// (not sending and not inDoubt), for example when the owner recalls a queued channel message.
+func (c *Component) DropWaiting(ctx context.Context, sid, id string) bool {
+	if sid == "" || id == "" {
+		return false
+	}
+	b := &c.undelivered
+	b.mu.Lock()
+	if b.sending[sid] || !c.LoadLocked(ctx) {
+		b.mu.Unlock()
+		return false
+	}
+	q := b.st[sid]
+	i := slices.IndexFunc(q, func(k KeptMessage) bool { return k.ID == id })
+	if i < 0 || !q[i].TriedAt.IsZero() {
+		b.mu.Unlock()
+		return false
+	}
+	machine := q[i].Machine
+	b.st[sid] = slices.Delete(slices.Clone(q), i, i+1)
+	if err := c.saveUndeliveredLocked(); err != nil {
+		c.host.Logf("save undelivered messages: %v", err)
+	}
+	b.mu.Unlock()
+	c.host.ForgetOwnerRelayLater(ctx, sid, id)
+	if machine != "" {
+		c.settleReaction(ctx, machine, sid, id, assistantwire.ConversationFailed)
+	}
+	c.host.Publish(context.WithoutCancel(ctx))
+	if machine != "" && !c.HasWaiting(sid) {
+		c.host.DrainQueued(machine, sid)
+	}
+	return true
 }
 
 func (c *Component) undeliveredDrop(sid, id string) bool {
@@ -773,7 +941,11 @@ func (c *Component) Seen(d assistantwire.DeviceSessions) {
 				endedAt = was.endedAt
 			}
 		}
-		b.sessions[key] = seenSession{state: state, status: row.Status, at: now, compacting: compacting, endedAt: endedAt}
+		connected := was.connected
+		if d.Connected.After(connected) {
+			connected = d.Connected
+		}
+		b.sessions[key] = seenSession{connected: connected, state: state, status: row.Status, at: now, compacting: compacting, endedAt: endedAt}
 		if len(q) == 0 {
 			continue
 		}
@@ -788,7 +960,8 @@ func (c *Component) Seen(d assistantwire.DeviceSessions) {
 			// the list already reported the compaction ended has not been evaluated against that list yet: evaluate it
 			// so it wakes at once instead of waiting for the next state change. Other waits keep the old dedup.
 			newSettledCompaction := q[i].At.After(was.at) && q[i].WaitCompaction && !compacting
-			if known && was.state == state && !newSettledCompaction {
+			reconnected := q[i].WaitRestart && connected.After(was.connected)
+			if known && was.state == state && !newSettledCompaction && !reconnected {
 				continue
 			}
 			wasWaitingCompaction := q[i].WaitCompaction
@@ -806,7 +979,43 @@ func (c *Component) Seen(d assistantwire.DeviceSessions) {
 				// Record it once: later lists must not restart the 30s settle window.
 				q[i].CompactionEndedAt = now
 			}
-			woke = woke || didWake
+			if didWake {
+				q[i].WaitRestart = false
+				woke = true
+			}
+		}
+	}
+	b.mu.Unlock()
+	if woke {
+		c.wakeUndelivered()
+	}
+}
+
+// WakeForMachine handles a new connection even when both lists were idle.
+// Leave account, busy and compaction waits to their own readiness signals.
+// An uncertain write remains a lookup, never a new send.
+func (c *Component) WakeForMachine(ctx context.Context, machines ...string) {
+	b := &c.undelivered
+	b.mu.Lock()
+	woke := false
+	hasMachine := slices.ContainsFunc(machines, func(m string) bool { return m != "" })
+	if hasMachine && c.LoadLocked(ctx) {
+		now := time.Now().UTC()
+		for _, q := range b.st {
+			for i := range q {
+				k := &q[i]
+				if k.State != proto.UndeliveredWaiting {
+					continue
+				}
+				if k.Machine != "" && slices.Contains(machines, k.Machine) {
+					idle := b.sessions[k.Machine+"\x00"+k.Session].status == proto.StatusIdle
+					if !k.WaitAvailable && (!k.WaitIdle || idle) && !k.WaitCompaction && !k.WaitBackground {
+						k.NextAt = now
+						woke = true
+					}
+				}
+				break // each conversation drains from its head
+			}
 		}
 	}
 	b.mu.Unlock()
@@ -1039,6 +1248,7 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 					m.Error = undeliveredbg.Reason(i18n.Lang(m.Lang), code)
 				}
 				m.WaitIdle, m.WaitBackground, m.WaitCompaction, m.WaitBehind = code == assistantwire.CodeConversationBusy && !compacting, waitBackground, compacting, false
+				m.WaitRestart = code == nodeproto.CodeRestarting
 				m.WaitAvailable = unavailable
 				// Nothing typed: the mark is as before the try. A first try's is cleared (the next need not look
 				// first); an owner's Retry after a try in doubt still has that try to look for, and stays a Retry.
@@ -1067,7 +1277,7 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 // busy or compacting conversation, or a session its runtime cannot read are not such refusals.
 func unavailableRefusal(err error) bool {
 	switch undeliveredbg.ErrCode(err) {
-	case "machine_offline", "node_closed", assistantwire.CodeConversationBusy, assistantwire.CodeConversationCompacting:
+	case "machine_offline", "node_closed", nodeproto.CodeRestarting, assistantwire.CodeConversationBusy, assistantwire.CodeConversationCompacting:
 		return false
 	}
 	text := err.Error()
@@ -1093,9 +1303,16 @@ var (
 // words to know it by (pictures only), or it is not there, and the owner looks at the conversation and picks Retry or
 // Delete. True when the conversation's next message may go.
 func (c *Component) undeliveredLook(ctx context.Context, id string, k KeptMessage) bool {
-	landed := c.undeliveredLanded(k)
+	targetMachine, targetSession, targetErr := c.deliveryTargetChecked(ctx, k)
+	if targetErr != nil {
+		c.host.Logf("undelivered: cannot resolve the logical transcript route for %s: %v", textfmt.Short(id), targetErr)
+		return false
+	}
+	lookKey := k
+	lookKey.Machine, lookKey.Session = targetMachine, targetSession
+	landed := c.undeliveredLanded(lookKey)
 	if landed {
-		c.host.RelayLaterOwnerOutcome(ctx, id, k.ID, true)
+		c.host.RelayLaterOwnerOutcome(ctx, targetSession, k.ID, true)
 		c.settleReaction(ctx, k.Machine, id, k.ID, assistantwire.ConversationDelivered)
 	}
 	// A transcript read can still settle a prior try when the hub is unreachable.
@@ -1152,6 +1369,79 @@ func (c *Component) undeliveredLook(ctx context.Context, id string, k KeptMessag
 	return failed || retried
 }
 
+// actionConversationKey is the book key that actually owns message mid for the public conversation sid. Ordinary
+// records use sid itself. After a segment move a historical record can still be stored under the retired segment's
+// native session; resolve it through the durable logical root, and never guess when two roots or two books match.
+func (c *Component) actionConversationKey(ctx context.Context, sid, mid string) string {
+	type candidate struct{ key, machine, session string }
+	b := &c.undelivered
+	b.mu.Lock()
+	if !c.LoadLocked(ctx) {
+		b.mu.Unlock()
+		return ""
+	}
+	var candidates []candidate
+	for key, q := range b.st {
+		for _, k := range q {
+			if k.ID == mid {
+				candidates = append(candidates, candidate{key, k.Machine, k.Session})
+				break
+			}
+		}
+	}
+	b.mu.Unlock()
+	if len(candidates) == 0 {
+		return ""
+	}
+	resolver, ok := c.host.(logicalInputConversationHost)
+	if !ok {
+		for _, cand := range candidates {
+			if cand.key == sid {
+				return sid
+			}
+		}
+		return ""
+	}
+	// Resolve the requested public id before trusting a direct book-key hit: another root's private segment may use
+	// the same string as its book key. Ambiguity and read errors fail closed for every candidate.
+	root, err := resolver.LogicalInputConversation(ctx, "", sid)
+	if err != nil {
+		return ""
+	}
+	if root == nil {
+		for _, cand := range candidates {
+			if cand.key == sid {
+				return sid // no logical conversation owns sid: the ordinary single-session behavior
+			}
+		}
+		return ""
+	}
+	matches := map[string]bool{}
+	for _, cand := range candidates {
+		c, err := resolver.LogicalInputConversation(ctx, cand.machine, cmp.Or(cand.session, cand.key))
+		if err != nil {
+			return "" // an unreadable or ambiguous mapping fails closed rather than acting on a same-named record
+		}
+		if c != nil && c.MachineID == root.MachineID && c.SessionID == root.SessionID {
+			matches[cand.key] = true
+		}
+	}
+	if len(matches) != 1 {
+		return ""
+	}
+	for key := range matches {
+		return key
+	}
+	return ""
+}
+
+func (c *Component) sendingFor(sid string) bool {
+	b := &c.undelivered
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sending[sid]
+}
+
 // KeptLocked is kept message mid of conversation sid, to change in memory only (nil: there is none); b.mu is held.
 func (c *Component) KeptLocked(sid, mid string) *KeptMessage {
 	q := c.undelivered.st[sid]
@@ -1201,9 +1491,48 @@ func paramString(p map[string]any, key string) string {
 	return s
 }
 
+// deliveryTarget is the public logical root for a kept record whose conversation moved. The old machine and session
+// remain the record's storage, reaction and settlement keys; logicalCall accepts only the root coordinates for a
+// logical send, relay or transcript read and itself routes the attempt to the active physical segment.
+func (c *Component) deliveryTarget(ctx context.Context, k KeptMessage) (machine, session string) {
+	machine, session = k.Machine, k.Session
+	resolvedMachine, resolvedSession, err := c.deliveryTargetChecked(ctx, k)
+	if err == nil {
+		machine, session = resolvedMachine, resolvedSession
+	}
+	return machine, session
+}
+
+// deliveryTargetChecked refuses node I/O when logical ownership is unreadable, ambiguous or deleted. A nil root with
+// no error is the only fallback to the stored coordinates: it is a verified non-logical or unrelated exact pair.
+func (c *Component) deliveryTargetChecked(ctx context.Context, k KeptMessage) (machine, session string, err error) {
+	machine, session = k.Machine, k.Session
+	resolver, ok := c.host.(logicalInputConversationHost)
+	if !ok {
+		return machine, session, nil
+	}
+	conv, err := resolver.LogicalInputConversation(ctx, k.Machine, k.Session)
+	if err != nil {
+		return "", "", err
+	}
+	if conv == nil {
+		return machine, session, nil
+	}
+	if conv.Deleted || conv.MachineID == "" || conv.SessionID == "" {
+		return "", "", errors.New("retained kept input has no live logical owner")
+	}
+	return conv.MachineID, conv.SessionID, nil
+}
+
 func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool, resolvedLauncher string, err error) {
-	if !k.TriedAt.IsZero() && c.undeliveredLanded(k) {
-		c.host.RelayLaterOwnerOutcome(ctx, k.Session, k.ID, true)
+	machine, session, targetErr := c.deliveryTargetChecked(ctx, k)
+	if targetErr != nil {
+		return false, "", targetErr
+	}
+	landedKey := k
+	landedKey.Machine, landedKey.Session = machine, session
+	if !k.TriedAt.IsZero() && c.undeliveredLanded(landedKey) {
+		c.host.RelayLaterOwnerOutcome(ctx, session, k.ID, true)
 		c.settleReaction(ctx, k.Machine, k.Session, k.ID, assistantwire.ConversationDelivered)
 		return false, "", nil
 	}
@@ -1234,13 +1563,13 @@ func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool,
 	if !k.TriedAt.IsZero() {
 		paramCtx = agentdelivery.WithNoNewReactionCarry(paramCtx)
 	}
-	params, err := c.host.MessageParams(paramCtx, assistantwire.SendParams{MachineID: k.Machine, SessionID: k.Session,
-		Params: keptParams, Lang: k.Lang, Human: k.Human, OriginDeviceID: k.OriginDeviceID}, true)
+	params, err := c.host.MessageParams(paramCtx, assistantwire.SendParams{MachineID: machine, SessionID: session,
+		Params: keptParams, Lang: k.Lang, Human: k.Human, ChannelOwner: k.ChannelOwner, OriginDeviceID: k.OriginDeviceID}, true)
 	if err != nil {
 		return false, "", err // nothing was sent
 	}
 	resolvedLauncher = paramString(params, "launcher")
-	params["session_id"] = k.Session
+	params["session_id"] = session
 	params["client_msg_id"] = k.ID
 	if delete(params, "recover_owner_input"); k.Human { // what the hub says of a message a person's own app sends now
 		params["recover_owner_input"] = true
@@ -1248,7 +1577,7 @@ func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool,
 	if len(k.StoppedTasks) > 0 {
 		params["stopped_background_tasks"] = slices.Clone(k.StoppedTasks)
 	}
-	laterDone, err := c.host.WithOwnerRelayLater(sctx, k.Machine, k.Session, k.ID, params, k.TriedAt.IsZero())
+	laterDone, err := c.host.WithOwnerRelayLater(sctx, machine, session, k.ID, params, k.TriedAt.IsZero())
 	if err != nil {
 		if k.TriedAt.IsZero() {
 			c.settleReaction(context.WithoutCancel(ctx), k.Machine, k.Session, k.ID, assistantwire.ConversationFailed)
@@ -1265,27 +1594,29 @@ func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool,
 	revoked = c.undelivered.revoked[k.CredentialID]
 	c.undelivered.mu.Unlock()
 	if revoked {
-		c.host.VoidHumanSend(k.Session, k.ID)
+		c.host.VoidHumanSend(session, k.ID)
 		if k.TriedAt.IsZero() {
 			c.settleReaction(context.WithoutCancel(ctx), k.Machine, k.Session, k.ID, assistantwire.ConversationFailed)
 		}
 		return false, resolvedLauncher, errKeptSignedOut
 	}
 	tried := time.Now()
-	err = c.host.Call(sctx, k.Machine, assistantwire.DeviceSessionSend, params, nil)
+	err = c.host.Call(sctx, machine, assistantwire.DeviceSessionSend, params, nil)
 	if err == nil {
 		laterSettled = true
 		laterDone(true)
 		c.settleReaction(context.WithoutCancel(ctx), k.Machine, k.Session, k.ID, assistantwire.ConversationDelivered)
 		return false, resolvedLauncher, nil
 	}
-	if !supervisequeue.RelayInDoubt(err) && sctx.Err() == nil {
+	if apierr.ClassifyDeliveryError(err) != apierr.DeliveryInDoubt && !supervisequeue.RelayInDoubt(err) && sctx.Err() == nil {
 		if k.TriedAt.IsZero() {
 			c.settleReaction(context.WithoutCancel(ctx), k.Machine, k.Session, k.ID, assistantwire.ConversationFailed)
 		}
 		return false, resolvedLauncher, err
 	}
-	if c.undeliveredLandedSince(k, tried) {
+	sent := k
+	sent.Machine, sent.Session = machine, session
+	if c.undeliveredLandedSince(sent, tried) {
 		laterSettled = true
 		laterDone(true)
 		c.settleReaction(context.WithoutCancel(ctx), k.Machine, k.Session, k.ID, assistantwire.ConversationDelivered)
@@ -1349,16 +1680,20 @@ func (c *Component) RoutesOn(routes platform.Routes) {
 			return
 		}
 		undeliveredbg.HandleRetry(w, r, c.host.Lang(r.Context()), sid, mid, func(ctx context.Context, sid, mid string) (found, signedOut bool, err error) {
+			ownerSid := c.actionConversationKey(ctx, sid, mid)
+			if ownerSid == "" {
+				return false, false, nil
+			}
 			b := &c.undelivered
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			if c.LoadLocked(ctx) {
-				if m := c.KeptLocked(sid, mid); m != nil {
+				if m := c.KeptLocked(ownerSid, mid); m != nil {
 					found, signedOut = true, m.deleteOnly()
 				}
 				if found && !signedOut {
 					now := time.Now().UTC()
-					err = c.updateKeptLocked(sid, mid, func(m *KeptMessage) {
+					err = c.updateKeptLocked(ownerSid, mid, func(m *KeptMessage) {
 						// A manual retry is a new attempt. Only the hub can stamp its receipt.
 						m.Params = maps.Clone(m.Params)
 						delete(m.Params, "hub_input_at")
@@ -1382,24 +1717,31 @@ func (c *Component) RoutesOn(routes platform.Routes) {
 			return
 		}
 		var inDoubt bool
-		undeliveredbg.HandleDelete(w, r, c.host.Lang(r.Context()), sid, mid, func(sid string) bool {
-			c.undelivered.mu.Lock()
-			defer c.undelivered.mu.Unlock()
-			return c.undelivered.sending[sid]
-		}, func(sid, mid string) (string, bool) {
-			machine, doubtful, ok := c.undeliveredDropDetails(sid, mid)
+		ownerSid := c.actionConversationKey(r.Context(), sid, mid)
+		undeliveredbg.HandleDelete(w, r, c.host.Lang(r.Context()), sid, mid, func(string) bool {
+			return ownerSid != "" && c.sendingFor(ownerSid)
+		}, func(_, mid string) (string, bool) {
+			if ownerSid == "" {
+				return "", false
+			}
+			machine, doubtful, ok := c.undeliveredDropDetails(ownerSid, mid)
 			inDoubt = doubtful
 			return machine, ok
 		}, func() bool {
 			return c.host.LogicalOwnerAction(w, r, sid, mid, false) || c.heldAction(w, r, sid, mid, false)
 		}, func(ctx context.Context, machine string) {
-			c.host.ForgetOwnerRelayLater(ctx, sid, mid)
+			actualSid := cmp.Or(ownerSid, sid)
+			c.host.ForgetOwnerRelayLater(ctx, actualSid, mid)
+			if sid != actualSid {
+				// A retry registered its relay carry under the public logical root, not the retired book key.
+				c.host.ForgetOwnerRelayLater(ctx, sid, mid)
+			}
 			if !inDoubt && machine != "" {
-				c.settleReaction(ctx, machine, sid, mid, assistantwire.ConversationFailed)
+				c.settleReaction(ctx, machine, actualSid, mid, assistantwire.ConversationFailed)
 			}
 			c.host.Publish(ctx)
-			if machine != "" && !c.HasWaiting(sid) {
-				c.host.DrainQueued(machine, sid)
+			if machine != "" && !c.HasWaiting(actualSid) {
+				c.host.DrainQueued(machine, actualSid)
 			}
 		})
 	})
@@ -1475,12 +1817,48 @@ func (o undeliveredStopOps) Logf(format string, args ...any) { o.s.host.Logf(for
 
 // heldAction is Retry (retry) or Delete on a held Agent message (internal/devices held.go, #10661).
 func (c *Component) heldAction(w http.ResponseWriter, r *http.Request, sid, mid string, retry bool) bool {
-	if c.host.Computers() == nil {
+	computers := c.host.Computers()
+	if computers == nil {
 		return false
 	}
-	act := c.host.Computers().HeldDelete
+	act := computers.HeldDelete
 	if retry {
-		act = c.host.Computers().HeldRetry
+		act = computers.HeldRetry
 	}
-	return undeliveredbg.HandleHeldAction(w, r, act, sid, mid)
+	scopeMachine := r.URL.Query().Get("machine_id")
+	sessions := []string{sid}
+	if resolver, ok := c.host.(logicalInputConversationHost); ok {
+		if conv, err := resolver.LogicalInputConversation(r.Context(), "", sid); err == nil && conv != nil {
+			if scopeMachine == "" {
+				// A uniquely resolved root keeps segment-id retries inside that root even when another root reuses the
+				// same physical session id.
+				scopeMachine = conv.MachineID
+			}
+			for _, seg := range conv.Segments {
+				if seg.SessionID != "" && !slices.Contains(sessions, seg.SessionID) {
+					sessions = append(sessions, seg.SessionID)
+				}
+			}
+		}
+	}
+	if scoped, ok := computers.(interface {
+		HeldRetryForMachine(context.Context, string, string, string) (bool, error)
+		HeldDeleteForMachine(context.Context, string, string, string) (bool, error)
+	}); ok {
+		if retry {
+			act = func(ctx context.Context, physicalSid, msg string) (bool, error) {
+				return scoped.HeldRetryForMachine(ctx, scopeMachine, physicalSid, msg)
+			}
+		} else {
+			act = func(ctx context.Context, physicalSid, msg string) (bool, error) {
+				return scoped.HeldDeleteForMachine(ctx, scopeMachine, physicalSid, msg)
+			}
+		}
+	}
+	for _, physicalSid := range sessions {
+		if undeliveredbg.HandleHeldAction(w, r, act, physicalSid, mid) {
+			return true
+		}
+	}
+	return false
 }

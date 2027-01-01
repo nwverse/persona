@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 )
 
 // DirName is the sidecar directory name inside the extension data directory.
@@ -43,13 +44,29 @@ func validMonth(m string) bool {
 // instances would serialize their appends and compactions on different locks and a compaction
 // rename could race an append.
 type Store struct {
-	root string
+	root     string
+	readOnly bool
 
-	dirtyLog   *AppendOnlyLog
-	dirtySet   *DirtySet
-	queueLog   *Queue
-	typedQueue *TypedQueue
-	watermarks *WatermarkStore
+	dirtyLog     *AppendOnlyLog
+	dirtySet     *DirtySet
+	queueLog     *Queue
+	typedQueue   *TypedQueue
+	watermarks   *WatermarkStore
+	rawArchiveMu sync.Mutex
+	rawArchive   *MonthlyRawArchive
+}
+
+// OpenReadOnly constructs a Store handle without creating directories on disk.
+// Callers using read-only/dry-run paths must not call mutating methods.
+func OpenReadOnly(dataDir string) *Store {
+	root := filepath.Join(dataDir, DirName)
+	s := &Store{root: root, readOnly: true}
+	s.dirtyLog = NewAppendOnlyLog(s.Path("dirty.jsonl"))
+	s.dirtySet = NewDirtySet(s.dirtyLog)
+	s.queueLog = NewQueue(s.Path("queue.jsonl"))
+	s.typedQueue = NewTypedQueue(s.queueLog)
+	s.watermarks = NewWatermarkStore(s.Path("watermark.json"))
+	return s
 }
 
 // Open creates (if needed) the history sidecar root with owner-only permissions and builds
@@ -115,9 +132,25 @@ func (s *Store) DayFPLog(month string) (*AppendOnlyLog, error) {
 	return NewAppendOnlyLog(s.Path("dayfp", month+".jsonl")), nil
 }
 
-// RawArchive is the monthly packed raw-answer archive.
+// RawArchive is the monthly packed raw-answer archive. On a read-only Store it
+// returns a handle without creating history/raw/ on disk. Writable stores share
+// one MonthlyRawArchive singleton per Store so concurrent workers serialize
+// appends on the same mutex rather than interleaving gzip members.
 func (s *Store) RawArchive() (*MonthlyRawArchive, error) {
-	return NewMonthlyRawArchive(s.root)
+	if s.readOnly {
+		return NewMonthlyRawArchiveReadOnly(s.root), nil
+	}
+	s.rawArchiveMu.Lock()
+	defer s.rawArchiveMu.Unlock()
+	if s.rawArchive != nil {
+		return s.rawArchive, nil
+	}
+	arch, err := NewMonthlyRawArchive(s.root)
+	if err != nil {
+		return nil, err
+	}
+	s.rawArchive = arch
+	return arch, nil
 }
 
 // DigestKeys is the monthly cold Digest key log.

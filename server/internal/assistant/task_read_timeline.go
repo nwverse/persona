@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/events"
 	"github.com/nwverse/persona/server/internal/assistant/task/events/eventsadapt"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
@@ -78,10 +79,10 @@ func (s *Service) taskTimeline(ctx context.Context, t Todo, includeLineage, forE
 				continue
 			}
 			switch entry.Kind {
-			case briefEventDispatch:
+			case briefs.EventDispatch:
 				record(events.KindStarted(), entry.At)
 				started = true
-			case briefEventCompletion:
+			case briefs.EventCompletion:
 				record(events.KindDelivered(), entry.At)
 				delivered = true
 			}
@@ -118,7 +119,7 @@ func (s *Service) taskTimeline(ctx context.Context, t Todo, includeLineage, forE
 		if at := cmp.Or(t.CancelledAt, t.DoneAt); at != nil {
 			record(events.KindCancelled(), *at)
 		}
-	} else if t.closedForGood() {
+	} else if t.ClosedForGood() {
 		record(events.KindClosed(), *t.DoneAt)
 	}
 	slices.SortStableFunc(result.Events, func(a, b assistantwire.TaskLifecycleEvent) int { return a.At.Compare(b.At) })

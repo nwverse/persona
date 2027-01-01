@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -48,17 +49,17 @@ func (n *Node) pumpLive(w *watch) {
 
 // pluginCompactionLive is what Persona's plugin reported a pane-less outside Claude is compacting, refreshed every
 // few seconds so clients keep the line. The pump calls it only when no readable pane exists. A report whose process
-// exited, or whose end was lost past ccPluginCompactionTTL, is no live line.
+// exited, or whose end was lost past peer.PluginCompactionTTL, is no live line.
 func (n *Node) pluginCompactionLive(id string, now time.Time) *proto.SessionLive {
-	c, ok := n.ccPlugins.compaction(id)
+	c, ok := n.ccPlugins.Compaction(id)
 	if !ok {
 		return nil
 	}
-	if now.Sub(c.Started) >= ccPluginCompactionTTL || !processAlive(c.Pid, c.ProcStart) {
-		n.ccPlugins.endCompaction(id, c.Pid)
+	if now.Sub(c.Started) >= peer.PluginCompactionTTL || !processAlive(c.Pid, c.ProcStart) {
+		n.ccPlugins.EndCompaction(id, c.Pid)
 		return nil
 	}
-	elapsed := claude.CompactionElapsedSeconds(now, c.Started, ccPluginCompactionEveryS)
+	elapsed := claude.CompactionElapsedSeconds(now, c.Started, peer.PluginCompactionEveryS)
 	return &proto.SessionLive{
 		Verb:     "Compacting conversation",
 		ElapsedS: elapsed,
@@ -69,7 +70,7 @@ func (n *Node) pluginCompactionLive(id string, now time.Time) *proto.SessionLive
 // wakeCompactionLive lets a compaction report update its watched session now, rather than at the next live tick.
 func (n *Node) wakeCompactionLive(id string) {
 	n.mu.Lock()
-	w := n.watches[id]
+	w := n.watchBook.ActiveValue(id)
 	n.mu.Unlock()
 	if w != nil {
 		go n.pumpLive(w)
@@ -108,10 +109,12 @@ func (n *Node) livePane(id string) string {
 func (n *Node) readLive(ctx context.Context, pane string) (*proto.SessionLive, bool) {
 	rctx, cancel := context.WithTimeout(ctx, claude.LiveReadTimeout)
 	defer cancel()
+	before := n.books().Picks().BeforeRead(pane)
 	text, err := n.readPane(rctx, pane, "visible", claude.LiveLines)
 	if err != nil {
 		return nil, false
 	}
+	n.correctMode(pane, before, text)
 	l, ok := claude.ParseStatus(text)
 	if !ok {
 		return nil, true

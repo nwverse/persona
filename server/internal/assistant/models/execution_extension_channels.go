@@ -147,7 +147,7 @@ func validateExtensionChannelSpec(channelName string, spec assistantwire.Extensi
 		ModelPolicy: spec.ModelPolicy,
 		Quota:       spec.Quota,
 	}
-	if err := checkChannel(checkCfg); err != nil {
+	if err := checkChannel(checkCfg, true); err != nil {
 		return err
 	}
 	for _, da := range spec.DefaultAliases {
@@ -415,10 +415,13 @@ func (s *Component) AdoptExtensionChannel(ctx context.Context, name string, req 
 		}
 	}
 	c.Share, c.Delivery = cmp.Or(c.Share, ShareAll), cmp.Or(c.Delivery, proto.DeliveryOnDemand)
-	if err := checkChannel(c.View(caps)); err != nil {
+	if err := checkChannel(c.View(caps), true); err != nil {
 		return err
 	}
-	if err := checkChannelRuns(c, r, caps, req.ReplaceLaunchers); err != nil {
+	if err := checkStoredChannelProxy(c); err != nil {
+		return err
+	}
+	if err := s.checkChannelRuns(c, r, caps, req.ReplaceLaunchers); err != nil {
 		return err
 	}
 
@@ -686,10 +689,13 @@ func (s *Component) applyExtensionSyncResult(
 	candidate := c.upgradeLegacy(caps)
 	candidate.AliasNames = slices.Clone(candidate.AliasNames)
 	mergeExtensionChannelSpec(&candidate, *desc, spec, false)
-	if verr := checkChannel(candidate.View(caps)); verr != nil {
+	if verr := checkChannel(candidate.View(caps), true); verr != nil {
 		return degrade(proto.ChannelDegradedInvalidSpec, verr.Error())
 	}
-	if verr := checkChannelRuns(candidate, r, caps, nil); verr != nil {
+	if verr := checkStoredChannelProxy(candidate); verr != nil {
+		return degrade(proto.ChannelDegradedInvalidSpec, verr.Error())
+	}
+	if verr := s.checkChannelRuns(candidate, r, caps, nil); verr != nil {
 		return degrade(proto.ChannelDegradedInvalidSpec, verr.Error())
 	}
 

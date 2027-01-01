@@ -97,7 +97,7 @@ export const cancelOperation = (id: string, manager?: string) => orGone(api<unkn
 
 /** Starts installing (or upgrading) a market's extension: download and checks in the background. */
 export const startFromMarket = (market: string, extension: string, manager?: string) =>
-  api<Accepted>(`${extRoot()}/-/catalog/preview`, { method: "POST", json: { market, extension, plugin: extension, async: true }, headers: stampedHeaders(manager) }).then((r) => track(r.operation, manager));
+  api<Accepted>(`${extRoot()}/-/catalog/preview`, { method: "POST", json: { market, extension, async: true }, headers: stampedHeaders(manager) }).then((r) => track(r.operation, manager));
 /** The user agreed to the preview: the same operation goes on. */
 export const agreeTo = (pv: MarketPreview, upgradeOf?: string, manager?: string) =>
   api<Accepted>(pv.rename_from || upgradeOf ? `${extRoot()}/${enc(pv.rename_from || upgradeOf!)}/-/upgrade` : `${extRoot()}/-/install`, {
@@ -304,6 +304,7 @@ export function toolLines(s: ExtensionOpStep): ToolLine[] {
 
 /** Why a failed operation stopped, in words: the hub's error, led by what its code means when the page knows it. */
 export function opError(o: ExtensionOperation): string {
+  if (o.error_code === "storage_choice_required") return t("settings-extensionmarket.choice_required");
   if (!o.error) return "";
   if (o.error_code === "tools_failed") return t("lib-extension-operations.tools_failed", { error: o.error });
   return t("settings-extensionmarket.op_error", { error: o.error });

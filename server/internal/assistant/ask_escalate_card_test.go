@@ -6,13 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
-	"testing"
-	"time"
-
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"strings"
+	"testing"
+	"time"
 )
 
 func TestAskEscalateUnattendedCard(t *testing.T) {
@@ -24,13 +26,13 @@ func TestAskEscalateUnattendedCard(t *testing.T) {
 		{"urgent", "only_owner_knows", assistantwire.LevelP0, "todo_id", false}, // a card's id passed as todo_id is that card
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e, ix := unattendedPermissionEnv(t, OriginTask)
+			e, ix := unattendedPermissionEnv(t, conversationhistory.OriginTask)
 			pushQuietFor(t, e.s, true)
 			done := e.raise(ix)
 			t.Cleanup(func() {
 				_ = e.s.resolve(ix.ID, proto.Resolution{Dismiss: true})
 			})
-			first := e.noticeWith("conv1", "interaction_id="+ix.ID)
+			first := e.noticeIn("conv1", "interaction_id="+ix.ID)
 			wakeID := prompts.RelayMessageID(first)
 			if wakeID == "" || !e.lastShown(ix.ID).Delegating || e.pushesOf(ix.ID) != 0 {
 				t.Fatal("unattended approval did not stay with its reviewer")
@@ -51,17 +53,16 @@ func TestAskEscalateUnattendedCard(t *testing.T) {
 			if len(events) != 1 || events[0]["card"] != ix.ID || events[0]["held"] != tc.held {
 				t.Fatalf("wrong escalation ledger: %+v", events)
 			}
-			e.s.relays.mu.Lock()
-			wake := e.s.relays.st.CardWakes[wakeID]
-			e.s.relays.mu.Unlock()
+			rs := relayNow(t, e.s)
+			wake := rs.CardWakes[wakeID]
 			if !wake.Done {
 				t.Fatal("handoff left an active reviewer wake")
 			}
-			if _, err := e.s.answeredApproval(context.Background(), "", "conv1", ix, true, "Reviewed before handoff"); err == nil {
+			if _, err := e.s.answeredApproval(context.Background(), "", "conv1", ix, true, e.s.handedTo("conv1"), "Reviewed before handoff"); err == nil {
 				t.Fatal("an answer admitted before the handoff could still approve the card")
 			}
 			e.f.setItems(cardWakeInput(first), proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Done."})
-			e.s.recoverCardWakes(context.Background(), "server", proto.Session{SessionID: "conv1", Status: proto.StatusIdle})
+			e.s.recoverCardWakes(context.Background(), "server", proto.Session{SessionID: "conv1", Status: proto.StatusIdle}, false)
 			if got := len(e.f.noticesTo("conv1")); got != 1 || len(queuedRelays(e.s, "conv1")) != 0 {
 				t.Fatalf("handoff woke the reviewer again: %d notices", got)
 			}
@@ -97,12 +98,12 @@ func TestAskEscalateResumableCardStaysWithOwner(t *testing.T) {
 	answerOf(t, done)
 
 	s2 := newRestartedService(t, Options{Hub: e.f, Store: func() Store { return database }, Logf: testLogf(t), Devices: e.d})
-	s2.restoreInteractions(t.Context())
+	s2.RestoreInteractions(t.Context())
 	shown, ok := s2.pendingIx(ix.ID)
 	if !ok || shown.Delegating || shown.Delegate == nil || shown.Delegate.Reason != "Owner choice" || shown.Delegate.Recommend != "Allow" {
 		t.Fatalf("restarted card lost the owner's handoff: %+v", shown)
 	}
-	if _, routed := s2.routedTo(ix.ID, "conv1", true); routed {
+	if _, routed := s2.fleet.cards.AnswersFrom(ix.ID, "conv1", true); routed {
 		t.Fatal("the owner card returned to the reviewer after restart")
 	}
 
@@ -133,16 +134,13 @@ func testAskEscalateDropsDeferredReviewerRetry(t *testing.T, legacy bool) {
 	ctx := t.Context()
 	ix := askPermission("ix_deferred_retry", "worker-1")
 	now := time.Now()
-	route := &askRoute{ladder: []string{"side-chat"}, routedAt: now, standaloneUntil: ix.ExpiresAt}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[ix.ID] = &pending{ix: ix, route: route}
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: ix, Route: cardbooktest.ReviewedBy("", "", "side-chat", 0, now)})
 	wake := routedWake{To: "side-chat", Card: ix.ID, At: now}
 	wakeCtx := context.WithValue(ctx, routedWakeKey{}, wake)
 	const once = "card-retry"
 	if legacy {
-		msg := relayMsg{Card: ix.ID, At: now}
-		if err := s.keepCardWakes(ctx, map[string]cardWake{once: {To: wake.To, Msg: msg}}); err != nil {
+		msg := relay.Message{Card: ix.ID, At: now}
+		if err := s.keepCardWakes(ctx, map[string]relay.CardWake{once: {To: wake.To, Msg: msg}}); err != nil {
 			t.Fatal(err)
 		}
 		wakeCtx = ctx
@@ -158,7 +156,7 @@ func testAskEscalateDropsDeferredReviewerRetry(t *testing.T, legacy bool) {
 		t.Fatal(err)
 	}
 	active := activatePair(t, database)
-	if err := s.drainLogicalInput(ctx, database, active); !errors.Is(err, errStandalonePermissionStale) {
+	if err := s.logicalHistory().DrainLogicalInput(ctx, database, active); !errors.Is(err, errStandalonePermissionStale) {
 		t.Fatalf("deferred retry dispatch = %v, want stale card", err)
 	}
 	if got := f.noticesTo("target-chat"); len(got) != 0 {
@@ -183,9 +181,7 @@ func TestOwnerApprovalRefusalNamesStandaloneInteraction(t *testing.T) {
 	e.f.withQueue(ix)
 	// A retained route can reach the owner-only answer check even though current
 	// internal-card admission filters out this kind of permission.
-	e.s.fleet.mu.Lock()
-	e.s.ixMapLocked()[ix.ID] = &pending{ix: ix, route: &askRoute{ladder: []string{"lead1"}}}
-	e.s.fleet.mu.Unlock()
+	pendCard(e.s, cardbooktest.Card{Ix: ix, Route: cardbooktest.HeldBy("", "", nil, []string{"lead1"}, time.Now())})
 	_, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{
 		"machine": ix.MachineID, "session_id": ix.SessionID, "interaction_id": ix.ID, "allow": true,
 	})
@@ -213,20 +209,18 @@ func TestAskEscalateCardChecksCurrentReviewer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ix := askPermission("ix_candidate", "worker-1")
 			ix.Delegating = true
-			p := &pending{ix: ix, claimed: tc.claimed, told: tc.told, route: &askRoute{ladder: []string{tc.holder}}}
+			card := cardbooktest.Card{Ix: ix, Claimed: tc.claimed, Told: tc.told, Route: cardbooktest.HeldBy("", "", nil, []string{tc.holder}, time.Now())}
 			want := "not a pending card held by you"
 			switch tc.name {
 			case "expired":
-				p.ix.ExpiresAt = p.ix.CreatedAt
+				card.Ix.ExpiresAt = ix.CreatedAt
 			case "unrouted":
-				p.route = nil
+				card.Route = nil
 			case "task card":
-				p.route.todo = e.todo.ID
+				card.Route = cardbooktest.HeldBy(e.todo.ID, "", nil, []string{tc.holder}, time.Now())
 				want = "escalate with todo_id " + e.todo.ID
 			}
-			e.s.fleet.mu.Lock()
-			e.s.ixMapLocked()[ix.ID] = p
-			e.s.fleet.mu.Unlock()
+			pendCard(e.s, card)
 			for _, sel := range []string{"interaction_id", "todo_id"} { // a card's id passed as todo_id is held to the same checks
 				if _, err := runJSON(t, e.s, tc.caller, "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", sel: ix.ID, "reason": "Owner choice"}); err == nil || !strings.Contains(err.Error(), want) {
 					t.Fatalf("escalation refusal with %s = %v, want %q", sel, err, want)

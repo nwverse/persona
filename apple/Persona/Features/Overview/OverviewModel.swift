@@ -681,6 +681,7 @@ struct OverviewDeps {
                 id: m.ref.path,
                 name: m.name,
                 online: m.online,
+                timedOut: NodeHealth.connectionTimedOut(m),
                 cores: m.system?.cores,
                 memory: m.system?.memory,
                 metrics: latestMetrics[m.ref]
@@ -1226,9 +1227,8 @@ nonisolated enum OverviewScheduleNormalizer {
         var items: [OverviewNeedsYouItem] = []
 
         for ix in interactions where !ix.isDisplayMirror && !ix.supervisorHeld {
-            let title = ix.sessionTitle?.isEmpty == false
-                ? ix.sessionTitle!
-                : (ix.cwd.map { URL(fileURLWithPath: $0).lastPathComponent } ?? String(localized: "Agent"))
+            let title = ix.botName ?? (ix.sessionTitle?.isEmpty == false ? ix.sessionTitle : nil)
+                ?? (ix.cwd.map { URL(fileURLWithPath: $0).lastPathComponent } ?? String(localized: "Agent"))
             let ask = ix.askLine(includeToolName: false) ?? ix.summary ?? ix.questions?.first?.question ?? ix.title
             items.append(OverviewNeedsYouItem(
                 id: "interaction:\(ix.id)",

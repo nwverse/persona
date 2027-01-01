@@ -5,6 +5,9 @@ package node
 import (
 	"context"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	desktopws "github.com/nwverse/persona/server/internal/node/taskworkspace/desktop"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,9 +53,9 @@ func TestCodexHistoryAsksAfterUserReply(test *testing.T) {
 					test.Fatalf("append rollout: write %v, close %v", writeErr, err)
 				}
 				node.mu.Lock()
-				if meta, ok := node.metas[path]; ok {
+				if meta, ok := node.transcriptMetaCache.Metas().Get(path); ok {
 					meta.readAt = time.Time{}
-					node.metas[path] = meta
+					node.transcriptMetaCache.Metas().Put(path, meta)
 				}
 				node.mu.Unlock()
 			}
@@ -85,7 +88,7 @@ func TestCodexHistoryAsksAfterUserReply(test *testing.T) {
 			appendEvents(turnEvent(8, "task_complete"))
 			check("reread after completion", node, "")
 			restarted := remoteTestNode(test)
-			restarted.configureCodex(proto.CodexConfig{Homes: []string{home}, LegacyHome: home})
+			restarted.codexPool.Configure(proto.CodexConfig{Homes: []string{home}, LegacyHome: home})
 			check("rediscovery after restart", restarted, "")
 		})
 	}
@@ -105,8 +108,8 @@ func TestCodexHistoryAsksUnknownWithoutReadableMetadata(test *testing.T) {
 		}
 	}
 	check("unparseable rollout", cachedSessions(node))
-	pass := newCodexListPass()
-	pass.stats[path] = codexStat{err: os.ErrPermission}
+	pass := newListRound()
+	pass.fs.stats[path] = codexStat{err: os.ErrPermission}
 	check("failed stat", node.sessionListIn(context.Background(), false, pass))
 }
 
@@ -140,7 +143,7 @@ func TestCodexAppChatsAreListedLikeTheSidebar(t *testing.T) {
 	if chat.AsksRead || chat.Asks != "" {
 		t.Fatalf("chat without a rollout: AsksRead = %t, Asks = %q; want unknown asks", chat.AsksRead, chat.Asks)
 	}
-	if chat.AgentName != "Codex App" || chat.SpaceKind != "codex_app" || chat.SpaceID != codexDesktopProjectID(canonicalCodexHome(home, ""), "p1") {
+	if chat.AgentName != "Codex App" || chat.SpaceKind != "codex_app" || chat.SpaceID != desktopws.ProjectID(canonicalCodexHome(home, ""), "p1") {
 		t.Fatalf("chat placed as %q %q %q, want in its project", chat.AgentName, chat.SpaceKind, chat.SpaceID)
 	}
 	if chat.Capabilities.Send {
@@ -153,8 +156,8 @@ func TestCodexAppChatsAreListedLikeTheSidebar(t *testing.T) {
 	if o := rows[appOld]; !strings.HasPrefix(o.SpaceID, "codex-chats:") || o.SpaceName != "Codex 对话" { // i18n-ignore: the node's space name
 		t.Fatalf("the chat in no project is placed in %q %q", o.SpaceID, o.SpaceName)
 	}
-	if src, _ := n.codexSource(rows[appOld].SessionID); src.path != resolved(t, old) { // the node names it resolved (#9138)
-		t.Fatalf("the old chat reads %q, want its rollout", src.path)
+	if src, _ := n.codexPool.Source(rows[appOld].SessionID); src.Path() != resolved(t, old) { // the node names it resolved (#9138)
+		t.Fatalf("the old chat reads %q, want its rollout", src.Path())
 	}
 }
 
@@ -172,7 +175,7 @@ func TestPaginatedOpeningPromptIsOnlyAListTitle(t *testing.T) {
 	writeCodexHistory(t, home, []historyTurn{{thread: appChat, id: "turn-1", status: "completed",
 		ordinal: 1, items: [][2]string{userItem("u1", prompt)}}})
 
-	live, ok := codexPaginatedThreadOf(codexSource{home: home, thread: appChat})
+	live, ok := codexPaginatedThreadOf(codexdaemon.NewSource(home, appChat, ""))
 	if !ok || live.Title != want {
 		t.Errorf("live title: found %t, got %d bytes, want %d bytes", ok, len(live.Title), len(want))
 	}
@@ -218,11 +221,9 @@ func TestCodexAppStateReadOncePerList(t *testing.T) {
 	if out, err := exec.Command(sqlite, filepath.Join(home, "state_5.sqlite"), sql).CombinedOutput(); err != nil {
 		t.Fatalf("sqlite3: %v: %s", err, out)
 	}
-	codexAppDBs.Lock()
-	clear(codexAppDBs.byHome)
-	codexAppDBs.Unlock()
+	appdb.StateRows.Reset()
 	n := remoteTestNode(t)
-	n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
 	if rows := rowsByThread(n.codexSessions(map[string]bool{})); len(rows) != len(ids) {
 		t.Fatalf("rows = %v, want the %d chats", rows, len(ids))
 	}
@@ -253,7 +254,7 @@ func TestCodexAppChatWithoutRolloutSendsThroughTheApp(t *testing.T) {
 	project := t.TempDir()
 	writeCodexApp(t, home, project, codexAppSchema+codexAppRow(appChat, "", project, "Alpha chat", time.Now(), 0))
 	n := remoteTestNode(t)
-	n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
 
 	var chat proto.Session
 	for _, s := range n.codexSessions(map[string]bool{}) {
@@ -264,7 +265,7 @@ func TestCodexAppChatWithoutRolloutSendsThroughTheApp(t *testing.T) {
 	if chat.SessionID == "" || !chat.Capabilities.Send || chat.ReadOnlyReason != "" || chat.SpaceKind != "codex_app" {
 		t.Fatalf("chat = %+v", chat)
 	}
-	if err := n.sendCodex(context.Background(), chat.SessionID, "hello", nil); err != nil {
+	if err := n.codexPool.Send(context.Background(), chat.SessionID, "hello", nil); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -298,7 +299,7 @@ func TestCodexAppDatabaseItCannotReadListsNothingMore(t *testing.T) {
 }
 
 // A chat the App keeps in no project, in the folder the App made for it, is under "Codex chats" as in the App's sidebar
-// (placeCodexDesktop, docs/integrations/codex.md), and so are its subagents; a chat in a project stays in it.
+// (placeCodexDesktopIn, docs/integrations/codex.md), and so are its subagents; a chat in a project stays in it.
 func TestCodexAppChatsInNoProjectAreUnderCodexChats(t *testing.T) {
 	n := remoteTestNode(t)
 	home := n.codexHome()
@@ -329,7 +330,7 @@ func TestCodexAppChatsInNoProjectAreUnderCodexChats(t *testing.T) {
 	if !rows[sub].IsSubagent {
 		t.Fatal("the subagent is not marked as one")
 	}
-	if r := rows[appChat]; r.SpaceID != codexDesktopProjectID(canonicalCodexHome(home, ""), "p1") {
+	if r := rows[appChat]; r.SpaceID != desktopws.ProjectID(canonicalCodexHome(home, ""), "p1") {
 		t.Fatalf("the chat in a project is placed in %q", r.SpaceID)
 	}
 }

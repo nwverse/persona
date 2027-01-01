@@ -41,8 +41,8 @@ func newOwnerTmuxTestNode(t *testing.T, status, plain, ansi string, withInbox, w
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
 	shortPeerWait(t, 2*time.Second)
-	withSubmitGrace(t, 20*time.Millisecond)
-	withSubmitWindow(t, 2*time.Second, 20*time.Millisecond)
+	n.claudeTiming.Grace = 20 * time.Millisecond
+	n.claudeTiming.Window, n.claudeTiming.Poll = 2*time.Second, 20*time.Millisecond
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 
 	transcript := bgTranscript(t, home, home, sidA, "plan")
@@ -60,7 +60,7 @@ func newOwnerTmuxTestNode(t *testing.T, status, plain, ansi string, withInbox, w
 
 	var plugin *fakePlugin
 	if withPlugin {
-		shortPluginWaits(t)
+		shortPluginWaits(n)
 		plugin = startFakePlugin(t, pluginSocket(t, n), sidA, transcript, "submit")
 		waitPolling(t, n, sidA)
 	}

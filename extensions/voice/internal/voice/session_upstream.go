@@ -136,7 +136,7 @@ func (c *conversation) connect(woken bool) error {
 		} else if c.version >= 2 {
 			ready["protocol"], ready["features"], ready["target"] = infoProtocol, features, c.target.frame()
 			if c.outboundCall != nil {
-				ready["call_id"] = c.outboundCall.callRef
+				ready["call_id"] = c.outboundCall.packet.Call
 				if line := c.outboundCall.openingLine(); line != "" {
 					ready["opening_line"] = line
 				}
@@ -375,7 +375,7 @@ func startUpstream(ctx context.Context, up upLink, w wire, p *Provider, s sessio
 				return e.rate, nil
 			case evError:
 				_ = up.CloseNow()
-				var err error = &sessionRefused{code: e.code, param: e.param, text: e.text}
+				var err error = &sessionRefused{code: e.code, param: redactSecret(e.param, p.Key), text: redactSecret(e.text, p.Key)}
 				if e.code == codeUpstreamUnavailable {
 					err = &upstreamError{code: codeUpstreamUnavailable, err: err}
 				}
@@ -523,7 +523,7 @@ func dialUpstream(ctx context.Context, p *Provider, w wire, model string) (upLin
 	opts := &websocket.DialOptions{HTTPHeader: header, HTTPClient: p.httpClient()}
 	up, res, err := websocket.Dial(ctx, u, opts)
 	if err != nil {
-		return nil, dialError(err, res)
+		return nil, dialError(err, res, key)
 	}
 	up.SetReadLimit(16 << 20)
 	return up, nil
@@ -578,8 +578,9 @@ func (c *conversation) toolMode(tools []string) string {
 	return ""
 }
 
-// dialError adds what the service answered to a refused handshake (the library keeps the first KB of its body).
-func dialError(err error, res *http.Response) error {
+// dialError adds what the service answered to a refused handshake (the library keeps the first KB of its body),
+// with any credential the service echoed back redacted.
+func dialError(err error, res *http.Response, secrets ...string) error {
 	if res == nil {
 		return err
 	}
@@ -596,6 +597,7 @@ func dialError(err error, res *http.Response) error {
 	if json.Unmarshal(raw, &e) == nil && e.Error.Message != "" {
 		msg = e.Error.Message
 	}
+	msg = redactSecret(msg, secrets...)
 	err = fmt.Errorf("HTTP %d", res.StatusCode)
 	if msg != "" {
 		err = fmt.Errorf("HTTP %d: %s", res.StatusCode, clipRunes(msg, 200))
@@ -739,22 +741,23 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 		}
 		return e.audio
 	case evUser:
+		now := clock()
 		if c.tts != nil && strings.TrimSpace(e.text) != "" {
-			c.confirmCutIn(time.Now(), "their caption") // before the drop of the cut reply's text ends below
+			c.confirmCutIn(now, "their caption") // before the drop of the cut reply's text ends below
 		}
 		c.dropAudio, c.cutAt, c.silencedTurn = false, time.Time{}, false
 		if c.tts != nil && !c.turnsEnd {
 			c.ttsDropText = false
 		}
-		spoke := c.spokeAt(time.Now()) // by the user's words before these
-		if strings.TrimSpace(e.text) != "" {
-			c.gate.user = time.Now()
-			c.gate.caption, c.userAt = c.gate.user, c.gate.user
-			if !c.gate.echoes && c.runs != nil {
-				c.runs.lateWords(c.gate.user) // a handover the gate refused before this caption came (send.go)
+		spoke := c.spokeAt(now) // by the user's words before these
+		if strings.TrimSpace(e.text) != "" && !c.captionLineEchoed(now, spoke) {
+			c.gate.user = now
+			c.gate.caption, c.userAt = now, now
+			if c.runs != nil {
+				c.runs.lateWords(now) // a handover the gate refused before this caption came (send.go)
 			}
 		}
-		c.userLineDone(c.userText(e.text, e.replace, e.final, spoke)) // a line the service ends itself (codex)
+		c.userLineDone(c.userTextAt(now, e.text, e.replace, e.final, spoke)) // a line the service ends itself (codex)
 	case evAssistant:
 		if c.silencedTurn {
 			return nil
@@ -808,9 +811,8 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 	case evTurnEnd:
 		wasSilenced := c.silencedTurn
 		c.dropAudio, c.cutAt, c.silencedTurn = false, time.Time{}, false
-		c.turnsEnd = true
+		c.turnsEnd, c.replying = true, false
 		c.avatarTagsReset()
-		c.replying = false
 		if c.createOwed {
 			c.createOwed = false
 			go c.sendUp(gen, responseCreate)
@@ -825,9 +827,7 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 			wasCut := c.ttsDropText || (e.id != "" && e.id == c.ttsCutReply)
 			hadTurn := c.ttsReplyHadTurn || c.ttsCurGen != 0
 			c.endTTSTextLocked()
-			c.ttsReplyHadTurn = false
-			c.ttsDropText = false
-			c.ttsCutReply = ""
+			c.ttsReplyHadTurn, c.ttsDropText, c.ttsCutReply = false, false, ""
 			if !hadTurn && !wasCut && !wasSilenced && e.id != "" && e.id == c.reply && !c.replyVoiced {
 				c.markSilentLocked(e.id)
 			}
@@ -899,15 +899,20 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 		if c.tools() {
 			c.logf("delegation %s: made in session %d, waiting %v for its function call", e.id, sessionNo(gen), toolCallWait)
 			id, text := e.id, e.text
-			c.pending[id] = time.AfterFunc(toolCallWait, func() {
+			if old := c.pending[id]; old != nil {
+				old.Stop()
+			}
+			var timer *time.Timer
+			timer = time.AfterFunc(toolCallWait, func() {
 				c.mu.Lock()
 				defer c.mu.Unlock()
-				if _, ok := c.pending[id]; ok && !c.closed {
+				if c.pending[id] == timer && !c.closed {
 					delete(c.pending, id)
 					c.logf("delegation %s: no function call came: handed over as it is", id)
 					c.startTask(id, text, at, reply)
 				}
 			})
+			c.pending[id] = timer
 			return nil
 		}
 		c.logf("delegation %s: made in session %d", e.id, sessionNo(gen))
@@ -941,9 +946,10 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 			}
 		}
 	case evError:
-		c.logf("upstream: session error (%s, %s): %s", e.code, firstNonEmpty(e.param, "-"), clipRunes(e.text, errorRunes))
+		param, text := c.redact(e.param), c.redact(e.text)
+		c.logf("upstream: session error (%s, %s): %s", e.code, firstNonEmpty(param, "-"), clipRunes(text, errorRunes))
 		if e.code == codeUpstreamUnavailable {
-			c.down.session, c.down.text = sessionNo(gen), clipRunes(e.text, errorRunes)
+			c.down.session, c.down.text = sessionNo(gen), clipRunes(text, errorRunes)
 		}
 		c.serviceRefused(e)
 	}
@@ -954,21 +960,25 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 func (c *conversation) sendUp(gen int, frames ...any) bool {
 	c.mu.Lock()
 	up, cur, ready := c.up, c.gen, c.ready
-	if ready && up != nil && (gen < 0 || gen == cur) && c.replying {
-		// A response.create while a reply is under way is refused: it goes when that reply is over (evTurnEnd).
-		frames = slices.DeleteFunc(slices.Clone(frames), func(f any) bool {
-			if isResponseCreate(f) {
-				c.createOwed = true
-				return true
-			}
-			return false
-		})
-	}
 	c.mu.Unlock()
 	if !ready || up == nil || (gen >= 0 && gen != cur) {
 		return false
 	}
 	for _, f := range frames {
+		if isResponseCreate(f) {
+			c.mu.Lock()
+			ok, rep := c.ready && c.up == up && c.gen == cur, c.replying
+			if ok && rep { // deferred until evTurnEnd only after preceding frames succeed
+				c.createOwed = true
+			}
+			c.mu.Unlock()
+			if !ok {
+				return false
+			}
+			if rep {
+				continue
+			}
+		}
 		if err := c.writeUp(up, f); err != nil {
 			return false
 		}
@@ -995,7 +1005,7 @@ func (c *conversation) lost(gen int, why error) {
 	if !c.connectedAt.IsZero() {
 		held = time.Since(c.connectedAt).Round(time.Second)
 	}
-	c.logf("upstream: session %d lost after %v: %v", sessionNo(gen), held, why)
+	c.logf("upstream: session %d lost after %v: %s", sessionNo(gen), held, c.redact(why.Error()))
 	if c.dictation {
 		down, text := c.down.session == sessionNo(gen), c.down.text
 		c.mu.Unlock()
@@ -1007,9 +1017,7 @@ func (c *conversation) lost(gen int, why error) {
 	}
 	if c.reconnects >= maxReconnects {
 		if c.tts != nil {
-			c.ttsDropText = false
-			c.ttsCutReply = ""
-			c.ttsCutAt = time.Time{}
+			c.ttsDropText, c.ttsCutReply, c.ttsCutAt = false, "", time.Time{}
 			c.cancelTTSLocked(false)
 		}
 		c.closeReply(true)
@@ -1027,8 +1035,7 @@ func (c *conversation) lost(gen int, why error) {
 	}
 	c.reconnects++
 	c.count(func(l *callLog) { l.reconnects++ })
-	c.gen++
-	c.ready = false
+	c.gen, c.ready = c.gen+1, false
 	c.cancelMeetingHoldingLocked()
 	c.cancelUnvoicedHoldingTurnLocked()
 	c.replying, c.createOwed = false, false // that session's reply, and what waited on it
@@ -1041,8 +1048,7 @@ func (c *conversation) lost(gen int, why error) {
 	clear(c.unacked) // that session's: an ack or refusal of it never comes
 	c.pace.drop(time.Now())
 	if c.tts != nil {
-		c.ttsDropText = false
-		c.ttsCutReply = ""
+		c.ttsDropText, c.ttsCutReply = false, ""
 		c.cancelTTSLocked(false)
 	}
 	c.clearApp()
@@ -1078,8 +1084,8 @@ func (c *conversation) lost(gen int, why error) {
 			if c.ctx.Err() != nil {
 				return
 			}
-			c.logf("reconnect (try %d of 3) failed: %s", attempt+1, failure(err))
+			c.logf("reconnect (try %d of 3) failed: %s", attempt+1, c.redact(failure(err)))
 		}
-		c.failCode(firstNonEmpty(upstreamCode(err), codeUpstreamFailed), "语音连接断了，重连没成功："+err.Error(), true)
+		c.failCode(firstNonEmpty(upstreamCode(err), codeUpstreamFailed), "语音连接断了，重连没成功："+c.redact(err.Error()), true)
 	}()
 }

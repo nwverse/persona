@@ -107,25 +107,6 @@ func CleanText(text string) string {
 	return textfmt.Clip(ReplyText(text), 2800)
 }
 
-// PermissionRank assigns an explicit privilege rank to every supported permission mode.
-// Unknown modes fail closed with (-1, false).
-func PermissionRank(mode string) (int, bool) {
-	switch mode {
-	case "plan":
-		return 0, true
-	case "default":
-		return 1, true
-	case "acceptEdits":
-		return 2, true
-	case "auto":
-		return 3, true
-	case "bypassPermissions":
-		return 4, true
-	default:
-		return -1, false
-	}
-}
-
 // FormatWaitShort formats a compact wait duration such as "15s", "2m", or "1m30s".
 func FormatWaitShort(d time.Duration) string {
 	d = d.Round(time.Second)
@@ -157,7 +138,7 @@ func A2AStopped(sess proto.Session) bool {
 
 // A2AIdle reports whether sess is live, not starting, not compacting, has no input waiting in a queue, and is idle/done.
 func A2AIdle(sess proto.Session) bool {
-	return !sess.Starting && !sess.Compaction.Running() && sess.QueuedRelayed == 0 && len(proto.WaitingQueued(sess)) == 0 &&
+	return !sess.Starting && !sess.Compaction.Running() && sess.QueuedRelayed == 0 && proto.WaitingQueuedCount(sess) == 0 &&
 		(sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone)
 }
 
@@ -485,7 +466,7 @@ func A2AResumeAllowed(sess proto.Session, allowSubagent bool) bool {
 
 // A2AAssistantWakeAllowed reports whether an offline assistant conversation may be woken on send.
 func A2AAssistantWakeAllowed(sess proto.Session, sendable bool) bool {
-	return sess.Assistant && sess.Status == proto.StatusOffline && !sess.Starting && sess.QueuedRelayed == 0 && len(proto.WaitingQueued(sess)) == 0 &&
+	return sess.Assistant && sess.Status == proto.StatusOffline && !sess.Starting && sess.QueuedRelayed == 0 && proto.WaitingQueuedCount(sess) == 0 &&
 		sendable && !A2AStopped(sess)
 }
 
@@ -563,36 +544,6 @@ func A2ABaseURL(raw string) *url.URL {
 		return nil
 	}
 	return u
-}
-
-// ResolveLaunchPermissionMode validates an explicit permission_mode on an A2A launch against
-// live node-attested caller permission evidence, wrapping invalid errors with errInvalid.
-func ResolveLaunchPermissionMode(requested string, proofValid bool, proofSession, callerSession, proofClass string, errInvalid error) (string, error) {
-	requested = strings.TrimSpace(requested)
-	reqRank, ok := PermissionRank(requested)
-	if !ok || !slices.Contains(proto.PermissionModes, requested) {
-		return "", fmt.Errorf("%w: unsupported permission_mode %q", errInvalid, requested)
-	}
-	if reqRank == 0 {
-		return "plan", nil
-	}
-	if !proofValid || proofSession != callerSession {
-		return "", fmt.Errorf("%w: cannot start a subagent with permission_mode %q because this session is currently in read-only (plan) mode or its current permission level could not be verified; a subagent cannot have higher permissions than its caller. Omit permission_mode or use \"plan\", or switch this session to full access (bypassPermissions) and retry to start a full-access subagent", errInvalid, requested)
-	}
-	maxRank := -1
-	switch proofClass {
-	case "prompting":
-		maxRank = 1 // "default"
-	case "bypass":
-		maxRank = 4 // "bypassPermissions"
-	}
-	if reqRank > maxRank {
-		if proofClass == "prompting" {
-			return "", fmt.Errorf("%w: cannot start a subagent with permission_mode %q because this session currently runs with approval prompts (not full access); a subagent cannot have higher permissions than its caller. Use permission_mode \"default\" or \"plan\" (or omit permission_mode), or switch this session to full access (bypassPermissions) first to start a full-access subagent", errInvalid, requested)
-		}
-		return "", fmt.Errorf("%w: cannot start a subagent with permission_mode %q because this session's current permission level does not permit it; a subagent cannot have higher permissions than its caller. Omit permission_mode or use \"plan\", or switch this session to full access (bypassPermissions) first", errInvalid, requested)
-	}
-	return requested, nil
 }
 
 // ValidateA2ALaunchParams validates deterministic A2A launch request inputs and normalizes

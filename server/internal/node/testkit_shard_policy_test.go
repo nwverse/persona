@@ -18,8 +18,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/larkgate/approval"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -41,8 +45,8 @@ func readCardBypassNode(t *testing.T, cfg proto.AssistantLark) (*Node, *fakeHub)
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	n.setPolicy(cfg, time.Now().Add(time.Hour))
-	n.processes.Register(testThread, "", &assistantProc{id: testThread, agent: "claude", exited: make(chan struct{})})
-	n.persistModes(testThread, proto.ModeBypass, "")
+	n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude"}))
+	n.writeModes(testThread, "", proto.ModeBypass, "", false, false)
 	fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(false)} }
 	return n, fh
 }
@@ -50,13 +54,6 @@ func readCardBypassNode(t *testing.T, cfg proto.AssistantLark) (*Node, *fakeHub)
 func (n *Node) hookReport(pane, event, conv string) map[string]any {
 	in, _ := json.Marshal(nodeclient.AgyReport{Event: event, Conversation: conv})
 	return n.agyHookKind(sockRequest{Kind: nodeclient.AgyHookKind, Pane: pane, Input: in})
-}
-
-func larkCLIActor(args []string) string {
-	if r := larkGateRules(); r != nil {
-		return r.ActorLabel(args)
-	}
-	return ""
 }
 
 // needsLarkGateForCommand skips only subtests whose command exercises lark-cli when the lark module is absent, so
@@ -103,19 +100,19 @@ func newBypassScriptPolicyTestNode(t *testing.T, policy proto.CommandGatePolicy,
 	n, fh := readCardBypassNode(t, cfg)
 	n.home = home
 	n.dir = filepath.Join(home, ".persona")
-	n.persistModes(testThread, mode, "")
-	n.larkRisks = map[string]string{
+	n.writeModes(testThread, "", mode, "", false, false)
+	knowsRisks(t, n, map[string]string{
 		"\x00im +chat-messages-list": "read",
 		"\x00auth status":            "read",
 		"\x00im +messages-send":      "write",
 		"\x00im +messages-reply":     "write",
-	}
+	})
 	return n, fh, home, work
 }
 
-func autoApproveCheck(t *testing.T, n *Node, cwd, cmd string) larkCheckOutcome {
+func autoApproveCheck(t *testing.T, n *Node, cwd, cmd string) approval.Outcome {
 	t.Helper()
-	res, err := n.larkCheckOutcome(context.Background(), testThread, cwd, cmd,
+	res, err := n.commandGate().Evaluate(context.Background(), testThread, cwd, cmd,
 		proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil {
 		t.Fatal(err)
@@ -124,17 +121,17 @@ func autoApproveCheck(t *testing.T, n *Node, cwd, cmd string) larkCheckOutcome {
 }
 
 func (n *Node) editPolicy(edit func(*proto.AssistantLark)) {
-	snapshot := n.policy.Snapshot()
+	snapshot := n.commands.Policy().Snapshot()
 	cfg := snapshot.Config()
 	edit(&cfg)
-	n.policy.Publish(snapshot, cfg, snapshot.FetchedAt())
+	n.commands.Policy().Publish(snapshot, cfg, snapshot.FetchedAt())
 }
 
-func (n *Node) policyConfig() proto.AssistantLark { return n.policy.Snapshot().Config() }
+func (n *Node) policyConfig() proto.AssistantLark { return n.commands.Policy().Snapshot().Config() }
 
 // Fixtures publish detached configurations through the same store as a refresh.
 func (n *Node) setPolicy(cfg proto.AssistantLark, at time.Time) {
-	n.policy.Publish(n.policy.Snapshot(), cfg, at)
+	n.commands.Policy().Publish(n.commands.Policy().Snapshot(), cfg, at)
 }
 
 // refusalData is a refusal's data as JSON.
@@ -204,7 +201,7 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 			// the probe's whole shape is left out, never a request the gate forwards.
 			return
 		}
-		if r.Method == http.MethodGet && r.Header.Get("User-Agent") == larkCardContextAgent && isFakeAPICardContextPath(r.URL.Path) {
+		if r.Method == http.MethodGet && r.Header.Get("User-Agent") == larkgate.LarkCardContextAgent && isFakeAPICardContextPath(r.URL.Path) {
 			// The node's read-only approval-card context lookup is not a gated command forwarded by the proxy.
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -304,7 +301,7 @@ func newSpaceRig(t *testing.T, user ...proto.LarkRule) *spaceRig {
 	n.dir = t.TempDir()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL, user...)}}, time.Now())
 	n.mu.Unlock()
-	t.Cleanup(func() { n.gates().close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	return &spaceRig{t: t, n: n, api: api, hub: hub, state: filepath.Join(t.TempDir(), ".persona")}
 }
 
@@ -319,37 +316,18 @@ type spaceRig struct {
 	state string // the state directory (.persona) a conversation's directory is in
 }
 
-// skillIn puts the skill of every gate the node has in cwd, where assistantLarkEnv looks for its script.
-
-// addGate gives the node another command gate, as a second extension would.
-func (r *spaceRig) addGate(g proto.CommandGate) {
-	r.n.mu.Lock()
-	defer r.n.mu.Unlock()
-	r.n.editPolicy(func(c *proto.AssistantLark) { c.Gates = append(c.Gates, g) })
-}
-
 // processIn starts an assistant process for session in cwd, which has the gates' skills; base is its own address at
 // the example gate's proxy.
 func (r *spaceRig) processIn(cwd, session string) (base string) {
 	r.t.Helper()
 	r.skillIn(cwd)
-	env, release := r.n.assistantLarkEnv(cwd, session)
+	env, release := r.n.commandLaunch().Process(cwd, session)
 	r.t.Cleanup(release)
 	base, ok := envOf(env, "EXAMPLE_BASE")
 	if !ok {
 		r.t.Fatalf("no address at the gate proxy in the process's environment: %v", env)
 	}
 	return base
-}
-
-// processNamed is processIn for a process whose conversation has no id yet (a new Codex conversation): name gives it
-// one later. env is what the process got, with the address of each gate.
-func (r *spaceRig) processNamed(cwd string) (env []string, name func(id string)) {
-	r.t.Helper()
-	r.skillIn(cwd)
-	env, release, name := r.n.assistantLarkEnvNamed(cwd, "")
-	r.t.Cleanup(release)
-	return env, name
 }
 
 // cards is how many cards the phone was asked.
@@ -364,7 +342,7 @@ func (r *spaceRig) cards() int {
 func (r *spaceRig) check(cwd, session, command string) string {
 	r.t.Helper()
 	ix := proto.Interaction{SessionID: session, ExpiresAt: time.Now().Add(time.Minute)}
-	d, _, err := r.n.larkCheck(context.Background(), session, cwd, command, ix)
+	d, _, err := r.n.commandGate().Check(context.Background(), session, cwd, command, ix)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -384,20 +362,18 @@ func isFakeAPICardContextPath(p string) bool {
 	return len(parts) == 2 && (parts[0] == "conversations" || parts[0] == "messages") && parts[1] != ""
 }
 
-func (p *gateProxy) grant(command, session string, c larkCall, through proto.LarkLetThrough) {
-	snapshot := p.cur.Load().gateStore().Snapshot()
-	for _, gate := range snapshot.Config().Gates {
-		if gate.Command == command {
-			p.issue(snapshot, gate, session, c, through, time.Now())
-			return
-		}
+// grantGate lets c, a call of command's gate, go once in session, as larkCheck does once it let it through.
+func grantGate(n *Node, command, session string, c larkgate.LarkCall, through proto.LarkLetThrough) {
+	snapshot := n.commands.Policy().Snapshot()
+	if c.Gate = slices.IndexFunc(snapshot.Config().Gates, func(g proto.CommandGate) bool { return g.Command == command }); c.Gate < 0 {
+		panic("unknown gate in test")
 	}
-	panic("unknown gate in test")
+	n.commandLink().Proxy().Issue(snapshot, session, []larkgate.LarkCall{c}, through, time.Now())
 }
 
-// open is openIn for a process outside the health space, for the tests that are not about the space.
-func (p *gateProxy) open(command, session string) (base string, release func(), err error) {
-	return p.openIn(command, session, false, false)
+// openGate opens an address for a process outside the health space, for the tests that are not about the space.
+func openGate(n *Node, command, session string) (base string, release func(), err error) {
+	return n.commandLink().Proxy().OpenIn(command, session, false, false)
 }
 
 // lastCard is the card the phone was asked last.
@@ -416,21 +392,21 @@ func bypassClassifiedOwnerMessageSend(t *testing.T, command string, gates []prot
 	if len(gates) > 0 {
 		cfg.Gates = gates
 	}
-	risk := larkRisk(func(words []string) string {
+	risk := larkgate.LarkRisk(func(words []string) string {
 		switch strings.Join(words, " ") {
 		case "docs +fetch":
 			return "read"
 		case "docs +create":
 			return "write"
 		case "im messages get":
-			return larkCLIMissing
+			return larkgate.LarkCLIMissing
 		default:
 			return ""
 		}
 	})
 	extraPATH := func() []string { return []string{"/opt/login/bin"} }
-	v := classifyLarkRelaxedWithPolicy(command, cfg.Gates, t.TempDir(), risk, extraPATH, true, larkDownloadOpts{})
-	return larkCallsHaveUserMessageSend(v.Calls)
+	v := larkgate.ClassifyLarkRelaxedWithPolicy(command, cfg.Gates, t.TempDir(), risk, extraPATH, true, larkgate.LarkDownloadOpts{})
+	return larkgate.LarkCallsHaveUserMessageSend(v.Calls)
 }
 
 // assertAssistantBypassClassification checks a command in a local Full access Assistant conversation.
@@ -450,8 +426,7 @@ func assertAssistantBypassClassification(t *testing.T, command string, cards int
 			n := codexTestNode(t)
 			fh := withFakeHub(t, n)
 			cwd := t.TempDir()
-			p, c, f := newFakeCodex(t, n, cwd)
-			p.id, c.threadID = testThread, testThread
+			p, _, f := newFakeCodexOn(t, n, cwd, agentexec.CodexLink{Thread: testThread}, func(s *procNow) { s.ID = testThread })
 			n.processes.Register(testThread, "", p)
 			n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 			if len(gates) > 0 {
@@ -459,11 +434,10 @@ func assertAssistantBypassClassification(t *testing.T, command string, cards int
 			}
 			n.editPolicy(func(c *proto.AssistantLark) { c.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"} })
 			// Seed metadata without starting the CLI or executing the classified commands.
-			n.larkRisks = map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write", "\x00im messages get": larkCLIMissing}
+			knowsRisks(t, n, map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write", "\x00im messages get": larkgate.LarkCLIMissing})
 			// The login shell's PATH: what the assistant's Bash resolves programs in, which this process's own PATH
 			// may lack (#12483). No shell is asked in tests.
-			n.larkPATH = []string{"/opt/login/bin"}
-			n.larkPATHAt = time.Now()
+			n.commands.Lookup(func(context.Context, string) []byte { return []byte(larkgate.LarkLoginPATHMark + "/opt/login/bin\n") }).TrustedPATH(proto.AssistantLark{})()
 			n.noteModes(testThread, proto.ModeBypass, "")
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
 			decision, want := "", "allow"
@@ -472,7 +446,7 @@ func assertAssistantBypassClassification(t *testing.T, command string, cards int
 			}
 			if adapter == "claude" {
 				raw, _ := json.Marshal(map[string]string{"command": command})
-				out, err := preToolOutput(n.larkGate(context.Background(), hookInput{SessionID: testThread, Cwd: cwd, ToolInput: raw}, command, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)}))
+				out, err := preToolOutput(n.commandGate().Review(context.Background(), hookInput{SessionID: testThread, Cwd: cwd, ToolInput: raw}, command, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)}))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -502,18 +476,7 @@ func assertAssistantBypassClassification(t *testing.T, command string, cards int
 	}
 }
 
-func newMainWriteBoundaryNode(t *testing.T, mode proto.AssistantWriteMode) (*Node, *fakeHub, string, string) {
-	t.Helper()
-	n, fh, _, repo := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{}, proto.ModeBypass, false)
-	cwd := n.assistantDirOf(".persona/assistant")
-	if err := os.MkdirAll(filepath.Join(cwd, "memory"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	st, _ := n.state.get(testThread)
-	st.IsMain, st.Cwd = true, cwd
-	n.state.put(testThread, st)
-	n.mu.Lock()
-	n.editPolicy(func(c *proto.AssistantLark) { c.WriteBoundary.Mode = mode })
-	n.mu.Unlock()
-	return n, fh, cwd, repo
+// permIs says fi has the permission bits want, where a FileInfo carries real ones (osproc.PosixFileMode, #33026).
+func permIs(fi os.FileInfo, want os.FileMode) bool {
+	return !osproc.PosixFileMode || fi.Mode().Perm() == want
 }

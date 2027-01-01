@@ -31,7 +31,7 @@ const (
 	// and wiki links whose body the index misses.
 	LinksVersion = 1
 
-	IMEvery      = 15 * time.Minute    // how often an account that reads chats runs a lightweight chat run
+	IMEvery      = 15 * time.Minute    // from the start of one chat run to the next, for an account that reads chats
 	PartialNext  = time.Hour           // the next run after a partial or rate-limited one
 	Backfill     = 30 * 24 * time.Hour // how far back an account's first run reads
 	FullBudget   = 20 * time.Minute    // one full run's budget: what is left is read next time
@@ -45,6 +45,7 @@ const (
 	StepRun = "run" // Report's step of the run as a whole
 
 	failSoon            = 15 * time.Minute // the retry after one of the first failed runs
+	imEarly             = time.Minute      // how long before it is due a chat run may start (IMDue)
 	unreadableChatsMost = 50
 	errorMost           = 300 // bytes of State's texts
 )
@@ -81,13 +82,14 @@ func Due(st State, now time.Time) bool {
 }
 
 // IMDue says whether an account that reads chats is due for a chat run at now. Only one that has completed a full run
-// takes part; the waits after a failure or a rate limit are respected.
+// takes part; the waits after a failure or a rate limit are respected. A run due within imEarly counts: each run starts
+// a moment after the look of the scheduler that found it due, so the look IMEvery later would come just too early.
 func IMDue(st State, now time.Time) bool {
 	switch {
 	case st.Health == wire.HealthNeedsReauth, st.LastRunAt.IsZero():
 		return false
 	case !st.NextIMRunAt.IsZero():
-		return !now.Before(st.NextIMRunAt)
+		return !now.Add(imEarly).Before(st.NextIMRunAt)
 	default:
 		return st.Failures == 0 && !now.Before(st.LastRunAt.Add(IMEvery))
 	}
@@ -161,7 +163,12 @@ func Finish(st *State, a Account, mode string, now time.Time, out Outcome) Repor
 		st.Health, st.LastError = health, NewFailure(cutText(text))
 	}
 	if !failed {
-		st.SkippedScopes = skipped
+		if imOnly {
+			// A chat run never walks Drive or Wiki, so it keeps a full run's skipped scopes until the next full run clears them.
+			st.SkippedScopes = mergeSkippedScopes(a.Tier, st.SkippedScopes, skipped)
+		} else {
+			st.SkippedScopes = skipped
+		}
 		st.UnreadableChats = mergeUnreadableChats(st.UnreadableChats, unreadable, res.Cursors)
 		if found := len(res.Messages) > 0 || len(res.Docs) > 0; !imOnly || found {
 			st.LastRunAt = now
@@ -183,6 +190,11 @@ func schedule(st *State, a Account, imOnly, failed bool, health string, now time
 			st.NextRunAt = st.NextIMRunAt
 		}
 	}
+	// Chat runs start IMEvery apart, so the time this one took is part of the wait. After a full run the wait is whole.
+	nextIM := now.Add(IMEvery)
+	if imOnly && !out.Started.IsZero() {
+		nextIM = now.Add(max(0, IMEvery-now.Sub(out.Started)))
+	}
 	switch {
 	case failed:
 		st.Failures++
@@ -196,12 +208,12 @@ func schedule(st *State, a Account, imOnly, failed bool, health string, now time
 	case out.Result.Partial:
 		both(PartialNext)
 		if out.Progress && (health == wire.HealthOK || imOnly && health != wire.HealthScopeMissing) {
-			st.NextIMRunAt = now.Add(IMEvery) // a backlog can take many full runs: new messages do not wait for it
+			st.NextIMRunAt = nextIM // a backlog can take many full runs: new messages do not wait for it
 		}
 	case imOnly && health == wire.HealthScopeMissing:
 		st.NextIMRunAt = now.Add(PartialNext)
 	default:
-		st.NextIMRunAt = now.Add(IMEvery)
+		st.NextIMRunAt = nextIM
 		if !imOnly {
 			st.NextRunAt = NextSlot(now, a.Hour, a.Key)
 		}
@@ -241,6 +253,28 @@ func splitScopeGaps(a Account, all []syncread.ResourceError) (errs []syncread.Re
 		}
 	}
 	return errs, skipped
+}
+
+// mergeSkippedScopes combines previously recorded skipped scopes with any gaps seen during an IM-only run,
+// returning canonical deduplicated scopes ordered by ScopesFor(tier).
+func mergeSkippedScopes(tier string, prev, found []string) []string {
+	if len(prev) == 0 && len(found) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(prev)+len(found))
+	for _, sc := range prev {
+		seen[sc] = true
+	}
+	for _, sc := range found {
+		seen[sc] = true
+	}
+	var out []string
+	for _, sc := range syncalgo.ScopesFor(tier) {
+		if seen[sc] {
+			out = append(out, sc)
+		}
+	}
+	return out
 }
 
 // splitUnreadable separates a run's unreadable resources (ErrKindUnreadable: content the platform never hands out,

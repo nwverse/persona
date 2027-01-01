@@ -114,6 +114,7 @@ func (e *Engine) DeleteProject(slug string, now time.Time) (TrashEntry, error) {
 	move := func(from, to string) error {
 		err := os.Rename(from, to)
 		if err == nil {
+			st.reads.invalidate(KindProject)
 			moved = append(moved, [2]string{from, to})
 		}
 		return err
@@ -126,6 +127,17 @@ func (e *Engine) DeleteProject(slug string, now time.Time) (TrashEntry, error) {
 				err = move(st.path(KindProject, m), st.trashPath(entry.ID, "merged", SafeID(m)))
 			}
 		}
+	}
+	if err == nil && st.recordEvents() && fileExists(st.trashPath(entry.ID, "project", "summary.md")) {
+		// A previously consumed summary will never reach the reader again.
+		// Journal its retirement before releasing the lock or roll back the move.
+		source := summarySourceID(KindProject, p.Slug)
+		digest := sourceDigest([]byte(source))
+		err = st.publishSummaryRef(kbwire.DurableSourceRef{
+			Kind: kbwire.SourceSummary, SourceID: kbwire.SourceID(source), ChatID: kbwire.ArchiveChatID("kb-summary-" + digest),
+			SourceEpoch:    kbwire.SourceEpoch(p.Created.UTC().Format(time.RFC3339Nano)),
+			SourceRevision: kbwire.SourceRevision("withdraw-trash-" + entry.ID), Digest: digest, ObservedAt: entry.DeletedAt,
+		})
 	}
 	if err != nil {
 		for i := len(moved) - 1; i >= 0; i-- {
@@ -253,6 +265,8 @@ func (e *Engine) RestoreProject(id string) (TrashEntry, error) {
 			err = os.Rename(st.trashPath(id, "merged", SafeID(m)), st.path(KindProject, m))
 		}
 	}
+	// Even a partial restore can have removed or replaced a directory.
+	st.reads.invalidate(KindProject)
 	if err == nil && len(stray) > 0 {
 		err = appendLogFile(st.path(KindProject, entry.Slug, "log.md"), stray)
 	}

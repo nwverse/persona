@@ -52,7 +52,10 @@ func Pipelines(facts []projection.Facts, summary func(i int) *assistantwire.Role
 type TreeGroup struct {
 	ID       string
 	NeedsYou int
+	// CanWait is the direction's open owner decisions held for the briefing (listed-not-counted, U8).
+	CanWait  int
 	Tasks    []TreeTask
+	Deferred []TreeTask
 }
 
 // TreeTask is one task of a direction and its state in the tree.
@@ -160,6 +163,7 @@ func observe(t *testing.T, c Case, state *Replay, r Reading) observed {
 		BadgeKeys:          badgeKeys,
 		ProjectionNeedsYou: projectionCounts.NeedsYou,
 	}
+	rowAttention, _ := projection.RowAttention(r.Facts, r.Views)
 	for _, id := range state.Order {
 		req := state.Reqs[id]
 		kind := r.Kinds[id]
@@ -203,7 +207,7 @@ func observe(t *testing.T, c Case, state *Replay, r Reading) observed {
 			if kind == KindPipeline {
 				// Read the pipeline summary the real list projection hydrated and reconciled for this row.
 				pipelineSummary = r.Pipelines[taskID]
-				if pipelineSummary == nil || pipelineSummary.OwnerActionRequired == nil || !*pipelineSummary.OwnerActionRequired {
+				if pipelineSummary == nil || pipelineSummary.OwnerActionRequired != assistantwire.RolePipelineOwnerActionRequiredTrue {
 					t.Errorf("%s: request %s pipeline summary = %+v, want hydrated owner_action_required", c.Name, id, pipelineSummary)
 				}
 				taskview.ApplyPipelineAttention(&core, pipelineSummary)
@@ -231,7 +235,7 @@ func observe(t *testing.T, c Case, state *Replay, r Reading) observed {
 			if kind == KindPipeline {
 				counted = core.Phase == assistantwire.CoreTaskPhaseNeedsYou
 			} else {
-				counted = u8NeedsAttention(facts, view, carried)
+				counted = !carried && rowAttention[idx]
 			}
 			listed := core.Phase == assistantwire.CoreTaskPhaseNeedsYou && !carried
 			if req.Visibility == "overflow" {
@@ -265,7 +269,7 @@ func observe(t *testing.T, c Case, state *Replay, r Reading) observed {
 				switch kind {
 				case KindPipeline:
 					if req.Slot == "dock" {
-						if rp := pipelineSummary; rp != nil && rp.OwnerActionRequired != nil && *rp.OwnerActionRequired && rp.VisibleInDock != nil && *rp.VisibleInDock {
+						if rp := pipelineSummary; rp != nil && rp.OwnerActionRequired == assistantwire.RolePipelineOwnerActionRequiredTrue && rp.VisibleInDock == assistantwire.RolePipelineVisibleInDockTrue {
 							out.Counts["dock"] = 1
 						}
 					} else if _, ok := out.Counts[req.Slot]; ok {
@@ -352,26 +356,6 @@ func observe(t *testing.T, c Case, state *Replay, r Reading) observed {
 	return obs
 }
 
-// u8NeedsAttention mirrors projection's needsAttention over a projected row: quiet rows, rows outside Needs you,
-// carried children, briefing-held Can wait decisions and recheck decisions without an independent request do not
-// count; a separate live request or delivery approval still alerts the owner.
-func u8NeedsAttention(f *projection.Facts, view assistantwire.TodoSummary, carried bool) bool {
-	if f.Quiet || view.Section != assistantwire.TodoListSectionNeedsYou || carried {
-		return false
-	}
-	held := view.Reason == assistantwire.TodoReasonCanWait ||
-		(f.Freshness == assistantwire.TodoFreshnessRecheck && view.Reason == assistantwire.TodoReasonOwnerDecides)
-	if !held || (f.Ask == nil && (f.Supervision == nil || f.Supervision.State != "needs_user")) || (f.Delivery != nil && f.Delivery.Owner) {
-		return true
-	}
-	for _, ask := range view.Asks {
-		if ask.Kind != assistantwire.OwnerAskKindDecision || ask.Home != assistantwire.OwnerAskHomeTodo {
-			return true
-		}
-	}
-	return false
-}
-
 // projectionCarried observes whether the real production projection.Counts carries row i under its open parent:
 // removing a Needs you child from the list leaves Counts.NeedsYou unchanged only when the projection skipped that
 // child as carried (its parent still counts once); removing a counted child drops the count by one.
@@ -437,4 +421,22 @@ func (r Reading) optionalCountsView(t *testing.T) assistantwire.CountsView {
 	}
 	tally := fleetcount.AgentsNeedsYou(fleetcount.SurfaceBadge(), fleet.Agents(), fleet.Cards())
 	return fleet.View(tally, opt.None[assistantwire.TodoCounts]())
+}
+
+// TreeTasks adapts a direction's task rows to the conservation oracle's TreeTask list.
+func TreeTasks[T any](rows []T, id, state func(T) string) []TreeTask {
+	out := make([]TreeTask, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, TreeTask{ID: id(row), State: state(row)})
+	}
+	return out
+}
+
+// DeferredTasks adapts a direction's deferred rows to the conservation oracle's TreeTask list.
+func DeferredTasks[T any](rows []T, id func(T) string) []TreeTask {
+	out := make([]TreeTask, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, TreeTask{ID: id(row), State: "deferred"})
+	}
+	return out
 }

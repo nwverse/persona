@@ -67,6 +67,7 @@ internal data class OngoingStatus(
             state: ConnectionState, fleet: FleetState, quiet: Boolean = false, details: Boolean = false,
             pending: List<Interaction> = emptyList(),
         ): OngoingStatus {
+            @Suppress("NAME_SHADOWING") val fleet = FleetSummary.withoutOrcaWords(fleet, pending)
             // A disconnected snapshot must not look like current work or expose an old request.
             if (state != ConnectionState.Online || FleetSummary.isEmpty(fleet) || quiet) return connection(state)
             val needsYou = fleet.needsYou.coerceAtLeast(0)
@@ -78,7 +79,8 @@ internal data class OngoingStatus(
                 val card = pending.firstOrNull { it.id == item.interaction }
                 if (card?.isSupervisorHeld == true || card?.isTerminalOnly == true) null else OngoingAction.of(item.kind, item.interaction.orEmpty(), FleetSummary.key(item),
                     // A fleet row can arrive before its card. Until the card is known, open the app rather than guessing
-                    // that this is an ordinary permission; a secret hand-off or sender-choice card must never gain a quick Allow.
+                    // that this is an ordinary permission; an outward card, secret hand-off or sender-choice card must
+                    // never gain a quick Allow (blocksQuickAllow covers outward previews and editable text, U1-V2).
                     needsFieldValues = card?.blocksQuickAllow ?: true,
                     secretHandoff = card?.isSecretHandoff ?: (item.kind == "permission"), createdAt = card?.createdAt)
             }

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 )
 
 // assistant.mode: child (or nothing) the hub starts the built-in manager; service it does not; one this version does
@@ -135,15 +136,15 @@ func TestManagerMode(t *testing.T) {
 func TestBuiltinManagerJoin(t *testing.T) {
 	h, _, store := managersHub(t)
 	mux := h.routes()
-	code, _, err := h.newInstallCode(context.Background(), assistantwire.AssistantID, "助手")
+	code, _, err := h.installCodeService().New(context.Background(), assistantwire.AssistantID, "助手")
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, _, err := h.newInstallCode(context.Background(), "m-0a0b0c", "工作")
+	other, _, err := h.installCodeService().New(context.Background(), "m-0a0b0c", "工作")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var list struct{ Managers []managerInfo }
+	var list struct{ Managers []federation.ManagerInfo }
 	_ = json.Unmarshal(securityRequest(mux, "GET", "/api/v1/managers", h.cfg.Token, "", "127.0.0.1:1", false).Body.Bytes(), &list)
 	for _, m := range list.Managers {
 		if m.ID == assistantwire.AssistantID && m.Installing != nil {

@@ -13,7 +13,7 @@
 // reorder keeps its new order on screen until then. Its own chunk: drawn only while something is queued
 // (QueueStrip.tsx loads it).
 import { COMPOSER_INPUT, focusComposerInput } from "../../../lib/dock-focus";
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { api, ApiError, enc, errorText, fileDownloadURL, fileThumbURL, sessionPath } from "../../../lib/api";
 import { activityOf } from "../../../lib/format";
 import { agentLabel } from "../../../lib/mentions";
@@ -21,7 +21,7 @@ import { useMessageFeedback, type SendFeedback } from "../../../lib/message-send
 import { inSendOrder, outboxKey } from "../../../lib/outbox";
 import { keepAllBut, moved, movedTo, parseQueued, queuedMarks, queuedQuotes, type QueuedParts } from "../../../lib/queue";
 import { relayedFrom } from "../../../lib/queue-relayed";
-import { useStore } from "../../../lib/store";
+import { getState, subscribe, upsertSession, useStore } from "../../../lib/store";
 import type { DraftQuote } from "../../../lib/drafts";
 import type { BackgroundTask, Session } from "../../../lib/types";
 import { hasFinePointer } from "../../../lib/viewport";
@@ -31,8 +31,10 @@ import { ChatPicture, type PictureSource } from "../../chat/ChatPicture";
 import { t } from "../../../i18n";
 import { AmbientBackgroundWaitBar, CompactBackgroundWaitLabel, QueueWaitCausePill, QueueWaitInspector, ResolveOffline } from "../../chat/QueueBackgroundWait";
 import { matchesQueuedEntry, useQueueEntries, type QueueCandidate, type QueueEntry, type QueueSnapshot } from "../../chat/queue-entries";
+import { ownQueuedSlice } from "../../chat/queue-handoff";
 import { restoreQueued, type QueuedImage } from "../../chat/queue-restore";
 import { readQueueSession, sendQueuedNow } from "../../chat/queue-send-now";
+import { isAccountRestrictedSession, startRelayDeliverFlight, useRelayDeliverInFlight } from "../../chat/relay-deliver-flight";
 import { previewExcerpt, QuotePreview } from "../../chat/QuotePreview";
 import "./QueuePanel.css";
 
@@ -97,6 +99,8 @@ export interface QueuePanelProps {
   onOpenBackgroundTask?: (task: BackgroundTask) => void;
   /** Controlled clipboard copy handler for background task commands. */
   onCopyCommand?: (command: string) => void | Promise<void>;
+  /** Whether the active conversation is blocked by an account restriction (including trailing transcript errors). */
+  accountRestricted?: boolean;
 }
 
 /** cindy's: four rows or fewer show in full; past that the first three and "N more". */
@@ -113,6 +117,11 @@ const HOLD_MS = 4000;
 /** How long a keyboard reorder's handle takes the focus back when its row is drawn again (the agent re-queues them). */
 const REFOCUS_MS = 5000;
 const DELIVER_RELAYS = Symbol("deliver relays");
+/** Default connection offline state for a panel whose `offline` prop is undefined; a controlled panel uses a fixed
+ *  snapshot and a no-op subscription so it touches no default store singleton. */
+const subscribeOffline = () => () => {};
+const offlineNow = () => getState().conn === "offline";
+const neverOffline = () => false;
 
 interface Row extends LocalEntry {
   /** Its place in the hub's queue, or -1 until the local send is projected. */
@@ -181,7 +190,7 @@ type QueueEditOutcome =
 function QueuePanelBody({
   session,
   draftKey,
-  canEdit,
+  canEdit: allowEdit,
   persona,
   pending = [],
   optimistic: local = [],
@@ -206,8 +215,10 @@ function QueuePanelBody({
   stoppingWait,
   onOpenBackgroundTask,
   onCopyCommand,
+  accountRestricted: accountRestrictedProp,
   sessionGen,
 }: QueuePanelProps & { sessionGen: RefObject<number> }) {
+  const canEdit = allowEdit && !session.capabilities?.queue_unverified;
   const queued = useMemo(() => session.queued ?? [], [session.queued]);
   const { rows: confirmed, accepted, planEdit, preview, staleShape } = useQueueEntries(session, pending, memory, onAccepted);
   const optimistic = local.filter((p) => !accepted.includes(p.id));
@@ -237,6 +248,13 @@ function QueuePanelBody({
   const [sentNow, setSentNow] = useState<Set<string>>(() => new Set());
   const [withdraw, setWithdraw] = useState<Withdrawal | null>(null);
   const mounted = useRef(true);
+  // The panel is keyed by manager, session and draft. Cancel only the preflight
+  // read on teardown, leaving any already submitted edit to finish normally.
+  const editLookup = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => {
+    editLookup.current?.abort();
+    editLookup.current = null;
+  }, []);
   const nextToken = useRef(0);
   const inFlight = useRef<number | null>(null);
   const holdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -270,7 +288,7 @@ function QueuePanelBody({
       return { ...(confirmed[i] ?? { raw, id: `${nth}:${raw}` }), i, own: i < own, unconfirmed: session.queued_unconfirmed?.includes(i) };
     });
   }, [queued, own, confirmed, session.queued_unconfirmed]);
-  const queueKey = `${session.queued_unconfirmed ?? ""}:${own}\u0000${queued.join("\u0000")}`;
+  const queueKey = `${session.capabilities?.queue_revision ?? ""}:${session.queued_unconfirmed ?? ""}:${own}\u0000${queued.join("\u0000")}`;
   // A delayed pre-edit snapshot reuses the held queue key; show it briefly instead of applying the old keep order.
   const holdOrder = held && held.queue === queueKey && !staleShape ? held.order : null;
   const locked = busy !== null || withdraw !== null || holdOrder !== null || drag !== null;
@@ -297,11 +315,20 @@ function QueuePanelBody({
   // While the stale queue snapshot still contains rows already echoed, visible positions do not match full queue
   // indexes. Reordering by those indexes could move the wrong entry; wait for the snapshot to catch up.
   const echoHidden = shown.length < allShown.length;
-  // Codex supports steering even during POST (#21867). Headless Claude can acknowledge the write
-  // before command_lifecycle reports its queue. Send now checks for waiting messages itself (#4342).
-  const canSend = (row: Row) => !row.unconfirmed && !sentNow.has(row.id) && (
-    row.i >= 0 || row.queued || session.agent === "codex" ||
-    (row.posting === false && persona !== undefined && !runtimeSource && session.agent === "claude")
+  // Codex supports steering even during POST (#21867). Other rows need positive queue evidence: a projected server
+  // index, an explicit queue receipt, or a client id named by the server's waiting list (queue_withdraw). An
+  // unanswered receipt is not evidence: the node also omits `queued` when the agent became idle and took the message
+  // as a new turn, so opening Send now on a stale working snapshot would offer a fake action.
+  const controlledOffline = offline !== undefined;
+  const storeOffline = useSyncExternalStore(
+    controlledOffline ? subscribeOffline : subscribe,
+    controlledOffline ? neverOffline : offlineNow,
+    controlledOffline ? neverOffline : offlineNow,
+  );
+  const isOffline = offline ?? storeOffline;
+  const resumeInFlight = useRelayDeliverInFlight(session.session_id, "resume");
+  const canSend = (row: Row) => !row.unconfirmed && !sentNow.has(row.id) && !isEchoedRow(row) && !isOffline && (
+    row.i >= 0 || row.queued === true || session.agent === "codex"
   );
   const nextInput = shown.find(canSend);
   const waiting = visibleOptimistic.filter((p) => !p.queued && !sentNow.has(p.id));
@@ -317,11 +344,13 @@ function QueuePanelBody({
   const folds = shown.length > FOLD_OVER;
   const visible = folds && !expanded ? shown.slice(0, FOLDED_ROWS) : shown;
   const current = useRef(ownRows);
+  const currentQueueKey = useRef(queueKey);
   useLayoutEffect(() => {
     current.current = ownRows;
+    currentQueueKey.current = queueKey;
     const box = region.current?.closest("[data-composer-top]")?.parentElement;
     if (box) composerEl.current = box;
-  }, [ownRows]);
+  }, [ownRows, queueKey]);
   const newest = visibleOptimistic.at(-1)?.id;
   useLayoutEffect(() => {
     if (!newest || compact) return;
@@ -449,6 +478,21 @@ function QueuePanelBody({
       }
       const before = checked?.rows ?? ownRows;
       const source = checked?.session ?? session;
+      if (!targetEdit && !checked?.session && source.assistant && source.agent === "codex" && !source.capabilities?.queue_revision) {
+        // Use a delivery read so a detail GET started before this edit cannot authorize it.
+        const controller = new AbortController();
+        editLookup.current = controller;
+        const latest = await readQueueSession(targetMid, targetSid, source.manager, controller.signal);
+        editLookup.current = null;
+        if (controller.signal.aborted || !isMountedRun()) return { sent: false };
+        if (deadline !== undefined && Date.now() >= deadline) throw new UnconfirmedWithdrawal();
+        if (!latest || currentQueueKey.current !== queueKey) throw new Error(t("chat-queuepanel.changed"));
+        const fresh = ownQueuedSlice(latest);
+        if (latest.capabilities?.queue_revision || fresh.length !== before.length || fresh.some((raw, i) => raw !== before[i].raw)) {
+          upsertSession(latest);
+          throw new Error(t("chat-queuepanel.changed"));
+        }
+      }
       const finish = planEdit(keep, before);
       let matched = false;
       try {
@@ -459,6 +503,7 @@ function QueuePanelBody({
               json: {
                 keep,
                 ...(checked?.session || source.capabilities?.queue_expected || source.agent === "codex" || source.queued_unconfirmed?.length ? { expected_queue: before.map((row) => row.raw) } : {}),
+                ...(source.capabilities?.queue_revision ? { expected_queue_revision: source.capabilities.queue_revision } : {}),
                 ...(source.queued_unconfirmed?.length ? { expected_unconfirmed: source.queued_unconfirmed } : {}),
               },
             });
@@ -502,6 +547,16 @@ function QueuePanelBody({
         try {
           edited = await editQueue(keep, ctx.isMountedRun, checked, deadline);
         } catch (error) {
+          const uncertain = error instanceof ApiError
+            ? error.code === "queue_edit_in_doubt" || error.status >= 500 || error.bodyReadFailed
+            : error instanceof TypeError;
+          if (!del && !targetEdit && targetSession.assistant && targetSession.agent === "codex" && uncertain) {
+            // Preserve the pre-delete draft even when a queue-empty push unmounts us.
+            const snapshot = (error instanceof ApiError ? error.body : {}) as QueueEditResult;
+            const raw = snapshot.queue?.[targetIndex] ?? targetRaw;
+            const images = snapshot.images?.[targetIndex] ?? targetImages ?? [];
+            await (targetRestore ?? restoreQueued)(targetDraftKey, targetSession, parseQueued(raw, images.length), images);
+          }
           // Never sent again by itself: by then the same words can be another message.
           if (error instanceof UnconfirmedWithdrawal || error instanceof ApiError && error.code === "queue_changed") {
             ctx.notifyIfSameSession(t("chat-queuepanel.withdraw_retry"), "error");
@@ -581,6 +636,11 @@ function QueuePanelBody({
   const finishWithdraw = useEffectEvent((source: Session | undefined, originalQueue: string, second: boolean) => {
     if (!withdraw || !mounted.current) return;
     if (!editable || waitingForPeers || originalQueue !== queueKey || Date.now() >= withdraw.deadline) return retryWithdraw();
+    // A later lookup cannot authorize deleting a replacement with the same caption.
+    if (source && source.capabilities?.queue_revision !== session.capabilities?.queue_revision) {
+      if (source.capabilities?.queue_revision) upsertSession(source);
+      return retryWithdraw();
+    }
     const { id, del, entry, deadline } = withdraw;
     const rows = source ? preview(source, optimistic) : ownRows;
     const i = rows.findIndex(row => row.id === id);
@@ -685,13 +745,14 @@ function QueuePanelBody({
     const targetSid = session.session_id;
     const targetManager = session.manager;
     const targetSendNow = onSendNow;
+    const revision = session.capabilities?.queue_revision;
     const targetAgent = agent;
     const affected = (r: Row) => sendsOne ? r === nextInput : canSend(r);
     const mine = { order: identity.filter((i) => !affected(ownRows[i])), queue: queueKey };
     void run(row.id, async (ctx) => {
       try {
         if (targetSendNow) await targetSendNow();
-        else if (!await sendQueuedNow(targetMid, targetSid, targetManager)) return false; // kept queued behind the background work
+        else if (!await sendQueuedNow(targetMid, targetSid, targetManager, revision)) return false; // kept queued behind the background work
       } catch (e) {
         ctx.notifyIfSameSession(t("chat-queuepanel.send_now_failed", { error: errorText(e) }), "error");
         return false;
@@ -825,27 +886,36 @@ function QueuePanelBody({
   // Its hairline only parts it from the owner's rows above: with none of those it is the card's first thing, and a line
   // over it (and the empty list's padding) would stand alone at the card's top.
   const compacting = session.compaction?.state === "running";
+  const updatesPaused = Boolean(session.updates_paused);
+  const accountRestricted = Boolean(accountRestrictedProp || isAccountRestrictedSession(session));
   const showRelayTiming = !compacting && !mixedRelays;
   const relaySummaryKey = allQuiet ? "chat-queuepanel.relayed_summary_quiet" : "chat-queuepanel.relayed_summary";
-  const deliverRelays = () => void run(DELIVER_RELAYS, async (ctx) => {
-    const isCurrent = () => ctx.isSameSession() && (isChatActive?.() ?? mounted.current);
-    try {
-      const { queued_count: count } = await api<{ queued_count: number }>(
-        `/assistant/conversations/${enc(session.session_id)}/relays/deliver`,
-        { method: "POST", isAuthContextCurrent: isCurrent },
-      );
-      if (!Number.isInteger(count) || count < 0) throw new Error("Invalid relay delivery count");
-      // Admission isn't delivery. Keep the rows until the hub projects the updated queue.
-      if (isCurrent()) {
-        ctx.notifyIfSameSession(count > 0
-          ? t("chat-queuepanel.delivery_queued", { count })
-          : t("chat-queuepanel.delivery_empty"), "ok");
+  const deliverRelays = () => {
+    if (updatesPaused || accountRestricted || resumeInFlight) return;
+    void run(DELIVER_RELAYS, async (ctx) => {
+      const releaseFlight = startRelayDeliverFlight(session.session_id, "queue");
+      if (!releaseFlight) return;
+      const isCurrent = () => ctx.isSameSession() && (isChatActive?.() ?? mounted.current);
+      try {
+        const { queued_count: count } = await api<{ queued_count: number }>(
+          `/assistant/conversations/${enc(session.session_id)}/relays/deliver`,
+          { method: "POST", isAuthContextCurrent: isCurrent },
+        );
+        if (!Number.isInteger(count) || count < 0) throw new Error("Invalid relay delivery count");
+        // Admission isn't delivery. Keep the rows until the hub projects the updated queue.
+        if (isCurrent()) {
+          ctx.notifyIfSameSession(count > 0
+            ? t("chat-queuepanel.delivery_queued", { count })
+            : t("chat-queuepanel.delivery_empty"), "ok");
+        }
+      } catch {
+        if (isCurrent()) ctx.notifyIfSameSession(t("chat-queuepanel.delivery_failed"), "error");
+        return false;
+      } finally {
+        releaseFlight();
       }
-    } catch {
-      if (isCurrent()) ctx.notifyIfSameSession(t("chat-queuepanel.delivery_failed"), "error");
-      return false;
-    }
-  });
+    });
+  };
   const relayedLine = relayedRows.length > 0 && (
     <div data-queue-relayed-group className={cx((shown.length > 0 || hasWait) && "border-t border-line")}>
       <div className="flex min-w-0 items-center">
@@ -867,15 +937,15 @@ function QueuePanelBody({
           </span>
           <Icon name="chevron" size={13} className={cx("shrink-0 transition-transform duration-200", relayedOpen && "rotate-180")} />
         </button>
-        {deliverableCount > 0 && canEdit && !compacting && (
+        {deliverableCount > 0 && canEdit && !compacting && !updatesPaused && !accountRestricted && (
           <ResolveOffline offline={offline}>
             {(isOffline) => !isOffline && (
               <Button
                 data-queue-deliver-now
                 className="touch-hit"
                 tone={allQuiet ? "quiet" : undefined}
-                disabled={locked}
-                busy={busy === DELIVER_RELAYS}
+                disabled={locked || resumeInFlight}
+                busy={busy === DELIVER_RELAYS || resumeInFlight}
                 onClick={deliverRelays}
               >
                 {t("chat-queuepanel.deliver_now")}

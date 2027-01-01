@@ -61,6 +61,9 @@ func newFakeFallbackAPI(t *testing.T, handler func(c fakeFallbackCall) (int, str
 
 		code, msg := f.handler(call)
 		if code != 0 {
+			if code == 230020 || code == 230429 || code == 99991400 {
+				w.Header().Set("Retry-After", "61")
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": code, "msg": msg})
 			return
 		}
@@ -195,26 +198,17 @@ func TestBotPostDoesNotFallbackOnNonContentErrors(t *testing.T) {
 		{"app rate limit", 99991400, "app rate limit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Skip client-level retries for rate limits by using a canceled-after-first-call server or noDetour.
-			if tc.code == 230020 || tc.code == 99991400 {
-				// Those codes are retried inside feishubot.Client on POST; verify directly at CardRejected level and
-				// check 230429/230002/230011/230110 end-to-end without waiting on client backoff.
-				if botcard.CardRejected(&botcard.APIError{Op: "reply", Code: tc.code, Msg: tc.msg}) {
-					t.Fatalf("CardRejected(%d) = true, want false", tc.code)
-				}
-				return
-			}
 			f := newFakeFallbackAPI(t, func(fakeFallbackCall) (int, string) {
 				return tc.code, tc.msg
 			})
 			h := newTestManager(t)
 			api := botport.New("cli", "sec", f.srv.URL)
-			if _, err := h.botPostJSONKeyedOpt(context.Background(), api, "oc_1", "om_p", cardWithOpenURL(), "fallback", "", false, true); err == nil {
-				t.Fatalf("expected error for code %d", tc.code)
+			if _, err := h.botPostJSONKeyedOpt(context.Background(), api, "oc_1", "om_p", cardWithOpenURL(), "fallback", "", false, true); botcard.ErrorCode(err) != tc.code {
+				t.Fatalf("err = %v, want code %d", err, tc.code)
 			}
 			calls := f.snapshot()
-			if len(calls) != 1 {
-				t.Fatalf("code %d triggered %d calls, want 1 (no fallback): %+v", tc.code, len(calls), calls)
+			if len(calls) != 1 || calls[0].msgType != botcard.TypeInteractive || !strings.Contains(calls[0].content, `"open_url"`) {
+				t.Fatalf("code %d triggered fallback or altered card: %+v", tc.code, calls)
 			}
 		})
 	}
@@ -235,7 +229,7 @@ func TestFeishuUpdateCardStripsLinkButtonsOnRejection(t *testing.T) {
 		h := newTestManager(t)
 		h.bots.mu.Lock()
 		h.bots.loaded = true
-		h.bots.api = botport.New("cli", "sec", f.srv.URL)
+		h.bots.link.SetClient(botport.New("cli", "sec", f.srv.URL))
 		h.bots.set.Enabled = true
 		h.bots.set.Owner = &BotOwner{OpenID: "ou_1", ChatID: "oc_dm"}
 		h.bots.mu.Unlock()
@@ -260,7 +254,7 @@ func TestFeishuUpdateCardStripsLinkButtonsOnRejection(t *testing.T) {
 		h := newTestManager(t)
 		h.bots.mu.Lock()
 		h.bots.loaded = true
-		h.bots.api = botport.New("cli", "sec", f.srv.URL)
+		h.bots.link.SetClient(botport.New("cli", "sec", f.srv.URL))
 		h.bots.set.Enabled = true
 		h.bots.set.Owner = &BotOwner{OpenID: "ou_1", ChatID: "oc_dm"}
 		h.bots.mu.Unlock()
@@ -288,7 +282,7 @@ func TestFeishuUpdateCardNotCardWordingHasNoContentRetries(t *testing.T) {
 	h := newTestManager(t)
 	h.bots.mu.Lock()
 	h.bots.loaded = true
-	h.bots.api = botport.New("cli", "sec", f.srv.URL)
+	h.bots.link.SetClient(botport.New("cli", "sec", f.srv.URL))
 	h.bots.set.Enabled = true
 	h.bots.set.Owner = &BotOwner{OpenID: "ou_1", ChatID: "oc_dm"}
 	h.bots.mu.Unlock()
@@ -340,7 +334,7 @@ func TestFeishuUpdateCardKnownFallbackKindNeverPatched(t *testing.T) {
 
 	h.bots.mu.Lock()
 	h.bots.loaded = true
-	h.bots.api = api
+	h.bots.link.SetClient(api)
 	h.bots.set.Enabled = true
 	h.bots.set.Owner = &BotOwner{OpenID: "ou_1", ChatID: "oc_dm"}
 	h.bots.mu.Unlock()
@@ -403,7 +397,7 @@ func TestFeishuMessagesUserCardContentOptIn(t *testing.T) {
 	h := newTestManager(t)
 	h.bots.mu.Lock()
 	h.bots.loaded = true
-	h.bots.api = botport.New("cli", "sec", srv.URL)
+	h.bots.link.SetClient(botport.New("cli", "sec", srv.URL))
 	h.bots.set.Enabled = true
 	h.bots.set.Owner = &BotOwner{OpenID: "ou_1", ChatID: "oc_dm"}
 	h.bots.mu.Unlock()

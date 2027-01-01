@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	identitypkg "github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/update"
 	"slices"
@@ -9,35 +10,28 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/deployverify"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 )
 
-type parkDeployment = deployverify.Target
-type parkDeploymentObservation = deployverify.Observation
 type parkDeploymentAdmission = deployverify.WaitAdmission
 
 func (s *Service) externalDeploymentVerifier(ctx context.Context) deployverify.Verifier {
-	if settings, ok := s.savedSettings(ctx); ok && deployverify.Enabled(settings.ExternalDeployVerifiers) {
+	if settings, ok := s.savedSettings(ctx); ok && settings.DeployVerify.On() {
 		verifier, _ := s.ext.(deployverify.Verifier)
 		return verifier
 	}
 	return nil
 }
 
-func parkedDeployment(p *TaskReview) (parkDeployment, bool) {
-	if p == nil || p.Handoff != nil || p.WaitingOn != parkExternalEvent || p.Evidence == nil || p.Evidence.Deploy == nil {
-		return parkDeployment{}, false
-	}
-	d := *p.Evidence.Deploy
-	return d, deployverify.ValidTarget(d)
-}
-
-func (s *Service) forwardDeploymentSkipToWait(ctx context.Context, it *InboxItem, t Todo, url string) (todoForwardDelivery, bool) {
-	p := todoParking(t)
-	d, bound := parkedDeployment(p)
+func (s *Service) forwardDeploymentSkipToWait(ctx context.Context, it *record.InboxItem, t Todo, url string) (todoForwardDelivery, bool) {
+	p := todobook.TodoParking(t)
+	d, bound := todobook.ParkedDeployment(p)
 	if !bound || !d.Local() || p.AgentWait == nil || it.Connector == nil ||
-		!inboxcontext.DeploymentWaitMatches(normalizePRKey(it.Connector.URL), normalizePRKey(url), string(it.Connector.HeadOID), d.Commit, it.UpdatedAt, p.At) {
+		!inboxcontext.DeploymentWaitMatches(taskapp.NormalizePRURL(it.Connector.URL), taskapp.NormalizePRURL(url), string(it.Connector.HeadOID), d.Commit, it.UpdatedAt, p.At) {
 		return todoForwardDelivery{}, false
 	}
 	identity, link, err := repository.ParseTaskLink(it.Connector.URL)
@@ -48,7 +42,7 @@ func (s *Service) forwardDeploymentSkipToWait(ctx context.Context, it *InboxItem
 	if err != nil {
 		return todoForwardDelivery{status: TodoForwardFailed, reason: err.Error()}, true
 	}
-	if !slices.ContainsFunc(prs, func(pr string) bool { return normalizePRKey(pr) == normalizePRKey(url) }) {
+	if !slices.ContainsFunc(prs, func(pr string) bool { return taskapp.NormalizePRURL(pr) == taskapp.NormalizePRURL(url) }) {
 		return todoForwardDelivery{}, false
 	}
 	if hub, err := s.runningHubCommit(ctx); err == nil {
@@ -65,8 +59,8 @@ func (s *Service) forwardDeploymentSkipToWait(ctx context.Context, it *InboxItem
 	_, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
 		return taskOpen(cur) && !cur.AgentAborted(worker.Machine, worker.Session)
 	}, func(v *Supervision) bool {
-		cur := v.parking()
-		if cur == nil || !cur.At.Equal(p.At) || cur.AgentWait == nil || cur.AgentWait.identity() != worker.identity() ||
+		cur := v.Parking()
+		if cur == nil || !cur.At.Equal(p.At) || cur.AgentWait == nil || cur.AgentWait.Identity() != worker.Identity() ||
 			cur.AgentWait.Outcome != "" || !cur.DeployObservation.CheckedAt.IsZero() {
 			return false
 		}
@@ -87,7 +81,7 @@ func (s *Service) forwardDeploymentSkipToWait(ctx context.Context, it *InboxItem
 }
 
 func (s *Service) sweepParkDeployments(now time.Time, hub string) {
-	s.tasks.turns.judging.RunTimeout(context.Background(), "", 30*time.Second, func(ctx context.Context) {
+	s.tasks.judging.RunTimeout(context.Background(), "", 30*time.Second, func(ctx context.Context) {
 		verifier := s.externalDeploymentVerifier(ctx)
 		if hub == "" && verifier == nil || s.ensureTodosLoaded(ctx) != nil {
 			return
@@ -95,7 +89,7 @@ func (s *Service) sweepParkDeployments(now time.Time, hub string) {
 		s.todos.mu.RLock()
 		var tasks []Todo
 		for _, t := range s.todos.todos {
-			if d, ok := parkedDeployment(todoParking(*t)); ok && taskOpen(*t) && (d.Local() && hub != "" || !d.Local() && verifier != nil) {
+			if d, ok := todobook.ParkedDeployment(todobook.TodoParking(*t)); ok && taskOpen(*t) && (d.Local() && hub != "" || !d.Local() && verifier != nil) {
 				tasks = append(tasks, copyTodoLocked(t))
 			}
 		}
@@ -113,8 +107,8 @@ func (s *Service) sweepParkDeployments(now time.Time, hub string) {
 			if ctx.Err() != nil {
 				return
 			}
-			held := todoParking(t)
-			d, _ := parkedDeployment(held)
+			held := todobook.TodoParking(t)
+			d, _ := todobook.ParkedDeployment(held)
 			o, checked := results[d]
 			if !checked {
 				if d.Local() {
@@ -139,34 +133,21 @@ func (s *Service) applyParkDeployment(ctx context.Context, id string, held *Task
 	s.todos.writing.Lock()
 	defer s.todos.writing.Unlock()
 	v, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		p := v.parking()
-		current, bound := parkedDeployment(p)
+		p := v.Parking()
+		current, bound := todobook.ParkedDeployment(p)
 		t, ok := s.todoNow(id)
 		if !ok || !taskOpen(t) || !bound || current != d || !p.At.Equal(held.At) || o.CheckedAt.Before(p.At) ||
 			!d.Local() && (p.WatchStopped || !p.Until.IsZero() && !o.CheckedAt.Before(p.Until)) {
 			return false
 		}
 		p.DeployObservation = o
-		v.State = reviewPending
+		v.State = todobook.ReviewPending
 		return true
 	})
 	if err != nil {
 		s.logf("task %s: record deployed wait: %v", id, err)
 	}
 	if changed {
-		s.signal(superviseSignal{Todo: id, Kind: sigReview, Key: reviewKey(&v), ParkWake: true})
+		s.signal(supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true})
 	}
-}
-
-func (v *Supervision) parkDeploymentDetail() string {
-	if v == nil || v.State != reviewPending || v.PendingSince == nil || len(v.Reviews) == 0 {
-		return ""
-	}
-	p := &v.Reviews[len(v.Reviews)-1]
-	d, bound := parkedDeployment(p)
-	o := p.DeployObservation
-	if !bound || !o.HasBuild() || !o.PendingSince.Equal(v.PendingSince.Truncate(time.Microsecond)) {
-		return ""
-	}
-	return deployverify.ObservationDetail(o, d)
 }

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -25,11 +26,11 @@ func TestMigratedInbox(t *testing.T) {
 	p := &extensionLark{}
 	h.addConnector(p, false)
 	now := time.Now()
-	old := &InboxItem{ID: "lark:10:3", Source: "lark", Kind: KindDM, Account: "feishu", AccountName: "飞书", Title: "Alice", Last: "3", Count: 1,
+	old := &record.InboxItem{ID: "lark:10:3", Source: "lark", Kind: KindDM, Account: "feishu", AccountName: "飞书", Title: "Alice", Last: "3", Count: 1,
 		StartedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour), Lark: &InboxLark{AccountID: 1, FeedID: "10", StartPosition: "3"}}
-	h.Service.inbox.mu.Lock() // the "Needs you" teller the first read started counts the items under it
-	h.Service.inbox.items[old.ID] = old
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold() // the "Needs you" teller the first read started counts the items under it
+	h.Service.inbox.look().Items()[old.ID] = old
+	h.Service.inbox.Release()
 	extra := func(block string, v any, legacy string, count int) *connector.ThingExtra {
 		x := &connector.ThingExtra{Source: "lark", Account: "feishu", AccountName: "飞书", LegacyID: legacy, Count: count, StartedAt: now}
 		switch block {
@@ -48,13 +49,13 @@ func TestMigratedInbox(t *testing.T) {
 				Options: []DocOption{{Name: "进行中"}, {Name: "完成"}}}}}}}, "doc:n1:100", 1)},
 	}
 	h.collectInbox(ctx, roundPoll)
-	if len(h.Service.inbox.items) != 2 {
-		t.Fatalf("items: %d", len(h.Service.inbox.items))
+	if len(h.Service.inbox.look().Items()) != 2 {
+		t.Fatalf("items: %d", len(h.Service.inbox.look().Items()))
 	}
 	if old.Last != "5" || old.Count != 2 || old.Lark.StartPosition != "3" || old.Lark.ReplyTo != "m5" || old.Connector != nil || old.Preview != "还在吗" {
 		t.Fatalf("the hub's own item goes on: %+v %+v", old, old.Lark)
 	}
-	doc := h.Service.inbox.items["doc:n1:100"]
+	doc := h.Service.inbox.look().Items()["doc:n1:100"]
 	if doc == nil || doc.Doc == nil || doc.Connector != nil || doc.Account != "feishu" || len(doc.Doc.Rows) != 1 {
 		t.Fatalf("a new item in the hub's own shape: %+v", doc)
 	}
@@ -115,15 +116,15 @@ func TestMigratedDocumentDoneStaysDoneForAccount(t *testing.T) {
 	collect(first)
 	collect(first) // the unread source card is still there when the owner handles the item
 
-	h.Service.inbox.mu.Lock()
-	var before []*InboxItem
-	for _, it := range h.Service.inbox.items {
+	h.Service.inbox.Hold()
+	var before []*record.InboxItem
+	for _, it := range h.Service.inbox.look().Items() {
 		if it.Doc != nil && it.Doc.NoticeID == "n1" {
 			before = append(before, it)
 		}
 	}
-	h.Service.inbox.mu.Unlock()
-	var handled *InboxItem
+	h.Service.inbox.Release()
+	var handled *record.InboxItem
 	for _, it := range before {
 		if strings.HasPrefix(it.ID, "lark:") { // the duplicate id produced by the old account-blind lookup
 			handled = it
@@ -142,10 +143,10 @@ func TestMigratedDocumentDoneStaysDoneForAccount(t *testing.T) {
 
 	collect(first)
 	func() {
-		h.Service.inbox.mu.Lock()
-		defer h.Service.inbox.mu.Unlock()
-		var after []*InboxItem
-		for _, it := range h.Service.inbox.items {
+		h.Service.inbox.Hold()
+		defer h.Service.inbox.Release()
+		var after []*record.InboxItem
+		for _, it := range h.Service.inbox.look().Items() {
 			if it.Doc != nil && it.Doc.NoticeID == "n1" {
 				after = append(after, it)
 			}
@@ -157,13 +158,13 @@ func TestMigratedDocumentDoneStaysDoneForAccount(t *testing.T) {
 
 	later := docThing("101", now)
 	collect(later)
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
-	if len(h.Service.inbox.items) != 2 || h.Service.inbox.items[handled.ID] == nil || h.Service.inbox.items[handled.ID].Open() {
-		t.Fatalf("the handled version was lost when later activity arrived: %+v", h.Service.inbox.items)
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
+	if len(h.Service.inbox.look().Items()) != 2 || h.Service.inbox.look().Items()[handled.ID] == nil || h.Service.inbox.look().Items()[handled.ID].Open() {
+		t.Fatalf("the handled version was lost when later activity arrived: %+v", h.Service.inbox.look().Items())
 	}
-	var fresh *InboxItem
-	for _, it := range h.Service.inbox.items {
+	var fresh *record.InboxItem
+	for _, it := range h.Service.inbox.look().Items() {
 		if it.Open() {
 			fresh = it
 		}
@@ -193,23 +194,23 @@ func TestMigratedDocumentAccountUpgradeKeepsHandledRow(t *testing.T) {
 	at := now.Add(-time.Minute)
 	sum := sha1.Sum([]byte("doc:2:n1\n100"))
 	fallbackID := "lark:" + hex.EncodeToString(sum[:8])
-	duplicate := &InboxItem{ID: "doc:2:n1:100", Source: "lark", Kind: KindDoc, Title: "Weekly plan", UpdatedAt: at, Last: "100",
+	duplicate := &record.InboxItem{ID: "doc:2:n1:100", Source: "lark", Kind: KindDoc, Title: "Weekly plan", UpdatedAt: at, Last: "100",
 		Doc: &InboxDoc{NoticeID: "n1", Type: "docx"}}
 	doneAt := now.Add(-time.Second)
-	handled := &InboxItem{ID: fallbackID, Source: "lark", Kind: KindDoc, Title: "Weekly plan", UpdatedAt: at, Last: "100",
+	handled := &record.InboxItem{ID: fallbackID, Source: "lark", Kind: KindDoc, Title: "Weekly plan", UpdatedAt: at, Last: "100",
 		DoneAt: &doneAt, DoneBy: "user", Doc: &InboxDoc{NoticeID: "n1", Type: "docx"}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[duplicate.ID], h.Service.inbox.items[handled.ID] = duplicate, handled
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[duplicate.ID], h.Service.inbox.look().Items()[handled.ID] = duplicate, handled
+	h.Service.inbox.Release()
 	p.things = []connector.InboxThing{{Thread: "doc:2:n1", Kind: KindDoc, Title: "Weekly plan", At: at, Last: "100",
 		Extra: &connector.ThingExtra{Source: "lark", Account: "feishu", LegacyID: duplicate.ID, Count: 1, StartedAt: at,
 			Doc: rawJSON(map[string]any{"notice_id": "n1", "account_id": 2, "type": "docx"})}}}
 	h.collectInbox(ctx, roundPoll)
 	func() {
-		h.Service.inbox.mu.Lock()
-		defer h.Service.inbox.mu.Unlock()
-		if len(h.Service.inbox.items) != 2 || handled.Open() || record.MigratedThread(handled) != "doc:2:n1" {
-			t.Fatalf("the stored handled row was not adopted by its account-qualified thread: %+v", h.Service.inbox.items)
+		h.Service.inbox.Hold()
+		defer h.Service.inbox.Release()
+		if len(h.Service.inbox.look().Items()) != 2 || handled.Open() || record.MigratedThread(handled) != "doc:2:n1" {
+			t.Fatalf("the stored handled row was not adopted by its account-qualified thread: %+v", h.Service.inbox.look().Items())
 		}
 		if duplicate.Open() || duplicate.MergedInto != handled.ID || record.MigratedThread(duplicate) != "doc:2:n1" {
 			t.Fatalf("the old duplicate remains open or orphaned: %+v", duplicate)
@@ -218,10 +219,10 @@ func TestMigratedDocumentAccountUpgradeKeepsHandledRow(t *testing.T) {
 
 	h.collectInbox(ctx, roundPoll)
 	func() {
-		h.Service.inbox.mu.Lock()
-		defer h.Service.inbox.mu.Unlock()
-		if len(h.Service.inbox.items) != 2 || handled.Open() || duplicate.Open() {
-			t.Fatalf("the upgraded rows were recreated by the next identical round: %+v", h.Service.inbox.items)
+		h.Service.inbox.Hold()
+		defer h.Service.inbox.Release()
+		if len(h.Service.inbox.look().Items()) != 2 || handled.Open() || duplicate.Open() {
+			t.Fatalf("the upgraded rows were recreated by the next identical round: %+v", h.Service.inbox.look().Items())
 		}
 	}()
 }
@@ -239,33 +240,33 @@ func TestMigratedDocumentAccountUpgradeMigratesHistory(t *testing.T) {
 	sum := sha1.Sum([]byte("doc:2:n1\n100"))
 	hashID := "lark:" + hex.EncodeToString(sum[:8])
 	doneAt := now.Add(-3 * time.Minute)
-	legacy := &InboxItem{ID: "doc:2:n1:100", Source: "lark", Kind: KindDoc, UpdatedAt: at100, Last: "100",
+	legacy := &record.InboxItem{ID: "doc:2:n1:100", Source: "lark", Kind: KindDoc, UpdatedAt: at100, Last: "100",
 		DoneAt: &doneAt, DoneBy: "user", Doc: &InboxDoc{NoticeID: "n1"}}
-	hashOpen := &InboxItem{ID: hashID, Source: "lark", Kind: KindDoc, UpdatedAt: at100, Last: "100", Doc: &InboxDoc{NoticeID: "n1"}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[legacy.ID], h.Service.inbox.items[hashOpen.ID] = legacy, hashOpen
-	h.Service.inbox.mu.Unlock()
+	hashOpen := &record.InboxItem{ID: hashID, Source: "lark", Kind: KindDoc, UpdatedAt: at100, Last: "100", Doc: &InboxDoc{NoticeID: "n1"}}
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[legacy.ID], h.Service.inbox.look().Items()[hashOpen.ID] = legacy, hashOpen
+	h.Service.inbox.Release()
 	p.things = []connector.InboxThing{{Thread: "doc:2:n1", Kind: KindDoc, At: now, Last: "101",
 		Extra: &connector.ThingExtra{Source: "lark", LegacyID: "doc:2:n1:101", Count: 1, StartedAt: now,
 			Doc: rawJSON(map[string]any{"notice_id": "n1", "account_id": 2})}}}
 	h.collectInbox(ctx, roundPoll)
 	func() {
-		h.Service.inbox.mu.Lock()
-		defer h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Hold()
+		defer h.Service.inbox.Release()
 		if record.MigratedThread(hashOpen) != "doc:2:n1" || hashOpen.Open() || hashOpen.MergedInto != legacy.ID {
 			t.Fatalf("the historical duplicate was left behind: %+v", hashOpen)
 		}
-		if legacy.Open() || len(h.Service.inbox.items) != 3 || h.Service.inbox.items["doc:2:n1:101"] == nil || !h.Service.inbox.items["doc:2:n1:101"].Open() {
-			t.Fatalf("the current version or handled history changed incorrectly: %+v", h.Service.inbox.items)
+		if legacy.Open() || len(h.Service.inbox.look().Items()) != 3 || h.Service.inbox.look().Items()["doc:2:n1:101"] == nil || !h.Service.inbox.look().Items()["doc:2:n1:101"].Open() {
+			t.Fatalf("the current version or handled history changed incorrectly: %+v", h.Service.inbox.look().Items())
 		}
 	}()
 
 	h.collectInbox(ctx, roundPoll)
 	func() {
-		h.Service.inbox.mu.Lock()
-		defer h.Service.inbox.mu.Unlock()
-		if len(h.Service.inbox.items) != 3 || legacy.Open() || hashOpen.Open() {
-			t.Fatalf("the historical rows were recreated by the next round: %+v", h.Service.inbox.items)
+		h.Service.inbox.Hold()
+		defer h.Service.inbox.Release()
+		if len(h.Service.inbox.look().Items()) != 3 || legacy.Open() || hashOpen.Open() {
+			t.Fatalf("the historical rows were recreated by the next round: %+v", h.Service.inbox.look().Items())
 		}
 	}()
 }
@@ -284,26 +285,26 @@ func TestMigratedDocumentAccountUpgradeConvergesOpenHistory(t *testing.T) {
 			p := &extensionLark{}
 			h.addConnector(p, false)
 			now := time.Now().UTC().Truncate(time.Millisecond)
-			old := &InboxItem{ID: "doc:2:n1:100", Source: "lark", Kind: KindDoc, UpdatedAt: now.Add(-2 * time.Minute), Last: "100", Doc: &InboxDoc{NoticeID: "n1"}}
-			current := &InboxItem{ID: "doc:2:n1:101", Source: "lark", Kind: KindDoc, UpdatedAt: now.Add(-time.Minute), Last: "101", Doc: &InboxDoc{NoticeID: "n1"}}
+			old := &record.InboxItem{ID: "doc:2:n1:100", Source: "lark", Kind: KindDoc, UpdatedAt: now.Add(-2 * time.Minute), Last: "100", Doc: &InboxDoc{NoticeID: "n1"}}
+			current := &record.InboxItem{ID: "doc:2:n1:101", Source: "lark", Kind: KindDoc, UpdatedAt: now.Add(-time.Minute), Last: "101", Doc: &InboxDoc{NoticeID: "n1"}}
 			if tc.latestDone {
 				doneAt := now.Add(-time.Second)
 				current.DoneAt, current.DoneBy = &doneAt, "user"
 			}
-			h.Service.inbox.mu.Lock()
-			h.Service.inbox.items[old.ID], h.Service.inbox.items[current.ID] = old, current
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Hold()
+			h.Service.inbox.look().Items()[old.ID], h.Service.inbox.look().Items()[current.ID] = old, current
+			h.Service.inbox.Release()
 			p.things = []connector.InboxThing{{Thread: "doc:2:n1", Kind: KindDoc, At: current.UpdatedAt, Last: "101",
 				Extra: &connector.ThingExtra{Source: "lark", LegacyID: current.ID, Count: 1, StartedAt: current.UpdatedAt,
 					Doc: rawJSON(map[string]any{"notice_id": "n1", "account_id": 2})}}}
 			h.collectInbox(ctx, roundPoll)
-			h.Service.inbox.mu.Lock()
-			defer h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Hold()
+			defer h.Service.inbox.Release()
 			if old.Open() || old.MergedInto != current.ID || current.Open() == tc.latestDone {
 				t.Fatalf("cross-version open rows were not converged: old=%+v current=%+v", old, current)
 			}
-			if len(h.Service.inbox.items) != 2 {
-				t.Fatalf("migration added another row: %+v", h.Service.inbox.items)
+			if len(h.Service.inbox.look().Items()) != 2 {
+				t.Fatalf("migration added another row: %+v", h.Service.inbox.look().Items())
 			}
 		})
 	}
@@ -319,13 +320,13 @@ func TestMigratedDocumentAccountUpgradePreservesExplicitReopen(t *testing.T) {
 	h.addConnector(p, false)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	doneAt := now.Add(-3 * time.Minute)
-	reopened := &InboxItem{ID: "doc:2:n1:100", Source: "lark", Kind: KindDoc, UpdatedAt: now.Add(-2 * time.Minute), Last: "100",
+	reopened := &record.InboxItem{ID: "doc:2:n1:100", Source: "lark", Kind: KindDoc, UpdatedAt: now.Add(-2 * time.Minute), Last: "100",
 		DoneAt: &doneAt, DoneBy: "user", Doc: &InboxDoc{NoticeID: "n1", AccountID: 2}}
-	current := &InboxItem{ID: "doc:2:n1:101", Source: "lark", Kind: KindDoc, UpdatedAt: now.Add(-time.Minute), Last: "101",
+	current := &record.InboxItem{ID: "doc:2:n1:101", Source: "lark", Kind: KindDoc, UpdatedAt: now.Add(-time.Minute), Last: "101",
 		Doc: &InboxDoc{NoticeID: "n1", AccountID: 2}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[reopened.ID], h.Service.inbox.items[current.ID] = reopened, current
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[reopened.ID], h.Service.inbox.look().Items()[current.ID] = reopened, current
+	h.Service.inbox.Release()
 	p.things = []connector.InboxThing{{Thread: "doc:2:n1", Kind: KindDoc, At: current.UpdatedAt, Last: current.Last,
 		Extra: &connector.ThingExtra{Source: "lark", LegacyID: current.ID, Count: 1, StartedAt: current.UpdatedAt,
 			Doc: rawJSON(map[string]any{"notice_id": "n1", "account_id": 2})}}}
@@ -335,13 +336,13 @@ func TestMigratedDocumentAccountUpgradePreservesExplicitReopen(t *testing.T) {
 		t.Fatalf("explicit reopen: code=%d out=%v row=%+v", code, out, reopened)
 	}
 	h.collectInbox(ctx, roundPoll)
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	if !reopened.Open() || reopened.MergedInto != "" {
 		t.Fatalf("ordinary collection filed the explicitly reopened row: %+v", reopened)
 	}
-	if !current.Open() || len(current.MergedFrom) != 0 || len(h.Service.inbox.items) != 2 {
-		t.Fatalf("ordinary collection changed the current row or its history: current=%+v items=%+v", current, h.Service.inbox.items)
+	if !current.Open() || len(current.MergedFrom) != 0 || len(h.Service.inbox.look().Items()) != 2 {
+		t.Fatalf("ordinary collection changed the current row or its history: current=%+v items=%+v", current, h.Service.inbox.look().Items())
 	}
 }
 
@@ -355,20 +356,20 @@ func TestMigratedDocumentLegacyIDRemainsAttached(t *testing.T) {
 	h.addConnector(p, false)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	doneAt := now.Add(-time.Minute)
-	old := &InboxItem{ID: "doc:n1:100", Source: "lark", Kind: KindDoc, Account: "feishu", Title: "Weekly plan",
+	old := &record.InboxItem{ID: "doc:n1:100", Source: "lark", Kind: KindDoc, Account: "feishu", Title: "Weekly plan",
 		StartedAt: doneAt, UpdatedAt: doneAt, Last: "100", DoneAt: &doneAt, DoneBy: "user", Doc: &InboxDoc{NoticeID: "n1", Type: "docx"}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[old.ID] = old
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[old.ID] = old
+	h.Service.inbox.Release()
 	p.things = []connector.InboxThing{{Thread: "doc:n1", Kind: KindDoc, Title: old.Title, At: old.UpdatedAt, Last: old.Last,
 		Extra: &connector.ThingExtra{Source: "lark", Account: "feishu", LegacyID: old.ID, Count: 1, StartedAt: old.StartedAt,
 			Doc: rawJSON(InboxDoc{NoticeID: "n1", Type: "docx"})}}}
 	h.collectInbox(ctx, roundPoll)
 	func() {
-		h.Service.inbox.mu.Lock()
-		defer h.Service.inbox.mu.Unlock()
-		if len(h.Service.inbox.items) != 1 || h.Service.inbox.items[old.ID] != old || old.Open() {
-			t.Fatalf("the legacy document was duplicated or detached: %+v", h.Service.inbox.items)
+		h.Service.inbox.Hold()
+		defer h.Service.inbox.Release()
+		if len(h.Service.inbox.look().Items()) != 1 || h.Service.inbox.look().Items()[old.ID] != old || old.Open() {
+			t.Fatalf("the legacy document was duplicated or detached: %+v", h.Service.inbox.look().Items())
 		}
 	}()
 
@@ -376,10 +377,10 @@ func TestMigratedDocumentLegacyIDRemainsAttached(t *testing.T) {
 	p.things[0].Extra.LegacyID = "doc:n1:101"
 	h.collectInbox(ctx, roundPoll)
 	func() {
-		h.Service.inbox.mu.Lock()
-		defer h.Service.inbox.mu.Unlock()
-		if len(h.Service.inbox.items) != 2 || h.Service.inbox.items[old.ID] != old || old.Open() || h.Service.inbox.items["doc:n1:101"] == nil || !h.Service.inbox.items["doc:n1:101"].Open() {
-			t.Fatalf("later activity did not preserve the legacy row and its continuation: %+v", h.Service.inbox.items)
+		h.Service.inbox.Hold()
+		defer h.Service.inbox.Release()
+		if len(h.Service.inbox.look().Items()) != 2 || h.Service.inbox.look().Items()[old.ID] != old || old.Open() || h.Service.inbox.look().Items()["doc:n1:101"] == nil || !h.Service.inbox.look().Items()["doc:n1:101"].Open() {
+			t.Fatalf("later activity did not preserve the legacy row and its continuation: %+v", h.Service.inbox.look().Items())
 		}
 	}()
 }
@@ -390,11 +391,11 @@ func TestMigratedDocumentLegacyIDRemainsAttached(t *testing.T) {
 func TestExtensionThingFallbackTier(t *testing.T) {
 	_, client := newTriageModel(t, "fail", `{"tier":"action","summary":"示例","reason":"示例"}`)
 	th := genericThing("example-org/example-repo#8", "a", "示例：一条评论")
-	th.Extra = &connector.ThingExtra{RuleTier: TierFYI}
+	th.Extra = &connector.ThingExtra{RuleTier: record.TierFYI}
 	h, st := admitHub(t, client, &inboxConnector{things: []connector.InboxThing{th}})
 	collectAndAdmit(h)
 	it := itemOf(h, "example", th.Thread)
-	if it == nil || it.Tier != TierFYI || it.Reason != "按规则" || it.TriagedAt == it.Last || it.RuleOf != it.Last || !st.saved(it.ID) {
+	if it == nil || it.Tier != record.TierFYI || it.Reason != "按规则" || it.TriagedAt == it.Last || it.RuleOf != it.Last || !st.saved(it.ID) {
 		t.Fatalf("item %+v", it)
 	}
 	if _, status := inboxTriageOf(t, h); status.Waiting != 0 {
@@ -418,7 +419,7 @@ func TestMigratedThingRuleTier(t *testing.T) {
 	p.things = []connector.InboxThing{{Thread: "chat:10", Kind: KindDM, Title: "Alice", Preview: "P2 告警", At: now, Last: "5",
 		Tier: connector.TierNoise, Why: "Muted in Feishu", Extra: larkExtra("lark:10:5", "5")}}
 	h.collectInbox(ctx, roundPoll)
-	it := h.Service.inbox.items["lark:10:5"]
+	it := h.Service.inbox.look().Items()["lark:10:5"]
 	if it == nil || it.Connector != nil || it.Lark == nil {
 		t.Fatalf("item: %+v", it)
 	}
@@ -429,16 +430,16 @@ func TestMigratedThingRuleTier(t *testing.T) {
 	// The rules changed since it was tiered (the chat was unmuted): the open item is re-tiered at once.
 	p.things[0].Tier, p.things[0].Why = connector.TierAction, "Needs you"
 	h.collectInbox(ctx, roundPoll)
-	if it.Tier != TierAction || it.Reason != "Needs you" || it.TriagedAt != it.Last {
+	if it.Tier != record.TierAction || it.Reason != "Needs you" || it.TriagedAt != it.Last {
 		t.Fatalf("the rule tier is not updated: %+v", it)
 	}
 
 	// The next move follows the rules, and the user's policy for the chat has the last word in the same round.
-	setPolicyFor(t, h, InboxPolicy{Source: "lark", Tag: "chat", Value: "10", Name: "Alice", Tier: TierFYI})
+	setPolicyFor(t, h, ledger.InboxPolicy{Source: "lark", Tag: "chat", Value: "10", Name: "Alice", Tier: record.TierFYI})
 	p.things[0].At, p.things[0].Last, p.things[0].Extra = now.Add(time.Minute), "6", larkExtra("lark:10:6", "6")
 	p.things[0].Tier, p.things[0].Why = connector.TierNoise, "Muted in Feishu"
 	h.collectInbox(ctx, roundPoll)
-	if it.Tier != TierFYI || it.TriagedAt != it.Last {
+	if it.Tier != record.TierFYI || it.TriagedAt != it.Last {
 		t.Fatalf("the policy does not win: %+v", it)
 	}
 }

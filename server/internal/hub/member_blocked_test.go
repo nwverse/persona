@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 // A source a member has blocked (#28863): what it may still have the center check, and what stops at the member.
@@ -179,7 +180,7 @@ func TestMemberCountsARefusedExtensionProof(t *testing.T) {
 		writeJSON(w, map[string]any{"machines": []any{}})
 	}))
 	const addr, key = "198.51.100.64:1", "198.51.100.64"
-	ext := extTokenPrefix + randomToken()
+	ext := extTokenPrefix + httpauth.RandomToken()
 	handler := member.srv.Config.Handler
 	for range member.h.cfg.Security.failures() {
 		requireCode(t, publicRequest(handler, http.MethodGet, "/api/v1/machines", ext, "", addr), http.StatusForbidden, "extension_token_local_only")
@@ -205,7 +206,7 @@ func TestCenterSaysWhenItRefusedAProof(t *testing.T) {
 	w := httptest.NewRecorder()
 	f.h.servePeerHTTP(w, r)
 	requireCode(t, w, http.StatusForbidden, "extension_token_local_only")
-	if v := w.Header().Get(hdrPeerAuth); v != peerAuthRefused {
+	if v := w.Header().Get(federation.PeerAuthHeader); v != federation.PeerAuthRefused {
 		t.Fatalf("verdict %q", v)
 	}
 }
@@ -216,7 +217,7 @@ func TestCodeWriterLooksPastInformationalAnswers(t *testing.T) {
 	refusals := 0
 	cw := &codeWriter{ResponseWriter: rec, onRefused: func() bool { refusals++; return false }}
 	cw.WriteHeader(http.StatusEarlyHints)
-	cw.Header().Set(hdrPeerAuth, peerAuthRefused)
+	cw.Header().Set(federation.PeerAuthHeader, federation.PeerAuthRefused)
 	cw.WriteHeader(http.StatusUnauthorized)
 	if refusals != 1 || cw.code != http.StatusUnauthorized {
 		t.Fatalf("refusals %d, code %d", refusals, cw.code)

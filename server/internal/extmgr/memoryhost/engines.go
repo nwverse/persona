@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -118,7 +119,6 @@ func (t *Tracker) ReplaceEngines(c *Config) {
 		c = nil
 	}
 	t.engines = c
-	t.targetedPending = false
 	memorySourcesChanged()
 }
 
@@ -239,9 +239,21 @@ func (ps *Sources) bindMemoryFeedback(ctx context.Context, cfg *Config, target *
 	return ctx, cancel, current, nil
 }
 
+// engineReadTimeout applies the binding's own timeout unless this read has a longer engine timeout.
+func engineReadTimeout(b MemoryReadBounds, binding Binding) time.Duration {
+	return min(b.ReadTimeout, max(b.EngineTimeout, time.Duration(binding.TimeoutMS)*time.Millisecond))
+}
+
 // trimMemoryEngineRead keeps complete entries, highest priority first. It
 // also enforces the read grant on every record, including legacy pool replies.
-func trimMemoryEngineRead(read *MemorySourceRead, space string, budget int, prioritizeStanding bool) int {
+// A ranked context window may drop low-priority entries. An explicit
+// knowledge search cannot claim a complete answer when a source was cut.
+func trimMemoryEngineRead(read *MemorySourceRead, space string, budget int, prioritizeStanding, requireComplete bool) int {
+	if requireComplete && (len(read.Pages) == 0 || read.Pages[len(read.Pages)-1].HasMore || slices.ContainsFunc(read.Pages, func(p wire.MemoryEntriesResult) bool { return !p.Tagged })) {
+		read.Pages = nil
+		read.Err = errors.New("incomplete memory search response")
+		return 0
+	}
 	var entries []wire.MemoryEntry
 	for _, page := range read.Pages {
 		if page.Tagged {
@@ -266,13 +278,23 @@ func trimMemoryEngineRead(read *MemorySourceRead, space string, budget int, prio
 	seen := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		size := len(e.Text)
-		if size <= budget-used && !seen[e.ID] {
+		if seen[e.ID] {
+			continue
+		}
+		if size > budget-used && requireComplete {
+			read.Pages = nil
+			read.Err = errors.New("memory search exceeded its read budget")
+			return 0
+		}
+		if size <= budget-used {
 			kept = append(kept, e)
 			seen[e.ID] = true
 			used += size
 		}
 	}
-	read.Pages = []wire.MemoryEntriesResult{{Tagged: true, Entries: kept}}
+	// Every page of a shared project read repeats the provider's acknowledgement.
+	shared := len(read.Pages) > 0 && read.Pages[0].AllSharedProjects
+	read.Pages = []wire.MemoryEntriesResult{{Tagged: true, AllSharedProjects: shared, Entries: kept}}
 	return used
 }
 
@@ -286,3 +308,21 @@ func memoryReadContext(parent, revoked context.Context) (context.Context, contex
 }
 
 var extensionIDPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// MemoryConnectorIn says whether one of list that declares memory_sources contributes connector id (as installed, on
+// or off).
+func MemoryConnectorIn(list []*extension.Extension, id string) bool {
+	for _, p := range list {
+		if !extension.DeclaresMemorySources(p) {
+			continue
+		}
+		m := p.Full
+		if m == nil {
+			m = p.Manifest
+		}
+		if slices.ContainsFunc(m.Connectors(), func(c extension.ConnectorItem) bool { return c.ID == id }) {
+			return true
+		}
+	}
+	return false
+}

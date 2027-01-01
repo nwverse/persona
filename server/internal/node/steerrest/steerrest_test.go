@@ -7,22 +7,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
 )
-
-func TestAtRest(t *testing.T) {
-	for _, status := range []string{proto.StatusIdle, proto.StatusDone, proto.StatusInterrupted, proto.StatusOffline} {
-		if !AtRest(status) {
-			t.Errorf("AtRest(%q) = false, want true", status)
-		}
-	}
-	for _, status := range []string{proto.StatusWorking, proto.StatusBlocked, proto.StatusUnknown, "starting", ""} {
-		if AtRest(status) {
-			t.Errorf("AtRest(%q) = true, want false", status)
-		}
-	}
-}
 
 func TestInterruptedResult(t *testing.T) {
 	for _, text := range []string{
@@ -56,7 +44,7 @@ func TestSettled(t *testing.T) {
 		want                 bool
 	}{
 		{"busy flag cleared settles", false, time.Time{}, issued, false, "", true},
-		// The P1-2 regression: interactive TUI Claude is absent from n.agents (paneLive=false) and p.busy stays
+		// The P1-2 regression: interactive TUI Claude is absent from the live rows (paneLive=false) and p.busy stays
 		// true until the translated interrupted result is read; the matching evidence must settle the wait.
 		{"tui interrupted result settles while busy and pane unknown", true, after, issued, false, "", true},
 		{"older interrupted result from a previous turn does not settle", true, before, issued, false, "", false},
@@ -372,13 +360,13 @@ func TestRapidAnswerOnlyGuardsWindowAndPruning(t *testing.T) {
 
 func TestWaitInterruptAndNilReceivers(t *testing.T) {
 	ctx := context.Background()
-	if ok, err := WaitInterrupt(ctx, nil, func(context.Context) bool { return true }); ok || err != nil {
+	if ok, err := sessionexec.WaitInterrupt(ctx, nil, func(context.Context) bool { return true }); ok || err != nil {
 		t.Fatalf("nil interrupt = (%v, %v), want (false, nil)", ok, err)
 	}
-	if ok, err := WaitInterrupt(ctx, func(context.Context) (bool, error) { return false, nil }, nil); ok || err != nil {
+	if ok, err := sessionexec.WaitInterrupt(ctx, func(context.Context) (bool, error) { return false, nil }, nil); ok || err != nil {
 		t.Fatalf("nil settled = (%v, %v), want (false, nil)", ok, err)
 	}
-	if ok, err := WaitInterrupt(ctx, func(context.Context) (bool, error) { return true, nil }, nil); !ok || err != nil {
+	if ok, err := sessionexec.WaitInterrupt(ctx, func(context.Context) (bool, error) { return true, nil }, nil); !ok || err != nil {
 		t.Fatalf("done interrupt with nil settled = (%v, %v), want (true, nil)", ok, err)
 	}
 

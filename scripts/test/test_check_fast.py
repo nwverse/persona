@@ -192,7 +192,7 @@ class CheckFastCompareTests(ScriptsRepoTestCase):
         calls = self.go_log.read_text().splitlines()
         reruns = [line for line in calls if "/compare/base/" in line]
         self.assertEqual(1, len(reruns), reruns)
-        self.assertIn("|test -count=1 -v -timeout 290s -run ^(TestRed|TestMine)$ ./internal/foo", reruns[0])
+        self.assertIn("|test -count=1 -v -timeout 290s -run ^(TestMine|TestRed)$ ./internal/foo", reruns[0])
         # TestMine passed at the base, so it ran once more here, on its own, before being called this change's.
         here = [line for line in calls if "/compare/" not in line and " -v " in line]
         self.assertEqual(1, len(here), calls)
@@ -291,6 +291,12 @@ class CheckFastTableTests(unittest.TestCase):
         self.assertEqual(0, run.returncode)
         self.assertIn(b"check-fast's per-path table", run.stdout)
         self.assertEqual(2, self.run_table(b"", "--each").returncode)
+
+    def test_ratchet_base_change_runs_the_extension_name_ratchet_suite(self):
+        # ratchet_base.py is shared by every count ratchet; the extension-name ratchet imports it, so its
+        # own suite must be selected when that shared helper changes (round-3 review).
+        self.assertIn("suite:scripts/ci/test_extension_name_ratchet.py",
+                      self.table.checks("scripts/ci/ratchet_base.py"))
 
     def test_the_first_rule_of_a_group_that_matches_wins(self):
         checks = self.table.checks

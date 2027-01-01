@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -28,15 +31,13 @@ func withShellLaunchers(t *testing.T, names ...string) {
 	for _, name := range names {
 		list = append(list, proto.Launcher{Name: name})
 	}
-	launcherCache.Lock()
-	oldAt, oldRC, oldList, oldAgyEnvs, oldBin, oldScript, oldShellPath := launcherCache.at, launcherCache.rc, launcherCache.list, launcherCache.agyEnvs, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath
-	launcherCache.at, launcherCache.rc, launcherCache.list, launcherCache.agyEnvs, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = time.Now(), "", list, nil, "", "", ""
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.rc, launcherCache.list, launcherCache.agyEnvs, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = oldAt, oldRC, oldList, oldAgyEnvs, oldBin, oldScript, oldShellPath
-		launcherCache.Unlock()
-	})
+	useTestDiscovery(t)
+	tkSetDiscoveryLoaded(true)
+	tkSetDiscoveryList(list)
+	tkSetDiscoveryAgyEnvs(nil)
+	tkSetDiscoveryAgyBin("")
+	tkSetDiscoveryScripts(nil)
+	tkSetDiscoveryCodexPaths("", "", "")
 }
 
 // newShellTab answers a start's herdr calls for a new tab w1:p2 in which herdr never sees an agent and the shell
@@ -73,9 +74,9 @@ func TestHerdrStartWhoseLauncherTheTabLacksFailsAtOnce(t *testing.T) {
 	}
 	var data map[string]string
 	_ = json.Unmarshal(re.Data, &data)
-	lshell, rc := launcherShell()
+	lshell, rc := launchers.ShellInfo(loginShellProgram(), shellFlag("bash"))
 	if data["launcher"] != "cc_gone" || data["missing"] != "cc_gone" || data["where"] != startMissWhere || data["pane_shell"] != "bash" ||
-		data["launcher_shell"] != lshell || data["rc_file"] != rc || data["line"] != "bash: cc_gone: command not found" || data["delivered"] != deliveredNone {
+		data["launcher_shell"] != lshell || data["rc_file"] != rc || data["line"] != "bash: cc_gone: command not found" || data["delivered"] != sessionexec.DeliveredNone {
 		t.Errorf("data %v", data)
 	}
 	if strings.Contains(re.Message, "--mcp-config") || !strings.Contains(re.Message, "bash: cc_gone: command not found") {
@@ -138,10 +139,11 @@ func TestHerdrStartTimeoutNamesTheShellsLine(t *testing.T) {
 	withShellLaunchers(t, "cc_gone", "cc_work")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, 1500*time.Millisecond, time.Minute)
+	n.readyPoll = 20 * time.Millisecond
 	newShellTab(f, "bash")
 	typedThenSays(f, "w1:p2", "bash: __git_ps1: command not found")
 	_, err := request(t, n, "session.start", map[string]any{"cwd": home, "workspace_id": "w1", "launcher": "cc_work", "prompt": "hi"})
-	if err == nil || rpcCode(err) != "" || !strings.Contains(err.Error(), `the tab's shell printed "bash: __git_ps1: command not found"`) ||
+	if err == nil || runtimeextras.RPCCode(err) != "" || !strings.Contains(err.Error(), `the tab's shell printed "bash: __git_ps1: command not found"`) ||
 		strings.Contains(err.Error(), "is the machine busy") {
 		t.Fatalf("start: %v", err)
 	}
@@ -178,8 +180,8 @@ func TestAsyncStartKeepsTheRefusalsCode(t *testing.T) {
 		s.StartErrorArgs["pane_shell"] != "bash" || s.StartErrorArgs["delivered"] != "" || !s.UpdatedAt.After(began) {
 		t.Errorf("listed %+v", s)
 	}
-	err := n.starts.wait(t.Context(), startID)
-	if rpcCode(err) != proto.CodeLauncherMissing {
+	err := n.starts.Wait(t.Context(), startID)
+	if runtimeextras.RPCCode(err) != proto.CodeLauncherMissing {
 		t.Errorf("a message waiting for it: %v", err)
 	}
 }

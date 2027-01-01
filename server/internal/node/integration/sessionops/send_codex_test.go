@@ -260,6 +260,13 @@ func TestSendCodexErrors(t *testing.T) {
 	}
 }
 
+// lookForAppServers has a node that runs already look for the app-servers it was just given, as it does when the blocked
+// directories change, and not at its next look, every few seconds. TestInterruptGoesToTheAppServerInPlace waits for that one.
+func (n *testNode) lookForAppServers() {
+	n.t.Helper()
+	n.must("node.configure", map[string]any{"codex_dirs_blocked": []string{"/no-such-codex-home"}})
+}
+
 // An app-server that leaves while it takes a message may have it: the manager reads that, and the message goes neither
 // to the app-server that is there next nor again on a repeat.
 func TestSendCodexGone(t *testing.T) {
@@ -280,10 +287,11 @@ func TestSendCodexGone(t *testing.T) {
 			s.took(t, c.sent)
 
 			if c.turn != "" {
-				return // the node takes seconds to look for another app-server: once is enough
+				return // the next app-server is found the same way whatever was being sent: once is enough
 			}
 			next := s.n.startAppServer("next", "")
 			s.n.configure(next.as("next"))
+			s.n.lookForAppServers()
 			next.joined()
 			read(t, s.n.tell("m-1", more), gone)
 			next.took(t)
@@ -410,6 +418,7 @@ func TestSendCodexOwnerChangesMeanwhile(t *testing.T) {
 			}
 			two := n.startAppServer("two", "")
 			n.configure(one.as("one"), two.as("two"))
+			n.lookForAppServers()
 			n.untilRow("the thread's new owners", thread, func(s proto.Session) bool {
 				return c.left && s.Title == "two" && len(s.Routes()) == 0 || !c.left && len(s.Routes()) == 2
 			})
@@ -541,7 +550,7 @@ func TestSendCodexInATerminal(t *testing.T) {
 		{"working, by the terminal", "turn-1", false, terminal, queued, []string{queue("m-1")}, nil},
 		{"idle, by the app-server", "", false, leased(proto.SessionRouteAppServer, "one"), delivered, []string{start}, nil},
 		{"by another pane", "", false, leased(proto.SessionRouteTerminal, "herdr:w9:p9"),
-			notSent("agent_stopped", "这个 Agent 已经停了：对话和终端还在，它不再收消息，这次没有发送。要它接着做，在它的终端页点「恢复」。"), nil, nil},
+			unavailable(proto.SessionRouteTerminal, "herdr:w9:p9"), nil, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			n := startNode(t, nil)

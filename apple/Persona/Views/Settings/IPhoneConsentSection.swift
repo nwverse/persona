@@ -24,8 +24,8 @@ import SwiftUI
                 guard let api = AppModel.shared.api else { throw APIError(status: 0, message: String(localized: "Not connected to the hub yet")) }
                 return try await api.setIPhoneConsent(device: device, allowed: allowed)
             }, model: ErrorReports.deviceModel, ios: ErrorReports.osVersion,
-            picked: { UserDefaults.standard.string(forKey: pickedKey) },
-            pick: { id in UserDefaults.standard.set(id, forKey: pickedKey) })
+            picked: { UserDefaults.standard.pref(.iphoneControlDevice) },
+            pick: { id in UserDefaults.standard.setPref(id, for: .iphoneControlDevice) })
         }
     }
 
@@ -35,6 +35,8 @@ import SwiftUI
     private(set) var error: String?
     private(set) var picked: String?
     @ObservationIgnored private let deps: Deps
+    /// Monotonic generation: a read or write supersedes earlier work, whose late result must not overwrite newer state.
+    @ObservationIgnored private var generation = 0
 
     init(deps: Deps = .live) {
         self.deps = deps
@@ -49,11 +51,16 @@ import SwiftUI
     }
 
     func load() async {
+        generation += 1
+        let gen = generation
         do {
-            list = try await deps.list()
+            let list = try await deps.list()
+            guard gen == generation else { return }
+            self.list = list
             error = nil
         } catch {
-            self.error = error.localizedDescription
+            guard gen == generation else { return }
+            if !error.isCancellation { self.error = error.settingsFailureText }
         }
         loaded = true
     }
@@ -67,10 +74,14 @@ import SwiftUI
     /// The switch. Only for the iPhone this one is (match); anything else is refused here too.
     func setAllowed(_ allowed: Bool) async {
         guard case .this(let me, _) = match else { return }
+        guard !saving else { return }
         saving = true
+        generation += 1
+        let gen = generation
         defer { saving = false }
         do {
             let seen = try await deps.consent(me.id, allowed)
+            guard gen == generation else { return }
             if var l = list, let i = l.devices.firstIndex(where: { $0.id == me.id }) {
                 l.devices[i].consented = seen.consented
                 l.devices[i].device.allowed = seen.device.allowed
@@ -78,7 +89,8 @@ import SwiftUI
             }
             error = nil
         } catch {
-            self.error = error.localizedDescription
+            guard gen == generation, !error.isCancellation else { return }
+            self.error = error.settingsFailureText
         }
     }
 }

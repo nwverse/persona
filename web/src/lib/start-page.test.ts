@@ -8,7 +8,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import type { OverviewEntry } from "./overview-cards";
 import type { SidebarPrefs } from "./sidebar-pages";
 
-// start-page listens to two event types. The mock below keeps that boundary without rebuilding store's entire module
+// The mock below keeps the hub event boundary without rebuilding store's entire module
 // graph on every simulated reload; the rest of start-page, sidebar-pages and overview-cards stays real.
 const hubListeners = vi.hoisted(() => new Map<string, Set<(msg: Record<string, unknown>) => void>>());
 let features: string[] = [];
@@ -57,7 +57,7 @@ class Socket {
 
 const TODAY = "p:example-today/today";
 // what the made-up hub keeps: undefined until something is stored; "missing" for a hub without the route
-let hub: { start?: string; pages?: unknown; overview?: unknown; sidebar_omitted?: unknown } | "missing";
+let hub: { start?: string; pages?: unknown; overview?: unknown; sidebar_omitted?: unknown; sidebar_enabled?: unknown } | "missing";
 let puts: unknown[];
 
 beforeEach(() => {
@@ -102,6 +102,7 @@ const flush = async () => {
 async function load(stored?: string) {
   if (stored !== undefined) localStorage.setItem("persona.startPage", stored);
   const page = await import("./start-page");
+  const visibilityWrite = await import("./sidebar-visibility-write");
   const hello = async (extra: Record<string, unknown> = {}) => {
     features = Array.isArray(extra.features) ? extra.features : [];
     const message = { type: "hello", features, ...extra };
@@ -109,31 +110,45 @@ async function load(stored?: string) {
     hubListeners.get("hello")?.forEach((listener) => listener(message));
     await flush();
   };
-  return { ...page, store: { disconnect: () => { Socket.last.close(); hubListeners.clear(); } }, hello };
+  return { ...page, ...visibilityWrite, store: { disconnect: () => { Socket.last.close(); hubListeners.clear(); } }, hello };
 }
 
 // Warm the exact dynamic-import path too: static imports transform these modules, but the first full-suite call to
 // load() can still spend seconds evaluating the graph, and the two-device test calls it three times. No socket is
 // connected, no request is made and no state is asserted here; every test resets these modules before its own load.
 beforeAll(async () => {
-  await Promise.all([import("./start-page"), import("./store"), import("../views/settings/StartPage")]);
+  await Promise.all([import("./start-page"), import("./sidebar-visibility-write"), import("./store"), import("../views/settings/StartPage")]);
 });
 
 describe("startRoute", () => {
-  it("knows the sidebar's pages and an extension's, and nothing else", async () => {
+  it("knows New chat, Main chat, the sidebar's pages and an extension's, and nothing else", async () => {
     const { startRoute } = await load();
-    expect(startRoute("")).toBeNull();
+    expect(startRoute("")).toEqual({ name: "persona-new" });
+    expect(startRoute("persona-new")).toEqual({ name: "persona-new" });
+    expect(startRoute("persona")).toBeNull();
     expect(startRoute("home")).toEqual({ name: "home" });
     expect(startRoute("inbox")).toEqual({ name: "inbox" });
     expect(startRoute("workspace-board")).toEqual({ name: "workspace-board" });
     expect(startRoute(TODAY)).toEqual({ name: "extension", extension: "example-today", ui: "today" });
-    for (const k of ["settings", "persona", "unknown", "p:", "p:/today", "p:example-today/", "p:example-today"]) expect(startRoute(k)).toBeNull();
+    for (const k of ["settings", "unknown", "p:", "p:/today", "p:example-today/", "p:example-today"]) expect(startRoute(k)).toBeNull();
   });
 });
 
 describe("opening the app", () => {
-  it("opens on the main chat when nothing was chosen", async () => {
+  it("opens on New chat by default when nothing was chosen or persona-new is saved", async () => {
     const { openStartPage } = await load();
+    openStartPage();
+    expect(location.pathname).toBe("/persona/new");
+
+    vi.resetModules();
+    history.replaceState(null, "", "/");
+    const explicit = await load("persona-new");
+    explicit.openStartPage();
+    expect(location.pathname).toBe("/persona/new");
+  });
+
+  it("stays on the main chat when Main chat (persona) is chosen", async () => {
+    const { openStartPage } = await load("persona");
     openStartPage();
     expect(location.pathname).toBe("/");
   });
@@ -151,17 +166,17 @@ describe("opening the app", () => {
   });
 
   it("leaves a reload, Back / Forward, another page's address and a query where they are", async () => {
-    const { openStartPage } = await load(TODAY);
+    const { openStartPage } = await load();
     for (const type of ["reload", "back_forward"]) {
       vi.spyOn(performance, "getEntriesByType").mockReturnValue([{ type } as PerformanceNavigationTiming]);
       openStartPage();
       expect(location.pathname).toBe("/");
     }
     vi.restoreAllMocks();
-    for (const at of ["/inbox", "/persona", "/?machine=x"]) {
+    for (const at of ["/inbox", "/persona", "/persona/chat-1", "/?machine=x", "/#section"]) {
       history.replaceState(null, "", at);
       openStartPage();
-      expect(location.pathname + location.search).toBe(at);
+      expect(location.pathname + location.search + location.hash).toBe(at);
     }
   });
 
@@ -173,10 +188,13 @@ describe("opening the app", () => {
 });
 
 describe("startPageGone", () => {
-  it("says gone only once it can be told", async () => {
+  it("never marks built-in New chat or Main chat as gone, and says gone only once it can be told", async () => {
     const { startPageGone } = await load();
     const none = { extensions: false, board: false, starred: false };
     const all = { extensions: true, board: true, starred: true };
+    expect(startPageGone("", false, all)).toBe(false);
+    expect(startPageGone("persona-new", false, all)).toBe(false);
+    expect(startPageGone("persona", false, all)).toBe(false);
     expect(startPageGone(TODAY, true, none)).toBe(false);
     expect(startPageGone(TODAY, false, none)).toBeUndefined();
     expect(startPageGone(TODAY, false, all)).toBe(true);
@@ -190,6 +208,43 @@ describe("startPageGone", () => {
 });
 
 describe("the hub's choice", () => {
+  it.each([
+    { manager: "m-1", ignored: [{}, { manager: "assistant" }, { manager: "m-2" }], accepted: { manager: "m-1" } },
+    { manager: "assistant", ignored: [{ manager: "m-1" }], accepted: {} },
+  ])("only follows navigation pushes from the default manager ($manager)", async ({ manager, ignored, accepted }) => {
+    const { hello, startPage } = await load();
+    const { setRosterDefault } = await import("./manager-choice");
+    const pages = await loadPages();
+    const cards = await loadCards();
+    setRosterDefault(manager);
+    const initial = {
+      start: "inbox", sidebar_omitted: ["kb"], sidebar_enabled: ["inbox"],
+      pages: { order: [], shown: ["inbox"], hidden: [] },
+      overview: [{ extension: "example-quota", id: "left", span: "full" }],
+    };
+    const changed = {
+      start: TODAY, sidebar_omitted: ["inbox"], sidebar_enabled: ["kb"],
+      pages: { order: [], shown: ["kb"], hidden: [] },
+      overview: [{ extension: "example-today", id: "needs", hidden: true }],
+    };
+    const navigation = () => ({
+      start: startPage(),
+      sidebar_omitted: [...pages.getSidebarOmitted()],
+      sidebar_enabled: [...pages.getSidebarEnabled()],
+      pages: pages.getSidebarPrefs(),
+      overview: cards.getOverviewPrefs(),
+    });
+    hub = initial;
+    await hello();
+    expect(navigation()).toEqual(initial);
+    for (const source of ignored) {
+      Socket.last.push({ type: "navigation", ...source, ...changed });
+      expect(navigation()).toEqual(initial);
+    }
+    Socket.last.push({ type: "navigation", ...accepted, ...changed });
+    expect(navigation()).toEqual(changed);
+  });
+
   it("is read at the hello, kept for the next opening, and followed on its pushes", async () => {
     hub = { start: TODAY };
     const { hello, startPage, startPageSynced } = await load();
@@ -214,7 +269,7 @@ describe("the hub's choice", () => {
     store.disconnect();
   });
 
-  it("an empty start is the main chat chosen: it wins over this browser's older copy", async () => {
+  it("an empty start is New chat (default) chosen: it wins over this browser's older copy", async () => {
     hub = { start: "" };
     const { hello, startPage } = await load(TODAY);
     await hello();
@@ -237,18 +292,19 @@ describe("the hub's choice", () => {
     await saveStartPage(TODAY);
     expect(puts).toEqual([{ start: TODAY }]);
     laptop.store.disconnect();
-    // the phone: another browser, nothing kept yet; its first opening is the main chat, and it reads the hub's choice
+    // the phone: another browser, nothing kept yet; its first opening is New chat, and it reads the hub's choice
     vi.resetModules();
     localStorage.clear();
     localStorage.setItem("persona.token", "test-token");
     const phone = await load();
     phone.openStartPage();
-    expect(location.pathname).toBe("/");
+    expect(location.pathname).toBe("/persona/new");
     await phone.hello();
     expect(phone.startPage()).toBe(TODAY);
     phone.store.disconnect();
     // its next opening
     vi.resetModules();
+    history.replaceState(null, "", "/");
     const next = await load();
     next.openStartPage();
     expect(location.pathname).toBe("/extension/example-today/today");
@@ -257,6 +313,112 @@ describe("the hub's choice", () => {
 
 describe("sidebar entry visibility", () => {
   const capable = { features: ["navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"] };
+
+  function advertise(next = capable.features) {
+    features = next;
+    Socket.last.push({ type: "features_changed", features });
+  }
+
+  it.each([
+    [503, []], [503, capable.features], [404, []],
+  ] as const)("keeps cached visibility after a %i with hello features %j and reads it once on recovery", async (status, initial) => {
+    const client = await load();
+    const pages = await loadPages();
+    pages.adoptSidebarEnabled(["home"]);
+    pages.adoptSidebarOmitted(["kb"]);
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json(status === 503 ? { code: "assistant_offline" } : {}, { status }));
+    await client.hello({ features: initial });
+    expect([...pages.getSidebarEnabled()]).toEqual(["home"]);
+    expect([...pages.getSidebarOmitted()]).toEqual(["kb"]);
+    hub = { pages: { shown: ["inbox"] }, sidebar_enabled: ["inbox"], sidebar_omitted: [] };
+    advertise();
+    advertise();
+    await flush();
+    advertise();
+    await flush();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(client.startPageSynced()).toBe(true);
+    expect([...pages.getSidebarEnabled()]).toEqual(["inbox"]);
+    expect(pages.getSidebarOmitted().size).toBe(0);
+    const layout = pages.arrangeSections([{ k: "inbox" }], pages.getSidebarPrefs(), pages.getSidebarOmitted(), pages.getSidebarEnabled());
+    expect(layout.sections[0].pages).toEqual([{ k: "inbox" }]);
+    expect(puts).toEqual([]);
+  });
+
+  it("keeps edits local after a missing route and merges them when the route appears", async () => {
+    const client = await load();
+    const pages = await loadPages();
+    hub = "missing";
+    await client.hello();
+    pages.setPageShown("kb", true);
+    await flush();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    hub = { pages: { shown: ["home"] } };
+    advertise();
+    await flush();
+    expect(pages.getSidebarPrefs().shown).toEqual(["home", "kb"]);
+    expect(puts).toEqual([{ pages: pages.getSidebarPrefs() }]);
+  });
+
+  it("reads newly advertised visibility after a successful legacy read, without repeating it for unrelated features", async () => {
+    const client = await load();
+    const pages = await loadPages();
+    await client.hello();
+    hub = { sidebar_omitted: ["kb"] };
+    advertise(["navigation_sidebar_visibility_v1"]);
+    await flush();
+    expect([...pages.getSidebarOmitted()]).toEqual(["kb"]);
+    hub.sidebar_enabled = ["home"];
+    advertise();
+    await flush();
+    advertise([...capable.features, "navigation_tabs"]);
+    await flush();
+    expect([...pages.getSidebarEnabled()]).toEqual(["home"]);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([200, 503])("coalesces features during a pending %i read and replays queued edits on the recovered arrangement", async (status) => {
+    const client = await load();
+    const pages = await loadPages();
+    let answer!: (response: Response) => void;
+    vi.mocked(fetch).mockReturnValueOnce(new Promise<Response>((resolve) => { answer = resolve; }));
+    await client.hello(status === 503 ? capable : {});
+    pages.setPageShown("kb", true);
+    advertise();
+    advertise();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    hub = { pages: { shown: ["home"] }, sidebar_enabled: ["home", "kb"] };
+    answer(Response.json(status === 503 ? { code: "assistant_offline" } : { pages: { shown: ["inbox"] } }, { status }));
+    await flush();
+    expect(puts).toEqual([{ pages: { order: [], shown: ["home", "kb"], hidden: [] } }]);
+    expect(pages.getSidebarPrefs().shown).toEqual(["home", "kb"]);
+    expect([...pages.getSidebarEnabled()]).toEqual(["home", "kb"]);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("ignores a late feature read after the default manager or sign-in changes", async () => {
+    const client = await load();
+    const pages = await loadPages();
+    const { setRosterDefault } = await import("./manager-choice");
+    await client.hello();
+    let answer!: (response: Response) => void;
+    vi.mocked(fetch).mockReturnValueOnce(new Promise<Response>((resolve) => { answer = resolve; }));
+    advertise();
+    await flush();
+    hub = { sidebar_enabled: ["home"] };
+    setRosterDefault("next");
+    await flush();
+    answer(Response.json({ sidebar_enabled: ["kb"] }));
+    await flush();
+    Socket.last.push({ type: "navigation", manager: "assistant", sidebar_enabled: ["kb"] });
+    expect([...pages.getSidebarEnabled()]).toEqual(["home"]);
+    localStorage.setItem("persona.token", "other-token");
+    advertise([]);
+    advertise();
+    await flush();
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(pages.getSidebarEnabled().size).toBe(0);
+  });
 
   it("keeps placement, start and browser-only choices independent of the hub mask across pushes and reloads", async () => {
     const pages = { order: ["inbox"], shown: ["inbox"], hidden: ["kb"], future: { mode: 2 } };
@@ -472,9 +634,11 @@ describe("a hub without the route", () => {
     expect(startPage()).toBe("inbox");
   });
 
-  it("maps legacy saved 'health' start page to standalone p:health/home and waits for extension places", async () => {
+  it("normalizes 'persona-new' to '' and maps legacy saved 'health' start page to standalone p:health/home", async () => {
     const { startRoute, startPageGone } = await import("./start-page");
     const { resolveStartPageKey } = await import("./start-page-choice");
+    expect(resolveStartPageKey("persona-new", () => false)).toBe("");
+    expect(resolveStartPageKey("persona", () => false)).toBe("persona");
     expect(startRoute("health")).toEqual({ name: "extension", extension: "health", ui: "home" });
     expect(resolveStartPageKey("health", (k) => k === "p:health/home")).toBe("p:health/home");
     expect(resolveStartPageKey("health", () => false)).toBe("health");
@@ -500,6 +664,25 @@ describe("a hub without the route", () => {
     ]);
     const { getSidebarOmitted } = await import("./sidebar-pages");
     expect([...getSidebarOmitted()]).toEqual([]);
+  });
+
+  it("clears legacy 'health' opt-in when disabling 'p:health/home' via patchSidebarEnabled", async () => {
+    const client = await load();
+    hub = { sidebar_enabled: ["health"] };
+    await client.hello({ features: ["navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"] });
+    const ops: Array<{ op: string; page: string }> = [];
+    vi.mocked(fetch).mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String((init as RequestInit).body)) as { op: string; page: string };
+      ops.push(body);
+      return Response.json({ sidebar_enabled: body.page === "health" ? [] : ["health"] });
+    });
+    expect(await client.patchSidebarEnabled("disable_page", "p:health/home")).toBe("saved");
+    expect(ops).toEqual([
+      { op: "disable_page", page: "p:health/home" },
+      { op: "disable_page", page: "health" },
+    ]);
+    const { getSidebarEnabled } = await import("./sidebar-pages");
+    expect([...getSidebarEnabled()]).toEqual([]);
   });
 });
 

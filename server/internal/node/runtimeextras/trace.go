@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/causaltrace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 var nodeInstanceName = func() string {
@@ -24,16 +25,37 @@ func StartNodeSpan(ctx context.Context, method string) (context.Context, func(er
 	return StartNodeSpanIn(ctx, nil, method)
 }
 
+// NodeRPCSpanName returns the relayed node telemetry span name for a high-traffic read RPC method, or "" if none.
+func NodeRPCSpanName(method string) string {
+	switch method {
+	case "session.items":
+		return telemetry.SpanNodeSessionItems
+	case "session.info":
+		return telemetry.SpanNodeSessionInfo
+	case "herdr.server.status", "herdr.server.start", "herdr.sessions.list":
+		return telemetry.SpanNodeMachineHerdr
+	default:
+		return ""
+	}
+}
+
 // StartNodeSpanIn is StartNodeSpan targeting an explicit ring (for tests; nil uses causaltrace.Default()).
 func StartNodeSpanIn(ctx context.Context, ring *causaltrace.Ring, method string) (context.Context, func(error)) {
 	if method == "ping" || method == proto.MethodDebugTraceQuery {
 		return ctx, func(error) {}
+	}
+	var endNodeRPC func(error)
+	if spanName := NodeRPCSpanName(method); spanName != "" {
+		endNodeRPC = telemetry.StartNodeRPC(spanName, rpc.CallerTrace(ctx))
 	}
 	spanCtx, end := causaltrace.StartSpan(
 		ctx, ring, causaltrace.ProcessNode, nodeInstanceName, "node", method,
 		rpc.CallerTrace(ctx), string(rpc.CallerLineage(ctx)),
 	)
 	return spanCtx, func(err error) {
+		if endNodeRPC != nil {
+			endNodeRPC(err)
+		}
 		code := ""
 		var re *rpc.Error
 		if errors.As(err, &re) {

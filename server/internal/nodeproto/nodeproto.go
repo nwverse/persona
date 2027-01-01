@@ -47,6 +47,9 @@ const EventUpdateDraining = "node.update.draining"
 // change the node protocol floor or become a required capability.
 const PersonaContracts = "persona_contracts_v1"
 
+// QueuedInternal advertises sparse hidden queue counts and their busy/idle semantics.
+const QueuedInternal = "queued_internal_v1"
+
 // InTurnHook lets the manager signal pending updates for local tool results.
 const InTurnHook = "in_turn_hook_v1"
 
@@ -91,6 +94,90 @@ func SupportsRetireCancel(method string) bool {
 // Autonomous guarded retirement (session.retire_guarded) requires end-to-end cancellation and must never fall back.
 func FallsBackToLegacyCall(method string) bool {
 	return method == SessionClose
+}
+
+// ComputerBackendDecision is the deterministic backend selection result for one computer.call tool.
+type ComputerBackendDecision struct {
+	// Backend is the backend value sent to the node (cua, lcu, auto or persona_native).
+	Backend string
+	// FailClosed is true when the user explicitly pinned persona_native but this node or tool cannot serve it; the
+	// caller must return Code/Reason and never silently run another backend.
+	FailClosed bool
+	// Code and Reason explain a fail-closed decision in actionable terms.
+	Code   string
+	Reason string
+}
+
+// SupportsPersonaNativeTool reports whether the first-party persona_native control kernel serves tool. PR2 serves
+// the semantic tree read ("tree") and the typed ControlBatch DSL ("batch"); legacy run_steps/run_script stay on
+// cua/lcu. An explicitly pinned persona_native calling any other tool is refused fail-closed.
+func SupportsPersonaNativeTool(tool string) bool {
+	return tool == "tree" || tool == "batch"
+}
+
+// ResolveComputerCallBackendDecision chooses the computer.call backend for one tool and returns a fail-closed
+// code/reason when the user explicitly pinned persona_native but the node cannot serve it. Rules (MIGRATION-SIGNING-007):
+//   - explicit persona_native: always persona_native; if the node is not capable for this tool (or the tool is not
+//     served by the first-party kernel) the decision is FailClosed with an actionable error. It never silently runs
+//     cua/lcu.
+//   - explicit lcu / cua: unchanged legacy behavior.
+//   - auto: deterministic preference persona_native (only when controlCapable for the tool) > lcu (when detected) >
+//     cua/auto (node decides, preserving existing Macs). Unsupported tools keep the legacy auto behavior.
+//
+// controlCapable is the node's control-capability plus helper-availability gate for tool (including
+// persona_batch_v1 for "batch"); detectedBackend is the backend reported by the node's last computer.status for
+// "auto" resolution. The function is pure and imports nothing so the hub manager and the node contract share one
+// selection rule.
+func ResolveComputerCallBackendDecision(configured, tool string, controlCapable bool, detectedBackend string) ComputerBackendDecision {
+	switch configured {
+	case PersonaControlBackend:
+		if !SupportsPersonaNativeTool(tool) {
+			return ComputerBackendDecision{
+				Backend:    PersonaControlBackend,
+				FailClosed: true,
+				Code:       "persona_native_tool_unsupported",
+				Reason: "persona_native is selected but serves only the semantic tree and typed batch DSL, not tool " +
+					quoteTool(tool) + "; switch Control Backend to cua or auto for run_steps/run_script",
+			}
+		}
+		if !controlCapable {
+			return ComputerBackendDecision{
+				Backend:    PersonaControlBackend,
+				FailClosed: true,
+				Code:       "persona_native_unavailable",
+				Reason: "persona_native is selected but is not available on this Mac: the Persona Input helper must be " +
+					"installed and authorized, and the node must advertise the persona_native capabilities; or switch " +
+					"Control Backend to cua or auto",
+			}
+		}
+		return ComputerBackendDecision{Backend: PersonaControlBackend}
+	case "lcu":
+		return ComputerBackendDecision{Backend: "lcu"}
+	case "auto":
+		if controlCapable && SupportsPersonaNativeTool(tool) {
+			return ComputerBackendDecision{Backend: PersonaControlBackend}
+		}
+		if detectedBackend == "lcu" {
+			return ComputerBackendDecision{Backend: "lcu"}
+		}
+		return ComputerBackendDecision{Backend: "auto"}
+	default:
+		return ComputerBackendDecision{Backend: "cua"}
+	}
+}
+
+func quoteTool(tool string) string {
+	if tool == "" {
+		return "(empty)"
+	}
+	return tool
+}
+
+// ResolveComputerCallBackend returns only the selected backend value (see ResolveComputerCallBackendDecision). An
+// explicitly pinned persona_native always returns persona_native so callers fail closed with an actionable error
+// instead of silently running cua/lcu.
+func ResolveComputerCallBackend(configured, tool string, controlCapable bool, detectedBackend string) string {
+	return ResolveComputerCallBackendDecision(configured, tool, controlCapable, detectedBackend).Backend
 }
 
 // ExternalLauncherInventory is optional source-scoped discovery from a trusted node-local adapter registration.
@@ -197,6 +284,31 @@ const (
 	// Preview: preview.servers / preview.start / preview.open, dev server previews in a headless browser on the
 	// computer (docs/web/preview.md).
 	Preview = "preview"
+	// PreviewURL: preview.open also accepts url and allow_private_network, showing an external http(s) URL in a
+	// Persona-managed remote browser profile on the computer (docs/web/preview.md "Remote URL browser"). An older node
+	// rejects the url mode and the hub answers node_outdated before calling it.
+	PreviewURL = "preview_url_v1"
+	// RemoteBrowserCookiesV1: browser.cookies.list / import / clear / export accept the optional profile field, and
+	// remote_strict / remote_private_allowed serve the sidebar remote browser profiles over its existing pipe-backed
+	// Chromium (docs/web/preview.md). Older nodes reject or ignore the field, so the hub checks this capability before
+	// ever sending a non-empty profile.
+	RemoteBrowserCookiesV1 = "remote_browser_cookies_v1"
+	// OpenURL: node.browsers.list discovers installed browsers/profiles and node.open_url opens a URL in one of them
+	// natively on this computer (cross-machine link routing PR1). An older node omits it and the hub answers node_outdated.
+	OpenURL = "open_url_v1"
+	// MethodBrowsersList lists the node's browsers and profiles (metadata only).
+	MethodBrowsersList = "node.browsers.list"
+	// MethodOpenURL opens a validated URL natively on the node.
+	MethodOpenURL = "node.open_url"
+
+	// Link routing refusal codes, returned by node.open_url and mapped by the hub to HTTP statuses.
+	CodeLinkRequestInvalid  = "link_request_invalid"
+	CodeLinkURLInvalid      = "link_url_invalid"
+	CodeLinkMetadataBlocked = "link_metadata_blocked"
+	CodeLinkPrivateNetwork  = "link_private_network_blocked"
+	CodeBrowserUnknown      = "browser_unknown"
+	CodeBrowserUnavailable  = "browser_unavailable"
+	CodeBrowserLaunchFailed = "browser_failed"
 	// SecretRun: secret.run, commands the user approved on the password card run with the password they typed on
 	// their stdin (docs/assistant/assistant.md "Password card"). A node on Windows announces it and refuses the run.
 	SecretRun = "secret_run"
@@ -225,6 +337,29 @@ const (
 	// visual diff / ROI zoom crop; computer.call also accepts optional diff and zoom_region. Older nodes omit the
 	// capability and fall back to multi-hop computer.call.
 	ComputerInspect = "computer_inspect_v1"
+	// PersonaControlV1: the first-party persona_native control backend is reachable: versioned control protocol,
+	// leases and typed batch actions on Persona Input. Optional; old nodes omit it and the hub keeps cua/lcu.
+	PersonaControlV1 = "persona_control_v1"
+	// PersonaControlTreeV1: the node serves the trimmed AX semantic tree with stable refs and tree revisions/diffs.
+	PersonaControlTreeV1 = "persona_control_tree_v1"
+	// PersonaHIDArbiterV1: the node enforces the single-writer HID lease, human-input preemption and safe release.
+	PersonaHIDArbiterV1 = "persona_hid_arbiter_v1"
+	// PersonaBatchV1: the node validates and executes the typed ControlBatch DSL (proto.ControlBatch) with bounded
+	// steps/timeouts, bound revisions and per-step receipts. Optional; old nodes omit it and the hub keeps the
+	// legacy tree/actions paths.
+	PersonaBatchV1 = "persona_batch_v1"
+	// PersonaNativeWriteV2: the node serves the safe native write contract: window-aware pid/window identity
+	// resolution, window geometry for window-local coordinate translation, typed fill modes (type_text, set_value,
+	// secret ticket), native screen snapshots for protected-screen checks, and observe follow-up reads. Optional;
+	// old persona_batch_v1-only nodes omit it and the hub fails closed instead of translating native writes.
+	PersonaNativeWriteV2 = "persona_native_write_v2"
+	// PersonaSkydiveV1: the node supports the Skydive real-time co-pilot channel: opt-in live screen frames,
+	// co-pilot/autopilot/emergency-stop mode state and immediate native HID human_preempted propagation. Optional and
+	// default off: old nodes omit it, a node announces it only when explicitly enabled, and the hub keeps Skydive
+	// features hidden unless both the node capability and the owner opt-in are present.
+	PersonaSkydiveV1 = "persona_skydive_v1"
+	// PersonaControlBackend is the computer.call backend value for the first-party persona_native control kernel.
+	PersonaControlBackend = "persona_native"
 	// Clipboard: clipboard.get / clipboard.set and node.info's clipboard (docs/operations/clipboard.md).
 	Clipboard = "clipboard"
 	// LauncherSwitch: session.modes takes launcher, a switch of a running Claude Code Agent to another launcher that
@@ -281,6 +416,10 @@ const (
 	// NodeUpdateGzip: node.update.begin accepts encoding="gzip" with compressed_size and compressed_sha256,
 	// streaming gzip-compressed chunk bytes and decompressing to the verified executable on commit.
 	NodeUpdateGzip = "node_update_gzip_v1"
+	// NodeUpdatePull: node.update.pull downloads a verified gzipped release executable directly from public
+	// HTTPS URLs into the normal nodeupdate transaction state machine, letting the hub skip relaying package
+	// bytes over node.update.chunk. Optional; older nodes omit it and the hub falls back to RPC chunk push.
+	NodeUpdatePull = "node_update_pull_v1"
 	// MachineDiagnose: machine.diagnose and machine.cleanup, a computer's bounded self-description (largest process
 	// groups, folders, rebuildable caches, tools) and the emptying of caches from its own catalog
 	// (docs/server/machines.md "Diagnosis and cleanup"). Without it the manager answers node_outdated.
@@ -289,6 +428,9 @@ const (
 	// guarded move to the trash and the protection rules an offload's paths are checked against
 	// (docs/server/machine-usage-map.md). Without it the manager answers node_outdated.
 	MachineStorageUsage = "machine_storage_usage"
+	// WorkDirSetting: machine.work_dir.get and machine.work_dir.set, per-computer work root configuration stored in
+	// <state>/work-dir.json (takes effect on next node restart; PERSONA_WORK_DIR env overrides it).
+	WorkDirSetting = "work_dir_v1"
 	// StartContinue: start.continue, an answer to the startup question a start's new tab stopped on (shell_waiting),
 	// typed into the kept tab while the question is still there, and the start run again there under the same id
 	// (docs/protocol/protocol.md "Answering a start's question"). Without it the manager answers node_outdated.
@@ -533,12 +675,17 @@ const MarkdownCloseout = "closeout.markdown.v1"
 const BoundaryConstraints = "boundary_constraints_v1"
 
 // Announced is what a node built from this code announces.
-var Announced = []string{MarkdownCloseout, BoundaryConstraints, TaskWorkspace, ScratchWorkspace, SpaceWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, ShareProjectionAgy, CreationReceipt, TodoCreationID, PersonaContracts, ManagerUpdateInventory, MCPWait, InTurnHook, Sessions, SessionExists, SessionsSearch, SessionEchoStatus, SessionImagePreview, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantStyleInstructions, AssistantSegmentClear, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, ModelQueue, HealthSpaces, Preview, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, SessionClear, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, NodeUpdateGzip, NativeIdle, PaneNewSpace, MachineDiagnose, MachineStorageUsage, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, GoalSync, ResumeOutsideHealth, DenyDirs, StartOpID, StartIdempotency, StartSessionID, VisitorIsolation, VisitorCodex, VisitorPiStart, VisitorBinding, VisitorGivenID, VisitorOpencode, OrcaBots, NodeInstance, BrowserSiteAllowlist, NetTunnel, BrowserSecretFill, SecretEnvLaunchers, LocalLaunchers, ComputerSecretFill, ComputerInspect, OwnerLines, DeliveryEvidence, MachinesExec, TelemetryRelay, StopLossSync}
+var Announced = []string{MarkdownCloseout, BoundaryConstraints, TaskWorkspace, ScratchWorkspace, SpaceWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, ShareProjectionAgy, ShareInputTag, CreationReceipt, TodoCreationID, PersonaContracts, QueuedInternal, ManagerUpdateInventory, MCPWait, InTurnHook, Sessions, SessionExists, SessionsSearch, SessionEchoStatus, SessionImagePreview, OpenURL, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantStyleInstructions, AssistantSegmentClear, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, ModelQueue, HealthSpaces, Preview, PreviewURL, RemoteBrowserCookiesV1, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, SessionClear, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, NodeUpdateGzip, NodeUpdatePull, NativeIdle, PaneNewSpace, MachineDiagnose, MachineStorageUsage, WorkDirSetting, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, GoalSync, ResumeOutsideHealth, DenyDirs, StartOpID, StartIdempotency, StartSessionID, VisitorIsolation, VisitorCodex, VisitorPiStart, VisitorBinding, VisitorGivenID, VisitorOpencode, OrcaBots, NodeInstance, BrowserSiteAllowlist, NetTunnel, BrowserSecretFill, SecretEnvLaunchers, LocalLaunchers, ComputerSecretFill, ComputerInspect, OwnerLines, DeliveryEvidence, MachinesExec, TelemetryRelay, TelemetryRelayOnDemand, StopLossSync, StopLossFallbackSeq, PersonaControlV1, PersonaControlTreeV1, PersonaHIDArbiterV1, PersonaBatchV1, PersonaNativeWriteV2}
 
 // TelemetryRelay: the node answers telemetry.spans (proto.MethodTelemetrySpans) with the spans it kept for its manager,
 // and a call keeps it keeping them for a minute (docs/protocol/protocol.md "Spans a node relays"). A manager that
 // exports traces asks only a node that announces it.
 const TelemetryRelay = "telemetry_relay"
+
+// TelemetryRelayOnDemand: a relay-only node (no local OTLP Collector) arms its span relay automatically when a call
+// carries a valid sampled traceparent, so its manager only needs to call telemetry.spans while active traces remain
+// within the retention window (docs/protocol/protocol.md "Spans a node relays"). Optional for rolling upgrades.
+const TelemetryRelayOnDemand = "telemetry_relay_on_demand"
 
 // NodeInstance: node.info's instance, the node process answering now ({id, pid, started_at}; a new id each time the
 // process starts, an in-place exec included). Older nodes leave both the capability and the field out.
@@ -565,6 +712,10 @@ const ShareProjection = "share_projection.v1"
 // (agy CLI, Antigravity Desktop, and live agy panes).
 const ShareProjectionAgy = "share_projection_agy.v1"
 
+// ShareInputTag lets the manager attach a per-input tag that the node can
+// return privately alongside a projected user message.
+const ShareInputTag = "share_input_tag.v1"
+
 // CreationReceipt preserves opaque creation IDs on every ordinary new-start path.
 const CreationReceipt = "creation_receipt.v1"
 
@@ -584,10 +735,16 @@ const SourceSend = "session.source_send"
 // ToolVisibility advertises that the manager sends visibility decisions when a node requests them.
 const ToolVisibility = "tool_visibility"
 
+// DeferredClaudeVersion lets a manager restore a local connection before
+// running the version shell. Only a node that deferred it echoes the feature.
+const DeferredClaudeVersion = "deferred_claude_version_v1"
+
 // NodeInfoQuery is sent by the manager during connection setup.
 type NodeInfoQuery struct {
-	ManagerFeatures  []string `json:"manager_features,omitempty"`
-	RouteEpochPrefix string   `json:"route_epoch_prefix,omitempty"`
+	// ClaudeVersionOnly requests just the deferred field on the same peer.
+	ClaudeVersionOnly bool     `json:"claude_version_only,omitempty"`
+	ManagerFeatures   []string `json:"manager_features,omitempty"`
+	RouteEpochPrefix  string   `json:"route_epoch_prefix,omitempty"`
 	// Replay: where the last manager's reading of this node's connection stopped, handed over when it stopped
 	// (devices/replay.go). A node that still has that connection writes again, before its answer, the events it wrote
 	// on it after that point (rpc.Unread); an older node ignores it.
@@ -632,3 +789,12 @@ func ValidReportOpID(id string) bool {
 // may send again (#42030), and passes it on without asking its database whether it is a repeat. To a manager that does
 // not announce it, a node sends a first try without an id, as before.
 const NotifyFirstTry = "notify_first_try_v1"
+
+// WithOptionalCapability appends capability to capabilities when enabled is true. Nodes announce optional,
+// default-off capabilities only when their owner has enabled them.
+func WithOptionalCapability(capabilities []string, enabled bool, capability string) []string {
+	if enabled {
+		return append(capabilities, capability)
+	}
+	return capabilities
+}

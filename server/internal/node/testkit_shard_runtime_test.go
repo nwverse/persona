@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -18,6 +17,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -246,15 +247,12 @@ func sameKindPaseoHello() map[string]any {
 // restores the list and its settings after the test.
 func shellLaunchersOf(t *testing.T, list ...proto.Launcher) {
 	t.Helper()
-	launcherCache.Lock()
-	oldAt, oldRC, oldList, oldCodex, oldSettings, oldScripts, oldBin, oldScript, oldShellPath := launcherCache.at, launcherCache.rc, launcherCache.list, launcherCache.codex, launcherCache.settings, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath
-	launcherCache.at, launcherCache.rc, launcherCache.list, launcherCache.codex, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = time.Now(), "", list, nil, nil, "", "", ""
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.rc, launcherCache.list, launcherCache.codex, launcherCache.settings, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = oldAt, oldRC, oldList, oldCodex, oldSettings, oldScripts, oldBin, oldScript, oldShellPath
-		launcherCache.Unlock()
-	})
+	useTestDiscovery(t)
+	tkSetDiscoveryLoaded(true)
+	tkSetDiscoveryList(list)
+	tkSetDiscoveryCodex(nil)
+	tkSetDiscoveryScripts(nil)
+	tkSetDiscoveryCodexPaths("", "", "")
 }
 
 func (ls listedLaunchers) names() []string {
@@ -297,12 +295,6 @@ func listenTestRuntime(ctx context.Context, rh *RuntimeHost) error {
 		})
 	})
 	return nil
-}
-
-func lookupTestRuntime(reg *runtimeRegistry, id string) *runtimeConn {
-	reg.mu.Lock()
-	defer reg.mu.Unlock()
-	return reg.byRuntime(id)
 }
 
 // sharedHost is a resident node's runtime host on a short temp socket, listening until the test ends.
@@ -434,43 +426,17 @@ func enablePaseo(n *Node) {
 	n.eng.mu.Unlock()
 }
 
-func externalAdapterTestExecutable(t *testing.T, dir string) string {
-	t.Helper()
-	self, err := os.Executable()
-	externalAdapterMust(t, err)
-	// Keep the helper below the same owned root as its configuration. A hard link
-	// avoids copying the test binary; the copy fallback covers separate filesystems.
-	helper := filepath.Join(dir, "adapter-helper")
-	if err := os.Link(self, helper); err != nil {
-		staged, stageErr := externalAdapterStagedHelper()
-		if stageErr != nil || os.Link(staged, helper) != nil {
-			if err := copyExternalAdapterHelper(self, helper); err != nil {
-				t.Fatalf("copy helper: %v", err)
-			}
-		}
-	}
-	externalAdapterMust(t, os.Chmod(helper, 0o700))
-	return helper
-}
-
 func (f *fakeRuntime) drivenSessions() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.driven)
 }
 
-// W10-1e2 closure batch 2 (Refs #33387).
-
-// W10-1e2 closure batch 2 (Refs #33387).
-
 func newNodeTestRuntime(n *Node, path string) *RuntimeHost {
 	rh := NewRuntimeHost(n.Version, n.dir, path)
 	rh.logger, rh.autoCompanions = n.logger, n.autoCompanions
 	if n.runtimes != nil {
 		rh.reg = n.runtimes
-	}
-	if rh.reg.logf == nil && n.logger != nil {
-		rh.reg.logf = n.logger.Printf
 	}
 	return rh
 }
@@ -564,8 +530,8 @@ func (r *runtimeRepo) manageAnswers(t *testing.T, archiveErr error) {
 				return nil, archiveErr
 			}
 			for _, w := range r.n.runtimeWorkspaces() {
-				if w.ID == str(p["workspace_id"]) && w.Owned {
-					if _, err := git(context.Background(), r.repo, "worktree", "remove", "--force", w.Cwd); err != nil {
+				if w.ID() == str(p["workspace_id"]) && w.Owned() {
+					if _, err := git(context.Background(), r.repo, "worktree", "remove", "--force", w.Cwd()); err != nil {
 						return nil, err
 					}
 				}
@@ -586,13 +552,12 @@ func (r *runtimeRepo) tellSessions(t *testing.T, sessions ...map[string]any) {
 	_ = r.rt.peer.Notify("runtime.sessions", map[string]any{"sessions": list})
 	h, _, _ := r.n.runtimeEngine(proto.EnginePaseo)
 	waitFor(t, "the sessions", func() bool {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if len(h.sessions) != len(sessions) {
+		rows := h.Rows()
+		if len(rows) != len(sessions) {
 			return false
 		}
 		for i, s := range sessions {
-			if h.sessions[i].SessionID != s["session_id"] || h.sessions[i].Status != s["status"] || h.sessions[i].Starting != (s["starting"] == true) {
+			if rows[i].SessionID != s["session_id"] || rows[i].Status != s["status"] || rows[i].Starting != (s["starting"] == true) {
 				return false
 			}
 		}
@@ -611,36 +576,14 @@ type runtimeRepo struct {
 	mainWorkspace map[string]any
 }
 
-func copyExternalAdapterHelper(source, target string) (err error) {
-	in, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, out.Close()) }()
-	_, err = io.Copy(out, in)
-	return err
-}
-
-func externalAdapterMust(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
 // W10-1e2 universal callers of test-only methods on shared/production types (Refs #33387).
 
 // runtimeWorkspaces is every workspace of the machine's engine runtimes (tests).
-func (n *Node) runtimeWorkspaces() []runtimeWorkspace {
+func (n *Node) runtimeWorkspaces() []runtimeowner.Workspace {
 	runtimes, _ := n.catalogRuntimes()
-	var out []runtimeWorkspace
+	var out []runtimeowner.Workspace
 	for _, h := range runtimes {
-		out = append(out, h.workspacesCopy()...)
+		out = append(out, h.WorkspacesCopy()...)
 	}
 	return out
 }
@@ -655,9 +598,7 @@ func runModelWithNode(t *testing.T, n *Node, p proto.ModelRunParams) (any, error
 
 // runtimeGone: no connection of runtime rt is left.
 func runtimeGone(n *Node, rt string) bool {
-	n.runtimes.mu.Lock()
-	defer n.runtimes.mu.Unlock()
-	return n.runtimes.byRuntime(rt) == nil
+	return n.runtimes.Runtime(rt) == nil
 }
 
 func setModel(t *testing.T, n *Node, id, model string) error {
@@ -695,15 +636,14 @@ func runtimeCompactFixture(t *testing.T) (*Node, *fakeRuntime, func(string, int6
 }
 
 // listNode is a node with one connected runtime and nothing else to list: no engine, no running Claude, no Codex.
-func listNode(tb testing.TB) (*Node, *runtimeConn) {
+func listNode(tb testing.TB) (*Node, *runtimeowner.Conn) {
 	tb.Helper()
 	n, _ := testNode(tb)
-	n.runtimes = newRuntimeRegistry()
-	n.cdirs = newClaudeDirs()
-	n.cdirs.scan = func() map[int]procEnv { return nil }
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
-	n.modes = map[string]sessionModes{}
-	return n, n.runtimes.add(nil)
+	n.runtimes = newRuntimeDir()
+	testConfigDirs(n, nil)
+	n.transcriptMetaCache.ClearMetaAndScans()
+	resetSettingsBook(n)
+	return n, linkRuntime(tb, n.runtimes, nil, 0, runtimewire.Hello{})
 }
 
 // listID is the fixtures' session id number i.

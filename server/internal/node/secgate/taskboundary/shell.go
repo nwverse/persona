@@ -3,7 +3,9 @@ package taskboundary
 import (
 	"cmp"
 	"maps"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/readonlycmd"
@@ -19,8 +21,9 @@ type resolvedArg struct {
 }
 
 type varValue struct {
-	val   string
-	known bool
+	val     string
+	known   bool
+	nameref bool
 }
 
 type shellCall struct {
@@ -60,14 +63,24 @@ func collectStmt(stmt *syntax.Stmt, env map[string]varValue, calls *[]shellCall,
 	if stmt == nil {
 		return true
 	}
+	stmtEnv := env
+	stmtCond := conditional
+	if stmt.Background || stmt.Coprocess {
+		stmtEnv = maps.Clone(env)
+		stmtCond = true
+	}
 	for _, redir := range stmt.Redirs {
-		if redir != nil && redir.Word != nil {
-			if !collectWordSubsts(redir.Word, env, calls, depth) {
-				return false
-			}
+		if redir == nil {
+			continue
+		}
+		if redir.Word != nil && !collectWordSubsts(redir.Word, stmtEnv, calls, depth) {
+			return false
+		}
+		if redir.Hdoc != nil && !collectWordSubsts(redir.Hdoc, stmtEnv, calls, depth) {
+			return false
 		}
 	}
-	return collectCommand(stmt.Cmd, env, calls, depth, conditional)
+	return collectCommand(stmt.Cmd, stmtEnv, calls, depth, stmtCond)
 }
 
 func collectCommand(cmd syntax.Command, env map[string]varValue, calls *[]shellCall, depth int, conditional bool) bool {
@@ -77,15 +90,28 @@ func collectCommand(cmd syntax.Command, env map[string]varValue, calls *[]shellC
 	switch x := cmd.(type) {
 	case *syntax.CallExpr:
 		for _, assign := range x.Assigns {
-			if assign == nil || assign.Name == nil {
+			if assign == nil {
 				continue
+			}
+			if assign.Index != nil && !collectArithmExpr(assign.Index, env, calls, depth) {
+				return false
 			}
 			if assign.Value != nil && !collectWordSubsts(assign.Value, env, calls, depth) {
 				return false
 			}
+			if assign.Array != nil && !collectNodeSubsts(assign.Array, env, calls, depth) {
+				return false
+			}
+			if assign.Name == nil {
+				continue
+			}
 			if len(x.Args) == 0 {
 				name := assign.Name.Value
-				if conditional || assign.Append || assign.Array != nil {
+				if cur, ok := env[name]; ok && cur.nameref {
+					taintAllEnv(env)
+					continue
+				}
+				if conditional || assign.Append || assign.Array != nil || assign.Index != nil {
 					env[name] = varValue{known: false}
 				} else if assign.Value == nil {
 					env[name] = varValue{val: "", known: true}
@@ -99,31 +125,25 @@ func collectCommand(cmd syntax.Command, env map[string]varValue, calls *[]shellC
 		if len(x.Args) == 0 {
 			return true
 		}
-		callEnv := maps.Clone(env)
-		for _, assign := range x.Assigns {
-			if assign == nil || assign.Name == nil {
-				continue
-			}
-			if assign.Value != nil {
-				if v, ok := evalWord(assign.Value, env); ok {
-					callEnv[assign.Name.Value] = varValue{val: v, known: true}
-				} else {
-					callEnv[assign.Name.Value] = varValue{known: false}
-				}
-			}
-		}
 		args := make([]resolvedArg, 0, len(x.Args))
 		for _, w := range x.Args {
-			if !collectWordSubsts(w, callEnv, calls, depth) {
+			if !collectWordSubsts(w, env, calls, depth) {
 				return false
 			}
-			v, ok := evalWord(w, callEnv)
+			v, ok := evalWord(w, env)
 			args = append(args, resolvedArg{val: v, static: ok})
 		}
 		*calls = append(*calls, shellCall{args: args})
+		taintBuiltinVars(args, env)
 		return unwrapCall(args, calls, depth)
 
 	case *syntax.BinaryCmd:
+		if x.Op == syntax.Pipe || x.Op == syntax.PipeAll {
+			if !collectStmt(x.X, maps.Clone(env), calls, depth, true) {
+				return false
+			}
+			return collectStmt(x.Y, maps.Clone(env), calls, depth, true)
+		}
 		branchCond := conditional || x.Op == syntax.OrStmt || x.Op == syntax.AndStmt
 		if !collectStmt(x.X, env, calls, depth, conditional) {
 			return false
@@ -155,13 +175,25 @@ func collectCommand(cmd syntax.Command, env map[string]varValue, calls *[]shellC
 		return collectStmts(x.Do, env, calls, depth, true)
 
 	case *syntax.ForClause:
-		if wl, ok := x.Loop.(*syntax.WordIter); ok && wl.Name != nil {
-			env[wl.Name.Value] = varValue{known: false}
-			for _, item := range wl.Items {
+		switch loop := x.Loop.(type) {
+		case nil:
+		case *syntax.WordIter:
+			if loop.Name != nil {
+				env[loop.Name.Value] = varValue{known: false}
+			}
+			for _, item := range loop.Items {
 				if !collectWordSubsts(item, env, calls, depth) {
 					return false
 				}
 			}
+		case *syntax.CStyleLoop:
+			for _, expr := range []syntax.ArithmExpr{loop.Init, loop.Cond, loop.Post} {
+				if !collectArithmExpr(expr, env, calls, depth) {
+					return false
+				}
+			}
+		default:
+			return false
 		}
 		return collectStmts(x.Do, env, calls, depth, true)
 
@@ -170,6 +202,14 @@ func collectCommand(cmd syntax.Command, env map[string]varValue, calls *[]shellC
 			return false
 		}
 		for _, item := range x.Items {
+			if item == nil {
+				continue
+			}
+			for _, pat := range item.Patterns {
+				if !collectWordSubsts(pat, env, calls, depth) {
+					return false
+				}
+			}
 			if !collectStmts(item.Stmts, env, calls, depth, true) {
 				return false
 			}
@@ -183,37 +223,167 @@ func collectCommand(cmd syntax.Command, env map[string]varValue, calls *[]shellC
 		return collectStmt(x.Stmt, env, calls, depth, conditional)
 
 	case *syntax.CoprocClause:
-		return collectStmt(x.Stmt, env, calls, depth, true)
+		return collectStmt(x.Stmt, maps.Clone(env), calls, depth, true)
 
 	case *syntax.DeclClause:
+		isNameref := x.Variant != nil && x.Variant.Value == "nameref"
+		nonLiteral := isNameref
+		dynamicDecl := false
+		endFlags := false
 		for _, assign := range x.Args {
-			if assign == nil || assign.Name == nil {
+			if assign == nil {
 				continue
+			}
+			if assign.Index != nil && !collectArithmExpr(assign.Index, env, calls, depth) {
+				return false
 			}
 			if assign.Value != nil && !collectWordSubsts(assign.Value, env, calls, depth) {
 				return false
 			}
-			if !conditional && assign.Value != nil {
+			if assign.Array != nil && !collectNodeSubsts(assign.Array, env, calls, depth) {
+				return false
+			}
+			if !endFlags && assign.Name == nil && assign.Value != nil {
+				v, ok := evalWord(assign.Value, env)
+				if !ok {
+					dynamicDecl = true
+					nonLiteral = true
+					continue
+				}
+				if v == "--" {
+					endFlags = true
+					continue
+				}
+				if strings.HasPrefix(v, "-") && len(v) > 1 {
+					for _, ch := range v[1:] {
+						switch ch {
+						case 'n':
+							isNameref = true
+							nonLiteral = true
+						case 'x', 'r', 'g', 't':
+							// Attribute flags that preserve literal string assignment.
+						default:
+							// -i, -l, -u, -a, -A, -f, -F, -p, or unknown flags.
+							nonLiteral = true
+						}
+					}
+				} else if strings.HasPrefix(v, "+") && len(v) > 1 {
+					for _, ch := range v[1:] {
+						switch ch {
+						case 'n', 'i', 'l', 'u':
+							nonLiteral = true
+						}
+					}
+				}
+			}
+		}
+		if dynamicDecl {
+			taintAllEnv(env)
+		}
+		for _, assign := range x.Args {
+			if assign == nil || assign.Name == nil {
+				continue
+			}
+			name := assign.Name.Value
+			if isNameref {
+				env[name] = varValue{known: false, nameref: true}
+				if assign.Value != nil {
+					if target, ok := evalWord(assign.Value, env); ok {
+						taintEnvVar(env, baseVarName(target))
+					} else {
+						taintAllEnv(env)
+					}
+				}
+				continue
+			}
+			if cur, ok := env[name]; ok && cur.nameref {
+				taintAllEnv(env)
+				continue
+			}
+			if !conditional && !nonLiteral && !dynamicDecl && assign.Value != nil && assign.Index == nil && assign.Array == nil && !assign.Append {
 				if v, ok := evalWord(assign.Value, env); ok {
-					env[assign.Name.Value] = varValue{val: v, known: true}
+					env[name] = varValue{val: v, known: true}
 					continue
 				}
 			}
-			env[assign.Name.Value] = varValue{known: false}
+			env[name] = varValue{known: false}
+		}
+		return true
+
+	case *syntax.ArithmCmd:
+		return collectArithmExpr(x.X, env, calls, depth)
+
+	case *syntax.TestClause:
+		if x.X == nil {
+			return true
+		}
+		return collectNodeSubsts(x.X, env, calls, depth)
+
+	case *syntax.LetClause:
+		for _, expr := range x.Exprs {
+			if !collectArithmExpr(expr, env, calls, depth) {
+				return false
+			}
 		}
 		return true
 
 	default:
+		return false
+	}
+}
+
+func collectArithmExpr(expr syntax.ArithmExpr, env map[string]varValue, calls *[]shellCall, depth int) bool {
+	if expr == nil {
 		return true
 	}
+	taintArithmVars(expr, env)
+	return collectNodeSubsts(expr, env, calls, depth)
+}
+
+func taintArithmVars(node syntax.Node, env map[string]varValue) {
+	if node == nil || env == nil {
+		return
+	}
+	syntax.Walk(node, func(n syntax.Node) bool {
+		switch x := n.(type) {
+		case *syntax.CmdSubst, *syntax.ProcSubst:
+			return false
+		case *syntax.BinaryArithm:
+			switch x.Op {
+			case syntax.Assgn, syntax.AddAssgn, syntax.SubAssgn, syntax.MulAssgn, syntax.QuoAssgn,
+				syntax.RemAssgn, syntax.AndAssgn, syntax.OrAssgn, syntax.XorAssgn, syntax.ShlAssgn, syntax.ShrAssgn:
+				if w, ok := x.X.(*syntax.Word); ok {
+					if name := w.Lit(); name != "" {
+						env[name] = varValue{known: false}
+					}
+				}
+			}
+		case *syntax.UnaryArithm:
+			if x.Op == syntax.Inc || x.Op == syntax.Dec {
+				if w, ok := x.X.(*syntax.Word); ok {
+					if name := w.Lit(); name != "" {
+						env[name] = varValue{known: false}
+					}
+				}
+			}
+		}
+		return true
+	})
 }
 
 func collectWordSubsts(w *syntax.Word, env map[string]varValue, calls *[]shellCall, depth int) bool {
 	if w == nil {
 		return true
 	}
+	return collectNodeSubsts(w, env, calls, depth)
+}
+
+func collectNodeSubsts(node syntax.Node, env map[string]varValue, calls *[]shellCall, depth int) bool {
+	if node == nil {
+		return true
+	}
 	ok := true
-	syntax.Walk(w, func(n syntax.Node) bool {
+	syntax.Walk(node, func(n syntax.Node) bool {
 		if !ok {
 			return false
 		}
@@ -230,6 +400,21 @@ func collectWordSubsts(w *syntax.Word, env map[string]varValue, calls *[]shellCa
 				return false
 			}
 			return false
+		case *syntax.ArithmExp:
+			if sub.X != nil {
+				taintArithmVars(sub.X, env)
+			}
+		case *syntax.ParamExp:
+			if sub.Slice != nil {
+				if sub.Slice.Offset != nil && !collectNodeSubsts(sub.Slice.Offset, env, calls, depth) {
+					ok = false
+					return false
+				}
+				if sub.Slice.Length != nil && !collectNodeSubsts(sub.Slice.Length, env, calls, depth) {
+					ok = false
+					return false
+				}
+			}
 		}
 		return true
 	})
@@ -286,6 +471,9 @@ func evalWordPart(part syntax.WordPart, env map[string]varValue) (string, bool) 
 }
 
 func unwrapCall(args []resolvedArg, calls *[]shellCall, depth int) bool {
+	if depth > maxShellWrapDepth {
+		return false
+	}
 	if len(args) == 0 || !args[0].static {
 		return true
 	}
@@ -310,18 +498,16 @@ func unwrapCall(args []resolvedArg, calls *[]shellCall, depth int) bool {
 		return true
 
 	case "sh", "bash", "zsh", "dash", "ksh", "ash":
+		sawC := false
 		for i := 1; i < len(args); i++ {
 			if !args[i].static {
 				return false
 			}
 			flag := args[i].val
-			if flag == "--" {
-				break
-			}
-			if !strings.HasPrefix(flag, "-") {
-				break
-			}
-			if flag == "-c" || (len(flag) > 2 && flag[0] == '-' && flag[1] != '-' && strings.ContainsRune(flag[1:], 'c')) {
+			if flag == "--" || flag == "-" {
+				if !sawC {
+					return true
+				}
 				if i+1 >= len(args) || !args[i+1].static {
 					return false
 				}
@@ -332,39 +518,127 @@ func unwrapCall(args []resolvedArg, calls *[]shellCall, depth int) bool {
 				*calls = append(*calls, sub...)
 				return true
 			}
+			if len(flag) > 1 && (flag[0] == '-' || flag[0] == '+') {
+				valArgs, flagC, ok := classifyShellOption(flag)
+				if !ok {
+					return false
+				}
+				if flagC {
+					sawC = true
+				}
+				for k := 0; k < valArgs; k++ {
+					if i+1 >= len(args) {
+						return !sawC
+					}
+					if !args[i+1].static {
+						return false
+					}
+					i++
+				}
+				continue
+			}
+			if !sawC {
+				return true
+			}
+			sub, ok := parseShellCalls(flag, depth+1)
+			if !ok {
+				return false
+			}
+			*calls = append(*calls, sub...)
+			return true
+		}
+		return !sawC
+
+	case "fish":
+		scripts, ok := extractFishScripts(args[1:])
+		if !ok {
+			return false
+		}
+		for _, script := range scripts {
+			sub, ok := parseShellCalls(script, depth+1)
+			if !ok {
+				return false
+			}
+			*calls = append(*calls, sub...)
 		}
 		return true
 
 	case "env":
+		endOpts := false
 		for i := 1; i < len(args); i++ {
 			if !args[i].static {
 				return false
 			}
 			v := args[i].val
-			if v == "-S" || v == "--split-string" {
-				if i+1 >= len(args) || !args[i+1].static {
-					return false
+			if !endOpts {
+				if v == "--" {
+					endOpts = true
+					continue
 				}
-				sub, ok := parseShellCalls(args[i+1].val, depth+1)
-				if !ok {
-					return false
+				if v == "-" {
+					continue
 				}
-				*calls = append(*calls, sub...)
-				return true
-			}
-			if rest, ok := strings.CutPrefix(v, "--split-string="); ok {
-				sub, ok := parseShellCalls(rest, depth+1)
-				if !ok {
-					return false
+				if v == "-S" || v == "--split-string" {
+					if i+1 >= len(args) || !args[i+1].static {
+						return false
+					}
+					return unwrapEnvSplit(args[i+1].val, args[i+2:], calls, depth+1)
 				}
-				*calls = append(*calls, sub...)
-				return true
-			}
-			if strings.HasPrefix(v, "-") {
-				if v == "-u" || v == "-C" || v == "--unset" || v == "--chdir" {
-					i++
+				if rest, ok := strings.CutPrefix(v, "--split-string="); ok {
+					return unwrapEnvSplit(rest, args[i+1:], calls, depth+1)
 				}
-				continue
+				if strings.HasPrefix(v, "--") {
+					switch {
+					case v == "--ignore-environment", v == "--null", v == "--debug", v == "--list-signal-handling",
+						v == "--help", v == "--version",
+						strings.HasPrefix(v, "--unset="), strings.HasPrefix(v, "--chdir="),
+						strings.HasPrefix(v, "--argv0="),
+						v == "--block-signal", strings.HasPrefix(v, "--block-signal="),
+						v == "--default-signal", strings.HasPrefix(v, "--default-signal="),
+						v == "--ignore-signal", strings.HasPrefix(v, "--ignore-signal="):
+						continue
+					case v == "--unset", v == "--chdir", v == "--argv0":
+						if i+1 >= len(args) || !args[i+1].static {
+							return false
+						}
+						i++
+						continue
+					default:
+						return false
+					}
+				}
+				if strings.HasPrefix(v, "-") && len(v) > 1 {
+					for j := 1; j < len(v); j++ {
+						switch v[j] {
+						case 'S':
+							split := v[j+1:]
+							var trailing []resolvedArg
+							if split == "" {
+								if i+1 >= len(args) || !args[i+1].static {
+									return false
+								}
+								split = args[i+1].val
+								trailing = args[i+2:]
+							} else {
+								trailing = args[i+1:]
+							}
+							return unwrapEnvSplit(split, trailing, calls, depth+1)
+						case 'u', 'C', 'P', 'a':
+							if j+1 == len(v) {
+								if i+1 >= len(args) || !args[i+1].static {
+									return false
+								}
+								i++
+							}
+							j = len(v)
+						case 'i', '0', 'v':
+							// Known no-argument short options.
+						default:
+							return false
+						}
+					}
+					continue
+				}
 			}
 			if strings.Contains(v, "=") && !strings.HasPrefix(v, "=") {
 				continue
@@ -375,33 +649,51 @@ func unwrapCall(args []resolvedArg, calls *[]shellCall, depth int) bool {
 		}
 		return true
 
-	case "command", "builtin", "exec", "nohup", "sudo", "doas", "nice", "timeout", "stdbuf", "xargs":
+	case "command", "builtin", "exec", "nohup", "sudo", "doas", "nice", "timeout", "stdbuf", "xargs", "ionice":
 		i := 1
+		endOpts := false
+		consumedDuration := false
 		for i < len(args) {
 			if !args[i].static {
-				if base == "xargs" {
+				if base == "xargs" || base == "timeout" {
 					return false
 				}
 				break
 			}
 			v := args[i].val
-			if v == "--" {
+			if !endOpts {
+				if v == "--" {
+					endOpts = true
+					i++
+					continue
+				}
+				if strings.HasPrefix(v, "-") {
+					takesValue, ok := wrapperClassifyFlag(base, v)
+					if !ok {
+						return false
+					}
+					if takesValue {
+						if i+1 >= len(args) {
+							return false
+						}
+						i += 2
+						continue
+					}
+					i++
+					continue
+				}
+			}
+			if base == "sudo" && strings.Contains(v, "=") && !strings.HasPrefix(v, "=") {
+				i++
+				continue
+			}
+			if base == "timeout" && !consumedDuration {
+				// First positional operand to timeout (even after `--`) is the required duration.
+				consumedDuration = true
 				i++
 				break
 			}
-			if !strings.HasPrefix(v, "-") {
-				if base == "timeout" {
-					// First non-flag arg to timeout is duration.
-					i++
-					break
-				}
-				break
-			}
-			if wrapperFlagTakesValue(base, v) {
-				i += 2
-				continue
-			}
-			i++
+			break
 		}
 		if i < len(args) {
 			rest := args[i:]
@@ -413,32 +705,611 @@ func unwrapCall(args []resolvedArg, calls *[]shellCall, depth int) bool {
 	return true
 }
 
-func wrapperFlagTakesValue(base, flag string) bool {
-	if strings.Contains(flag, "=") {
+// classifyShellOption classifies a POSIX/bash/zsh shell option token (starting with
+// '-' or '+', len > 1). Long options (both '--name' and legacy single-dash '-name')
+// are checked before short-flag clustering so forms like '-posix' or '-rcfile' cannot
+// be misread as '-o'/'-c' clusters. Unrecognized options fail closed (ok=false).
+func classifyShellOption(flag string) (valArgs int, sawC bool, ok bool) {
+	if flag[0] == '-' {
+		switch flag {
+		case "--rcfile", "-rcfile", "--init-file", "-init-file":
+			return 1, false, true
+		case "--debug", "-debug",
+			"--debugger", "-debugger",
+			"--dump-po-strings", "-dump-po-strings",
+			"--dump-strings", "-dump-strings",
+			"--help", "-help",
+			"--login", "-login",
+			"--noediting", "-noediting",
+			"--noprofile", "-noprofile",
+			"--norc", "-norc",
+			"--posix", "-posix",
+			"--pretty-print", "-pretty-print",
+			"--protected", "-protected",
+			"--restricted", "-restricted",
+			"--rpm-requires", "-rpm-requires",
+			"--verbose", "-verbose",
+			"--version", "-version",
+			"--wordexp", "-wordexp":
+			return 0, false, true
+		}
+		if strings.HasPrefix(flag, "--rcfile=") || strings.HasPrefix(flag, "--init-file=") {
+			return 0, false, true
+		}
+		if strings.HasPrefix(flag, "--") {
+			return 0, false, false
+		}
+	}
+	for _, r := range flag[1:] {
+		switch r {
+		case 'c':
+			if flag[0] != '-' {
+				return 0, false, false
+			}
+			sawC = true
+		case 'o', 'O':
+			valArgs++
+		case 'a', 'b', 'e', 'f', 'h', 'i', 'k', 'l', 'm', 'n', 'p', 'r', 's', 't', 'u', 'v', 'x',
+			'B', 'C', 'D', 'E', 'H', 'P', 'T', 'V':
+			// Known no-argument POSIX/bash/zsh short option.
+		default:
+			return 0, false, false
+		}
+	}
+	return valArgs, sawC, true
+}
+
+// extractFishScripts extracts all -c / -C / --command / --init-command / inline -c... / -C...
+// scripts from fish arguments, failing closed on any non-static arg, missing script, `--`,
+// positional script, or unrecognized flag.
+func extractFishScripts(args []resolvedArg) ([]string, bool) {
+	var scripts []string
+	for i := 0; i < len(args); i++ {
+		if !args[i].static {
+			return nil, false
+		}
+		flag := args[i].val
+		if flag == "--" || !strings.HasPrefix(flag, "-") || flag == "-" {
+			return nil, false
+		}
+		if strings.HasPrefix(flag, "--") {
+			name, eqVal, hasEq := strings.Cut(flag, "=")
+			switch name {
+			case "--command", "--init-command":
+				if hasEq {
+					scripts = append(scripts, eqVal)
+					continue
+				}
+				if i+1 >= len(args) || !args[i+1].static {
+					return nil, false
+				}
+				scripts = append(scripts, args[i+1].val)
+				i++
+			case "--debug", "--debug-output", "--features", "--profile", "--profile-startup":
+				if !hasEq {
+					if i+1 >= len(args) || !args[i+1].static {
+						return nil, false
+					}
+					i++
+				}
+			case "--interactive", "--login", "--no-exec", "--no-config", "--private",
+				"--version", "--help", "--print-rusage-self", "--print-debug-categories":
+				if hasEq {
+					return nil, false
+				}
+			default:
+				return nil, false
+			}
+			continue
+		}
+		for j := 1; j < len(flag); j++ {
+			ch := flag[j]
+			switch ch {
+			case 'c', 'C':
+				if j+1 < len(flag) {
+					scripts = append(scripts, flag[j+1:])
+				} else {
+					if i+1 >= len(args) || !args[i+1].static {
+						return nil, false
+					}
+					scripts = append(scripts, args[i+1].val)
+					i++
+				}
+				j = len(flag)
+			case 'd', 'o', 'f', 'p':
+				if j+1 == len(flag) {
+					if i+1 >= len(args) || !args[i+1].static {
+						return nil, false
+					}
+					i++
+				}
+				j = len(flag)
+			case 'i', 'l', 'n', 'N', 'P', 'v', 'h':
+				// Known no-argument fish short options.
+			default:
+				return nil, false
+			}
+		}
+	}
+	if len(scripts) == 0 {
+		return nil, false
+	}
+	return scripts, true
+}
+
+// unwrapEnvSplit evaluates `env -S/--split-string` by tokenizing split, prepending the
+// resulting tokens before trailing argv, and re-running env unwrapping on the combined
+// argument vector. Any dynamic trailing argument or ambiguous/expanding split syntax
+// fails closed.
+func unwrapEnvSplit(split string, trailing []resolvedArg, calls *[]shellCall, depth int) bool {
+	if depth > maxShellWrapDepth {
 		return false
 	}
-	switch base {
-	case "timeout":
-		return flag == "-k" || flag == "-s" || flag == "--kill-after" || flag == "--signal"
-	case "nice":
-		return flag == "-n" || flag == "--adjustment"
-	case "sudo":
-		return flag == "-u" || flag == "-g" || flag == "-C" || flag == "-p" || flag == "-h"
-	case "doas":
-		return flag == "-u"
-	case "stdbuf":
-		return flag == "-i" || flag == "-o" || flag == "-e"
-	case "xargs":
-		return flag == "-I" || flag == "-L" || flag == "-n" || flag == "-P" || flag == "-s" || flag == "-d" || flag == "-E" || flag == "-a"
-	case "exec":
-		return flag == "-a"
+	for _, a := range trailing {
+		if !a.static {
+			return false
+		}
 	}
-	return false
+	splitArgs, ok := parseEnvSplitString(split)
+	if !ok {
+		return false
+	}
+	combined := make([]resolvedArg, 0, 1+len(splitArgs)+len(trailing))
+	combined = append(combined, resolvedArg{val: "env", static: true})
+	combined = append(combined, splitArgs...)
+	combined = append(combined, trailing...)
+	return unwrapCall(combined, calls, depth+1)
+}
+
+// parseEnvSplitString tokenizes an `env -S` string into static arguments. It fails
+// closed on variable expansion ($), unclosed quotes, or escape forms whose semantics
+// vary across GNU and BSD env implementations (such as \_, \c, or backslashes inside
+// single quotes).
+func parseEnvSplitString(s string) ([]resolvedArg, bool) {
+	var out []resolvedArg
+	var cur strings.Builder
+	inToken := false
+	flush := func() {
+		if inToken {
+			out = append(out, resolvedArg{val: cur.String(), static: true})
+			cur.Reset()
+			inToken = false
+		}
+	}
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch c {
+		case ' ', '\t', '\n', '\r', '\v', '\f':
+			flush()
+			i++
+		case '#':
+			if !inToken {
+				return out, true
+			}
+			cur.WriteByte(c)
+			i++
+		case '$':
+			return nil, false
+		case '\'':
+			inToken = true
+			i++
+			closed := false
+			for i < len(s) {
+				if s[i] == '\\' {
+					// GNU and BSD env -S disagree on backslash escapes inside single quotes.
+					return nil, false
+				}
+				if s[i] == '\'' {
+					i++
+					closed = true
+					break
+				}
+				cur.WriteByte(s[i])
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+		case '"':
+			inToken = true
+			i++
+			closed := false
+			for i < len(s) {
+				if s[i] == '$' {
+					return nil, false
+				}
+				if s[i] == '\\' {
+					if i+1 >= len(s) {
+						return nil, false
+					}
+					next := s[i+1]
+					if next != '"' && next != '\\' {
+						return nil, false
+					}
+					cur.WriteByte(next)
+					i += 2
+					continue
+				}
+				if s[i] == '"' {
+					i++
+					closed = true
+					break
+				}
+				cur.WriteByte(s[i])
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+		case '\\':
+			if i+1 >= len(s) {
+				return nil, false
+			}
+			next := s[i+1]
+			switch next {
+			case '\\', '"', '\'', ' ':
+				inToken = true
+				cur.WriteByte(next)
+				i += 2
+			default:
+				// Fail closed on env -S directives like \_, \c, \$, \#, \t.
+				return nil, false
+			}
+		default:
+			inToken = true
+			cur.WriteByte(c)
+			i++
+		}
+	}
+	flush()
+	return out, true
+}
+
+func taintAllEnv(env map[string]varValue) {
+	for k, v := range env {
+		env[k] = varValue{known: false, nameref: v.nameref}
+	}
+}
+
+func taintEnvVar(env map[string]varValue, name string) {
+	if name == "" {
+		return
+	}
+	if cur, ok := env[name]; ok && cur.nameref {
+		taintAllEnv(env)
+		return
+	}
+	env[name] = varValue{known: false}
+}
+
+func baseVarName(s string) string {
+	if idx := strings.IndexByte(s, '['); idx >= 0 {
+		return s[:idx]
+	}
+	return s
+}
+
+func unwrapBuiltinPrefix(args []resolvedArg) (string, []resolvedArg, bool) {
+	i := 0
+	for i < len(args) {
+		if !args[i].static {
+			return "", nil, false
+		}
+		b := execBaseName(args[i].val)
+		switch b {
+		case "command":
+			i++
+			for i < len(args) {
+				if !args[i].static {
+					return "", nil, false
+				}
+				v := args[i].val
+				if v == "--" {
+					i++
+					break
+				}
+				if v == "-v" || v == "-V" {
+					return "", nil, true
+				}
+				if v == "-p" || (strings.HasPrefix(v, "-") && len(v) > 1 && strings.Trim(v[1:], "p") == "") {
+					i++
+					continue
+				}
+				if strings.HasPrefix(v, "-") {
+					return "", nil, false
+				}
+				break
+			}
+		case "builtin":
+			i++
+			if i < len(args) && args[i].static && args[i].val == "--" {
+				i++
+			}
+		default:
+			return b, args[i+1:], true
+		}
+	}
+	return "", nil, true
+}
+
+func taintBuiltinVars(args []resolvedArg, env map[string]varValue) {
+	if len(args) == 0 || env == nil {
+		return
+	}
+	base, rest, ok := unwrapBuiltinPrefix(args)
+	if !ok {
+		taintAllEnv(env)
+		return
+	}
+	switch base {
+	case "eval", "source", ".":
+		taintAllEnv(env)
+	case "read":
+		taintEnvVar(env, "REPLY")
+		for _, a := range rest {
+			if !a.static {
+				taintAllEnv(env)
+				return
+			}
+			if strings.HasPrefix(a.val, "-") {
+				continue
+			}
+			taintEnvVar(env, baseVarName(a.val))
+		}
+	case "mapfile", "readarray":
+		taintEnvVar(env, "MAPFILE")
+		for _, a := range rest {
+			if !a.static {
+				taintAllEnv(env)
+				return
+			}
+			if a.val == "-C" || strings.HasPrefix(a.val, "-C") {
+				taintAllEnv(env)
+				return
+			}
+			if strings.HasPrefix(a.val, "-") {
+				continue
+			}
+			taintEnvVar(env, baseVarName(a.val))
+		}
+	case "printf":
+		for i := 0; i < len(rest); i++ {
+			if !rest[i].static {
+				taintAllEnv(env)
+				return
+			}
+			v := rest[i].val
+			if v == "--" {
+				return
+			}
+			if v == "-v" {
+				if i+1 >= len(rest) {
+					return
+				}
+				if !rest[i+1].static {
+					taintAllEnv(env)
+					return
+				}
+				taintEnvVar(env, baseVarName(rest[i+1].val))
+				i++
+				continue
+			}
+			if strings.HasPrefix(v, "-v") && len(v) > 2 {
+				taintEnvVar(env, baseVarName(v[2:]))
+				continue
+			}
+			if strings.HasPrefix(v, "-") {
+				continue
+			}
+			return
+		}
+	case "getopts":
+		taintEnvVar(env, "OPTARG")
+		taintEnvVar(env, "OPTIND")
+		for _, a := range rest {
+			if !a.static {
+				taintAllEnv(env)
+				return
+			}
+			if strings.HasPrefix(a.val, "-") {
+				continue
+			}
+			taintEnvVar(env, baseVarName(a.val))
+		}
+	case "unset", "vared":
+		for _, a := range rest {
+			if !a.static {
+				taintAllEnv(env)
+				return
+			}
+			if strings.HasPrefix(a.val, "-") {
+				continue
+			}
+			taintEnvVar(env, baseVarName(a.val))
+		}
+	case "wait":
+		for i := 0; i < len(rest); i++ {
+			if !rest[i].static {
+				taintAllEnv(env)
+				return
+			}
+			v := rest[i].val
+			if v == "--" {
+				return
+			}
+			if v == "-p" {
+				if i+1 >= len(rest) {
+					return
+				}
+				if !rest[i+1].static {
+					taintAllEnv(env)
+					return
+				}
+				taintEnvVar(env, baseVarName(rest[i+1].val))
+				i++
+			}
+		}
+	}
+}
+
+func wrapperFlagTakesValue(base, flag string) bool {
+	takesValue, ok := wrapperClassifyFlag(base, flag)
+	return ok && takesValue
+}
+
+// wrapperClassifyFlag determines whether a static wrapper flag token consumes the
+// following argv element (takesValue) and whether the flag is recognized (ok).
+// Unrecognized flags fail closed (ok=false) so unknown value-taking options cannot
+// hide the wrapped command.
+func wrapperClassifyFlag(base, flag string) (takesValue bool, ok bool) {
+	if flag == "-" {
+		return false, true
+	}
+	if strings.HasPrefix(flag, "--") {
+		name, _, hasEq := strings.Cut(flag, "=")
+		switch base {
+		case "timeout":
+			switch name {
+			case "--kill-after", "--signal":
+				return !hasEq, true
+			case "--preserve-status", "--foreground", "--verbose", "--help", "--version":
+				return false, !hasEq
+			}
+		case "nice":
+			switch name {
+			case "--adjustment":
+				return !hasEq, true
+			case "--help", "--version":
+				return false, !hasEq
+			}
+		case "sudo":
+			switch name {
+			case "--chdir", "--other-user", "--user", "--group", "--host", "--prompt",
+				"--role", "--type", "--close-from", "--command-timeout", "--auth",
+				"--login-class", "--chroot":
+				return !hasEq, true
+			case "--preserve-env":
+				return false, true
+			case "--askpass", "--background", "--bell", "--edit", "--help", "--inline",
+				"--list", "--login", "--non-interactive", "--no-update", "--preserve-groups",
+				"--remove-timestamp", "--reset-timestamp", "--set-home", "--shell",
+				"--stdin", "--validate", "--version":
+				return false, !hasEq
+			}
+		case "stdbuf":
+			switch name {
+			case "--input", "--output", "--error":
+				return !hasEq, true
+			case "--help", "--version":
+				return false, !hasEq
+			}
+		case "xargs":
+			switch name {
+			case "--max-lines", "--max-args", "--max-procs", "--max-chars",
+				"--delimiter", "--arg-file", "--process-slot-var":
+				return !hasEq, true
+			case "--replace", "--eof":
+				// --replace[=R] and --eof[=END] take an optional inline argument only, never the next argv token.
+				return false, true
+			case "--null", "--no-run-if-empty", "--interactive", "--open-tty",
+				"--verbose", "--exit", "--show-limits", "--help", "--version":
+				return false, !hasEq
+			}
+		case "ionice":
+			switch name {
+			case "--class", "--classdata", "--pid", "--pgid", "--uid":
+				return !hasEq, true
+			case "--ignore", "--help", "--version":
+				return false, !hasEq
+			}
+		case "env":
+			switch name {
+			case "--unset", "--chdir", "--split-string", "--argv0":
+				return !hasEq, true
+			case "--block-signal", "--default-signal", "--ignore-signal":
+				return false, true
+			case "--ignore-environment", "--null", "--debug", "--list-signal-handling",
+				"--help", "--version":
+				return false, !hasEq
+			}
+		case "nohup":
+			if !hasEq && (name == "--help" || name == "--version") {
+				return false, true
+			}
+		}
+		return false, false
+	}
+
+	if strings.Contains(flag, "=") {
+		return false, false
+	}
+	if base == "nice" && len(flag) > 1 && strings.Trim(flag[1:], "0123456789") == "" {
+		return false, true
+	}
+
+	for j := 1; j < len(flag); j++ {
+		ch := flag[j]
+		var isValue, isBool bool
+		switch base {
+		case "timeout":
+			isValue = ch == 'k' || ch == 's' || ch == 't'
+			isBool = ch == 'v' || ch == 'p' || ch == 'f'
+		case "nice":
+			isValue = ch == 'n'
+		case "sudo":
+			isValue = ch == 'u' || ch == 'g' || ch == 'C' || ch == 'p' || ch == 'h' ||
+				ch == 'D' || ch == 'U' || ch == 'r' || ch == 't' || ch == 'T' ||
+				ch == 'a' || ch == 'c' || ch == 'R'
+			isBool = ch == 'A' || ch == 'b' || ch == 'B' || ch == 'E' || ch == 'e' ||
+				ch == 'H' || ch == 'i' || ch == 'K' || ch == 'k' || ch == 'l' ||
+				ch == 'n' || ch == 'N' || ch == 'P' || ch == 'S' || ch == 's' ||
+				ch == 'V' || ch == 'v'
+		case "doas":
+			isValue = ch == 'u' || ch == 'a' || ch == 'C'
+			isBool = ch == 'L' || ch == 'n' || ch == 's'
+		case "stdbuf":
+			isValue = ch == 'i' || ch == 'o' || ch == 'e'
+		case "xargs":
+			isValue = ch == 'I' || ch == 'L' || ch == 'n' || ch == 'P' || ch == 's' ||
+				ch == 'd' || ch == 'E' || ch == 'a' || ch == 'J' || ch == 'R' || ch == 'S'
+			// -i[R] and -e[END] are optional inline only, never consume the next token.
+			if ch == 'i' || ch == 'e' {
+				return false, true
+			}
+			isBool = ch == '0' || ch == 'l' || ch == 'o' || ch == 'p' || ch == 'r' ||
+				ch == 't' || ch == 'x'
+		case "ionice":
+			isValue = ch == 'c' || ch == 'n' || ch == 'p' || ch == 'P' || ch == 'u'
+			isBool = ch == 't' || ch == 'h' || ch == 'V'
+		case "env":
+			isValue = ch == 'u' || ch == 'C' || ch == 'S' || ch == 'P' || ch == 'a'
+			isBool = ch == 'i' || ch == '0' || ch == 'v'
+		case "exec":
+			isValue = ch == 'a'
+			isBool = ch == 'c' || ch == 'l'
+		case "command":
+			isBool = ch == 'p' || ch == 'v' || ch == 'V'
+		}
+		if isValue {
+			return j+1 == len(flag), true
+		}
+		if !isBool {
+			return false, false
+		}
+	}
+	return false, true
 }
 
 func execBaseName(cmd string) string {
 	b := strings.ToLower(filepath.Base(strings.TrimSpace(cmd)))
 	return strings.TrimSuffix(b, ".exe")
+}
+
+// gitConfigEnvSetsAlias reports whether a --config-env value names a git alias.
+// Its single value has the form <name>=<envvar>.
+func gitConfigEnvSetsAlias(value string) bool {
+	name, _, found := strings.Cut(value, "=")
+	return found && strings.HasPrefix(strings.ToLower(name), "alias.")
 }
 
 // checkShellGitPushMerge returns (subject, true) if cmd executes or might execute
@@ -478,8 +1349,23 @@ func checkGitCallPushMerge(args []resolvedArg) (string, bool) {
 		v := args[i].val
 		switch {
 		case v == "-C" || v == "--git-dir" || v == "--work-tree" || v == "--namespace" ||
-			v == "--super-prefix" || v == "--config-env" || v == "--exec-path" || v == "--attr-source":
+			v == "--super-prefix" || v == "--exec-path" || v == "--attr-source":
 			i++
+			continue
+		case v == "--config-env":
+			// --config-env takes one value of the form <name>=<envvar>.
+			if i+1 >= len(args) || !args[i+1].static {
+				return "git --config-env <dynamic>", true
+			}
+			if gitConfigEnvSetsAlias(args[i+1].val) {
+				return "git -c alias", true
+			}
+			i++
+			continue
+		case strings.HasPrefix(v, "--config-env="):
+			if gitConfigEnvSetsAlias(strings.TrimPrefix(v, "--config-env=")) {
+				return "git -c alias", true
+			}
 			continue
 		case v == "-c":
 			if i+1 >= len(args) || !args[i+1].static {
@@ -717,8 +1603,23 @@ func checkGitCallOutward(args []resolvedArg) (string, bool) {
 		v := args[i].val
 		switch {
 		case v == "-C" || v == "--git-dir" || v == "--work-tree" || v == "--namespace" ||
-			v == "--super-prefix" || v == "--config-env" || v == "--exec-path" || v == "--attr-source":
+			v == "--super-prefix" || v == "--exec-path" || v == "--attr-source":
 			i++
+			continue
+		case v == "--config-env":
+			// --config-env takes one value of the form <name>=<envvar>.
+			if i+1 >= len(args) || !args[i+1].static {
+				return "git --config-env <dynamic>", true
+			}
+			if gitConfigEnvSetsAlias(args[i+1].val) {
+				return "git -c alias", true
+			}
+			i++
+			continue
+		case strings.HasPrefix(v, "--config-env="):
+			if gitConfigEnvSetsAlias(strings.TrimPrefix(v, "--config-env=")) {
+				return "git -c alias", true
+			}
 			continue
 		case v == "-c":
 			if i+1 >= len(args) || !args[i+1].static {
@@ -891,10 +1792,54 @@ func checkWgetOutward(args []resolvedArg) bool {
 	return false
 }
 
-// checkShellWritableRoots verifies a non-readonly shell command strictly confines every write
-// target (redirections and simple file-mutating builtins) to wb. Anything dynamic, wrapped,
-// unparseable, or unknown fails closed.
-func checkShellWritableRoots(cmd, cwd string, wb writeboundary.Boundary) (string, bool) {
+const maxTrackedCwds = 16
+
+type trackedCwd struct {
+	physical string
+	logical  string
+}
+
+type cwdOutcome struct {
+	onZero    []trackedCwd
+	onNonZero []trackedCwd
+}
+
+func (o cwdOutcome) all() []trackedCwd {
+	return mergeCwds(o.onZero, o.onNonZero)
+}
+
+func initialTrackedCwd(cwd string) trackedCwd {
+	logical := filepath.Clean(cwd)
+	if phys, err := filepath.EvalSymlinks(cwd); err == nil {
+		return trackedCwd{physical: filepath.Clean(phys), logical: logical}
+	}
+	return trackedCwd{physical: cwd, logical: logical}
+}
+
+func mergeCwds(sets ...[]trackedCwd) []trackedCwd {
+	var out []trackedCwd
+	for _, set := range sets {
+		for _, dir := range set {
+			if dir.physical == "" || dir.logical == "" {
+				continue
+			}
+			if !slices.Contains(out, dir) {
+				out = append(out, dir)
+			}
+		}
+	}
+	return out
+}
+
+type shellWriteScope struct {
+	writeboundary.Boundary
+	roots, stateDirs []string
+	persistentEnv    bool
+}
+
+// checkShellWritableRoots checks redirections, file operations and Go outputs
+// against every possible working directory. Unproven targets fail closed.
+func checkShellWritableRoots(cmd, cwd string, wb shellWriteScope) (string, bool) {
 	if !filepath.IsAbs(cwd) {
 		return cwd, false
 	}
@@ -903,69 +1848,266 @@ func checkShellWritableRoots(cmd, cwd string, wb writeboundary.Boundary) (string
 	if err != nil {
 		return "unparseable shell", false
 	}
-	curCwd := cwd
-	for _, stmt := range file.Stmts {
-		if subj, ok := verifyStmtWritableRoots(stmt, &curCwd, wb); !ok {
-			return subj, false
-		}
-	}
-	return "", true
+	_, subj, ok := verifyStmtsWritableRoots(file.Stmts, []trackedCwd{initialTrackedCwd(cwd)}, &wb)
+	return subj, ok
 }
 
-func verifyStmtWritableRoots(stmt *syntax.Stmt, curCwd *string, wb writeboundary.Boundary) (string, bool) {
+func verifyStmtsWritableRoots(stmts []*syntax.Stmt, inCwds []trackedCwd, wb *shellWriteScope) (cwdOutcome, string, bool) {
+	cur := inCwds
+	last := cwdOutcome{onZero: inCwds, onNonZero: inCwds}
+	hasStmt := false
+	for _, stmt := range stmts {
+		if stmt == nil {
+			continue
+		}
+		if len(cur) == 0 || len(cur) > maxTrackedCwds {
+			return cwdOutcome{}, "cwd", false
+		}
+		out, subj, ok := verifyStmtWritableRoots(stmt, cur, wb)
+		if !ok {
+			return cwdOutcome{}, subj, false
+		}
+		last = out
+		cur = out.all()
+		hasStmt = true
+	}
+	if !hasStmt {
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
+	}
+	return last, "", true
+}
+
+func verifyStmtWritableRoots(stmt *syntax.Stmt, inCwds []trackedCwd, wb *shellWriteScope) (cwdOutcome, string, bool) {
 	if stmt == nil {
-		return "", true
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
+	}
+	if len(inCwds) == 0 || len(inCwds) > maxTrackedCwds {
+		return cwdOutcome{}, "cwd", false
+	}
+	if stmt.Coprocess {
+		return cwdOutcome{}, "unsupported shell construct", false
 	}
 	for _, redir := range stmt.Redirs {
 		if redir == nil {
 			continue
 		}
+		if wordHasSubstitution(redir.Word) || wordHasSubstitution(redir.Hdoc) {
+			return cwdOutcome{}, "dynamic redirection", false
+		}
 		if isWriteRedir(redir.Op) {
-			if redir.Word == nil {
-				return "redirection", false
+			target, ok := readonlycmd.LiteralWord(redir.Word)
+			if !ok || strings.TrimSpace(target) == "" || strings.HasPrefix(target, "~") {
+				return cwdOutcome{}, "dynamic redirection", false
 			}
-			target, ok := staticLiteralWord(redir.Word)
-			if !ok || strings.TrimSpace(target) == "" {
-				return "dynamic redirection", false
+			// Bash >&file writes a file, whereas 2>&1 duplicates a descriptor.
+			if redir.Op == syntax.DplOut && (target == "-" || strings.Trim(target, "0123456789") == "") {
+				continue
 			}
 			if target == "/dev/null" {
 				continue
 			}
-			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
+			if subj, ok := checkWriteTargetsInCwds(inCwds, []string{target}, wb.Boundary); !ok {
+				return cwdOutcome{}, subj, false
+			}
+		}
+	}
+
+	var out cwdOutcome
+	switch x := stmt.Cmd.(type) {
+	case nil:
+		out = cwdOutcome{onZero: inCwds, onNonZero: inCwds}
+	case *syntax.BinaryCmd:
+		var subj string
+		var ok bool
+		switch x.Op {
+		case syntax.AndStmt:
+			outX, s, okX := verifyStmtWritableRoots(x.X, inCwds, wb)
+			if !okX {
+				return cwdOutcome{}, s, false
+			}
+			outY, s, okY := verifyStmtWritableRoots(x.Y, outX.onZero, wb)
+			if !okY {
+				return cwdOutcome{}, s, false
+			}
+			out = cwdOutcome{
+				onZero:    outY.onZero,
+				onNonZero: mergeCwds(outX.onNonZero, outY.onNonZero),
+			}
+			ok = true
+		case syntax.OrStmt:
+			outX, s, okX := verifyStmtWritableRoots(x.X, inCwds, wb)
+			if !okX {
+				return cwdOutcome{}, s, false
+			}
+			outY, s, okY := verifyStmtWritableRoots(x.Y, outX.onNonZero, wb)
+			if !okY {
+				return cwdOutcome{}, s, false
+			}
+			out = cwdOutcome{
+				onZero:    mergeCwds(outX.onZero, outY.onZero),
+				onNonZero: outY.onNonZero,
+			}
+			ok = true
+		case syntax.Pipe, syntax.PipeAll:
+			if _, s, okX := verifyStmtWritableRoots(x.X, inCwds, wb); !okX {
+				return cwdOutcome{}, s, false
+			}
+			outY, s, okY := verifyStmtWritableRoots(x.Y, inCwds, wb)
+			if !okY {
+				return cwdOutcome{}, s, false
+			}
+			// Pipeline stages run in subshells by default, leaving the parent cwd at inCwds.
+			// Retaining outY's possible cwds also covers shells with lastpipe enabled.
+			out = cwdOutcome{
+				onZero:    mergeCwds(inCwds, outY.onZero),
+				onNonZero: mergeCwds(inCwds, outY.onNonZero),
+			}
+			ok = true
+		default:
+			subj = "unsupported shell construct"
+			ok = false
+		}
+		if !ok {
+			return cwdOutcome{}, subj, false
+		}
+	case *syntax.CallExpr:
+		// A prefix assignment's value can contain a command substitution that
+		// writes before the traced command runs; inspect it before trusting args.
+		if assignmentHasSubstitution(x.Assigns) {
+			return cwdOutcome{}, "dynamic assignment", false
+		}
+		if hasShellCwdEnvAssignment(x.Assigns) {
+			return cwdOutcome{}, "cd environment assignment", false
+		}
+		if len(x.Args) == 0 {
+			// A standalone assignment can affect later tools even across branches.
+			wb.persistentEnv = wb.persistentEnv || len(x.Assigns) > 0
+			out = cwdOutcome{onZero: inCwds, onNonZero: inCwds}
+			break
+		}
+		name, ok := readonlycmd.LiteralWord(x.Args[0])
+		if !ok {
+			return cwdOutcome{}, "dynamic command", false
+		}
+		var subj string
+		switch name {
+		case "env", "grep", "rg", "find", "gofmt", "go":
+			subj, ok = wb.checkVerificationCommand(x, inCwds)
+			out = cwdOutcome{onZero: inCwds, onNonZero: inCwds}
+		default:
+			decode := staticLiteralWord
+			if name == "cd" {
+				decode = readonlycmd.LiteralWord
+			}
+			args := []string{name}
+			for _, w := range x.Args[1:] {
+				s, ok := decode(w)
+				if !ok {
+					return cwdOutcome{}, "dynamic argument", false
+				}
+				args = append(args, s)
+			}
+			if name == "printf" && len(args) > 1 && strings.HasPrefix(args[1], "-v") {
+				wb.persistentEnv = true
+			}
+			out, subj, ok = verifySimpleCommandWritableRoots(args, len(x.Assigns) > 0, inCwds, wb.Boundary)
+		}
+		if !ok {
+			return cwdOutcome{}, subj, false
+		}
+	default:
+		// Loops, subshells, conditionals, functions, etc. with non-readonly side effects fail closed.
+		return cwdOutcome{}, "unsupported shell construct", false
+	}
+
+	// Any redirection failure aborts the statement before Cmd executes, leaving cwd at inCwds.
+	if len(stmt.Redirs) > 0 {
+		out.onNonZero = mergeCwds(out.onNonZero, inCwds)
+	}
+	if stmt.Negated {
+		out.onZero, out.onNonZero = out.onNonZero, out.onZero
+	}
+	// Background statements run in an asynchronous subshell and never change the parent cwd.
+	if stmt.Background {
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
+	}
+	if len(out.onZero) > maxTrackedCwds || len(out.onNonZero) > maxTrackedCwds {
+		return cwdOutcome{}, "cwd", false
+	}
+	return out, "", true
+}
+
+func hasShellCwdEnvAssignment(assigns []*syntax.Assign) bool {
+	for _, assign := range assigns {
+		if assign == nil || assign.Name == nil {
+			continue
+		}
+		switch assign.Name.Value {
+		case "CDPATH", "PWD", "OLDPWD", "HOME":
+			return true
+		}
+	}
+	return false
+}
+
+func checkWriteTargetsInCwds(cwds []trackedCwd, targets []string, wb writeboundary.Boundary) (string, bool) {
+	for _, cwd := range cwds {
+		for _, target := range targets {
+			if d := wb.CheckPaths(cwd.physical, []string{target}); d.Action() != writeboundary.Allow {
 				return target, false
 			}
 		}
 	}
-	switch x := stmt.Cmd.(type) {
-	case nil:
-		return "", true
-	case *syntax.BinaryCmd:
-		if subj, ok := verifyStmtWritableRoots(x.X, curCwd, wb); !ok {
-			return subj, false
-		}
-		return verifyStmtWritableRoots(x.Y, curCwd, wb)
-	case *syntax.CallExpr:
-		if len(x.Args) == 0 {
-			return "", true
-		}
-		args := make([]string, 0, len(x.Args))
-		for _, w := range x.Args {
-			s, ok := staticLiteralWord(w)
-			if !ok {
-				return "dynamic argument", false
-			}
-			args = append(args, s)
-		}
-		return verifySimpleCommandWritableRoots(args, curCwd, wb)
-	default:
-		// Loops, subshells, conditionals, functions, etc. with non-readonly side effects fail closed.
-		return "unsupported shell construct", false
+	return "", true
+}
+
+// resolveExistingCdDir verifies that target resolves to an existing directory under both
+// logical (cd -L) and physical (cd -P) resolution without crossing a symlink/.. mismatch,
+// and retains the lexical logical PWD alongside the canonical physical path for later cd steps.
+func resolveExistingCdDir(cur trackedCwd, target string) (trackedCwd, bool) {
+	if target == "" || strings.HasPrefix(target, "-") || strings.HasPrefix(target, "~") || strings.ContainsRune(target, 0) {
+		return trackedCwd{}, false
 	}
+	var physRaw, nextLogical string
+	if filepath.IsAbs(target) {
+		physRaw = target
+		nextLogical = filepath.Clean(target)
+	} else {
+		if !filepath.IsAbs(cur.physical) || !filepath.IsAbs(cur.logical) {
+			return trackedCwd{}, false
+		}
+		if strings.HasSuffix(cur.physical, string(filepath.Separator)) {
+			physRaw = cur.physical + target
+		} else {
+			physRaw = cur.physical + string(filepath.Separator) + target
+		}
+		nextLogical = filepath.Clean(filepath.Join(cur.logical, target))
+	}
+	physReal, err := filepath.EvalSymlinks(physRaw)
+	if err != nil {
+		return trackedCwd{}, false
+	}
+	logicalReal, err := filepath.EvalSymlinks(nextLogical)
+	if err != nil {
+		return trackedCwd{}, false
+	}
+	physClean := filepath.Clean(physReal)
+	if physClean != filepath.Clean(logicalReal) {
+		return trackedCwd{}, false
+	}
+	info, err := os.Stat(physClean)
+	if err != nil || !info.IsDir() {
+		return trackedCwd{}, false
+	}
+	return trackedCwd{
+		physical: physClean,
+		logical:  nextLogical,
+	}, true
 }
 
 func isWriteRedir(op syntax.RedirOperator) bool {
 	switch op {
-	case syntax.RdrOut, syntax.AppOut, syntax.RdrInOut, syntax.ClbOut, syntax.RdrAll, syntax.AppAll:
+	case syntax.RdrOut, syntax.AppOut, syntax.RdrInOut, syntax.ClbOut, syntax.RdrAll, syntax.AppAll, syntax.DplOut:
 		return true
 	default:
 		return false
@@ -976,87 +2118,291 @@ func staticLiteralWord(w *syntax.Word) (string, bool) {
 	return evalWord(w, nil)
 }
 
-func verifySimpleCommandWritableRoots(args []string, curCwd *string, wb writeboundary.Boundary) (string, bool) {
+func wordHasSubstitution(w *syntax.Word) bool {
+	if w == nil {
+		return false
+	}
+	return nodeHasSubstitution(w)
+}
+
+func nodeHasSubstitution(node syntax.Node) bool {
+	if node == nil {
+		return false
+	}
+	found := false
+	syntax.Walk(node, func(n syntax.Node) bool {
+		if found {
+			return false
+		}
+		switch x := n.(type) {
+		case *syntax.CmdSubst, *syntax.ProcSubst:
+			found = true
+			return false
+		case *syntax.ParamExp:
+			if x.Slice != nil {
+				if (x.Slice.Offset != nil && nodeHasSubstitution(x.Slice.Offset)) ||
+					(x.Slice.Length != nil && nodeHasSubstitution(x.Slice.Length)) {
+					found = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// assignmentHasSubstitution reports whether a prefix assignment runs a nested
+// command or process substitution, whose side effects this proof cannot trace.
+func assignmentHasSubstitution(assigns []*syntax.Assign) bool {
+	for _, assign := range assigns {
+		if assign != nil && nodeHasSubstitution(assign) {
+			return true
+		}
+	}
+	return false
+}
+
+func verifySimpleCommandWritableRoots(args []string, hasAssigns bool, inCwds []trackedCwd, wb writeboundary.Boundary) (cwdOutcome, string, bool) {
+	if args[0] == "cd" {
+		if hasAssigns || len(args) != 2 {
+			return cwdOutcome{}, "cd", false
+		}
+		nextCwds := make([]trackedCwd, 0, len(inCwds))
+		for _, cur := range inCwds {
+			next, ok := resolveExistingCdDir(cur, args[1])
+			if !ok {
+				return cwdOutcome{}, "cd", false
+			}
+			if !slices.Contains(nextCwds, next) {
+				nextCwds = append(nextCwds, next)
+			}
+		}
+		return cwdOutcome{
+			onZero:    nextCwds,
+			onNonZero: inCwds,
+		}, "", true
+	}
+
 	base := execBaseName(args[0])
 	switch base {
 	case "cd":
-		if len(args) != 2 || strings.HasPrefix(args[1], "-") {
-			return "cd", false
-		}
-		next := args[1]
-		if !filepath.IsAbs(next) {
-			next = filepath.Join(*curCwd, next)
-		}
-		*curCwd = filepath.Clean(next)
-		return "", true
+		// External or case-folded cd binaries do not change the parent shell's cwd.
+		return cwdOutcome{}, "cd", false
 
 	case "echo", "printf", "true", "false", "pwd", "cat", "head", "tail", "wc", "cut", "tr", "ls":
 		// Pure stdout producers; any write redirection was already checked against wb.
-		return "", true
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
 
 	case "sort":
 		targets, ok := sortOutputTargets(args[1:])
 		if !ok {
-			return "sort", false
+			return cwdOutcome{}, "sort", false
 		}
-		for _, target := range targets {
-			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
-				return target, false
-			}
+		if subj, ok := checkWriteTargetsInCwds(inCwds, targets, wb); !ok {
+			return cwdOutcome{}, subj, false
 		}
-		return "", true
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
 
 	case "uniq":
 		target, ok := uniqOutputTarget(args[1:])
 		if !ok {
-			return "uniq", false
+			return cwdOutcome{}, "uniq", false
 		}
 		if target != "" {
-			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
-				return target, false
+			if subj, ok := checkWriteTargetsInCwds(inCwds, []string{target}, wb); !ok {
+				return cwdOutcome{}, subj, false
 			}
 		}
-		return "", true
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
 
 	case "touch", "mkdir", "rmdir", "rm", "tee":
 		targets, ok := simpleWriteTargets(base, args[1:])
 		if !ok || len(targets) == 0 {
-			return base, false
+			return cwdOutcome{}, base, false
 		}
-		for _, target := range targets {
-			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
-				return target, false
-			}
+		if subj, ok := checkWriteTargetsInCwds(inCwds, targets, wb); !ok {
+			return cwdOutcome{}, subj, false
 		}
-		return "", true
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
 
 	case "cp":
 		targets, ok := cpDestTargets(args[1:])
 		if !ok || len(targets) == 0 {
-			return "cp", false
+			return cwdOutcome{}, "cp", false
 		}
-		for _, target := range targets {
-			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
-				return target, false
-			}
+		if subj, ok := checkWriteTargetsInCwds(inCwds, targets, wb); !ok {
+			return cwdOutcome{}, subj, false
 		}
-		return "", true
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
 
 	case "mv":
 		targets, ok := mvAllTargets(args[1:])
 		if !ok || len(targets) < 2 {
-			return "mv", false
+			return cwdOutcome{}, "mv", false
 		}
-		for _, target := range targets {
-			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
-				return target, false
+		if subj, ok := checkWriteTargetsInCwds(inCwds, targets, wb); !ok {
+			return cwdOutcome{}, subj, false
+		}
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
+
+	default:
+		return cwdOutcome{}, base, false
+	}
+}
+
+// checkVerificationCommand checks one literal stage after its redirections have
+// been verified. A writable task may run Go without making it a read-only tool.
+func (wb shellWriteScope) checkVerificationCommand(call *syntax.CallExpr, cwds []trackedCwd) (string, bool) {
+	if wb.persistentEnv {
+		return "unverified environment", false
+	}
+	args, ok := readonlycmd.LiteralWords(call.Args)
+	if !ok {
+		return "dynamic argument", false
+	}
+	for _, a := range call.Assigns {
+		if !readonlycmd.StaticAssignSafe(a) {
+			return "dynamic assignment", false
+		}
+		value, _ := readonlycmd.LiteralWord(a.Value)
+		if !wb.verificationEnv(a.Name.Value, value, cwds) {
+			return a.Name.Value, false
+		}
+	}
+	if args[0] == "env" {
+		args = args[1:]
+		for len(args) > 0 {
+			name, value, found := strings.Cut(args[0], "=")
+			if !found {
+				break
+			}
+			if !wb.verificationEnv(name, value, cwds) {
+				return name, false
+			}
+			args = args[1:]
+		}
+		if len(args) == 0 {
+			return "", true
+		}
+	}
+	switch args[0] {
+	case "grep", "rg", "find":
+		// Reuse the search grammars on the original words, without adjacent
+		// commands, checked assignments or redirections.
+		var line strings.Builder
+		stage := &syntax.CallExpr{Args: call.Args[len(call.Args)-len(args):]}
+		if err := syntax.NewPrinter().Print(&line, stage); err != nil {
+			return args[0], false
+		}
+		raw := marshalBashCommand(line.String())
+		for _, cwd := range cwds {
+			if !readonlycmd.SafeForDispatch(raw, cwd.physical, wb.stateDirs...) {
+				return args[0], false
 			}
 		}
 		return "", true
-
+	case "gofmt":
+		for _, arg := range args[1:] {
+			if strings.HasPrefix(arg, "-") && arg != "-l" && arg != "-d" && arg != "-s" {
+				return arg, false
+			}
+		}
+		return "", true
+	case "go":
+		return wb.checkGoCommand(args[1:], cwds)
 	default:
-		return base, false
+		return args[0], false
 	}
+}
+
+func (wb shellWriteScope) verificationEnv(name, value string, cwds []trackedCwd) bool {
+	switch name {
+	case "GOWORK":
+		return value == "off"
+	case "GOCACHE", "GOTMPDIR", "TMPDIR":
+		if !filepath.IsAbs(value) || slices.Contains(strings.Split(value, "/"), "..") {
+			return false
+		}
+		_, ok := checkWriteTargetsInCwds(cwds, []string{value}, wb.Boundary)
+		return ok
+	default:
+		return readonlycmd.ReadonlyEnvName(name) && readonlycmd.SafeEnvLiteral(value)
+	}
+}
+
+// checkGoCommand confines the working directory, local package operands and
+// explicit outputs. Unknown flags can select other tools or write profiles.
+func (wb shellWriteScope) checkGoCommand(args []string, cwds []trackedCwd) (string, bool) {
+	if len(args) == 0 {
+		return "go", false
+	}
+	sub := args[0]
+	switch sub {
+	case "env":
+		for _, arg := range args[1:] {
+			if strings.HasPrefix(arg, "-") && arg != "-json" && arg != "-changed" {
+				return arg, false
+			}
+		}
+		return "", true
+	case "build", "vet":
+	default:
+		// Even go test -run=^$ can run package initialization and TestMain.
+		// This hook has no proof that the test process is confined to the roots.
+		return sub, false
+	}
+	for _, cwd := range cwds {
+		// CheckPaths excludes a root itself as a file write target, but it
+		// is a valid working directory.
+		if !slices.Contains(wb.roots, cwd.physical) && wb.CheckPaths(cwd.physical, []string{"."}).Action() != writeboundary.Allow {
+			return cwd.physical, false
+		}
+	}
+	for i := 1; i < len(args); i++ {
+		arg := args[i]
+		flag, value, inline := strings.Cut(arg, "=")
+		switch flag {
+		case "-v", "-race", "-json", "-cover", "-trimpath", "-buildvcs":
+			if inline && value != "true" && value != "false" {
+				return arg, false
+			}
+		case "-mod":
+			if value != "readonly" && value != "vendor" {
+				return arg, false
+			}
+		case "-p", "-tags", "-o":
+			if !inline {
+				i++
+				if i >= len(args) || strings.HasPrefix(args[i], "-") {
+					return arg, false
+				}
+				value = args[i]
+			}
+			if flag != "-o" {
+				continue
+			}
+			if sub == "vet" || value == "" || strings.HasPrefix(value, "~") || slices.Contains(strings.Split(value, "/"), "..") {
+				return value, false
+			}
+			if value != "/dev/null" {
+				if subj, ok := checkWriteTargetsInCwds(cwds, []string{value}, wb.Boundary); !ok {
+					return subj, false
+				}
+			}
+		default:
+			if arg == "." || arg == "./..." {
+				continue
+			}
+			if !strings.HasPrefix(arg, "./") || slices.Contains(strings.Split(arg, "/"), "..") {
+				return arg, false
+			}
+			if subj, ok := checkWriteTargetsInCwds(cwds, []string{strings.TrimSuffix(arg, "/...")}, wb.Boundary); !ok {
+				return subj, false
+			}
+		}
+	}
+	return "", true
 }
 
 func simpleWriteTargets(base string, args []string) ([]string, bool) {

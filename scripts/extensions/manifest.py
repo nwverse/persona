@@ -126,17 +126,48 @@ def git(*args):
         sys.exit("could not run git: %s" % e)
 
 
+def _safe_git_ref(ref):
+    return (isinstance(ref, str) and bool(ref)
+            and not any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in ref))
+
+
+def _commit_sha(ref):
+    if not _safe_git_ref(ref):
+        return ""
+    r = git("rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}")
+    if r.returncode == 0:
+        sha = r.stdout.strip()
+        return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else ""
+    why = r.stderr.strip()
+    if why:
+        sys.exit("git could not resolve %r as a commit: %s" % (ref, why))
+    return ""
+
+
 def version_at(ref, id):
     """The version at a git ref, or None when the extension wasn't there (also under its pre-monorepo path).
     git failing for any reason besides that absence is fatal: taken for absence it would mark every extension
     new and release it all (issue #100)."""
+    if not _safe_git_ref(ref):
+        sys.exit("unsafe git ref: %r" % (ref,))
+    resolved = ref
+    if resolved.startswith("-"):
+        resolved = _commit_sha(resolved)
+        if not resolved:
+            sys.exit("%r is not a git commit here" % (ref,))
     for p in ("extensions/%s/%s" % (id, NEW), "extensions/%s/%s" % (id, OLD), "%s/%s" % (id, OLD)):
-        r = git("show", "%s:%s" % (ref, p))
+        r = git("show", "--end-of-options", "%s:%s" % (resolved, p))
         if r.returncode == 0:
-            return json.loads(r.stdout).get("version")
+            try:
+                data = json.loads(r.stdout, object_pairs_hook=_no_duplicate_keys)
+                if not isinstance(data, dict) or data.get("version") is None:
+                    raise ValueError("missing manifest version")
+                return data["version"]
+            except ValueError as error:
+                sys.exit("invalid manifest %s at %s: %s" % (p, ref, error))
         # show fails both for a path that is not at the ref and when git is broken (an unreadable object). ls-tree
         # tells them apart: an absent path lists nothing, a present one lists a line, a broken git fails itself.
-        t = git("ls-tree", ref, "--", p)
+        t = git("ls-tree", resolved, "--", p)
         if t.returncode != 0:
             sys.exit("git could not read %s at %s: %s" % (p, ref, (t.stderr or r.stderr).strip() or "git gave no error"))
         if t.stdout.strip():
@@ -146,6 +177,8 @@ def version_at(ref, id):
 
 
 def is_commit(ref):
+    if not _safe_git_ref(ref):
+        return False
     r = git("rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}")
     if r.returncode == 0:
         return True
@@ -186,9 +219,9 @@ def base(*refs):
     diffs from. CI gives last_released(), then the push's "before": GitHub keeps one waiting run per concurrency group
     and drops the one before it, so a push whose release was dropped while it waited is released by the next one."""
     for ref in refs:
-        if not ref or set(ref) == {"0"}:
+        if not _safe_git_ref(ref) or set(ref) == {"0"}:
             continue
-        if git("merge-base", "--is-ancestor", ref, "HEAD").returncode == 0:
+        if git("merge-base", "--is-ancestor", "--end-of-options", ref, "HEAD").returncode == 0:
             return ref
     return ""
 
@@ -215,34 +248,35 @@ def check_version_bumps(base_ref):
     Only manifests changed between base_ref and HEAD are considered; a new extension may start at any
     valid version and a deleted extension is left to the publication removal inventory.
     """
-    if not is_commit(base_ref):
+    base_sha = _commit_sha(base_ref)
+    if not base_sha:
         sys.exit("%r is not a git commit here" % base_ref)
-    result = git("diff", "--name-only", "--diff-filter=ACMR", base_ref, "HEAD",
+    result = git("diff", "--name-only", "-z", "--no-renames", "--diff-filter=ACMRT",
+                 "--end-of-options", base_sha, "HEAD",
                  "--", "extensions/*/%s" % NEW, "extensions/*/%s" % OLD)
     if result.returncode != 0:
         sys.exit("git could not diff %s against HEAD: %s"
                  % (base_ref, (result.stderr or "git gave no error").strip()))
     errors = []
-    for path in result.stdout.splitlines():
+    for path in result.stdout.split("\0"):
         parts = path.split("/")
         if len(parts) != 3 or parts[0] != "extensions" or parts[2] not in (NEW, OLD):
             continue
         extension_id = parts[1]
-        if not os.path.isfile(os.path.join(ROOT, "extensions", extension_id, NEW)):
-            continue
         try:
             new_version = load(extension_id).get("version")
         except (ValueError, OSError) as error:
             errors.append("%s: %s" % (path, error))
             continue
-        old_version = version_at(base_ref, extension_id)
-        if old_version is None:
+        if version_at("HEAD", extension_id) != new_version:
+            errors.append("%s: checkout version does not match HEAD" % path)
             continue
-        if not catalog.valid_version(new_version) or not catalog.valid_version(old_version):
+        old_version = version_at(base_sha, extension_id)
+        if not catalog.valid_version(new_version) or (old_version is not None and not catalog.valid_version(old_version)):
             errors.append("%s: version %r is not valid semantic version (base %r)"
                          % (path, new_version, old_version))
             continue
-        if catalog.version_key(new_version) < catalog.version_key(old_version):
+        if old_version is not None and catalog.version_key(new_version) < catalog.version_key(old_version):
             errors.append("%s: version downgrade %s -> %s is forbidden; keep or raise the version"
                          % (path, old_version, new_version))
     return errors
@@ -787,7 +821,7 @@ def check():
         previous = {entry["manifest"]["id"]: entry for entry in market["extensions"]}
     import hub_tools  # here, not at the top: scripts/package.sh's copies of this file (and their tests) never check
     try:
-        tools = hub_tools.load()
+        tools = hub_tools.current_tools()
         host_owners = hub_tools.load_host_tools()
     except (ValueError, OSError) as error:
         print(f"could not read the hub's tool ownership data (scripts/hub-tools.json, hub-host-tools.json): {error}",
@@ -839,7 +873,7 @@ def check():
         bad += check_files(id, m) + check_pack(id, m) + check_junk(id) + check_features(id, m) + check_reserved(id, m)
         # A hub refuses these at install (HTTP 400), after the package is built and published (nwverse/persona
         # server/internal/extension/mcp_tools.go): catch them before merge.
-        bad += hub_tools.check_manifest(id, m, tools, host_owners)
+        bad += hub_tools.check_manifest(id, m, tools, host_owners, publishing=True)
     bad += check_codeowners()
     try:
         icons.validate_registry(ROOT, sources)

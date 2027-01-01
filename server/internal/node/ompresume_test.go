@@ -13,6 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -172,15 +174,15 @@ func TestOmpAnExtensionsResumeReadsTheSessionFile(t *testing.T) {
 	if s, ok := n.ompResumeSession(inSpace); !ok || s.Cwd != charts {
 		t.Fatalf("the health space's omp session on disk: %+v, %v", s, ok)
 	}
-	if _, ok := n.state.get(id); ok {
+	if _, ok := recordtest.Get(n.state, id); ok {
 		t.Fatal("the omp session has a record: not one Persona did not start")
 	}
 	start := func(id string) (map[string]any, error) {
 		return request(t, n, "session.start", map[string]any{"cwd": cwd, "launcher": "omp", "agent_type": "omp",
 			"resume_session_id": id, "resume_outside_health": true})
 	}
-	if _, err := start(inSpace); rpcCode(err) != proto.CodeResumeUnknown {
-		t.Fatalf("the extension's resume of an omp session in the health space: %v (code %q)", err, rpcCode(err))
+	if _, err := start(inSpace); runtimeextras.RPCCode(err) != proto.CodeResumeUnknown {
+		t.Fatalf("the extension's resume of an omp session in the health space: %v (code %q)", err, runtimeextras.RPCCode(err))
 	}
 	if tabs := f.trace("tab.create"); len(tabs) != 0 {
 		t.Fatalf("a refused resume opened a tab: %v", tabs)
@@ -256,8 +258,8 @@ func leftExtension(t *testing.T, n *Node, rh *RuntimeHost, id, cwd string) {
 	t.Helper()
 	old := ompExtension(t, rh, "omp-gone", map[string]any{"session_id": id, "status": "idle", "pane_id": "w1:p9", "cwd": cwd})
 	_ = old.conn.Close()
-	waitFor(t, "the omp extension to leave", func() bool { return rh.reg.ownerOf(id) == nil })
-	if h, _, known := n.runtimes.belongs(id); h != nil || !known {
+	waitFor(t, "the omp extension to leave", func() bool { return rh.reg.OwnerOf(id) == nil })
+	if h, _, known := n.runtimes.Belongs(id); h != nil || !known {
 		t.Fatalf("the left extension: connection %v, known %v", h, known)
 	}
 }

@@ -45,11 +45,11 @@ registerHooks({
       if ([
         '../core/BackgroundActivity', '../core/ChatForwardWire', '../core/ChatSendFeedback',
         '../core/DictationLanguage', '../core/HubDictationWire', '../core/UnreadQuietRules', '../core/Markdown', '../core/PhoneInterfaceStyle',
-        './Wire', './ClientBootstrap', './AgentAttention', './SessionArchive', './SessionRelations', './AssistantView', './DemoRepository', './NavigationContext',
+        './Wire', './ClientBootstrap', './ClientConnectionObserver', './AgentAttention', './SessionArchive', './SessionRelations', './AssistantView', './DemoRepository', './NavigationContext',
         './ChatDraftStore', './HubRepository', './MutationStore', './TaskRouteCompat', './Compatibility',
         './InteractionDecision', '../core/RequestSource', '../core/ClientLocale', '../core/WorkPresentation', '../core/Domain', '../core/HubModules',
         '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent',
-        '../core/SessionSnapshot', '../core/HubAccess', '../core/HubCompat', '../core/TranscriptCache', '../core/FeedCacheSync', '../core/XiaoYiActions', '../core/MessageImageGallery', '../core/ConversationPlan', '../core/AgentEvents', '../core/NextSuggestions', '../core/RewindEdit', '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages', '../core/InterjectionPlacement', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder', '../core/ConversationPins', '../core/FollowUpDelivery', '../core/PendingWriteSummary', '../core/RuntimeMemoryBudget'
+        '../core/SessionSnapshot', '../core/HubAccess', '../core/HubCompat', '../core/TranscriptCache', '../core/FeedCacheSync', '../core/XiaoYiActions', '../core/MessageImageGallery', '../core/ConversationPlan', '../core/AgentEvents', '../core/NextSuggestions', '../core/RewindEdit', '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages', '../core/InterjectionPlacement', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder', '../core/ConversationPins', '../core/FollowUpDelivery', '../core/PendingWriteSummary', '../core/HubUrlSigner', '../core/HubFileLinks', '../core/RuntimeMemoryBudget'
       ].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
@@ -88,9 +88,9 @@ registerHooks({
             CapsuleType: { CAPSULE_TYPE_TEXT: 1, CAPSULE_TYPE_TIMER: 2, CAPSULE_TYPE_PROGRESS: 3 },
             LifeCycleMode: { STOP_BY_APP: 0, AUTO_STOP_WHEN_APP_TERMINATE: 1 },
             async isLiveViewEnabled() { return s.systemEnabled; },
-            async startLiveView() { s.started++; },
-            async updateLiveView() {},
-            async stopLiveView() { s.stopped++; }
+            async startLiveView() { s.started++; return { resultCode: 0 }; },
+            async updateLiveView() { return { resultCode: 0 }; },
+            async stopLiveView() { s.stopped++; return { resultCode: 0 }; }
           };
         `
       };
@@ -149,6 +149,7 @@ registerHooks({
         shortCircuit: true,
         source: `
           export class HttpFailure extends Error { constructor(status=500, code="", resultUnknown=false, resultPending=false){ super(code); this.status=status; this.code=code; this.resultUnknown=resultUnknown; this.resultPending=resultPending; } }
+          export function getCachedVersionCode() { return 1000000; }
           export class HubTransport { close(){} }
           export class EndpointConfig {}
           export class CredentialVault {}
@@ -576,7 +577,7 @@ test('UI files wire module guards, keep lark extension visible, skip disabled ch
   assert.match(index, /dispatchXiaoYiRoute\(/);
   assert.match(indexHelpers, /if \(dest === 'todos'\) \{ host\.openSpace\(model\.todosPageVisible\(\) \? 'todo' : 'persona'\); return; \}/);
   assert.match(indexHelpers, /if \(dest === 'inbox'\) \{ host\.openSpace\(model\.inboxPageVisible\(\) \? 'inbox' : 'persona'\); return; \}/);
-  assert.match(index, /if \(this\.model\.mailModuleAllowed\(\)\) MenuItem\(\{content:tr\('mail_compose'\)\}\)/);
+  assert.match(index, /if \(this\.model\.mailModuleAllowed\(\) &&\s*\n?\s*this\.shellEntryVisible\('core\/inbox\.list-toolbar', 'core\/inbox\.compose'\)\) MenuItem\(\{content:tr\('mail_compose'\)\}\)/);
 
   // InboxWorkspace.ets & InboxWorkspacePage.ets mail module guard keeps stored items readable & blocks openMailCompose
   assert.match(inboxPage, /this\.model\.mailModuleAllowed\(\)/);

@@ -4,20 +4,14 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// runtimeLiveEntry tracks the last live status pushed to the hub for a watched runtime session.
-type runtimeLiveEntry struct {
-	host *runtimeConn
-	live *proto.SessionLive
-}
-
 // runtimeLiveEvent handles a runtime's "session.live" push for one of its working, watched sessions.
 // Claude terminal panes remain owned by claudestatus.go and ignore runtime live pushes.
-func (n *Node) runtimeLiveEvent(h *runtimeConn, params json.RawMessage) {
+func (n *Node) runtimeLiveEvent(h *runtimeowner.Conn, params json.RawMessage) {
 	var p struct {
 		SessionID string             `json:"session_id"`
 		Live      *proto.SessionLive `json:"live"`
@@ -25,94 +19,19 @@ func (n *Node) runtimeLiveEvent(h *runtimeConn, params json.RawMessage) {
 	if json.Unmarshal(params, &p) != nil || p.SessionID == "" {
 		return
 	}
-	if !n.runtimes.owns(h, p.SessionID) || n.livePane(p.SessionID) != "" {
+	if !n.runtimes.Owns(h, p.SessionID) || n.livePane(p.SessionID) != "" {
 		return
 	}
 	sanitized := runtimereg.SanitizeLive(p.Live, time.Now())
-	if out, send := n.runtimes.setLive(h, p.SessionID, sanitized); send {
-		n.pushLive(p.SessionID, out)
+	if n.runtimes.AcceptLive(n.hubWatches(), h, p.SessionID, sanitized) {
+		n.pushLive(p.SessionID, sanitized)
 	}
 }
 
-// setLive records a runtime's live status for a watched working session and reports whether the hub should be notified.
-func (b *runtimeRegistry) setLive(h *runtimeConn, id string, live *proto.SessionLive) (*proto.SessionLive, bool) {
-	if b == nil || h == nil || id == "" {
-		return nil, false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if live == nil {
-		prev, ok := b.live[id]
-		if !ok || prev.host != h {
-			return nil, false
-		}
-		delete(b.live, id)
-		return nil, true
-	}
-	if b.conns[h.serial] != h || b.owner[id] != h {
-		return nil, false
-	}
-	if _, watching := b.watching[id]; !watching {
-		return nil, false
-	}
-	h.mu.Lock()
-	watched := h.watched[id]
-	row, hasRow := h.rowLocked(id)
-	h.mu.Unlock()
-	if !watched || !hasRow || row.Status != proto.StatusWorking {
-		return nil, false
-	}
-	if prev, ok := b.live[id]; ok && prev.host == h && claude.SameLive(prev.live, live) {
-		return nil, false
-	}
-	if b.live == nil {
-		b.live = map[string]runtimeLiveEntry{}
-	}
-	b.live[id] = runtimeLiveEntry{host: h, live: live}
-	return live, true
-}
+// acceptLive records in book what h says session id is doing and reports whether the hub is to be told. A status counts
+// only from the runtime answering for a session that works; its end (nil) only for the status h gave itself.
 
-// clearLive drops any cached live status for id and reports whether a non-nil status had been pushed.
-func (b *runtimeRegistry) clearLive(id string) bool {
-	if b == nil || id == "" {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if _, ok := b.live[id]; !ok {
-		return false
-	}
-	delete(b.live, id)
-	return true
-}
+// worksLocked: h is the connected runtime answering for session id and lists it working. Callers hold b.mu.
 
-// reconcileLive drops cached live entries whose session is no longer owned by the same connected runtime,
-// is no longer watched, or is no longer working, returning the session IDs that need a live: null push.
-func (b *runtimeRegistry) reconcileLive() []string {
-	if b == nil {
-		return nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if len(b.live) == 0 {
-		return nil
-	}
-	var cleared []string
-	for id, entry := range b.live {
-		keep := false
-		if entry.host != nil && b.conns[entry.host.serial] == entry.host && b.owner[id] == entry.host {
-			if _, watching := b.watching[id]; watching {
-				entry.host.mu.Lock()
-				watched := entry.host.watched[id]
-				row, hasRow := entry.host.rowLocked(id)
-				entry.host.mu.Unlock()
-				keep = watched && hasRow && row.Status == proto.StatusWorking
-			}
-		}
-		if !keep {
-			delete(b.live, id)
-			cleared = append(cleared, id)
-		}
-	}
-	return cleared
-}
+// reconcileLive ends the live statuses in book whose session is no longer owned by the same connected runtime, is no longer
+// watched, or is no longer working, returning the session IDs that need a live: null push.

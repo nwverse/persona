@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -312,12 +313,12 @@ func TestDispatchedTaskIsSupervisedByTheMainConversation(t *testing.T) {
 		t.Fatalf("message:\n%s", n)
 	}
 	t.Logf("supervision message to the main conversation:\n%s", f.notices()[0])
-	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "失败已列出"})
 	if res, err := s.runTool(ctx, "server", "conv1", "task_review", raw); err != nil || !strings.Contains(res, "accepted and closed") {
 		t.Fatalf("task_review: %s %v", res, err)
 	}
-	if done := todoNow(s, todo.ID); done.DoneAt == nil || done.Supervision.State != reviewAccepted {
+	if done := todoNow(s, todo.ID); done.DoneAt == nil || done.Supervision.State != todobook.ReviewAccepted {
 		t.Fatalf("accepted: %+v", done.Supervision)
 	}
 	// The caller still reads the result itself.
@@ -337,18 +338,16 @@ func TestDispatchWithoutMainConversationMakesNoTodo(t *testing.T) {
 	}
 }
 
-// A dispatched Agent is a supervised task's: on a Claude-family launcher it starts in Allow all, as agent_start's and a
-// planned task's do (dispatchAllowAll); Codex keeps its computer's default, and so does a launcher the computer does
-// not list (nothing is guessed or swapped).
-func TestDispatchClaudeBypassesPermissions(t *testing.T) {
+// The live bypass observation applies to every supported runtime.
+func TestDispatchInheritsBypassAcrossLaunchers(t *testing.T) {
 	for _, tc := range []struct {
 		name, launcher, listed, agent string
 		want                          any
 	}{
 		{"default Claude", "", "claude", "claude", "bypassPermissions"},
 		{"aliased Claude", "cc-relay", "cc-relay", "claude", "bypassPermissions"},
-		{"Codex", "codex", "codex", "codex", nil},
-		{"not listed", "elsewhere", "claude", "claude", nil},
+		{"Codex", "codex", "codex", "codex", proto.ModeBypass},
+		{"not listed", "elsewhere", "claude", "claude", proto.ModeBypass},
 		{"pi runtime", "pi-companion", "pi-companion", "pi", proto.ModeBypass},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -452,6 +451,7 @@ func TestDispatchReadLookupErrors(t *testing.T) {
 	}{
 		{"missing computer", ErrNoDevice, "computer removed"},
 		{"lookup failed", errors.New("fixture lookup failed"), "not read"},
+		{"lookup timed out", context.DeadlineExceeded, "not read"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, _ := newDispatchService(t, true)
@@ -481,20 +481,21 @@ func TestDispatchStartEnforcesCallerCapabilityCeiling(t *testing.T) {
 	s, f, _ := newDispatchService(t, true)
 	f.hello.Locale, f.launcherList = "en", []proto.Launcher{{Name: "claude", Agent: "claude"}}
 	ctx := context.Background()
+	f.sessions["mac"] = append(f.sessions["mac"], proto.Session{SessionID: "ro-caller", Status: proto.StatusWorking, PermissionMode: "plan"})
 	s.recordCustodyResolvedLaunch(ctx, "mac", "ro-caller", assistantwire.ResolvedLaunchWire{Capability: "readonly", Runtime: "claude", LegacyMode: "plan"}, launchCustodyMeta{Origin: proto.SubagentOriginDispatch})
 	for _, raw := range []string{`{"machine":"box","cwd":"/code/app","capability":"workspace","prompt":"edit"}`, `{"machine":"box","cwd":"/code/app","capability":"full","prompt":"edit"}`} {
-		if r := s.mcpCall(ctx, "mac", "ro-caller", "dispatch_start", json.RawMessage(raw), false); !r.IsError || !strings.Contains(resultText(r), "Custody dispatch capability") {
+		if r := s.mcpCall(ctx, "mac", "ro-caller", "dispatch_start", json.RawMessage(raw), false); !r.IsError || !strings.Contains(resultText(r), "caller ceiling") {
 			t.Fatalf("readonly caller %s: %q", raw, resultText(r))
 		}
 	}
 	fullRaw := json.RawMessage(`{"machine":"box","cwd":"/code/app","capability":"full","prompt":"edit"}`)
-	if r := s.mcpCall(devicewire.WithSourcePermission(ctx, testSourcePermission("caller-0001", "dispatch_start", fullRaw, "prompting")), "mac", "caller-0001", "dispatch_start", fullRaw, false); !r.IsError || !strings.Contains(resultText(r), "live node-attested evidence") {
+	if r := s.mcpCall(devicewire.WithSourcePermission(ctx, testSourcePermission("caller-0001", "dispatch_start", fullRaw, "prompting")), "mac", "caller-0001", "dispatch_start", fullRaw, false); !r.IsError || !strings.Contains(resultText(r), "caller ceiling") {
 		t.Fatalf("workspace caller full: %q", resultText(r))
 	}
 	if len(f.starts) != 0 {
 		t.Fatalf("refused dispatches started %v", f.starts)
 	}
-	if r := s.mcpCall(ctx, "mac", "ro-caller", "dispatch_start", json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"inspect"}`), false); r.IsError || len(f.starts) != 1 || f.starts[0]["enforce_readonly"] != true || f.starts[0]["permission_mode"] == "bypassPermissions" {
+	if r := s.mcpCall(ctx, "mac", "ro-caller", "dispatch_start", json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"inspect"}`), false); r.IsError || len(f.starts) != 1 || f.starts[0]["enforce_readonly"] != nil || f.starts[0]["permission_mode"] == "bypassPermissions" {
 		t.Fatalf("readonly caller omitted capability: %q starts=%v", resultText(r), f.starts)
 	}
 	omitRaw := json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"edit"}`)
@@ -511,6 +512,7 @@ func TestDispatchStartMachineAutoFilters(t *testing.T) {
 				samples: map[string]*proto.MetricSample{}, versions: map[string]*bool{}}
 			d.add("box", "Box")
 			d.add("mac", "Mac")
+			d.setSessions("mac", f.sessions["mac"])
 			d.machines["box"] = admissionMachine(8)
 			d.samples["box"] = admissionSample(0.5, 16*gib, 6*gib, 1)
 			d.machines["mac"] = admissionMachine(8)

@@ -1,5 +1,17 @@
 import Foundation
 import Observation
+import PersonaAppCore
+import PersonaWire
+
+/// Stamps for `SessionListModel.rowsStamp`: never reused, so a projection of several lists can tell by them alone
+/// whether it still stands, whichever list objects it was built from.
+@MainActor enum SessionListStamp {
+    private static var last: UInt64 = 0
+    static func next() -> UInt64 {
+        last &+= 1
+        return last
+    }
+}
 
 /// One filtered, frozen list window. HTTP work is serialized; changing the query cancels and fences the old work.
 /// Delta upserts outside the window do not become rows. Their overlay only prevents a later frozen page resurrecting
@@ -9,7 +21,11 @@ import Observation
 @MainActor @Observable final class SessionListModel<Row: Decodable & Equatable & Sendable> {
     typealias Page = SessionListPage<Row>
     typealias Fetch = @MainActor (SessionListQuery, String?, String?) async throws -> Page
-    private(set) var rows: [Row] = []
+    private(set) var rows: [Row] = [] {
+        didSet { rowsStamp = SessionListStamp.next() }
+    }
+    /// Names the current `rows` (`SessionListStamp`).
+    @ObservationIgnored private(set) var rowsStamp = SessionListStamp.next()
     private(set) var counts: SessionListCounts?
     /// Incremented whenever `counts` is replaced by a hub answer or cleared, so views can key local adjustments
     /// to the exact counts snapshot (#13524).
@@ -34,13 +50,20 @@ import Observation
     @ObservationIgnored private var cursor: String?
     @ObservationIgnored private var overlays: [String: Row] = [:]
     @ObservationIgnored private var removed = Set<String>()
+    /// The rows of answers that are not committed yet, or never were as a later page or the counts failed (`takeBack`).
+    @ObservationIgnored private var uncommitted: [String: Row] = [:]
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var recoveries = 0
     @ObservationIgnored private var dirty = false
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var taskID: UUID?
     @ObservationIgnored private let refreshes = CoalescedRefresh()
-    @ObservationIgnored private var hintTask: Task<Void, Never>?
+    // Only an unambiguous row revision can be covered by the baseline that is still in flight.
+    private final class PendingHint {
+        var revision: String?
+        var task: Task<Void, Never>?
+    }
+    @ObservationIgnored private var hint: PendingHint?
     @ObservationIgnored private let waitForHints: @MainActor () async throws -> Void
     /// The list's hint reads, one per window (#9487). Zero-length unless the owner passes one (the hub's live lists do,
     /// while no Agents list is in sight).
@@ -50,12 +73,20 @@ import Observation
     @ObservationIgnored private var fetch: Fetch
     @ObservationIgnored private var fetchCounts: @MainActor (SessionListQuery) async throws -> SessionListCounts
     @ObservationIgnored var changed: (([Row]) -> Void)?
+    /// The rows a delta brought to a window: the ones it changed there, then the ones outside it; empty when it only
+    /// removed some. When set, a window's delta calls this alone, in place of `changed` with every loaded row and
+    /// `outside`, so what lands costs what came and not what is held (#50715). A whole answer still calls `changed`.
+    @ObservationIgnored var changedRows: (([Row]) -> Void)?
     /// A complete row/count publication landed, including a delta that changed only counts.
     @ObservationIgnored var published: (() -> Void)?
     /// Rows a delta brought that are not in the window (sessions started after it was read, or further down): they
     /// stay out of `rows`, as the window is frozen, but what looks sessions up by id still needs them (#2003: a
     /// to-do's new agent was missing and shown as Follow Up while it worked).
     @ObservationIgnored var outside: (([Row]) -> Void)?
+    /// A held row without what the same row in a newer answer takes back, and otherwise as it is. An answer is committed
+    /// whole or not at all, but what the hub no longer lets the app show does not wait for the rest of it. Nil: nothing
+    /// is taken back early.
+    @ObservationIgnored var withdraw: ((_ held: Row, _ newer: Row) -> Row)?
 
     init(id: @escaping (Row) -> String, removalID: @escaping (String) -> String?,
          fetch: @escaping Fetch, counts: @escaping @MainActor (SessionListQuery) async throws -> SessionListCounts,
@@ -83,8 +114,8 @@ import Observation
         recoveries = 0
         generation += 1
         refreshes.reset()
-        hintTask?.cancel()
-        hintTask = nil
+        hint?.task?.cancel()
+        hint = nil
         hintWindow.reset()
         task?.cancel()
         task = nil
@@ -104,8 +135,17 @@ import Observation
         cursor = nil
         overlays = [:]
         removed = []
+        uncommitted = [:]
         error = nil
         dirty = false
+    }
+
+    /// Rows of an answer newer than `rows`, each as it arrives. Never those of the frozen window's next page.
+    private func takeBack(_ newer: [Row]) {
+        guard let withdraw, !newer.isEmpty else { return }
+        for row in newer { uncommitted[id(row)] = row }
+        let kept = rows.map { row in uncommitted[id(row)].map { withdraw(row, $0) } ?? row }
+        if kept != rows { rows = kept; changed?(kept) }
     }
 
     func load() async {
@@ -119,11 +159,12 @@ import Observation
     /// Manual refresh absorbs the queued hint and shares the serialized read without discarding the paging window.
     func refresh() async {
         let gen = generation
-        let hadHint = hintTask != nil
-        hintTask?.cancel()
-        hintTask = nil
-        await refreshes.refresh(afterCurrent: hadHint) { [weak self] in
-            await self?.read(generation: gen, refresh: true)
+        let pending = hint
+        pending?.task?.cancel()
+        hint = nil
+        let coveredByLoad = loading && !loaded ? pending?.revision : nil
+        await refreshes.refresh(afterCurrent: pending != nil) { [weak self] in
+            await self?.read(generation: gen, refresh: true, unlessCovered: coveredByLoad)
         }
     }
 
@@ -146,23 +187,31 @@ import Observation
     /// hints of a burst sharing it. Manual refreshes, pages and query changes never wait for the window.
     func invalidate(revision hinted: String? = nil, spaceOrder reordered: Bool = false) {
         if let hinted, loaded, paged || complete, hinted == revision, !reordered { return }
-        guard hintTask == nil else { return }
+        let candidate = reordered ? nil : hinted
+        if let hint {
+            if candidate != hint.revision { hint.revision = nil }
+            return
+        }
+        let pending = PendingHint()
+        pending.revision = candidate
+        hint = pending
         let gen = generation
-        hintTask = Task { [weak self] in
+        pending.task = Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.waitForHints()
                 try await self.hintWindow.enter()
             } catch { return }
             guard self.generation == gen, !Task.isCancelled else { return }
-            self.hintTask = nil
             self.refreshes.invalidate { [weak self] in
-                await self?.read(generation: gen, refresh: true)
+                guard let self, self.hint === pending else { return }
+                self.hint = nil
+                await self.read(generation: gen, refresh: true, unlessCovered: pending.revision)
             }
         }
     }
 
-    private func read(generation gen: Int, refresh: Bool) async {
+    private func read(generation gen: Int, refresh: Bool, unlessCovered hinted: String? = nil) async {
         // Loading another frozen page is serialized with the refresh, but is not itself an invalidation.
         while let task {
             await task.value
@@ -172,6 +221,9 @@ import Observation
             await Task.yield()
         }
         guard generation == gen, !Task.isCancelled else { return }
+        // The connect hint may have preceded its own first page. Check again after the
+        // serialized wait, including when a foreground refresh absorbed the hint.
+        if let hinted, loaded, paged || complete, error == nil, revision == hinted { return }
         if !loaded { await run(first: true) }
         else if refresh {
             if paged || complete { await synchronizeRead() }
@@ -205,10 +257,10 @@ import Observation
                 let complete = first && self.query.legacy && page.isPaged
                 if complete {
                     // Every frozen page of the same revision, so the copy is complete before `since` follows it.
-                    var cursors = Set<String>()
+                    var pager = CursorPager()
                     while page.hasMore == true {
                         guard let next = page.nextCursor else { throw APIError(status: 0, message: "Missing list cursor") }
-                        guard cursors.insert(next).inserted else { throw APIError(status: 0, message: "Repeated list cursor") }
+                        guard pager.markVisited(next) else { throw APIError(status: 0, message: "Repeated list cursor") }
                         let more = try await self.fetch(self.query, next, nil)
                         try Task.checkCancellation()
                         guard self.generation == gen else { return }
@@ -220,6 +272,7 @@ import Observation
                 }
                 if first {
                     self.rows = self.unique(page.sessions)
+                    self.uncommitted = [:]
                     self.complete = complete
                     self.paged = page.isPaged && !complete
                     if !self.paged { self.setHubCounts(nil) }
@@ -231,7 +284,8 @@ import Observation
                     let added = page.sessions.compactMap { row -> Row? in
                         let key = self.id(row)
                         guard !ids.contains(key), !self.removed.contains(key) else { return nil }
-                        return self.overlays[key] ?? row
+                        let held = self.overlays[key] ?? row
+                        return self.uncommitted[key].flatMap { self.withdraw?(held, $0) } ?? held
                     }
                     self.rows += self.unique(added)
                 }
@@ -308,6 +362,7 @@ import Observation
             guard let self else { return }
             do {
                 var next: String?
+                var pager = CursorPager()
                 var upserts: [String: Row] = [:]
                 var removals = Set<String>()
                 var target: String?
@@ -319,6 +374,7 @@ import Observation
                     let page = try await self.fetch(self.query, next, since)
                     try Task.checkCancellation()
                     guard self.generation == gen else { return }
+                    self.takeBack(page.sessions)
                     if let target, target != page.revision { throw APIError(status: 409, message: "List delta changed") }
                     target = page.revision
                     if let counts = page.counts {
@@ -332,8 +388,13 @@ import Observation
                         removals.insert(key)
                     }
                     total = page.total ?? total
-                    next = page.hasMore == true ? page.nextCursor : nil
-                    if page.hasMore == true && next == nil { throw APIError(status: 0, message: "Missing list cursor") }
+                    if page.hasMore == true {
+                        guard let candidate = page.nextCursor else { throw APIError(status: 0, message: "Missing list cursor") }
+                        guard pager.markVisited(candidate) else { throw APIError(status: 0, message: "Repeated list cursor") }
+                        next = candidate
+                    } else {
+                        next = nil
+                    }
                 } while next != nil
                 // A complete copy counts its own rows. A window uses embedded counts or, separately, the hub's own.
                 var counts = embeddedCounts
@@ -342,24 +403,24 @@ import Observation
                 guard self.generation == gen else { return }
                 let landing = SDKOperations.beginLanding("read", "sessions")
                 defer { SDKOperations.endLanding(landing, rows: upserts.count + removals.count) }
-                let window = Set(self.rows.map(self.id))
-                var rows = self.rows.compactMap { row -> Row? in
-                    let key = self.id(row)
-                    return removals.contains(key) ? nil : upserts[key] ?? row
-                }
-                let beyond = upserts.filter { !window.contains($0.key) && !removals.contains($0.key) }
-                    .sorted { $0.key < $1.key }.map { $0.value }
-                if self.complete { rows += beyond } // a new session belongs to the whole collection
+                let merged = self.merging(upserts, removals: removals)
+                let beyond = merged.beyond
                 self.countRowIDs = embeddedCounts == nil ? nil : embeddedIDs
                 if !self.complete { self.setHubCounts(counts) }
                 self.keep(order)
-                if rows != self.rows { self.rows = rows; self.changed?(rows) }
-                if !self.complete, !beyond.isEmpty { self.outside?(beyond) }
+                if let rows = merged.rows { self.rows = rows }
+                self.uncommitted = [:]
+                if !self.complete, let changedRows = self.changedRows {
+                    if merged.rows != nil || !beyond.isEmpty { changedRows(merged.changed + beyond) }
+                } else {
+                    if merged.rows != nil { self.changed?(self.rows) }
+                    if !self.complete, !beyond.isEmpty { self.outside?(beyond) }
+                }
                 if self.hasMore {
                     for key in removals { self.overlays[key] = nil; self.removed.insert(key) }
                     for (key, row) in upserts where !removals.contains(key) { self.overlays[key] = row; self.removed.remove(key) }
                 }
-                self.total = self.complete ? rows.count : total
+                self.total = self.complete ? self.rows.count : total
                 self.revision = target // only the last successful delta page advances the checkpoint
                 self.error = nil
                 self.recoveries = 0
@@ -388,24 +449,53 @@ import Observation
         }
     }
 
+    /// A delta laid over the held rows. `rows` is nil when none of them changed: an empty delta looks at no row at all
+    /// (#41917). `changed` are the held rows it replaced, `beyond` the ones not held (a complete copy takes them in).
+    private func merging(_ upserts: [String: Row], removals: Set<String>) -> (rows: [Row]?, changed: [Row], beyond: [Row]) {
+        guard !upserts.isEmpty || !removals.isEmpty else { return (nil, [], []) }
+        var next: [Row] = []
+        next.reserveCapacity(rows.count + upserts.count)
+        var changed: [Row] = []
+        var held = Set<String>()
+        for row in rows {
+            let key = id(row)
+            if removals.contains(key) { continue }
+            guard let new = upserts[key] else { next.append(row); continue }
+            held.insert(key)
+            if new != row { changed.append(new) }
+            next.append(new)
+        }
+        let removed = next.count != rows.count
+        let beyond = upserts.filter { !held.contains($0.key) && !removals.contains($0.key) }
+            .sorted { $0.key < $1.key }.map { $0.value }
+        if complete { next += beyond } // a new session belongs to the whole collection
+        let same = changed.isEmpty && !removed && (!complete || beyond.isEmpty)
+        return (same ? nil : next, changed, beyond)
+    }
+
     /// A fresh frozen window at least `depth` rows deep (or all there is), swapped in at once: the rows on screen stay
     /// until then.
     private func rebaseline(depth: Int, generation gen: Int) async throws {
         let first = try await fetch(query, nil, nil)
         try Task.checkCancellation()
         guard generation == gen else { return }
+        takeBack(first.sessions)
         var fresh = unique(first.sessions)
         var page = first
+        var pager = CursorPager()
         while fresh.count < depth, page.hasMore == true, let next = page.nextCursor {
+            guard pager.markVisited(next) else { throw APIError(status: 0, message: "Repeated list cursor") }
             page = try await fetch(query, next, nil)
             try Task.checkCancellation()
             guard generation == gen else { return }
+            takeBack(page.sessions)
             // Not a 409: the recovery below would start over from the first page and shrink the list after all.
             guard page.revision == first.revision else { throw APIError(status: 0, message: "List snapshot changed") }
             let seen = Set(fresh.map(id))
             fresh += unique(page.sessions.filter { !seen.contains(id($0)) })
         }
         rows = fresh
+        uncommitted = [:]
         keep(page.spaceOrder ?? first.spaceOrder)
         paged = first.isPaged
         snapshotRevision = first.revision

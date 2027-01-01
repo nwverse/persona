@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -21,7 +22,7 @@ func TestOwnedQuestionReplaysDurableOutcomeWithoutAnotherCard(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ft := newFleetTest(t)
 			ix := proto.Interaction{ID: "work_settled", Kind: proto.IxQuestion, CanCancel: true, ExpiresAt: time.Now().Add(time.Hour)}
-			ft.s.record(ix)
+			ft.s.Record(ix)
 			ft.s.recordEnd(ix.ID, tc.status, &tc.resolution)
 			for i := 0; i < 2; i++ {
 				r, err := ft.s.waitOwnedQuestion(context.Background(), ix)
@@ -75,29 +76,20 @@ func TestOwnedQuestionReattachesPendingWithoutAnnouncement(t *testing.T) {
 	ft := newFleetTest(t)
 	ix := proto.Interaction{ID: "work_retry", Kind: proto.IxQuestion, ToolName: workCardTool,
 		CanCancel: true, ExpiresAt: time.Now().Add(time.Hour)}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	putPending(ft.s, p)
-	ft.s.record(ix)
-	result := make(chan proto.Resolution, 1)
+	pendCard(ft.s, cardbooktest.Card{Ix: ix})
+	ft.s.Record(ix)
+	result, attached := make(chan proto.Resolution, 1), make(chan struct{})
 	go func() {
-		r, err := ft.s.waitOwnedQuestion(context.Background(), ix)
+		r, err := ft.s.waitOwnedQuestionReady(context.Background(), ix, attached)
 		if err != nil {
 			t.Error(err)
 		}
 		result <- r
 	}()
-	deadline := time.Now().Add(time.Second)
-	for {
-		ft.s.fleet.mu.Lock()
-		attached := p.resolved != nil
-		ft.s.fleet.mu.Unlock()
-		if attached {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("owner did not reattach")
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-attached:
+	case <-time.After(time.Second):
+		t.Fatal("owner did not reattach")
 	}
 	if err := ft.s.resolve(ix.ID, proto.Resolution{Cancel: true}); err != nil {
 		t.Fatal(err)

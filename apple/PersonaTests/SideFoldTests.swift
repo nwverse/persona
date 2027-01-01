@@ -42,10 +42,22 @@ import PersonaWire
         #expect(s.startedAt != nil)
         #expect(s.children?.total == 3 && s.children?.sides == 2 && s.children?.sidesNeedsYou == 1 && s.children?.sidesUnread == 1)
         // The snapshot and the watch's envelope keep them.
-        let again = try JSON.decoder.decode(Session.self, from: JSON.encoder.encode(s))
+        let encoded = try JSON.encoder.encode(s)
+        let again = try JSON.decoder.decode(Session.self, from: encoded)
         #expect(again == s)
-        let enveloped = try JSON.decoder.decode(Session.self, from: JSON.encoder.encode(NativeSessionEnvelope(session: s)))
-        #expect(enveloped.foldedUnder == "p" && enveloped.foldedAs == "side" && enveloped.children == s.children)
+        #expect(again.foldedUnder == "p" && again.foldedAs == "side" && again.children == s.children)
+    }
+
+    /// What a hub lists while a bot's Home Chat is replaced (#50238), in the order it came: first the new one under the old,
+    /// already Home, a second and a half later the old one under the new. The new one is nobody's side either time.
+    @Test func aBotsNewHomeChatIsNeverASideOfTheOldOne() throws {
+        func bot(_ home: Bool) -> [String: Any] { ["bot": ["id": "b-1", "name": "Helper", "home": home]] }
+        let first = SideFold.fold([try row("new", under: "old", as: "side", extra: bot(true)), try row("old", state: "offline", extra: bot(false))], groups: Self.on)
+        #expect(ids(first.listed) == ["new", "old"] && first.home.isEmpty && first.sides.isEmpty)
+        let then = SideFold.fold([try row("new", extra: bot(true)), try row("old", state: "offline", under: "new", as: "side", extra: bot(false))], groups: Self.on)
+        #expect(ids(then.listed) == ["new"] && then.home == [key("old"): key("new")])
+        let run = SideFold.fold([try row("new", extra: bot(true)), try row("run", under: "new", as: "side", extra: bot(false))], groups: Self.on)
+        #expect(run.home == [key("run"): key("new")], "the bot's own runs fold as before")
     }
 
     @Test func oddValuesNeverDropTheRowOrTheCard() throws {

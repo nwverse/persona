@@ -463,7 +463,8 @@ describe("Settings v2 System & Integrations pages", () => {
     await flush();
 
     expect(host.querySelector('[data-settings-v2-page="hub"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-group="hub-version"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-group="hub-update"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-row="hub-version"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="hub-recovery"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="hubs"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="about-persona"]')).toBeNull();

@@ -4,6 +4,7 @@ package node
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"os"
@@ -15,9 +16,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -68,9 +72,9 @@ func (c *stopCounter) counts() (int, int) {
 	return c.closes, c.writes
 }
 
-func rsProc(id string) (*assistantProc, *stopCounter) {
+func rsProc(id string) (*nodeassistant.Process, *stopCounter) {
 	c := &stopCounter{}
-	return &assistantProc{id: id, agent: "claude", stdin: c, cmd: &exec.Cmd{}, exited: make(chan struct{})}, c
+	return testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "claude", Stdin: c, Cmd: &exec.Cmd{}}), c
 }
 
 type rsEnv struct {
@@ -104,13 +108,13 @@ func (e *rsEnv) appendLines(t *testing.T, lines ...string) {
 	}
 }
 
-func (e *rsEnv) setProc(p *assistantProc) {
+func (e *rsEnv) setProc(p *nodeassistant.Process) {
 	e.n.mu.Lock()
 	e.n.processes.Register(rsID, "", p)
 	e.n.mu.Unlock()
 }
 
-func (e *rsEnv) proc() *assistantProc {
+func (e *rsEnv) proc() *nodeassistant.Process {
 	e.n.mu.Lock()
 	defer e.n.mu.Unlock()
 	return e.n.processes.Session(rsID)
@@ -124,9 +128,9 @@ func (e *rsEnv) view(t *testing.T) proto.Session {
 		t.Fatal(err)
 	}
 	e.n.mu.Lock()
-	if m, ok := e.n.metas[e.path]; ok {
+	if m, ok := e.n.transcriptMetaCache.Metas().Get(e.path); ok {
 		m.readAt = time.Time{}
-		e.n.metas[e.path] = m
+		e.n.transcriptMetaCache.Metas().Put(e.path, m)
 	}
 	e.n.mu.Unlock()
 	m := e.n.meta(e.path, st)
@@ -193,7 +197,7 @@ func TestRestoreModelClosesIdleSendsNothing(t *testing.T) {
 // No process running (it was let go already): nothing to close, the next start uses the configured model all the same.
 func TestRestoreModelWithoutProcess(t *testing.T) {
 	e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
-	e.n.state.put(rsID, sessionState{Cwd: identity.AssistantDir(e.n.home)})
+	recordtest.Put(e.n.state, rsID, recordtest.Row{Cwd: identity.AssistantDir(e.n.home)})
 	res, err := e.n.restoreModel(context.Background(), rsID)
 	if err != nil {
 		t.Fatal(err)
@@ -210,33 +214,32 @@ func TestRestoreModelWithoutProcess(t *testing.T) {
 func TestRestoreModelKeepsWorkingProcess(t *testing.T) {
 	for _, c := range []struct {
 		name string
-		set  func(p *assistantProc)
+		set  func(p *nodeassistant.Process)
+		from func(*procNow)
 	}{
-		{"busy", func(p *assistantProc) { p.busy = true }},
-		{"background task", func(p *assistantProc) { p.tasks = []string{"synthetic monitor"} }},
-		{"idle compaction", func(p *assistantProc) { p.compacting = true }},
-		{"manual compaction", func(p *assistantProc) { p.manual = true }},
-		{"pending control", func(p *assistantProc) {
-			p.controls = map[string]chan assistantControlResponse{"req-1": make(chan assistantControlResponse, 1)}
-		}},
-		{"queued input", func(p *assistantProc) {
-			p.written = []assistantInput{{at: time.Now(), queued: true}}
-		}},
-		{"unacknowledged input", func(p *assistantProc) {
-			p.lifecycle = true
-			p.written = []assistantInput{{at: time.Now()}}
-		}},
+		{name: "busy", from: func(v *procNow) { v.ProcessRun = agentexec.ProcessRun{Busy: true} }},
+		{name: "background task", from: func(v *procNow) { v.ProcessRun = agentexec.ProcessRun{Tasks: []string{"synthetic monitor"}} }},
+		{name: "idle compaction", set: func(p *nodeassistant.Process) { beginsIdleCompaction(t, p) }},
+		{name: "manual compaction", set: func(p *nodeassistant.Process) { p.CompactionAsked("", time.Now()) }},
+		{name: "pending control", set: func(p *nodeassistant.Process) { t.Cleanup(pendingControl(t, p)) }},
+		{name: "queued input", set: func(p *nodeassistant.Process) { holdsInput(t, p, true, agentexec.ProcessInput{}) }},
+		{name: "unacknowledged input", set: func(p *nodeassistant.Process) { holdsInput(t, p, false, agentexec.ProcessInput{}) }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
 			p, counter := rsProc(rsID)
-			c.set(p)
+			if c.from != nil {
+				p = startedLike(p, c.from)
+			} else {
+				c.set(p)
+			}
 			e.setProc(p)
+			_, before := counter.counts()
 			if _, err := e.n.restoreModel(context.Background(), rsID); refusalCode(err) != modelswitch.RestoreBusy {
 				t.Fatalf("err %v, want %s", err, modelswitch.RestoreBusy)
 			}
-			if closes, writes := counter.counts(); closes != 0 || writes != 0 {
-				t.Fatalf("closes %d writes %d", closes, writes)
+			if closes, writes := counter.counts(); closes != 0 || writes != before {
+				t.Fatalf("closes %d writes %d", closes, writes-before)
 			}
 			if e.proc() != p {
 				t.Fatal("process taken out")
@@ -355,7 +358,7 @@ func TestRestoreModelLeavesSpare(t *testing.T) {
 	e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
 	sp, sc := rsProc("")
 	e.n.mu.Lock()
-	e.n.spare = sp
+	e.n.processes.KeepSpare(sp)
 	e.n.mu.Unlock()
 	p, _ := rsProc(rsID)
 	e.setProc(p)
@@ -363,7 +366,7 @@ func TestRestoreModelLeavesSpare(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.n.mu.Lock()
-	still := e.n.spare == sp
+	still := e.n.processes.Spare() == sp
 	e.n.mu.Unlock()
 	if closes, writes := sc.counts(); !still || closes != 0 || writes != 0 {
 		t.Fatalf("spare kept %v closes %d writes %d", still, closes, writes)
@@ -374,7 +377,7 @@ func TestRestoreModelLeavesSpare(t *testing.T) {
 func TestRestoreModelRefusesTerminal(t *testing.T) {
 	e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
 	e.n.mu.Lock()
-	e.n.agents[rsID] = host.Agent{PaneID: "synthetic-pane"}
+	seedLiveAgent(e.n, rsID, host.Agent{PaneID: "synthetic-pane"})
 	e.n.mu.Unlock()
 	_, err := e.n.restoreModel(context.Background(), rsID)
 	if refusalCode(err) != modelswitch.RestoreUnsupported || !strings.Contains(err.Error(), "/model primary-model") {
@@ -466,7 +469,7 @@ func TestRestoreMarkLifetime(t *testing.T) {
 // A half-written line after the restore is looked at again once whole: a reply that ends there still counts.
 func TestRestoreMarkPartialLine(t *testing.T) {
 	e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
-	e.n.state.put(rsID, sessionState{Cwd: identity.AssistantDir(e.n.home)})
+	recordtest.Put(e.n.state, rsID, recordtest.Row{Cwd: identity.AssistantDir(e.n.home)})
 	if _, err := e.n.restoreModel(context.Background(), rsID); err != nil {
 		t.Fatal(err)
 	}
@@ -535,7 +538,7 @@ func TestRestoreModelCancelledDuringReads(t *testing.T) {
 // compactIdle leaves a process a send, a restore or the user's compaction holds, and one no longer listed.
 func TestCompactIdleTakesTurns(t *testing.T) {
 	e := newRestoreEnv(t, rsUser)
-	e.n.state.put(rsID, sessionState{IsMain: true})
+	recordtest.Put(e.n.state, rsID, recordtest.Row{IsMain: true})
 	p, c := rsProc(rsID)
 	e.setProc(p)
 	unlock := e.n.assistantExec().Life().Take(rsID)
@@ -558,7 +561,7 @@ func TestCompactIdleTakesTurns(t *testing.T) {
 // The session list carries the pending restore on the wire, and a list built again says the same.
 func TestModelRestoreOnTheWire(t *testing.T) {
 	e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
-	e.n.state.put(rsID, sessionState{Cwd: identity.AssistantDir(e.n.home)})
+	recordtest.Put(e.n.state, rsID, recordtest.Row{Cwd: identity.AssistantDir(e.n.home)})
 	if _, err := e.n.restoreModel(context.Background(), rsID); err != nil {
 		t.Fatal(err)
 	}
@@ -597,7 +600,7 @@ func TestRestoreModelWhileScanPending(t *testing.T) {
 	blob := `{"type":"api-request-blob","content":"` + strings.Repeat("x", quickTail+1) + `"}`
 	e := newRestoreEnv(t, rsUser, rsRefusal, blob, rsNotFound)
 	e.n.mu.Lock()
-	e.n.bgScans[e.path] = &bgScan{pending: true} // the first read of a big transcript is running
+	e.n.transcriptMetaCache.Scans().Put(e.path, &bgScan{pending: true}) // the first read of a big transcript is running
 	e.n.mu.Unlock()
 	p, c := rsProc(rsID)
 	e.setProc(p)
@@ -637,17 +640,15 @@ func TestRestoreModelRefusesActiveRecovery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newRestoreEnv(t, rsUser, rsReplyOld)
-			e.n.state.put(rsID, sessionState{Cwd: identity.AssistantDir(e.n.home), IsMain: true})
-			e.n.putModelRecovery(rsID, &proto.ModelRecovery{From: "configured-model", To: "fallback-model", At: time.Now().UTC()})
-			var p *assistantProc
+			recordtest.Put(e.n.state, rsID, recordtest.Row{Cwd: identity.AssistantDir(e.n.home), IsMain: true})
+			e.n.processes.PutMark(e.n.recoveryRecords(), rsID, &proto.ModelRecovery{From: "configured-model", To: "fallback-model", At: time.Now().UTC()})
+			var p *nodeassistant.Process
 			var counter *stopCounter
 			if tc.withProc {
 				p, counter = rsProc(rsID)
 				e.setProc(p)
 			}
-			e.n.mu.Lock()
-			e.n.recoveryReg().Replace(map[string]*assistantTurnRecovery{rsID: {proc: p}})
-			e.n.mu.Unlock()
+			e.n.retried(cmp.Or(p, testProc(agentexec.ProcessStart{ID: rsID, Agent: "claude"})))
 			if _, err := e.n.restoreModel(context.Background(), rsID); refusalCode(err) != modelswitch.RestoreBusy {
 				t.Fatalf("err = %v, want %s", err, modelswitch.RestoreBusy)
 			}
@@ -665,9 +666,10 @@ func TestRestoreModelRefusesActiveRecovery(t *testing.T) {
 			if s := e.view(t); s.ModelRestore != nil {
 				t.Fatalf("unexpected ModelRestore during active recovery: %+v", s.ModelRestore)
 			}
-			e.n.mu.Lock()
-			e.n.recoveryReg().Delete(rsID)
-			e.n.mu.Unlock()
+			e.n.recoveries().Drop(rsID)
+			if p != nil {
+				p.ReleaseTurn() // the turn it was delivered to is over too
+			}
 			res, err := e.n.restoreModel(context.Background(), rsID)
 			if err != nil {
 				t.Fatalf("restoreModel after recovery cleared: %v", err)

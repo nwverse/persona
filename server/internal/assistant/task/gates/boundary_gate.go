@@ -318,16 +318,54 @@ func ValidOwnerStep(step string) bool {
 	return false
 }
 
-// PickOwnerStep gives irreversible work priority across a batch of tasks, then uses the first declared step.
+// OwnerStartRequired reports whether step requires the owner's Start even on an automatic release.
+// Only empty and outward steps may release without it; money, irreversible and unknown non-empty steps fail closed.
+func OwnerStartRequired(step string) bool {
+	switch strings.ToLower(strings.TrimSpace(step)) {
+	case "", "outward":
+		return false
+	default:
+		return true
+	}
+}
+
+// OwnerStartError returns the owner-start refusal for step unless the owner already started it.
+// Each owner-step kind uses copy that matches it: money and unknown steps never reuse the irreversible wording.
+func OwnerStartError(step string, ownerStarted bool) error {
+	if ownerStarted || !OwnerStartRequired(step) {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(step)) {
+	case "money":
+		return i18n.Err("assistant-tasks.money_plan_owner_start")
+	case "irreversible":
+		return i18n.Err("assistant-tasks.irreversible_plan_owner_start")
+	default:
+		return i18n.Err("assistant-tasks.unknown_owner_step_owner_start")
+	}
+}
+
+// PickOwnerStep gives the most restrictive owner step across a batch of tasks:
+// irreversible, then money, then unknown non-empty steps over outward.
 func PickOwnerStep(n int, stepAt func(int) string) string {
-	step := ""
+	step, rank := "", 0
 	for i := range n {
-		cur := stepAt(i)
-		if cur == "irreversible" {
-			return "irreversible"
+		cur := strings.ToLower(strings.TrimSpace(stepAt(i)))
+		next := 0
+		switch cur {
+		case "":
+			continue
+		case "outward":
+			next = 1
+		case "irreversible":
+			next = 4
+		case "money":
+			next = 3
+		default:
+			next = 2
 		}
-		if step == "" {
-			step = cur
+		if next > rank {
+			rank, step = next, cur
 		}
 	}
 	return step
@@ -602,4 +640,20 @@ func MatchArchivedRerunPrompt(original, todoNotes string, hasOwnerRequest, reqTr
 		return original
 	}
 	return ""
+}
+
+// LaunchBoundary anchors relative grants to the original session before changing directories.
+func LaunchBoundary(bc *proto.BoundaryConstraints, home, cwd, target string) (*proto.BoundaryConstraints, error) {
+	if !hubDestWithinWritableRoots(target, home, cwd, bc.WritableRoots) {
+		return nil, fmt.Errorf("child directory is outside the caller's writable_roots")
+	}
+	out := bc.Clone()
+	for i, root := range out.WritableRoots {
+		resolved, ok := normalizeHubRoot(root, home, cwd)
+		if !ok {
+			return nil, fmt.Errorf("cannot verify the caller's writable_roots")
+		}
+		out.WritableRoots[i] = resolved
+	}
+	return out, nil
 }

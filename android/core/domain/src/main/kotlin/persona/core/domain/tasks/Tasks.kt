@@ -53,7 +53,9 @@ enum class TaskState(val label: CoreText, val rank: Int) {
     /** An agent's turn was cut off by the model service (#1516): not done; "Continue" tells it to go on. */
     Interrupted(CoreText.of(Key.TaskInterrupted), 0),
     Working(CoreText.of(Key.TaskWorking), 1), NotStarted(CoreText.of(Key.TaskStarting), 1), Unread(CoreText.of(Key.TaskUnread), 2),
-    Followup(CoreText.of(Key.TaskStopped), 3), Done(CoreText.of(Key.TaskDone), 4),
+    Followup(CoreText.of(Key.TaskStopped), 3),
+    /** Nothing says whether an agent of it still works: its row could not be read. Neither working nor stopped. */
+    Unknown(CoreText.of(Key.StateUnknown), 3), Done(CoreText.of(Key.TaskDone), 4),
     /** Its agent did not start (#1077): the hub ended it with why; "Retry" starts it again (#1396). */
     Failed(CoreText.of(Key.TaskFailed), 4);
 
@@ -84,6 +86,7 @@ enum class TaskState(val label: CoreText, val rank: Int) {
             supervisorWork: Boolean = false,
             nowMs: Long = System.currentTimeMillis(),
             sessions: List<Session>? = null,
+            unconfirmed: Boolean = false,
         ): TaskState {
             val lookup: ((SessionKey) -> Session?)? = sessions?.let { loaded ->
                 val byKey = loaded.associateBy { session -> session.key }
@@ -98,6 +101,7 @@ enum class TaskState(val label: CoreText, val rank: Int) {
                 isInterrupted(todo, agents, interrupted, waiting, supervisorWork) -> Interrupted
                 AgentState.Unread in agents -> Unread
                 AgentState.Working in agents -> Working
+                unconfirmed -> Unknown
                 agents.isNotEmpty() -> Followup
                 todo.hasFollowUpStartDiagnostic(lookup) -> when (todo.view?.phase) {
                     persona.core.contracts.generated.TodoPhase.Working -> Working
@@ -269,7 +273,9 @@ object AssistantLines {
         if (fresh.isEmpty() && changed.isEmpty()) return list
         val kept = if (changed.isEmpty()) list else list.map { changed[it.id] ?: it }
         if (fresh.isEmpty()) return kept
-        return (kept + fresh).sortedWith(compareBy<FeedItem>({ time(it.at) ?: Instant.EPOCH }, { it.id }))
+        // Each time parsed once, not for every comparison.
+        return (kept + fresh).map { (time(it.at) ?: Instant.EPOCH) to it }
+            .sortedWith(compareBy({ it.first }, { it.second.id })).map { it.second }
     }
 
     /**
@@ -470,6 +476,8 @@ object AssistantLines {
         is ChatLine.Extra -> when (val payload = line.payload) {
             is AssistantExtra.Feed -> time(payload.item.at)
             is BackgroundRound -> payload.lines.asReversed().firstNotNullOfOrNull(::backgroundLineTime)
+            is UnifiedFoldMember.ServerFold -> time(payload.foldItem.ts)
+            is UnifiedBackgroundGroup -> payload.members.asReversed().firstNotNullOfOrNull(::memberLineTime)
             else -> null
         }
         else -> null
@@ -497,18 +505,40 @@ object AssistantLines {
     private fun inputTime(line: ChatLine): Instant? = when (line) {
         is ChatLine.Row -> if (line.row.type == "user") line.row.start else null
         is ChatLine.UserImages -> line.images.firstOrNull()?.time
-        // A folded background round (#4314) stands where its first input is: what came before it stays before it.
-        is ChatLine.Extra -> (line.payload as? BackgroundRound)?.lines?.firstNotNullOfOrNull(::inputTime)
+        // A folded background round or unified group (#4314, #52315) stands where its first input is: what came before it stays before it.
+        is ChatLine.Extra -> when (val payload = line.payload) {
+            is BackgroundRound -> payload.lines.firstNotNullOfOrNull(::inputTime)
+            is UnifiedFoldMember.ServerFold -> time(payload.foldItem.ts)
+            is UnifiedBackgroundGroup -> payload.members.firstNotNullOfOrNull(::memberInputTime)
+            else -> null
+        }
         else -> null
+    }
+
+    private fun memberInputTime(member: UnifiedFoldMember): Instant? = when (member) {
+        is UnifiedFoldMember.Round -> member.round.lines.firstNotNullOfOrNull(::inputTime)
+        is UnifiedFoldMember.ServerFold -> time(member.foldItem.ts)
+        is UnifiedFoldMember.Feed -> time(member.item.at)
     }
 
     private fun lineTime(line: ChatLine): Instant? = when (line) {
         is ChatLine.Row -> line.row.start
         is ChatLine.Work -> line.start
         is ChatLine.ApiError -> line.item.time
-        is ChatLine.Extra -> (line.payload as? AssistantExtra.Feed)?.item?.at?.let(::time)
-            ?: (line.payload as? BackgroundRound)?.lines?.firstNotNullOfOrNull(::lineTime)
+        is ChatLine.Extra -> when (val payload = line.payload) {
+            is AssistantExtra.Feed -> payload.item.at?.let(::time)
+            is BackgroundRound -> payload.lines.firstNotNullOfOrNull(::lineTime)
+            is UnifiedFoldMember.ServerFold -> time(payload.foldItem.ts)
+            is UnifiedBackgroundGroup -> payload.members.firstNotNullOfOrNull(::memberLineTime)
+            else -> null
+        }
         else -> null
+    }
+
+    private fun memberLineTime(member: UnifiedFoldMember): Instant? = when (member) {
+        is UnifiedFoldMember.Round -> member.round.lines.firstNotNullOfOrNull(::lineTime)
+        is UnifiedFoldMember.ServerFold -> time(member.foldItem.ts)
+        is UnifiedFoldMember.Feed -> time(member.item.at)
     }
 
     fun time(iso: String?): Instant? = parseTime(iso)

@@ -16,6 +16,13 @@ import (
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -61,7 +68,7 @@ func TestHerdrCoreAgyTerminal(t *testing.T) {
 	byStatus := herdrcore.Terminal{Address: "t51", Cwd: "/w", Status: &herdrcore.Status{App: "antigravity", State: "done"},
 		Foreground: &herdrcore.Foreground{Pid: 42, Name: "agy", Argv: []string{"agy"}}}
 	a := fromTerminal(byStatus)
-	if a.Agent != agyAgent || a.AgentStatus != proto.StatusDone || reportedAgyConversation(a) != agyTestID {
+	if a.Agent != agyAgent || a.AgentStatus != proto.StatusDone || panebind.ReportedConversation(a) != agyTestID {
 		t.Fatalf("status antigravity: %+v session %+v", a, a.AgentSession)
 	}
 	byProgram := herdrcore.Terminal{Address: "t52", Cwd: "/w", Foreground: &herdrcore.Foreground{Pid: 7, Argv: []string{"/usr/local/bin/agy"}}}
@@ -76,13 +83,8 @@ func TestHerdrCoreAgyTerminal(t *testing.T) {
 
 	n, _, _ := herdrNode(t)
 	id := otherSession(a)
-	n.mu.Lock()
-	n.agents[id] = a
-	if n.hostAgents == nil {
-		n.hostAgents = map[string][]host.Agent{}
-	}
-	n.hostAgents[host.HerdrCore] = []host.Agent{a}
-	n.mu.Unlock()
+	seedLiveAgent(n, id, a)
+	seedHostAnswer(n, host.HerdrCore, 1, []host.Agent{a}, nil)
 	if got := n.agyConversation(id, a.PaneID); got != agyTestID {
 		t.Fatalf("herdr-core pane conversation %q, want %q", got, agyTestID)
 	}
@@ -92,11 +94,10 @@ func TestHerdrCoreAgyTerminal(t *testing.T) {
 // never to the companion, which would run a second agy on it (#13603).
 func TestAgyCompanionRowCallsGoToItsPane(t *testing.T) {
 	n, f, home := herdrNode(t)
-	n.runtimes = newRuntimeRegistry()
-	companion := n.runtimes.add(nil) // a call that reached it would fail: it has no peer
-	companion.ready, companion.hello.Runtime = true, agyAgent
+	n.runtimes = newRuntimeDir()
+	companion := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent}) // a call that reached it would fail: it has no peer
 	acpRow := "agy-" + agyTestID
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle}})
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle}})
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, agyTestID))
 	stubAgyNativePrompt(t, n, f, agyTestPane, agyTestID)
 
@@ -111,6 +112,22 @@ func TestAgyCompanionRowCallsGoToItsPane(t *testing.T) {
 	}
 	if pane, _, held := n.agyOpenCall("session.items", acpRow); held || pane != "" {
 		t.Fatal("a read of the companion's row was taken from the companion")
+	}
+}
+
+// A message addressed to one conversation is refused, with nothing typed, when the pane has another one open.
+func TestAgyPaneSendRefusesAnotherConversationsEcho(t *testing.T) {
+	n, f, home := herdrNode(t)
+	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, agyTestID))
+	stubAgyNativePrompt(t, n, f, agyTestPane, agyTestID)
+	a, ok := n.agent(agyTestRow)
+	if !ok {
+		t.Fatal("pane agent missing")
+	}
+	_, err, handled := n.workAgentCalls(context.Background(), "session.send", agyTestRow, a, json.RawMessage(`{"text":"hello"}`),
+		inputwire.Message{Text: "hello", EchoSession: agyAgent + "-" + agyOtherTestID})
+	if !handled || refusalCode(err) != proto.CodeStaleRoute || len(f.trace("agent.prompt")) != 0 {
+		t.Fatalf("handled=%v err=%v prompts=%v", handled, err, f.trace("agent.prompt"))
 	}
 }
 
@@ -257,18 +274,18 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 	go func() { _ = compPeer.Serve(ctx, compSide) }()
 	go func() { _ = nodePeer.Serve(ctx, nodeSide) }()
 
-	n.runtimes = newRuntimeRegistry()
-	companion := n.runtimes.add(nodePeer)
-	hello := runtimeHello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
+	n.runtimes = newRuntimeDir()
+	companion := n.runtimes.Add(nodePeer)
+	hello := runtimewire.Hello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
 	hello.Caps.Send, hello.Caps.Interrupt, hello.Caps.Rewind, hello.Caps.Fork = true, true, true, true
-	if _, _, err := n.runtimes.registerHello(companion, hello, nil, nil); err != nil {
+	if _, _, err := n.runtimes.RegisterHello(companion, hello, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle}})
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle}})
 
 	// 1. A failed companion call must not mask a subsequent external write.
 	mu.Lock()
-	failNext = refusal("agent_busy", "busy", nil)
+	failNext = sessionexec.Refusal("agent_busy", "busy", nil)
 	mu.Unlock()
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": acpRow, "text": "fail", "client_msg_id": "m0"}); refusalCode(err) != "agent_busy" {
 		t.Fatalf("expected agent_busy from failed call, got %v", err)
@@ -284,7 +301,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 	setNow(getNow().Add(2 * time.Minute))
 	mu.Lock()
 	onSendInFlight = func() {
-		n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking}})
+		n.runtimes.SetSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking}})
 	}
 	mu.Unlock()
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": acpRow, "text": "Turn 1", "client_msg_id": "m1"}); err != nil {
@@ -306,7 +323,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 
 	// 3. Turn 1 finishes without needing any synthetic StatusWorking push; companion exports reply 3s later (inside settle window).
 	setNow(getNow().Add(10 * time.Second))
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone}})
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone}})
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow().Add(3*time.Second))
 	setNow(getNow().Add(5 * time.Second))
 
@@ -317,7 +334,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 
 	// 4. An unsettled session.interrupt (no settled: true) leaves the turn active while it unwinds >15s; a retry
 	// interrupt must still reach the companion.
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking}})
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking}})
 	mu.Lock()
 	interruptResult = map[string]any{"ok": true}
 	mu.Unlock()
@@ -344,14 +361,14 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 	// 6. Fast turn (StatusDone without ever seeing StatusWorking): after 15s, an external terminal's StatusWorking push
 	// must NOT resurrect the stale companion entry and mask external writes.
 	setNow(getNow().Add(2 * time.Minute))
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone}})
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone}})
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": acpRow, "text": "Fast", "client_msg_id": "m4"}); err != nil {
 		t.Fatalf("fast turn send failed: %v", err)
 	}
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone}})
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone}})
 	setNow(getNow().Add(2 * time.Minute))
 	// External terminal starts working; companion notices nativeWorking and pushes StatusWorking.
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking}})
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking}})
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow())
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": acpRow, "text": "External2", "client_msg_id": "m4b"}); refusalCode(err) != codeAgyInTerminal {
 		t.Fatalf("external terminal StatusWorking after expired fast turn should be refused, got %v", err)
@@ -359,10 +376,10 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 
 	// 7. An older finishing settled interrupt must not clear a newer session.send's active turn.
 	setNow(getNow().Add(2 * time.Minute))
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle}})
-	oldInterrupt := n.runtimes.agyWorkBegin(companion, "session.interrupt", acpRow)
-	newSend := n.runtimes.agyWorkBegin(companion, "session.send", acpRow)
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking}})
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle}})
+	oldInterrupt := n.runtimes.AgyWorkBegin(companion, "session.interrupt", acpRow)
+	newSend := n.runtimes.AgyWorkBegin(companion, "session.send", acpRow)
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking}})
 	newSend(nil, false)
 	oldInterrupt(nil, true)
 	setNow(getNow().Add(panebind.ExportSettleWindow + 5*time.Second))
@@ -372,7 +389,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 	}
 
 	// 8. Companion disconnect while a turn is active clears active state (never stuck active).
-	n.runtimes.remove(companion)
+	n.runtimes.Remove(companion)
 	setNow(getNow().Add(panebind.ExportSettleWindow + 2*time.Second))
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow())
 	if _, _, held := n.agyOpenCall("session.send", acpRow); !held {
@@ -394,10 +411,9 @@ func TestHerdrAgyPanePresenceMergesCompanionRow(t *testing.T) {
 	n, f, home := herdrNode(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
 	acpRow := "agy-" + agyTestID
-	n.runtimes = newRuntimeRegistry()
-	companion := n.runtimes.add(nil)
-	companion.ready, companion.hello.Runtime = true, agyAgent
-	n.runtimes.setSessions(companion, []proto.Session{
+	n.runtimes = newRuntimeDir()
+	companion := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(companion, []proto.Session{
 		{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone, Title: "Real agy task", LastText: "All fixed."},
 	})
 	agyTestFile(t, n.agyDataRoot(), agyTestID, `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Fix the auth bug"}
@@ -434,7 +450,7 @@ func TestHerdrAgyPanePresenceMergesCompanionRow(t *testing.T) {
 	}
 
 	// Case 2: herdr pane whose agent_session came from custom:persona (resume_argv report) still merges via presence lock.
-	paneAgent["agent_session"] = map[string]any{"kind": "id", "value": agyTestRow, "source": resumeSource, "agent": agyAgent}
+	paneAgent["agent_session"] = map[string]any{"kind": "id", "value": agyTestRow, "source": termherdr.ResumeSource, "agent": agyAgent}
 	f.reply("session.snapshot", snapshot(nil, nil, []any{paneAgent}, nil))
 	list = listSessions(t, n)
 	agyRows = nil
@@ -473,10 +489,9 @@ func TestOrcaAgyPanePresenceMergesCompanionRow(t *testing.T) {
 	const pane = "tab1:leaf1"
 	paneID := "orca:" + pane
 	acpRow := "agy-" + agyTestID
-	n.runtimes = newRuntimeRegistry()
-	companion := n.runtimes.add(nil)
-	companion.ready, companion.hello.Runtime = true, agyAgent
-	n.runtimes.setSessions(companion, []proto.Session{
+	n.runtimes = newRuntimeDir()
+	companion := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(companion, []proto.Session{
 		{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone, Title: "Real agy task", LastText: "All fixed."},
 	})
 	agyTestFile(t, n.agyDataRoot(), agyTestID, `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Fix the auth bug"}
@@ -494,7 +509,7 @@ func TestOrcaAgyPanePresenceMergesCompanionRow(t *testing.T) {
 			args += fmt.Sprintf("%d S+ 01:00 agy\n", pid)
 			env += fmt.Sprintf("%d agy ORCA_PANE_KEY=%s\n", pid, pane)
 		}
-		procs.set(pane, parseOrcaPSEnv(env, parseOrcaPSArgs(args, time.Now()), nil)[pane]...)
+		procs.set(pane, orca.ParsePSEnv(env, orca.ParsePSArgs(args, time.Now()), nil)[pane]...)
 	}
 	setProcesses(4242)
 	paneRow := otherSession(host.Agent{Agent: agyAgent, PaneID: paneID})
@@ -545,18 +560,17 @@ func TestAgyTerminalHeldAllowsEchoStatus(t *testing.T) {
 		return agyLockMissing
 	}, nil)
 
-	n.runtimes = newRuntimeRegistry()
-	companion := n.runtimes.add(nil)
-	companion.ready, companion.hello.Runtime, companion.hello.Agent = true, agyAgent, agyAgent
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Status: proto.StatusIdle}})
+	n.runtimes = newRuntimeDir()
+	companion := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent, Agent: agyAgent})
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Status: proto.StatusIdle}})
 
-	n.echoes.expect(echoRecord{
+	n.echoes.Expect(transcriptindex.EchoRecord{
 		SessionID:   acpRow,
 		ClientMsgID: "m-seen",
 		Text:        "hello",
 		SentAt:      time.Now(),
 		Line:        "1#0",
-		In:          echoInRuntime,
+		In:          transcriptindex.EchoInRuntime,
 	})
 
 	if _, _, isHeld := n.agyOpenCall(proto.MethodSessionEchoStatus, acpRow); isHeld {
@@ -593,9 +607,9 @@ func TestAgyTerminalHeldAllowsEchoStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	routeCtx := withSessionRoute(t.Context(), proto.SessionRouteRef{
+	routeCtx := sessionexec.WithSessionRoute(t.Context(), proto.SessionRouteRef{
 		Kind: proto.SessionRouteRuntime,
-		ID:   runtimeRouteID(agyAgent, acpRow),
+		ID:   runtimeowner.RouteID(agyAgent, acpRow),
 	})
 	routed, err := n.handle(routeCtx, proto.MethodSessionEchoStatus, rawParams)
 	if err != nil {

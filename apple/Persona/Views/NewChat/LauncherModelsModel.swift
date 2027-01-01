@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 /// A launcher's /model list on one computer (`GET /api/v1/machines/{mid}/launchers/{name}/models`): New Agent's model
 /// picker, and the model IDs typed there before (`custom: true`, #1644) that "Other Model…" lists under its field in a
@@ -115,6 +116,7 @@ import Observation
             try await ContinuousClock().sleep(until: earliestCommit)
             guard let api else { throw APIError(status: 0, message: String(localized: "Not connected to the hub yet")) }
             try await api.forgetCustomModel(machine: machine.id, launcher: launcher, model: id)
+            AppModel.shared.forgetAssistantLauncherModels() // the main chat's top bar lists it too (#41159)
             if key == k && loading {
                 // A read started before DELETE can still contain the old row.
                 requestID += 1

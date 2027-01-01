@@ -12,10 +12,14 @@ package botport
 
 import (
 	"context"
+	_ "embed"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -39,8 +43,8 @@ type Client interface {
 	Send(ctx context.Context, idType, id, msgType, content, uuid string) (string, error)
 	SendUser(ctx context.Context, openID, msgType, content, uuid string) (messageID, chatID string, err error)
 	Reply(ctx context.Context, messageID, msgType, content, uuid string, inThread bool) (string, error)
-	ReadDocumentComment(ctx context.Context, target larkcommentwire.Target, replyID larkcommentwire.ReplyID) (larkcommentwire.Comment, error)
-	ReplyDocumentComment(ctx context.Context, target larkcommentwire.Target, text string) (string, error)
+	ReadDocumentComment(ctx context.Context, target assistantwire.FeishuCommentTarget, replyID larkcommentwire.ReplyID) (larkcommentwire.Comment, error)
+	ReplyDocumentComment(ctx context.Context, target assistantwire.FeishuCommentTarget, text string) (string, error)
 	AnswerContent(ctx context.Context, text string) (msgType, content string, err error)
 	UploadImage(ctx context.Context, filename string, data []byte) (string, error)
 	React(ctx context.Context, messageID, emoji string) (string, error)
@@ -240,6 +244,13 @@ type Provider struct {
 	Sync larksyncwire.Provider
 	// NewSyncService constructs the manager's user sync service (routes, connector, scheduler and state).
 	NewSyncService func(host SyncHost) SyncService
+	// SyncSuccessor names the verified extension that may take the sync capability and its connector.
+	SyncSuccessor capabilitywire.SuccessorDecl
+	// InboxSuccessor names the verified extension that may collect the Inbox, and the hub connector its own one feeds.
+	InboxSuccessor  capabilitywire.SuccessorDecl
+	PrepareTransfer func(context.Context, MeetingService, func(context.Context) (string, error)) (string, ChatLock, ConvertChat, error)
+	// WakeConnectorID authorizes one installed extension and its own channel to hand off a paired-bot mention.
+	WakeConnectorID string
 	// NewMeetingService constructs the manager's meeting session service (nil falls back to NopMeetingService).
 	NewMeetingService func(host MeetingHost) MeetingService
 }
@@ -265,6 +276,44 @@ func InBuild() bool { return provided != nil }
 // manager asks before it makes anything of the port (the constructors below are called only after it). A switched-off
 // module is absent exactly as one built out.
 func Available(s moduleswitch.Set) bool { return provided != nil && switched.On(s) }
+
+// AllowsWakeConnector checks both identities against the composition registry's connector declaration.
+func AllowsWakeConnector(extensionID, channelID string) bool {
+	return provided != nil && extensionID != "" && extensionID == provided.WakeConnectorID && channelID == extensionID
+}
+
+// SyncSuccessorDeclaration reports the verified extension that may take the sync over, when the build declares one.
+func SyncSuccessorDeclaration() (capabilitywire.SuccessorDecl, bool) {
+	if provided == nil || provided.SyncSuccessor.ExtensionID == "" {
+		return capabilitywire.SuccessorDecl{}, false
+	}
+	return provided.SyncSuccessor, true
+}
+
+// The reservation outlives the optional client. It names who can apply,
+// while provenance and the saved tenure decide who can serve the channel.
+//
+//go:embed channel.json
+var channelReservation []byte
+
+var reservation capabilitywire.SuccessorDecl
+
+func init() {
+	if err := json.Unmarshal(channelReservation, &reservation); err != nil {
+		panic(err)
+	}
+}
+
+func SuccessorDeclarations() []capabilitywire.SuccessorDecl {
+	var out []capabilitywire.SuccessorDecl
+	if sync, ok := SyncSuccessorDeclaration(); ok {
+		out = append(out, sync)
+	}
+	if provided != nil && provided.InboxSuccessor.ExtensionID != "" {
+		out = append(out, provided.InboxSuccessor)
+	}
+	return append(out, reservation)
+}
 
 // ErrUnavailable: this build has no bot client (the lark module is left out).
 var ErrUnavailable = errors.New("the Feishu / Lark bot is not part of this build")
@@ -368,4 +417,29 @@ func NewMeetingService(host MeetingHost) MeetingService {
 		return svc
 	}
 	return NopMeetingService()
+}
+
+// ChannelHold is whom a call of channel id has to come from: the declared successor's extension, as the owner of generation.
+// A call that names no generation matches no owner. nil: the channel has no declared successor, and asks nothing.
+func ChannelHold(id string, generation int64) *capabilitywire.Hold {
+	for _, d := range SuccessorDeclarations() {
+		if d.Point == "channel" && string(d.ContributionID) == id {
+			return &capabilitywire.Hold{Capability: d.Capability,
+				Tenure: capabilitywire.Tenure{Owner: capabilitywire.OwnerExtension, Generation: generation, Extension: d.ExtensionID}}
+		}
+	}
+	return nil
+}
+
+// ChatLock holds the native cache while the channel book is locked.
+// ConvertChat produces the settings written by the capability transaction.
+type ChatLock func(context.Context, func() error) error
+type ConvertChat func(map[string]json.RawMessage, capabilitywire.Owner, func() (int64, error)) (map[string]any, error)
+
+// PrepareTransfer requires the installed module's conversion and preflight.
+func PrepareTransfer(ctx context.Context, meetings MeetingService, probe func(context.Context) (string, error)) (string, ChatLock, ConvertChat, error) {
+	if provided == nil || provided.PrepareTransfer == nil {
+		return "", nil, nil, ErrUnavailable
+	}
+	return provided.PrepareTransfer(ctx, meetings, probe)
 }

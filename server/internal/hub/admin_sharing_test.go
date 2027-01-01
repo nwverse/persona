@@ -16,6 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -76,8 +78,7 @@ func TestAdminSharingOwnersSessionsAndSecurityBoundaries(t *testing.T) {
 		},
 	}
 	h.cfg.Machines = []MachineConfig{m.cfg}
-	h.machines = []*Machine{m}
-	h.byID[mid] = m
+	h.reg().SetRosterMachine(mid, m)
 
 	// Wire up a synthetic sharing-capable manager on the bus and count RPC calls to verify zero N+1.
 	hubIn, managerOut := io.Pipe()
@@ -335,10 +336,10 @@ func TestAdminSharingOwnersSessionsAndSecurityBoundaries(t *testing.T) {
 	}
 
 	// 8. Member hub refuses all new endpoints with 409 member_hub.
-	setTestMeshView(h, map[string]*topologyViewHub{
-		"center-1": {Reachable: true, Rec: &hubRecord{HubID: "center-1", Name: "Primary", Center: "center-1"}},
+	setTestMeshView(h, map[string]*federation.ViewHub{
+		"center-1": {Reachable: true, Rec: &federation.Record{HubID: "center-1", Name: "Primary", Center: "center-1"}},
 	})
-	h.peerComponent().SetRunningGroup(true, meshGroup{Center: "center-1", Term: 1})
+	h.peerComponent().SetRunningGroup(true, federation.Group{Center: "center-1", Term: 1})
 	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodGet, "/api/v1/admin/owner-subjects/overview", ""},
 		{http.MethodPut, "/api/v1/admin/owner-subjects/" + subA, `{"label":"No","expected_revision":2,"reason":"Member test"}`},
@@ -360,8 +361,8 @@ func TestAdminOwnerSubjectRenameRealPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.admin.container = func() bool { return false }
-	h.admin.prefixes = func() []ifacePrefix {
-		return []ifacePrefix{{prefix: netip.MustParsePrefix(ip4(192, 168, 1, 0) + "/24")}}
+	h.admin.prefixes = func() []httpauth.InterfacePrefix {
+		return []httpauth.InterfacePrefix{{Prefix: netip.MustParsePrefix(ip4(192, 168, 1, 0) + "/24")}}
 	}
 	mux := h.routes()
 	c := signedIn(t, mux, ip4(192, 168, 1, 20)+":1")

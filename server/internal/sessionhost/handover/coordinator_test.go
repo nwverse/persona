@@ -235,6 +235,19 @@ func TestRunRollsBackWhenSpawnFails(t *testing.T) {
 	}
 }
 
+// The node that took over may have committed the generation, or be about to refuse it: nothing here may decide for it.
+func TestRunLeavesWhatAnotherNodeTookOver(t *testing.T) {
+	r := newRig(t)
+	r.spawner.spawn = func(context.Context, sessionhost.Snapshot) error { return handover.ErrTakenOver }
+	report, attached, err := r.c.Run(t.Context(), "u1")
+	if !errors.Is(err, handover.ErrTakenOver) || report.Outcome != sessionhost.OutcomeRefused || len(attached) != 0 || len(r.spawner.rollbacks) != 0 {
+		t.Fatalf("report %+v, %d streams, %d rollbacks (%v)", report, len(attached), len(r.spawner.rollbacks), err)
+	}
+	if committed, _ := r.store.Committed(); committed != 0 {
+		t.Fatalf("generation %d committed for a node that did not take it", committed)
+	}
+}
+
 func TestRunRollsBackWhenTheVerifyHookRefuses(t *testing.T) {
 	calls := 0
 	r := newRig(t, handover.WithVerify(func(_ context.Context, report sessionhost.Report) error {
@@ -581,4 +594,37 @@ func dirNames(t *testing.T, dir string) []string {
 	}
 	slices.Sort(names)
 	return names
+}
+
+func TestForwardPendingAlongsideFreshReaders(t *testing.T) {
+	old := snapshotAt(1)
+	old.Entries[0].Conv = "conv-a"
+	old.Entries[1].AdapterBlob = []byte("pending-state")
+	old.Companions[0].Conv = "agy-companion"
+	r := newRig(t, handover.WithPending(old))
+	if _, err := r.store.Write(old); err != nil {
+		t.Fatal(err)
+	}
+	r.spawner.spawn = func(_ context.Context, snap sessionhost.Snapshot) error {
+		if len(snap.Entries) != 5 || len(snap.Companions) != 1 {
+			t.Fatalf("merged inventory %+v", snap)
+		}
+		for _, e := range append(snap.Entries, snap.Companions...) {
+			switch e.Conv {
+			case "conv-a", "agy-companion":
+				if e.OutSeq != uint64(len(e.Conv)) {
+					t.Fatalf("stale cursor for %s", e.Conv)
+				}
+			case "c2":
+				if e.OutSeq != 7 || !bytes.Equal(e.AdapterBlob, old.Entries[1].AdapterBlob) {
+					t.Fatal("lost pending cursor")
+				}
+			}
+		}
+		return nil
+	}
+	report, _, err := r.c.Run(t.Context(), "next")
+	if !errors.Is(err, handover.ErrRolledBack) || report.Before != 6 {
+		t.Fatalf("expected verification to detect missing old sessions: %+v, %v", report, err)
+	}
 }

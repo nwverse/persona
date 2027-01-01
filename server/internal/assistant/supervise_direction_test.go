@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,9 +32,7 @@ func TestPlanningLeadOwnsStartupRemediesRetryAndCancellation(t *testing.T) {
 		return strings.Contains(strings.Join(f.noticesTo("lead1"), "\n"), "signal=failed")
 	})
 	task = todoNow(s, task.ID)
-	if task.Supervision.Supervisor != "lead1" || task.Supervision.SupervisorSource != "plan" || len(f.noticesTo("conv1")) != 0 {
-		t.Fatalf("failed start did not belong to its planning lead: %+v", task)
-	}
+	failSupervisionIf(t, task.Supervision.Supervisor != "lead1" || task.Supervision.SupervisorSource != "plan" || len(f.noticesTo("conv1")) != 0, "failed start did not belong to its planning lead: %+v", task)
 	var typed int
 	f.mu.Lock()
 	f.nodes = map[string]nodeAnswer{
@@ -63,9 +64,7 @@ func TestPlanningLeadOwnsStartupRemediesRetryAndCancellation(t *testing.T) {
 	if out, err := s.runTool(ctx, "server", "lead1", "task_start_screen", args(map[string]any{"todo_id": task.ID})); err != nil || !strings.Contains(out, "A startup question") {
 		t.Fatalf("lead could not inspect startup: %s %v", out, err)
 	}
-	if _, err := s.runTool(ctx, "server", "lead1", "task_start_keys", args(map[string]any{"todo_id": task.ID, "keys": []string{"n"}, "reason": "Continue the existing startup"})); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(s.runTool(ctx, "server", "lead1", "task_start_keys", args(map[string]any{"todo_id": task.ID, "keys": []string{"n"}, "reason": "Continue the existing startup"}))))
 	f.mu.Lock()
 	if typed != 1 {
 		t.Errorf("startup answer delivered %d times", typed)
@@ -78,13 +77,11 @@ func TestPlanningLeadOwnsStartupRemediesRetryAndCancellation(t *testing.T) {
 	waitFor(t, "lead's successful retry notice", func() bool {
 		return len(todoNow(s, task.ID).Agents) == 1 && strings.Contains(strings.Join(f.noticesTo("lead1"), "\n"), "signal=started")
 	})
-	if len(f.noticesTo("conv1")) != 0 || todoNow(s, task.ID).Supervision.Supervisor != "lead1" {
-		t.Fatal("retry moved supervision back to main")
-	}
+	failSupervisionIf(t, len(f.noticesTo("conv1")) != 0 || todoNow(s, task.ID).Supervision.Supervisor != "lead1", "retry moved supervision back to main")
 	if _, err := runJSON(t, s, "lead1", "task_review", map[string]any{"todo_id": task.ID, "verdict": "cancelled", "note": "Stop this task"}); err != nil {
 		t.Fatalf("lead could not cancel its planned task: %v", err)
 	}
-	if got := todoNow(s, task.ID); got.DoneAt == nil || got.Supervision.State != reviewCancelled || got.Supervision.Supervisor != "lead1" {
+	if got := todoNow(s, task.ID); got.DoneAt == nil || got.Supervision.State != todobook.ReviewCancelled || got.Supervision.Supervisor != "lead1" {
 		t.Fatalf("cancelled task lost ownership: %+v", got)
 	}
 }
@@ -108,21 +105,14 @@ func TestPlanningLeadReceivesItsCardsWithoutMain(t *testing.T) {
 				return strings.Contains(strings.Join(f.noticesTo("lead1"), "\n"), "interaction_id=lead-card")
 			})
 			settleService(t, s)
-			if len(f.noticesTo("conv1")) != 0 {
-				t.Fatal("main received its lead's card")
-			}
-			s.fleet.mu.Lock()
-			p := s.fleet.interactions[ix.ID]
-			ok := p != nil && p.route != nil && p.route.at() == "lead1" && len(p.route.ladder) == 1
-			s.fleet.mu.Unlock()
-			if !ok {
+			failSupervisionIf(t, len(f.noticesTo("conv1")) != 0, "main received its lead's card")
+			// Were main on the card's ladder, above its lead, it could answer the card already.
+			if _, main := s.fleet.cards.AnswersFrom(ix.ID, "conv1", false); main || cardbooktest.RungOf(&s.fleet.cards, ix.ID) != "lead1" {
 				t.Fatal("the card can silently hand worker supervision to main")
 			}
 			s.signalAsk(task.ID, "lead1", ix, 0)
 			settleService(t, s)
-			if n := strings.Count(strings.Join(f.noticesTo("lead1"), "\n"), "interaction_id=lead-card"); n != 1 {
-				t.Fatalf("card delivered %d times", n)
-			}
+			requireSupervisionEqual(t, strings.Count(strings.Join(f.noticesTo("lead1"), "\n"), "interaction_id=lead-card"), 1, "card delivered %d times")
 			cancel()
 			<-ended
 		})
@@ -133,9 +123,7 @@ func TestPlanningLeadOnlyEscalatesOwnerDecisionToMain(t *testing.T) {
 	s, f, task := newLeaderService(t)
 	waitsForReview(t, s, f, task.ID, "Ready for review")
 	settleService(t, s)
-	if len(f.noticesTo("conv1")) != 0 {
-		t.Fatal("main received ordinary lead supervision")
-	}
+	failSupervisionIf(t, len(f.noticesTo("conv1")) != 0, "main received ordinary lead supervision")
 	if _, err := runJSON(t, s, "lead1", "task_review", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"todo_id": task.ID, "verdict": "needs_user", "reason": "Choose the release priority", "recommend": "Ship the verified fix",
 		"why_owner": "priority", "cost_of_waiting": "The release waits", "options": []map[string]string{
@@ -148,7 +136,7 @@ func TestPlanningLeadOnlyEscalatesOwnerDecisionToMain(t *testing.T) {
 	if n := f.noticesTo("conv1")[0]; !strings.Contains(n, "signal=escalated") || strings.Contains(n, "signal=review") {
 		t.Fatalf("main received worker instructions: %s", n)
 	}
-	if got := todoNow(s, task.ID).Supervision; got.State != reviewNeedsUser || got.Supervisor != "lead1" {
+	if got := todoNow(s, task.ID).Supervision; got.State != todobook.ReviewNeedsUser || got.Supervisor != "lead1" {
 		t.Fatalf("escalation took ownership: %+v", got)
 	}
 	settleService(t, s)
@@ -156,14 +144,10 @@ func TestPlanningLeadOnlyEscalatesOwnerDecisionToMain(t *testing.T) {
 
 func TestPlanningMainRetainsItsOwnTask(t *testing.T) {
 	s, f, task := newConversationPlanServiceOn(t, todoTestDB(t), "conv1", 999999)
-	if task.Supervision.Supervisor != "conv1" {
-		t.Fatalf("main's plan changed owner: %+v", task)
-	}
-	s.signal(superviseSignal{Todo: task.ID, Kind: sigReport, Report: upReportQuestion, Key: "main-question", Detail: "A main-owned question", At: time.Now()})
+	failSupervisionIf(t, task.Supervision.Supervisor != "conv1", "main's plan changed owner: %+v", task)
+	s.signal(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion, Key: "main-question", Detail: "A main-owned question", At: time.Now()})
 	waitFor(t, "main's question", func() bool { return len(f.noticesTo("conv1")) == 1 })
-	if len(f.noticesTo("lead1")) != 0 {
-		t.Fatal("a main-owned task leaked to a direction")
-	}
+	failSupervisionIf(t, len(f.noticesTo("lead1")) != 0, "a main-owned task leaked to a direction")
 	settleService(t, s)
 }
 
@@ -173,9 +157,7 @@ func TestPlanningLeadExplicitSelfAssignment(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true}, proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true})
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
 	var args map[string]any
-	if err := json.Unmarshal(planArgs(true), &args); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, json.Unmarshal(planArgs(true), &args))
 	args["supervisor"] = "lead1"
 	raw, _ := json.Marshal(args)
 	if out, err := s.toolTaskPlan(t.Context(), "lead1", raw); err != nil || !strings.Contains(out, "You supervise them") {
@@ -195,9 +177,7 @@ func TestIncompatibleDirectionLeadCannotSilentlyHandWorkToMain(t *testing.T) {
 	if _, err := s.toolTaskPlan(t.Context(), lead.SessionID, planArgs(true)); err == nil {
 		t.Fatal("incompatible planning lead handed its supervision to main")
 	}
-	if todoCount(s) != 0 || len(f.started()) != 0 || len(f.noticesTo("conv1")) != 0 {
-		t.Fatal("refused plan dispatched or woke main")
-	}
+	failSupervisionIf(t, todoCount(s) != 0 || len(f.started()) != 0 || len(f.noticesTo("conv1")) != 0, "refused plan dispatched or woke main")
 	settleService(t, s)
 }
 
@@ -208,15 +188,11 @@ func TestAssignedLeadLosingRuntimePolicyKeepsSignalsAwayFromMain(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Leaders = cfg.Leaders })
 	f.setSessions("server", proto.Session{SessionID: cfg.Main, MachineID: "server", Assistant: true}, proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, SourceKind: proto.SourceRuntime, Agent: "dsh"})
 	task, err := s.createTodo(t.Context(), "Assigned work", "", "lead1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	// Represents a lead whose runtime capabilities changed after an accepted assignment.
-	if err := s.superviseTodo(t.Context(), task.ID, "lead1", nil, 0, "plan"); err != nil {
-		t.Fatal(err)
-	}
-	for _, kind := range []string{sigEstimateDue, sigReport, sigIdle, sigReview, sigUndecidable, sigAllStopped, sigOrphaned, sigFailed, sigStarted, sigAsk} {
-		g := superviseSignal{Todo: task.ID, Kind: kind, To: "lead1"}
+	requireSupervisionOK(t, s.superviseTodo(t.Context(), task.ID, "lead1", nil, 0, "plan"))
+	for _, kind := range []string{supervisequeue.SigEstimateDue, supervisequeue.SigReport, supervisequeue.SigIdle, supervisequeue.SigReview, supervisequeue.SigUndecidable, supervisequeue.SigAllStopped, supervisequeue.SigOrphaned, supervisequeue.SigFailed, supervisequeue.SigStarted, supervisequeue.SigAsk} {
+		g := supervisequeue.Signal{Todo: task.ID, Kind: kind, To: "lead1"}
 		if got := s.digestTarget(t.Context(), cfg, g); got != "" {
 			t.Errorf("%s incompatible runtime target: %s", kind, got)
 		}

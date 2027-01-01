@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -18,12 +20,7 @@ import (
 // the conversation and agent.prompt appends the same native USER_INPUT shape observed in a real agy 1.5.16 transcript.
 func stubAgyNativePrompt(t *testing.T, n *Node, f *fakeHerdr, pane, conversation string) {
 	t.Helper()
-	n.mu.Lock()
-	if n.agyReports == nil {
-		n.agyReports = map[string]agyHookReport{}
-	}
-	n.agyReports[pane] = agyHookReport{conversation: conversation, event: "PreInvocation", at: time.Now()}
-	n.mu.Unlock()
+	seedAgyReport(n, pane, panes.NewAgyReport(conversation, "", "PreInvocation", time.Now()))
 	file := agyTestFile(t, n.agyDataRoot(), conversation, "")
 	f.handle("agent.prompt", func(p map[string]any) any {
 		previous, err := os.ReadFile(file)
@@ -96,7 +93,7 @@ func TestAgyFollowUpSendDelivery(t *testing.T) {
 				return
 			}
 			var re *rpc.Error
-			if !errors.As(err, &re) || deliveredOf(re) != deliveredUnknown {
+			if !errors.As(err, &re) || sessionexec.DeliveredOf(re) != sessionexec.DeliveredUnknown {
 				t.Fatalf("terminal success without native USER_INPUT returned err=%v, want delivered=unknown", err)
 			}
 			if got := len(f.trace("agent.prompt")); got != 1 {
@@ -113,9 +110,7 @@ func TestAgyFollowUpSendBindsLateConversation(t *testing.T) {
 	const prompt = "Create the conversation with this follow-up"
 	file := agyTestFile(t, n.agyDataRoot(), agyTestID, "")
 	f.handle("agent.prompt", func(map[string]any) any {
-		n.mu.Lock()
-		n.agyReports = map[string]agyHookReport{agyTestPane: {conversation: agyTestID, event: "PreInvocation", at: time.Now()}}
-		n.mu.Unlock()
+		seedAgyReport(n, agyTestPane, panes.NewAgyReport(agyTestID, "", "PreInvocation", time.Now()))
 		line := fmt.Sprintf(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"<USER_REQUEST>\n%s\n</USER_REQUEST>"}`+"\n", time.Now().UTC().Format(time.RFC3339Nano), prompt)
 		if err := os.WriteFile(file, []byte(line), 0o600); err != nil {
 			return herdrFail{Code: "test_write_failed", Message: err.Error()}
@@ -198,9 +193,7 @@ func TestAgyPaneSendTagsClientMsgIDOnItemsAndWatch(t *testing.T) {
 
 	// 1. First send carries an image attachment and binds the conversation late; transcript omits media.
 	f.handle("agent.prompt", func(map[string]any) any {
-		n.mu.Lock()
-		n.agyReports = map[string]agyHookReport{agyTestPane: {conversation: agyTestID, event: "PreInvocation", at: time.Now()}}
-		n.mu.Unlock()
+		seedAgyReport(n, agyTestPane, panes.NewAgyReport(agyTestID, "", "PreInvocation", time.Now()))
 		if err := appendUser(0, prompt1); err != nil {
 			return herdrFail{Code: "test_write_failed", Message: err.Error()}
 		}
@@ -266,7 +259,7 @@ func TestAgyPaneSendTagsClientMsgIDOnItemsAndWatch(t *testing.T) {
 		"client_msg_id": "msg-refused-3",
 	})
 	var re *rpc.Error
-	if !errors.As(err, &re) || deliveredOf(re) != deliveredNone {
+	if !errors.As(err, &re) || sessionexec.DeliveredOf(re) != sessionexec.DeliveredNone {
 		t.Fatalf("refused send err = %v, want delivered=none", err)
 	}
 	if err := appendUser(2, prompt3); err != nil {

@@ -10,9 +10,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestDecisionTerminalDoesNotInterpretTheReason(t *testing.T) {
@@ -200,7 +203,7 @@ func TestDecisionTerminalUserCheckReopensForThisDecision(t *testing.T) {
 	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
 		t.Fatal(err)
 	}
-	if cur := todoNow(s, todo.ID); cur.ReopenedAt == nil || cur.Supervision.State != reviewNeedsUser {
+	if cur := todoNow(s, todo.ID); cur.ReopenedAt == nil || cur.Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatalf("user check did not reopen for this decision: %+v", cur)
 	}
 	row := listedAsk(t, s, todo.ID)
@@ -256,7 +259,7 @@ func TestDecisionTerminalEventForwardingCannotSupplyRefusal(t *testing.T) {
 			s, f, todo := newSupervisedService(t)
 			waitsForReview(t, s, f, todo.ID, "Choose how to proceed.")
 			ag := todo.Agents[0]
-			c := archiveread.Row(agentArchive{Session: archiveSnapshot(stoppedWithCause(ag.SessionID, proto.StopIdle)), Archived: true})
+			c := archiveread.Row(agentArchive{Session: archiveread.KeepSession(archiveread.Snapshot(stoppedWithCause(ag.SessionID, proto.StopIdle))), Archived: true})
 			f.setSessions(ag.MachineID, c)
 			storeReads, wantReads := 0, 1
 			f.answerNode("session.info", func(string, json.RawMessage) (any, error) {
@@ -267,14 +270,13 @@ func TestDecisionTerminalEventForwardingCannotSupplyRefusal(t *testing.T) {
 			case "inbox":
 				// A first Inbox delivery never resumes a stopped Agent (#18836): the event goes to the supervisor
 				// without asking why the Agent stopped.
-				result := s.deliverInboxForwardToTodo(t.Context(), &InboxItem{ID: "inbox-1"}, todo, "https://example.com/change", "Feedback", nil)
+				result := s.deliverInboxForwardToTodo(t.Context(), &record.InboxItem{ID: "inbox-1"}, todo, "https://example.com/change", "Feedback", nil, false)
 				if result.status != TodoForwardFallback || result.reason != "the bound Agent is stopped" || result.wasResume {
 					t.Fatalf("wrong forwarding result: %+v", result)
 				}
 				wantReads = 0
 			case "inbox retry":
-				retry := &inboxTodoForwardRecord{MachineID: ag.MachineID, SessionID: ag.SessionID, WasResume: true}
-				result := s.deliverInboxForwardToTodo(t.Context(), &InboxItem{ID: "inbox-1"}, todo, "https://example.com/change", "Feedback", retry)
+				result := s.deliverInboxForwardToTodo(t.Context(), &record.InboxItem{ID: "inbox-1"}, todo, "https://example.com/change", "Feedback", &inboxTodoForwardRecord{MachineID: wireids.MachineID(ag.MachineID), SessionID: wireids.SessionID(ag.SessionID), WasResume: true}, false)
 				if !strings.Contains(result.reason, "user's Resume") {
 					t.Fatalf("wrong forwarding result: %+v", result)
 				}
@@ -301,7 +303,7 @@ func TestDecisionTerminalRecoveryDuringArchiveLookup(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "Choose how to proceed.")
 	ag := todo.Agents[0]
-	c := archiveread.Row(agentArchive{Session: archiveSnapshot(stoppedWithCause(ag.SessionID, proto.StopIdle)), Archived: true})
+	c := archiveread.Row(agentArchive{Session: archiveread.KeepSession(archiveread.Snapshot(stoppedWithCause(ag.SessionID, proto.StopIdle))), Archived: true})
 	f.answerNode("session.info", func(string, json.RawMessage) (any, error) {
 		// The node published the resumed session while its earlier archive lookup was still in flight.
 		s.todos.observeResumedSessions(DeviceSessions{MachineID: ag.MachineID, Sessions: []proto.Session{{SessionID: ag.SessionID, Status: proto.StatusDone}}})
@@ -371,7 +373,7 @@ func TestDecisionTerminalArchiveRetryTimeoutKeepsConfirmedRefusal(t *testing.T) 
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "Choose how to proceed.")
 	ag := todo.Agents[0]
-	c := archiveread.Row(agentArchive{Session: archiveSnapshot(stoppedWithCause(ag.SessionID, proto.StopIdle)), Archived: true})
+	c := archiveread.Row(agentArchive{Session: archiveread.KeepSession(archiveread.Snapshot(stoppedWithCause(ag.SessionID, proto.StopIdle))), Archived: true})
 	f.answerNode("session.info", func(string, json.RawMessage) (any, error) { return map[string]any{"stop_cause": proto.StopUser}, nil })
 	refuseResumeForDecision(t, s, f, todo.Origin, c)
 	f.answerNode("session.info", func(string, json.RawMessage) (any, error) { return nil, context.DeadlineExceeded })

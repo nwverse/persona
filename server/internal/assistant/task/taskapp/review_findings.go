@@ -23,6 +23,16 @@ const (
 	// FindingOwnerDecisionPrefix, followed by the decision's own ID, is the source the manager
 	// writes only on a finding-drop decision a verified owner made.
 	FindingOwnerDecisionPrefix = "owner-finding-drop:"
+	// OwnerCancelIntentPrefix, followed by "<id>:scope:<sha256>" (and optional ":key:<sha256>"),
+	// is the server-minted provenance marker written only when one of the owner's signed-in full
+	// devices explicitly issues an owner_cancel_intent decision on a received investigation follow-up.
+	OwnerCancelIntentPrefix = "owner-cancel-intent:"
+	// DefaultOwnerCancelIntentQuestion and DefaultOwnerCancelIntentChoice are language-neutral
+	// stable audit tokens recorded when a full device issues owner_cancel_intent without custom text.
+	DefaultOwnerCancelIntentQuestion = "owner_cancel_intent"
+	DefaultOwnerCancelIntentChoice   = "cancel_follow_up"
+	ownerCancelIntentScopeMarker     = ":scope:"
+	ownerCancelIntentKeyMarker       = ":key:"
 	// maxFindingDropIDs is the most findings one investigation report records.
 	maxFindingDropIDs = 30
 )
@@ -167,9 +177,7 @@ func FindingsTakeoverInventoryCheck(sup, invID, invRuntime string, list []proto.
 
 // ValidInvestigationFindingID reports whether id is a valid 1-48 ASCII identifier for a finding.
 func ValidInvestigationFindingID(id string) bool {
-	return id != "" && len(id) <= 48 && !strings.ContainsFunc(id, func(c rune) bool {
-		return !(c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '-' || c == '_')
-	})
+	return assistantwire.ValidInvestigationFindingID(id)
 }
 
 // FindingDropID extracts the finding identifier from an owner drop question.
@@ -243,7 +251,7 @@ func FindingNotice(lang i18n.Lang, question string, options []assistantwire.Todo
 	if len(ids) > 0 {
 		finding = strings.Join(ids, ", ")
 	}
-	return i18n.T(lang, key, i18n.Args{"finding": finding, "decision": row.ID, "option": textfmt.Clip(textfmt.OneLine(row.Choice), 120)})
+	return i18n.T(lang, key, i18n.Args{"finding": finding, "decision": row.ID, "option": textfmt.Clip(textfmt.OneLine(row.Choice), 600)})
 }
 
 // OwnerFindingDrop reports whether d is decision dropID, still in force, in which a verified
@@ -401,58 +409,17 @@ func CleanFindingDisposition(id, followUp string, followUps []string, waitTarget
 // DecodeReportedFinding accepts alternate action names only at report ingress.
 // The ledger and the tool schema always use next.
 func DecodeReportedFinding(raw json.RawMessage, seen map[string]bool) (string, string, string, string, error) {
-	var f struct {
-		ID         string `json:"id"`
-		Summary    string `json:"summary"`
-		Next       string `json:"next"`
-		Source     string `json:"source"`
-		NextStep   string `json:"next_step"`
-		NextAction string `json:"next_action"`
-	}
-	if err := json.Unmarshal(raw, &f); err != nil {
-		return "", "", "", "", fmt.Errorf("findings require id, summary, next and source: %w", err)
-	}
-	for _, alias := range []string{f.NextStep, f.NextAction} {
-		if alias == "" {
-			continue
-		}
-		if f.Next != "" && strings.TrimSpace(f.Next) != strings.TrimSpace(alias) {
-			return "", "", "", "", fmt.Errorf("finding %q has conflicting next actions. Send only findings[].next", f.ID)
-		}
-		f.Next = alias
-	}
-	return CleanInvestigationFinding(f.ID, f.Summary, f.Next, f.Source, seen)
+	return clipReportedFinding(assistantwire.DecodeReportedFinding(raw, seen))
 }
 
 // CleanInvestigationFinding normalizes and validates one reported investigation finding.
 func CleanInvestigationFinding(id, summary, next, source string, seen map[string]bool) (string, string, string, string, error) {
-	id = strings.TrimSpace(id)
-	summary = textfmt.Clip(textfmt.OneLine(summary), 200)
-	next = textfmt.OneLine(next)
-	source = textfmt.Clip(textfmt.OneLine(source), 600)
-	if !ValidInvestigationFindingID(id) {
-		return "", "", "", "", fmt.Errorf(`a finding id must be 1–48 ASCII letters, digits, hyphens or underscores (e.g. "finding-1"); expected {"id":"finding-1","summary":"...","next":"...","source":"..."}`)
-	}
-	var problems []string
-	if seen[id] {
-		problems = append(problems, "duplicate id")
-	}
-	if summary == "" {
-		problems = append(problems, "missing summary")
-	}
-	if next == "" {
-		problems = append(problems, "missing next")
-	} else if textfmt.Clip(next, 200) != next {
-		problems = append(problems, "next exceeds 200 characters")
-	}
-	if source == "" {
-		problems = append(problems, "missing source")
-	}
-	if len(problems) > 0 {
-		return "", "", "", "", fmt.Errorf(`finding %q (%s) needs a unique id, summary, next (the action, up to 200 characters), and source; expected {"id":"finding-1","summary":"...","next":"...","source":"..."}`, id, strings.Join(problems, ", "))
-	}
-	seen[id] = true
-	return id, summary, next, source, nil
+	return clipReportedFinding(assistantwire.CleanInvestigationFinding(id, summary, next, source, seen))
+}
+
+// clipReportedFinding bounds the ledger fields without truncating the validated action.
+func clipReportedFinding(id, summary, next, source string, err error) (string, string, string, string, error) {
+	return id, textfmt.Clip(summary, 200), next, textfmt.Clip(source, 600), err
 }
 
 // OwnerCancellationCard reports whether d is a verified card-backed owner decision
@@ -482,9 +449,73 @@ func OwnerCancellationCard(d db.TodoDecisionRow, askPrefix, timeLayout string) b
 	return askedAt.Equal(messageAt)
 }
 
-// LatestOwnerDecisionID returns the ID of the most recent owner-authored decision in rows.
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func parseOwnerCancelIntentRecord(d db.TodoDecisionRow) (scopeHash, keyHash string, ok bool) {
+	if d.ID == "" ||
+		d.Source != db.DecisionManual ||
+		d.SourceMachine != "" ||
+		d.SourceSession != "" ||
+		d.AskID != "" ||
+		len(d.DropsFindings) != 0 ||
+		d.GrantsExecute ||
+		strings.TrimSpace(d.Question) == "" ||
+		strings.TrimSpace(d.Choice) == "" {
+		return "", "", false
+	}
+	rest, found := strings.CutPrefix(d.SourceMessage, OwnerCancelIntentPrefix+d.ID+ownerCancelIntentScopeMarker)
+	if !found {
+		return "", "", false
+	}
+	if isLowerHex64(rest) {
+		return rest, "", true
+	}
+	if len(rest) == 64+len(ownerCancelIntentKeyMarker)+64 &&
+		rest[64:64+len(ownerCancelIntentKeyMarker)] == ownerCancelIntentKeyMarker {
+		scope := rest[:64]
+		key := rest[64+len(ownerCancelIntentKeyMarker):]
+		if isLowerHex64(scope) && isLowerHex64(key) {
+			return scope, key, true
+		}
+	}
+	return "", "", false
+}
+
+// HasOwnerCancelIntentPrefix reports whether d claims the server-reserved
+// owner-cancel-intent provenance namespace. Any record carrying this prefix that
+// fails strict parsing or scope verification must fail closed and never fall back
+// to an ordinary manual or ask-based cancellation branch.
+func HasOwnerCancelIntentPrefix(d db.TodoDecisionRow) bool {
+	return strings.HasPrefix(strings.TrimSpace(d.SourceMessage), OwnerCancelIntentPrefix)
+}
+
+// OwnerCancelIntentDecision reports whether d is an active, server-minted, scope-bound
+// direct owner-cancel intent decision issued from one of the owner's signed-in full devices.
+func OwnerCancelIntentDecision(d db.TodoDecisionRow) bool {
+	if d.SupersededBy != "" {
+		return false
+	}
+	_, _, ok := parseOwnerCancelIntentRecord(d)
+	return ok
+}
+
+// LatestOwnerDecisionID returns the ID of the most recent active owner-authored decision in rows.
 func LatestOwnerDecisionID(rows []db.TodoDecisionRow) string {
 	for i := len(rows) - 1; i >= 0; i-- {
+		if rows[i].SupersededBy != "" {
+			continue
+		}
 		if rows[i].Source == db.DecisionManual || rows[i].Source == db.DecisionCard || rows[i].Source == db.DecisionThread {
 			return rows[i].ID
 		}
@@ -494,11 +525,17 @@ func LatestOwnerDecisionID(rows []db.TodoDecisionRow) string {
 
 // OwnerAbandonedDecisionActive reports whether recorded abandonment decision d still matches
 // a current, non-superseded decision in rows after reportedAt and any reopen timestamp.
+// Ordinary newer non-superseding decisions do not revoke an already-recorded card or
+// owner_cancel_intent abandonment credential; only reopen, explicit supersession, or source
+// change invalidates it.
 func OwnerAbandonedDecisionActive(d db.TodoDecisionRow, rows []db.TodoDecisionRow, reportedAt time.Time, reopenedAt *time.Time) bool {
 	if d.ID == "" || d.CreatedAt.Before(reportedAt.Truncate(time.Microsecond)) {
 		return false
 	}
 	if reopenedAt != nil && d.CreatedAt.Before(reopenedAt.Truncate(time.Microsecond)) {
+		return false
+	}
+	if HasOwnerCancelIntentPrefix(d) && !OwnerCancelIntentDecision(d) {
 		return false
 	}
 	if d.Source == db.DecisionManual && d.SourceMachine != "" && d.SourceSession != "" && LatestOwnerDecisionID(rows) != d.ID {
@@ -514,6 +551,9 @@ func OwnerAbandonedDecisionActive(d db.TodoDecisionRow, rows []db.TodoDecisionRo
 // DeletedOwnerAbandonmentValid reports whether an archived abandonment marker matches the
 // recorded owner decision snapshot after the cancelled follow-up was deleted.
 func DeletedOwnerAbandonmentValid(d db.TodoDecisionRow, deletedDecisionID string, reportedAt time.Time) bool {
+	if HasOwnerCancelIntentPrefix(d) && !OwnerCancelIntentDecision(d) {
+		return false
+	}
 	return deletedDecisionID != "" && d.ID == deletedDecisionID && d.SupersededBy == "" &&
 		strings.TrimSpace(d.Choice) != "" && !d.CreatedAt.Before(reportedAt.Truncate(time.Microsecond))
 }
@@ -578,8 +618,17 @@ func FindOwnerCancellationDecision(
 			d.CreatedAt.Before(createdAt.Truncate(time.Microsecond)) || reopenedAt != nil && d.CreatedAt.Before(reopenedAt.Truncate(time.Microsecond)) {
 			continue
 		}
+		if HasOwnerCancelIntentPrefix(d) {
+			if OwnerCancelIntentDecision(d) && LatestOwnerDecisionID(rows) == d.ID {
+				return d, true
+			}
+			continue
+		}
 		if OwnerCancellationCard(d, askPrefix, timeLayout) {
-			return d, true
+			if LatestOwnerDecisionID(rows) == d.ID {
+				return d, true
+			}
+			continue
 		}
 		if d.Source == db.DecisionManual && d.SourceMachine != "" && d.SourceSession != "" {
 			if LatestOwnerDecisionID(rows) == d.ID && verifiedChat != nil && verifiedChat(d) {

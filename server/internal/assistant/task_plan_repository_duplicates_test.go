@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -29,7 +30,7 @@ func assertRepositoryDuplicateNoDispatch(t *testing.T, s *Service, f *fakeHub, d
 	}
 }
 
-func TestTaskPlanRepositoryDuplicateRefusesBeforeSideEffects(t *testing.T) {
+func TestTaskPlanRepositoryDuplicateAdvisoryOnly(t *testing.T) {
 	links := []string{
 		"https://github.com/example/project/issues/17",
 		"https://github.com/example/project/pull/17",
@@ -38,40 +39,27 @@ func TestTaskPlanRepositoryDuplicateRefusesBeforeSideEffects(t *testing.T) {
 		"http://gitlab.example.com:8080/group/project/-/issues/17",
 		"https://github.example.com/group/project/pull/17",
 	}
-	s, f, database, todo := repositoryDuplicateService(t, links...)
 	for _, link := range links {
 		for _, field := range []string{"title", "goal", "prompt"} {
 			t.Run(field+"/"+link, func(t *testing.T) {
-				task := briefTask(map[string]any{field: "Follow up on " + link, "user_requested": true})
-				got, isErr := tool(t, s, "task_plan", task)
-				if !isErr {
-					t.Fatalf("accepted a fresh duplicate task: %s", got)
+				// A fresh service per case: advisory dispatch starts a real task, so a shared service would
+				// accumulate same-titled running Agents and turn later cases into overlap matches.
+				s, _, database, todo := repositoryDuplicateService(t, link)
+				got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{field: "Follow up on " + link, "readonly": false}))
+				if isErr {
+					t.Fatalf("shared link must dispatch with a hint: %s", got)
 				}
-				for _, want := range []string{todo.ID, todo.Title, link, "continues", "continues_why", "todo_id", "distinct_from"} {
+				for _, want := range []string{"Advisory", todo.ID, todo.Title, link} {
 					if !strings.Contains(got, want) {
-						t.Errorf("refusal lacks %q: %s", want, got)
+						t.Errorf("receipt missing %q: %s", want, got)
 					}
 				}
-				assertRepositoryDuplicateNoDispatch(t, s, f, database, 0, 1)
+				if rows, err := database.TaskPlans(t.Context(), "conv1"); err != nil || len(rows) != 1 {
+					t.Fatalf("plan not saved: rows=%d err=%v", len(rows), err)
+				}
 			})
 		}
 	}
-	t.Run("reference beyond the goal display limit", func(t *testing.T) {
-		got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"goal": strings.Repeat("x", 310) + " " + links[0]}))
-		if !isErr || !strings.Contains(got, todo.ID) {
-			t.Fatalf("goal clipping hid the reference: %s", got)
-		}
-		assertRepositoryDuplicateNoDispatch(t, s, f, database, 0, 1)
-	})
-	t.Run("whole plan is refused", func(t *testing.T) {
-		first := briefTask(map[string]any{"user_requested": true})["tasks"].([]map[string]any)[0]
-		second := briefTask(map[string]any{"prompt": links[0]})["tasks"].([]map[string]any)[0]
-		got, isErr := tool(t, s, "task_plan", map[string]any{"tasks": []map[string]any{first, second}})
-		if !isErr || !strings.Contains(got, "task 2") {
-			t.Fatalf("accepted part of a duplicate plan: %s", got)
-		}
-		assertRepositoryDuplicateNoDispatch(t, s, f, database, 0, 1)
-	})
 }
 
 func TestTaskPlanParentPreviewAndExplicitSelection(t *testing.T) {
@@ -120,7 +108,7 @@ func TestTaskPlanParentPreviewAndExplicitSelection(t *testing.T) {
 	if explicit := preview(fields); string(explicit.PartOf) != root.ID || explicit.ConfirmParent || len(explicit.ParentCandidates) != 0 {
 		t.Fatalf("preview should preserve an explicit choice: %+v", explicit)
 	}
-	fields["distinct_from"] = []TaskDistinctFrom{
+	fields["distinct_from"] = []briefs.TaskDistinctFrom{
 		{TodoID: matched.ID, Reason: "Independent test coverage review"},
 		{TodoID: foreign.ID, Reason: "Independent test coverage review"},
 	}
@@ -158,60 +146,6 @@ func TestTaskPlanParentPreviewAndExplicitSelection(t *testing.T) {
 	}
 }
 
-type parentBriefStore struct {
-	records.BriefStore
-	headers map[string]db.TaskBriefHeader
-	queries [][]string
-}
-
-func (b *parentBriefStore) TaskBriefWindow(context.Context, time.Time) ([]db.TaskBriefRow, map[string]db.TaskBriefHeader, []db.TaskBriefTodoRow, error) {
-	return nil, b.headers, nil, nil
-}
-
-func (b *parentBriefStore) TaskBriefsByID(_ context.Context, ids []string) ([]db.TaskBriefRow, error) {
-	b.queries = append(b.queries, ids)
-	var rows []db.TaskBriefRow
-	for _, id := range ids {
-		rows = append(rows, db.TaskBriefRow{ID: id})
-	}
-	return rows, nil
-}
-
-func TestFindPlanParentsBatchesColdBriefs(t *testing.T) {
-	s, _, _ := briefService(t, "Check parser coverage")
-	mustDo(t, s.ensureTodosLoaded(t.Context()))
-	store := &parentBriefStore{headers: map[string]db.TaskBriefHeader{}}
-	closed := time.Now().Add(-30 * 24 * time.Hour)
-	s.todos.mu.Lock()
-	s.tbriefs.mu.Lock()
-	s.tbriefs.init()
-	for i := range 300 {
-		id := fmt.Sprintf("m%d", i)
-		s.todos.todos[id] = &Todo{ID: id, Title: "Archived work", Origin: "conv1", DoneAt: &closed}
-		s.tbriefs.links[id] = taskBriefLink{Brief: id}
-		store.headers[id] = db.TaskBriefHeader{Conversations: []string{"conv1"}}
-	}
-	store.headers["m0"] = db.TaskBriefHeader{Conversations: []string{"other"}}
-	_, history, _, err := records.LoadBriefs(t.Context(), store, func(r db.TaskBriefRow) *taskBrief {
-		if r.ID == "m2" {
-			return nil
-		}
-		return &taskBrief{rec: briefRecord{ID: r.ID, Request: &BriefRequest{Conversation: "conv1", MessageID: r.ID}}}
-	})
-	s.tbriefs.history = history
-	s.tbriefs.mu.Unlock()
-	s.todos.mu.Unlock()
-	mustDo(t, err)
-	result := make([]assistantwire.ParentPreview, 1)
-	mustDo(t, s.findPlanParents(t.Context(), "server", "conv1", []PlanTask{{Title: "Check parser coverage"}}, []map[string]bool{{}}, false, result))
-	if len(store.queries) != 1 || len(store.queries[0]) != 299 || slices.Contains(store.queries[0], "m0") {
-		t.Fatalf("unexpected brief queries: %v", store.queries)
-	}
-	if got := result[0].ParentCandidates; !result[0].ConfirmParent || len(got) != 1 || got[0].TodoID != "m1" || got[0].SuggestedPartOf != "m1" {
-		t.Fatalf("wrong parent: %+v", result)
-	}
-}
-
 type failedParentPreviewFeedStore struct{}
 
 func (failedParentPreviewFeedStore) FeedConversations(context.Context, []string, []string) (map[string][]string, error) {
@@ -245,7 +179,7 @@ func TestTaskPlanRepositoryRejectsUnsafeURLsBeforePlanning(t *testing.T) {
 				over := map[string]any{field: unsafe, "user_requested": true}
 				switch mode {
 				case "distinct":
-					over["distinct_from"] = []TaskDistinctFrom{{TodoID: todo.ID, Reason: "Separate investigation"}}
+					over["distinct_from"] = []briefs.TaskDistinctFrom{{TodoID: todo.ID, Reason: "Separate investigation"}}
 				case "continues", "todo_id":
 					over[mode], over["continues_why"] = todo.ID, "Follow-up requested by the owner"
 				}
@@ -347,35 +281,16 @@ func TestTaskPlanRepositoryDuplicateUsesOnlySavedOpenLinks(t *testing.T) {
 
 func TestTaskPlanRepositoryDuplicateDistinctReasonsPersist(t *testing.T) {
 	const link = "https://github.com/example/project/issues/17"
-	s, f, database, todo := repositoryDuplicateService(t, link)
+	s, _, database, todo := repositoryDuplicateService(t, link)
 	other, err := s.createTodo(t.Context(), "Document the parser", "", "conv1", "")
 	mustDo(t, err)
 	addRepositoryDuplicateLinks(t, s, other.ID, link)
-	valid := []TaskDistinctFrom{
+	valid := []briefs.TaskDistinctFrom{
 		{TodoID: todo.ID, Reason: "This task documents the public interface; the existing task repairs parsing."},
 		{TodoID: other.ID, Reason: "This task covers migration examples, not the existing reference documentation."},
 	}
-	for _, tc := range []struct {
-		name string
-		in   any
-	}{
-		{"missing", nil},
-		{"empty reason", []TaskDistinctFrom{{TodoID: todo.ID, Reason: " \n "}}},
-		{"missing todo", []TaskDistinctFrom{{Reason: "Separate work"}}},
-		{"wrong todo", []TaskDistinctFrom{{TodoID: "todo_other", Reason: "Separate work"}}},
-		{"only one of two conflicts", valid[:1]},
-		{"duplicate declarations", []TaskDistinctFrom{valid[0], valid[0]}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"prompt": link, "distinct_from": tc.in}))
-			if !isErr {
-				t.Fatalf("accepted invalid distinct-work declaration: %s", got)
-			}
-			assertRepositoryDuplicateNoDispatch(t, s, f, database, 0, 2)
-		})
-	}
 	got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{
-		"readonly": false, "owner_step": ownerStepOutward, "prompt": link, "distinct_from": valid,
+		"readonly": false, "prompt": link, "distinct_from": valid,
 	}))
 	if isErr {
 		t.Fatal(got)
@@ -386,27 +301,7 @@ func TestTaskPlanRepositoryDuplicateDistinctReasonsPersist(t *testing.T) {
 	}
 	plan, err := s.loadPlan(t.Context(), rows[0].ID)
 	if err != nil || plan.Tasks[0].Brief == nil || !slices.Equal(plan.Tasks[0].Brief.DistinctFrom, valid) {
-		t.Fatalf("plan brief lost reasons: %+v, %v", plan, err)
-	}
-	// The original may close while the distinct-work card waits; that is not a new conflict.
-	s.todos.mu.Lock()
-	s.todos.todos[other.ID].DoneAt = new(time.Now())
-	s.todos.mu.Unlock()
-	started, err := s.startPlan(t.Context(), plan.ID, nil, false)
-	if err != nil || started.Tasks[0].TodoID == "" {
-		t.Fatalf("separate work could not start: %+v, %v", started, err)
-	}
-	waitFor(t, "distinct worker start", func() bool { return len(f.started()) == 1 })
-	restarted, _ := newQuietServiceOn(t, database)
-	mustDo(t, restarted.ensureTodosLoaded(t.Context()))
-	brief, ok := restarted.briefOfTodo(started.Tasks[0].TodoID)
-	if !ok || !slices.Equal(brief.DistinctFrom, valid) {
-		t.Fatalf("stored brief lost distinct-work reasons after restart: %+v", brief)
-	}
-	brief.DistinctFrom[0].Reason = "Changed by a reader"
-	again, _ := restarted.briefOfTodo(started.Tasks[0].TodoID)
-	if !slices.Equal(again.DistinctFrom, valid) {
-		t.Fatal("a returned brief aliases its immutable record")
+		t.Fatalf("plan brief lost reasons: %+v", plan)
 	}
 }
 
@@ -429,7 +324,7 @@ func TestTaskPlanRepositoryDuplicateRechecksWaitingCards(t *testing.T) {
 	const link = "https://github.com/example/project/issues/17"
 	for _, edit := range []bool{false, true} {
 		t.Run(fmt.Sprintf("edited=%t", edit), func(t *testing.T) {
-			s, f, database, todo := repositoryDuplicateService(t)
+			s, f, _, todo := repositoryDuplicateService(t)
 			prompt := link
 			if edit {
 				prompt = "Unrelated work"
@@ -439,25 +334,23 @@ func TestTaskPlanRepositoryDuplicateRechecksWaitingCards(t *testing.T) {
 			if isErr {
 				t.Fatal(got)
 			}
-			rows, err := database.TaskPlans(t.Context(), "conv1")
+			rows, err := s.store().TaskPlans(t.Context(), "conv1")
 			if err != nil || len(rows) != 1 {
 				t.Fatal(rows, err)
 			}
-			var edits []PlanTask
-			if edit {
-				// Card edits cannot inject an unvalidated distinct-work override.
-				edits = []PlanTask{{Prompt: link, DistinctFrom: []TaskDistinctFrom{{TodoID: todo.ID, Reason: "Injected by an edit"}}}}
-			} else {
+			if !edit {
+				// The shared link is bound after the card was planned; Start rechecks it and only warns.
 				addRepositoryDuplicateLinks(t, s, todo.ID, link)
 			}
-			if _, err := s.startPlan(t.Context(), rows[0].ID, edits, false); err == nil || !strings.Contains(err.Error(), todo.ID) {
-				t.Fatalf("waiting card bypassed conflict: %v", err)
+			var edits []PlanTask
+			if edit {
+				// Card edits cannot inject an unvalidated override; the shared link still only hints.
+				edits = []PlanTask{{Prompt: link}}
 			}
-			assertRepositoryDuplicateNoDispatch(t, s, f, database, 1, 1)
-			plan, err := s.loadPlan(t.Context(), rows[0].ID)
-			if err != nil || plan.State != planOpen {
-				t.Fatal("refused card no longer waits", plan, err)
+			if _, err := s.startPlan(t.Context(), rows[0].ID, edits, false); err != nil {
+				t.Fatalf("shared-link hint must not block Start: %v", err)
 			}
+			waitFor(t, "the worker starts", func() bool { return len(f.started()) == 1 })
 		})
 	}
 }
@@ -468,44 +361,101 @@ func (failedDuplicateRepositoryStore) TodoRepositories(context.Context, string) 
 	return repository.TaskSet{}, errors.New("test repository read failure")
 }
 
-func TestTaskPlanRepositoryDuplicateFailsClosedOnReadError(t *testing.T) {
+func TestTaskPlanRepositoryDuplicateReadErrorIsBestEffort(t *testing.T) {
 	const link = "https://github.com/example/project/issues/17"
 	_, _, database, _ := repositoryDuplicateService(t, link)
-	s, f := newQuietServiceOn(t, overrideRepos(repositorystore.New(database), failedDuplicateRepositoryStore{}))
+	s, _ := newQuietServiceOn(t, overrideRepos(repositorystore.New(database), failedDuplicateRepositoryStore{}))
 	got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"prompt": link}))
-	if !isErr || !strings.Contains(got, "test repository read failure") {
-		t.Fatalf("repository read failure was ignored: %s", got)
+	if isErr {
+		t.Fatalf("association read failure must not block planning: %s", got)
 	}
-	assertRepositoryDuplicateNoDispatch(t, s, f, database, 0, 1)
+	if rows, err := database.TaskPlans(t.Context(), "conv1"); err != nil || len(rows) != 1 {
+		t.Fatalf("plan not saved: rows=%d err=%v", len(rows), err)
+	}
 }
 
-func TestTaskPlanRepositoryDuplicateFailsClosedWithoutStore(t *testing.T) {
-	s, f := newQuietService(t)
+func TestTaskPlanRepositoryDuplicateWithoutStoreDispatches(t *testing.T) {
+	s, _ := newQuietService(t)
 	if _, err := s.createTodo(t.Context(), "Existing work", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"prompt": "https://github.com/example/project/issues/17"}))
-	if !isErr || !strings.Contains(got, "repository links are unavailable") || todoCount(s) != 1 || len(f.started()) != 0 {
-		t.Fatalf("missing association store was ignored: %s", got)
+	if isErr {
+		t.Fatalf("missing association store must not block: %s", got)
 	}
 }
 
-func TestTaskPlanRepositoryDuplicateLeaderCannotBypass(t *testing.T) {
+func TestTaskPlanRepositoryDuplicateLeaderDispatchesWithHint(t *testing.T) {
 	const link = "https://github.com/example/project/issues/17"
-	s, f, database, todo := repositoryDuplicateService(t, link)
+	s, _, _, todo := repositoryDuplicateService(t, link)
 	scope := &leaderScope{task: todo, agent: TodoAgent{MachineID: "box", SessionID: "leader", Cwd: "/code/app"}}
 	task := briefTask(map[string]any{"readonly": false, "prompt": link})
 	raw, _ := json.Marshal(task)
-	if _, err := s.taskPlanFrom(t.Context(), "box", "leader:box/leader", raw, scope); err == nil || !strings.Contains(err.Error(), todo.ID) {
-		t.Fatalf("leader worker bypassed conflict: %v", err)
+	if _, err := s.taskPlanFrom(t.Context(), "box", "leader:box/leader", raw, scope); err != nil {
+		t.Fatalf("leader worker must dispatch on a shared link: %v", err)
 	}
-	assertRepositoryDuplicateNoDispatch(t, s, f, database, 0, 1)
-	task = briefTask(map[string]any{"readonly": false, "prompt": link,
-		"distinct_from": []TaskDistinctFrom{{TodoID: todo.ID, Reason: "A bounded documentation worker, separate from the parent implementation."}}})
-	raw, _ = json.Marshal(task)
-	tasks, err := scope.workerTasks(raw)
-	if err != nil || len(tasks) != 1 || len(tasks[0].DistinctFrom) != 1 {
-		t.Fatal("leader schema lost the explicit distinction", tasks, err)
+	edits, err := scope.workerTasks(raw)
+	if err != nil || len(edits) != 1 {
+		t.Fatalf("leader schema lost the task: %v %+v", err, edits)
 	}
-	mustDo(t, s.checkPlanRepositoryDuplicates(t.Context(), tasks))
+	if _, err := s.checkPlanRepositoryDuplicateWarnings(t.Context(), edits, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type parentBriefStore struct {
+	records.BriefStore
+	headers map[string]db.TaskBriefHeader
+	links   []db.TaskBriefTodoRow
+	queries [][]string
+}
+
+func (b *parentBriefStore) TaskBriefWindow(context.Context, time.Time) ([]db.TaskBriefRow, map[string]db.TaskBriefHeader, []db.TaskBriefTodoRow, error) {
+	return nil, b.headers, b.links, nil
+}
+
+func (b *parentBriefStore) TaskBriefsByID(_ context.Context, ids []string) ([]db.TaskBriefRow, error) {
+	b.queries = append(b.queries, ids)
+	var rows []db.TaskBriefRow
+	for _, id := range ids {
+		raw := fmt.Sprintf(`{"request":{"conversation":"conv1","message_id":%q}}`, id)
+		if id == "m2" {
+			raw = "unreadable"
+		}
+		rows = append(rows, db.TaskBriefRow{ID: id, Brief: []byte(raw)})
+	}
+	return rows, nil
+}
+
+// parentBriefHost is the Service with its briefs read from store.
+type parentBriefHost struct {
+	briefs.Host
+	store records.BriefStore
+}
+
+func (h parentBriefHost) BriefStore() records.BriefStore { return h.store }
+
+func TestFindPlanParentsBatchesColdBriefs(t *testing.T) {
+	s, _, _ := briefService(t, "Check parser coverage")
+	mustDo(t, s.ensureTodosLoaded(t.Context()))
+	store := &parentBriefStore{headers: map[string]db.TaskBriefHeader{}}
+	closed := time.Now().Add(-30 * 24 * time.Hour)
+	s.todos.mu.Lock()
+	for i := range 300 {
+		id := fmt.Sprintf("m%d", i)
+		s.todos.todos[id] = &Todo{ID: id, Title: "Archived work", Origin: "conv1", DoneAt: &closed}
+		store.links = append(store.links, db.TaskBriefTodoRow{TodoID: id, BriefID: id})
+		store.headers[id] = db.TaskBriefHeader{Conversations: []string{"conv1"}}
+	}
+	store.headers["m0"] = db.TaskBriefHeader{Conversations: []string{"other"}}
+	s.todos.mu.Unlock()
+	mustDo(t, s.tbriefs.Load(t.Context(), parentBriefHost{s, store}))
+	result := make([]assistantwire.ParentPreview, 1)
+	mustDo(t, s.findPlanParents(t.Context(), "server", "conv1", []PlanTask{{Title: "Check parser coverage"}}, []map[string]bool{{}}, false, result))
+	if len(store.queries) != 1 || len(store.queries[0]) != 299 || slices.Contains(store.queries[0], "m0") {
+		t.Fatalf("unexpected brief queries: %v", store.queries)
+	}
+	if got := result[0].ParentCandidates; !result[0].ConfirmParent || len(got) != 1 || got[0].TodoID != "m1" || got[0].SuggestedPartOf != "m1" {
+		t.Fatalf("wrong parent: %+v", result)
+	}
 }

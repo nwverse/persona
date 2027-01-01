@@ -54,7 +54,18 @@ type Service struct {
 	receipts       map[string]writeReceipt
 	receiptOrder   []string
 	inFlightWrites map[string]*inFlightWrite
+
+	// keyNoticeState explains why stored credentials stay locked after Init:
+	// "" (usable or no ciphertext), keyNoticeMissing (no managed key),
+	// keyNoticeUnavailable (hub read failed, retry later) or keyNoticeInvalid.
+	keyNoticeState string
 }
+
+const (
+	keyNoticeMissing     = "missing"
+	keyNoticeUnavailable = "unavailable"
+	keyNoticeInvalid     = "invalid"
+)
 
 type pollerHandle struct {
 	cancel context.CancelFunc
@@ -260,7 +271,14 @@ func (s *Service) newFeishuClient(appID, appSecret, domain string) *feishu.Clien
 	return feishu.NewClient(appID, appSecret, domain)
 }
 
-func (s *Service) ensureKeyRing(ctx context.Context) error {
+// ensureKeyRing loads the hub-managed key. With allowCreate=false it only
+// reads an existing key: when ciphertext is present and the key is missing or
+// the hub is unreachable it never provisions a replacement. allowCreate=true
+// is reserved for an explicit owner action that supplies new credentials
+// (re-entering a bot secret or starting registration/calendar auth); a new
+// key then protects the newly entered values while untouched ciphertext stays
+// sealed and locked.
+func (s *Service) ensureKeyRing(ctx context.Context, allowCreate bool) error {
 	s.mu.Lock()
 	st := s.store
 	eh := s.extHub
@@ -271,16 +289,145 @@ func (s *Service) ensureKeyRing(ctx context.Context) error {
 	if eh == nil {
 		return nil
 	}
-	kr, err := store.EnsureKeyRing(ctx, hubSecretAdapter{secrets: eh.Secrets()}, "")
-	if err != nil {
-		return err
-	}
-	if kr != nil {
-		if serr := st.SetKeyRing(kr); serr != nil {
-			s.logf("feishu-bots: keyring setup warning: %v", serr)
+	adapter := hubSecretAdapter{secrets: eh.Secrets()}
+	var kr *store.KeyRing
+	if allowCreate {
+		var err error
+		kr, err = store.EnsureKeyRing(ctx, adapter, "")
+		if err != nil {
+			s.setKeyNotice(keyNoticeUnavailable)
+			return err
+		}
+	} else {
+		var found bool
+		var err error
+		kr, found, err = store.ReadKeyRing(ctx, adapter, "")
+		if err != nil {
+			s.setKeyNotice(keyNoticeUnavailable)
+			return err
+		}
+		if !found {
+			s.setKeyNotice(keyNoticeMissing)
+			return nil
 		}
 	}
+	if kr != nil {
+		s.attachKeyRing(st, kr)
+		s.afterKeyRingLoaded(st)
+	}
 	return nil
+}
+
+// attachKeyRing loads kr into st and records the resulting lock state. A wrong
+// key leaves the affected records quarantined and their ciphertext untouched.
+// It does not start runners or recovery; callers do that once the service is wired.
+func (s *Service) attachKeyRing(st *store.Store, kr *store.KeyRing) {
+	if serr := st.SetKeyRing(kr); serr != nil {
+		s.logf("feishu-bots: keyring setup warning: %v", serr)
+	}
+	if st.HasLockedCiphertext() {
+		s.setKeyNotice(keyNoticeInvalid)
+		return
+	}
+	s.setKeyNotice("")
+}
+
+// afterKeyRingLoaded starts runners and recovery once a key is attached.
+// Recovery helpers skip each still-locked record individually, so a partially
+// unlocking key must not hold back the bots that do open.
+func (s *Service) afterKeyRingLoaded(st *store.Store) {
+	s.syncAllRunners()
+	s.startRecoveryLoops(st)
+}
+
+// initReadKeyRing is the strictly read-only key lookup used during Init.
+func (s *Service) initReadKeyRing(ctx context.Context, st *store.Store, extHub *ext.Hub) {
+	kr, found, err := store.ReadKeyRing(ctx, hubSecretAdapter{secrets: extHub.Secrets()}, "")
+	if err != nil {
+		s.logf("feishu-bots: read managed key failed: %v", err)
+		s.setKeyNotice(keyNoticeUnavailable)
+		return
+	}
+	if !found {
+		s.setKeyNotice(keyNoticeMissing)
+		return
+	}
+	s.attachKeyRing(st, kr)
+}
+
+// initEnsureKeyRing provisions the managed key for legacy plaintext-only
+// credentials and migrates them to ciphertext. It is never used when sealed
+// ciphertext already exists.
+func (s *Service) initEnsureKeyRing(ctx context.Context, st *store.Store, extHub *ext.Hub) {
+	kr, err := store.EnsureKeyRing(ctx, hubSecretAdapter{secrets: extHub.Secrets()}, "")
+	if err != nil {
+		s.logf("feishu-bots: provision managed key failed: %v", err)
+		s.setKeyNotice(keyNoticeUnavailable)
+		return
+	}
+	if kr != nil {
+		s.attachKeyRing(st, kr)
+	}
+}
+
+func (s *Service) keyNotice() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.keyNoticeState
+}
+
+func (s *Service) setKeyNotice(notice string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keyNoticeState = notice
+}
+
+// retryKeyRing re-reads the managed key after a transient failure or after
+// the retained space was reconnected. It never creates a key.
+func (s *Service) retryKeyRing(ctx context.Context) error {
+	s.mu.Lock()
+	st := s.store
+	eh := s.extHub
+	s.mu.Unlock()
+	if st == nil {
+		return errors.New("feishu-bots: extension is not initialized")
+	}
+	if st.HasKeyRing() && !st.HasLockedCiphertext() {
+		return nil
+	}
+	if eh == nil {
+		s.setKeyNotice(keyNoticeUnavailable)
+		return errors.New("feishu-bots: hub secrets unavailable")
+	}
+	kr, found, err := store.ReadKeyRing(ctx, hubSecretAdapter{secrets: eh.Secrets()}, "")
+	if err != nil {
+		s.setKeyNotice(keyNoticeUnavailable)
+		return err
+	}
+	if !found {
+		s.setKeyNotice(keyNoticeMissing)
+		return nil
+	}
+	s.attachKeyRing(st, kr)
+	s.afterKeyRingLoaded(st)
+	return nil
+}
+
+// startRecoveryLoops resumes meetings, registrations and calendar auth. It is
+// safe to run again after every successful key unlock: poller starts replace
+// the previous handle per bot, and meeting recovery skips records already
+// running and leaves locked bots' records untouched.
+func (s *Service) startRecoveryLoops(st *store.Store) {
+	s.mu.Lock()
+	runCtx := s.ctx
+	mgr := s.meeting
+	s.mu.Unlock()
+	if runCtx == nil || st == nil || mgr == nil {
+		return
+	}
+	go mgr.RecoverActiveMeetings(runCtx, st.ListBots(), s.clientFor)
+	s.resumePendingRegistrations()
+	s.resumePendingCalendarAuths()
 }
 
 // Program wires the Service into Persona's official Go extension SDK.
@@ -332,20 +479,24 @@ func (s *Service) init(ctx context.Context, in *ext.Init, extHub *ext.Hub) (map[
 	if fallbackKey == "" {
 		fallbackKey = ext.Env().Secrets[store.SecretKeyName]
 	}
-	if fallbackKey != "" {
-		if kr, kerr := store.NewKeyRing(fallbackKey); kerr == nil {
-			if serr := st.SetKeyRing(kr); serr != nil {
-				s.logf("feishu-bots: keyring setup warning: %v", serr)
-			}
-		} else {
-			s.logf("feishu-bots: invalid bot_secrets_key: %v", kerr)
-		}
-	} else if st.HasSealedSecrets() && extHub != nil {
-		if kr, kerr := store.EnsureKeyRing(ctx, hubSecretAdapter{secrets: extHub.Secrets()}, ""); kerr == nil && kr != nil {
-			if serr := st.SetKeyRing(kr); serr != nil {
-				s.logf("feishu-bots: keyring setup warning: %v", serr)
-			}
-		}
+	// A valid owner-entered key takes precedence. Otherwise the decision is
+	// based on real ciphertext: any sealed credential means the managed key is
+	// only read (a missing key and a failed read stay distinct and never
+	// provision a replacement while the retained space must stay pristine).
+	// Legacy plaintext-only credentials still get a managed key provisioned and
+	// migrated to ciphertext, as before this change.
+	hasCiphertext := st.HasLockedCiphertext()
+	hasCredentials := st.HasCredentials()
+	manualKR, manualErr := store.NewKeyRing(fallbackKey)
+	switch {
+	case manualErr == nil:
+		s.attachKeyRing(st, manualKR)
+	case hasCiphertext && extHub != nil:
+		s.initReadKeyRing(ctx, st, extHub)
+	case !hasCiphertext && hasCredentials && extHub != nil:
+		s.initEnsureKeyRing(ctx, st, extHub)
+	case strings.TrimSpace(fallbackKey) != "":
+		s.setKeyNotice(keyNoticeInvalid)
 	}
 
 	if hubURL == "" || hubToken == "" {
@@ -395,9 +546,12 @@ func (s *Service) init(ctx context.Context, in *ext.Init, extHub *ext.Hub) (map[
 	s.mu.Unlock()
 
 	s.syncAllRunners()
-	go mgr.RecoverActiveMeetings(runCtx, st.ListBots(), s.clientFor)
-	s.resumePendingRegistrations()
-	s.resumePendingCalendarAuths()
+	// With no keyring at all and ciphertext present, stay fully locked so the
+	// retained space stays pristine. Once a key is available (even if it only
+	// opens some bots), startup recovery runs and skips locked records per item.
+	if st.HasKeyRing() || !st.HasLockedCiphertext() {
+		s.startRecoveryLoops(st)
+	}
 	go s.dynamicJoinPollLoop(runCtx)
 
 	return nil, nil
@@ -417,27 +571,35 @@ func (s *Service) syncAllRunners() {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.store != st {
+		s.mu.Unlock()
 		return
 	}
+	mgr := s.meeting
+	var stoppedBotIDs []string
 	for id, r := range s.runners {
 		next, ok := want[id]
 		if !ok || r.appID != next.AppID || r.appSecret != next.AppSecret || r.domain != next.Domain {
 			r.cancel()
 			delete(s.runners, id)
+			stoppedBotIDs = append(stoppedBotIDs, id)
 		} else {
 			r.setConfig(next)
 		}
 	}
-	if s.ctx == nil {
-		return
-	}
-	for id, cfg := range want {
-		if _, exists := s.runners[id]; exists {
-			continue
+	if s.ctx != nil {
+		for id, cfg := range want {
+			if _, exists := s.runners[id]; exists {
+				continue
+			}
+			s.startRunnerLocked(cfg)
 		}
-		s.startRunnerLocked(cfg)
+	}
+	s.mu.Unlock()
+	for _, id := range stoppedBotIDs {
+		if mgr != nil {
+			mgr.StopBot(id)
+		}
 	}
 }
 
@@ -482,6 +644,13 @@ func (s *Service) startRunnerLocked(cfg store.BotConfig) {
 	}()
 }
 
+func (s *Service) stopBotMeetings(botID string) {
+	_, _, mgr := s.snapshotDeps()
+	if mgr != nil {
+		mgr.StopBot(botID)
+	}
+}
+
 func (s *Service) currentRunner(botID string) *botRunner {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -489,7 +658,10 @@ func (s *Service) currentRunner(botID string) *botRunner {
 }
 
 func (s *Service) clientFor(bot store.BotConfig) *feishu.Client {
-	if r := s.currentRunner(bot.ID); r != nil {
+	if r := s.currentRunner(bot.ID); r != nil &&
+		strings.TrimSpace(r.appID) == strings.TrimSpace(bot.AppID) &&
+		strings.TrimSpace(r.appSecret) == strings.TrimSpace(bot.AppSecret) &&
+		strings.TrimSpace(r.domain) == strings.TrimSpace(bot.Domain) {
 		return r.client
 	}
 	if bot.AppID == "" || bot.AppSecret == "" || store.IsSealed(bot.AppSecret) {
@@ -630,10 +802,10 @@ func (s *Service) onFeishuPayload(ctx context.Context, runner *botRunner, payloa
 	case "vc.bot.meeting_ended_v1":
 		if ev, err := feishu.ParseMeetingEndedEvent(env.Event); err == nil && mgr != nil {
 			if ev.MeetingID != "" {
-				mgr.OnMeetingEnded(ev.MeetingID)
+				mgr.OnMeetingEndedForBot(botID, ev.MeetingID)
 			}
 			if ev.MeetingNo != "" {
-				mgr.OnMeetingEnded(ev.MeetingNo)
+				mgr.OnMeetingEndedForBot(botID, ev.MeetingNo)
 			}
 		}
 		return nil, nil
@@ -649,13 +821,15 @@ func (s *Service) onFeishuPayload(ctx context.Context, runner *botRunner, payloa
 			botOpenID := runner.info.OpenID
 			botAppName := runner.info.AppName
 			runner.chatMu.Unlock()
-			for _, ev := range evs {
-				if ev.MeetingID == "" {
-					continue
+			events := append([]feishu.MeetingActivityEvent(nil), evs...)
+			go func() {
+				for _, ev := range events {
+					if ev.MeetingID == "" {
+						continue
+					}
+					mgr.OnMeetingActivity(botID, botOpenID, botAppName, ev)
 				}
-				evCopy := ev
-				go mgr.OnMeetingActivity(botID, botOpenID, botAppName, evCopy)
-			}
+			}()
 		}
 		return nil, nil
 
@@ -718,7 +892,7 @@ func (s *Service) handleMessageEvent(runner *botRunner, ev feishu.MessageEvent) 
 	}
 
 	isDM := ev.Message.ChatType == "p2p"
-	isOwner := cfg.OwnerOpenID == "" || senderOpenID == cfg.OwnerOpenID
+	isOwner := ev.Sender.SenderType == "user" && strings.TrimSpace(cfg.OwnerOpenID) != "" && senderOpenID == cfg.OwnerOpenID
 
 	// Slash commands (always owner-only).
 	if isOwner && (isDM || mentionedBot) && strings.HasPrefix(text, "/") {
@@ -982,10 +1156,7 @@ func (s *Service) runInteractiveTurn(cfg store.BotConfig, runner *botRunner, ev 
 		}
 	})
 	if err != nil {
-		errMsg := err.Error()
-		if ev.Message.ChatType != "p2p" {
-			errMsg = proactive.SanitizeOutbound(errMsg)
-		}
+		errMsg := proactive.SanitizeOutbound(err.Error())
 		errCard := feishu.BuildMarkdownCard(cfg.Name+" · 处理失败", "red", "执行失败："+clipText(errMsg, 800))
 		if progressMsgID != "" {
 			_ = runner.client.UpdateCard(ctx, progressMsgID, errCard)
@@ -1034,7 +1205,7 @@ func (s *Service) runProactiveTurn(cfg store.BotConfig, runner *botRunner, chat 
 
 	answer, err := s.executeConversationTurn(ctx, cfg, routeKey, prompt, msgID, nil)
 	if err != nil {
-		s.logf("feishu-bots [%s]: proactive (%s) failed: %v", cfg.ID, mr.Mode, err)
+		s.logf("feishu-bots [%s]: proactive (%s) failed: %s", cfg.ID, mr.Mode, proactive.SanitizeOutbound(err.Error()))
 		return
 	}
 	sanitized := proactive.SanitizeOutbound(answer)
@@ -1228,9 +1399,13 @@ func (s *Service) executeConversationTurn(ctx context.Context, cfg store.BotConf
 	if cfg.RouteMode != store.RouteNewEach && st != nil {
 		if existing, ok := st.GetSession(cfg.ID, routeKey); ok && existing.SessionID != "" {
 			ref := hub.SessionRef{MachineID: existing.MachineID, SessionID: existing.SessionID}
-			if err := hc.SendMessage(ctx, ref, prompt, clientMsgID); err == nil {
+			sendClientMsgID := clientMsgID
+			if sendClientMsgID == "" {
+				sendClientMsgID = "feishubots-" + cfg.ID + "-" + store.NewID("m")
+			}
+			if err := hc.SendMessage(ctx, ref, prompt, sendClientMsgID); err == nil {
 				_ = st.SaveSession(existing)
-				return hc.WaitForAnswer(ctx, ref, clientMsgID, 2*time.Second, onProgress)
+				return hc.WaitForAnswer(ctx, ref, sendClientMsgID, 2*time.Second, onProgress)
 			}
 			// Fall through to open a fresh isolated conversation if the old session expired.
 		}

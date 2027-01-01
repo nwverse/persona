@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,84 +14,28 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestListHomeAliasRefreshesAfterExpiry(t *testing.T) {
-	root := t.TempDir()
-	before, after := filepath.Join(root, "before"), filepath.Join(root, "after")
-	for _, dir := range []string{before, after} {
-		if err := os.Mkdir(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	home := filepath.Join(root, "home")
-	pointLink := func(target string) {
-		t.Helper()
-		if err := os.Remove(home); err != nil && !errors.Is(err, os.ErrNotExist) {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(target, home); err != nil {
-			t.Fatal(err)
-		}
-	}
-	pointLink(before)
-	var cache listHomeAlias
-	now := time.Now()
-	calls := 0
-	lookup := func(path string) string {
-		calls++
-		return realHome(path)
-	}
-	first, err := localpath.EvalPathLinks(before)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := localpath.EvalPathLinks(after)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := cache.resolve(home, now, lookup); got != first {
-		t.Fatalf("initial home alias = %q, want %q", got, first)
-	}
-	pointLink(after)
-	if got := cache.resolve(home, now.Add(listHomeAliasTTL-time.Nanosecond), lookup); got != first || calls != 1 {
-		t.Fatalf("home alias before expiry = %q with %d resolutions, want %q with one", got, calls, first)
-	}
-	if got := cache.resolve(home, now.Add(listHomeAliasTTL), lookup); got != second || calls != 2 {
-		t.Fatalf("home alias at expiry = %q with %d resolutions, want %q with two", got, calls, second)
-	}
-}
-
-func TestListHomeAliasCachesEmptyResolution(t *testing.T) {
-	var cache listHomeAlias
-	now := time.Now()
-	home := t.TempDir()
-	calls := 0
-	lookup := func(string) string {
-		calls++
-		return ""
-	}
-	cache.resolve(home, now, lookup)
-	cache.resolve(home, now.Add(time.Second), lookup)
-	if calls != 1 {
-		t.Fatalf("resolved an unchanged home %d times before expiry, want one", calls)
-	}
-}
-
 func TestCodexListPassSkipsPathLookupsWithEmptyBlocklist(t *testing.T) {
-	n := &Node{home: t.TempDir(), codices: newCodexRegistry()}
-	pass := newCodexListPass()
+	n := &Node{home: t.TempDir(), codexPool: codexdaemon.NewRegistry()}
+	n.bindCodex()
+	pass := newListRound()
 	calls := 0
-	pass.evalPath = func(path string) (string, error) {
+	pass.fs.evalPath = func(path string) (string, error) {
 		calls++
 		return filepath.EvalSymlinks(path)
 	}
 	for range 3 {
 		for _, home := range []string{n.codexHome(), filepath.Join(n.home, "other")} {
-			if n.codexDirBlockedIn(home, pass) {
+			if n.codexPool.DirBlocked(home, pass.files().realPath) {
 				t.Fatalf("empty blocklist denied %q", home)
 			}
 		}
@@ -101,10 +46,11 @@ func TestCodexListPassSkipsPathLookupsWithEmptyBlocklist(t *testing.T) {
 }
 
 func TestCodexListPassRefreshesDefaultHomeBetweenRounds(t *testing.T) {
-	n := &Node{home: t.TempDir(), codices: newCodexRegistry()}
+	n := &Node{home: t.TempDir(), codexPool: codexdaemon.NewRegistry()}
+	n.bindCodex()
 	before, after, legacy := t.TempDir(), t.TempDir(), t.TempDir()
-	n.codices.config.LegacyHome = canonicalCodexHome(legacy, n.home)
-	n.codices.blockedDirs = []string{before, after, legacy}
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: canonicalCodexHome(legacy, n.home)})
+	n.codexPool.SetBlockedDirs([]string{before, after, legacy})
 	defaultHome := n.codexHome()
 	pointLink := func(target string) {
 		t.Helper()
@@ -120,9 +66,9 @@ func TestCodexListPassRefreshesDefaultHomeBetweenRounds(t *testing.T) {
 	}
 	for _, target := range []string{before, after} {
 		pointLink(target)
-		pass := newCodexListPass()
+		pass := newListRound()
 		calls := 0
-		pass.evalPath = func(path string) (string, error) {
+		pass.fs.evalPath = func(path string) (string, error) {
 			if path == defaultHome {
 				calls++
 			}
@@ -131,7 +77,7 @@ func TestCodexListPassRefreshesDefaultHomeBetweenRounds(t *testing.T) {
 		for range 3 {
 			for _, dir := range []string{before, after, legacy} {
 				want := dir != target && dir != legacy
-				if got := n.codexDirBlockedIn(dir, pass); got != want || got != n.codexDirBlocked(dir) {
+				if got := n.codexPool.DirBlocked(dir, pass.files().realPath); got != want || got != n.codexPool.DirBlocked(dir, nil) {
 					t.Fatalf("block decision for %q with default %q = %t, want %t", dir, target, got, want)
 				}
 			}
@@ -160,9 +106,9 @@ func TestListPassSharesGuestPathsAcrossSessionChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := map[string]int{}
-	newPass := func() *codexListPass {
-		pass := newCodexListPass()
-		pass.evalPath = func(path string) (string, error) {
+	newPass := func() *listRound {
+		pass := newListRound()
+		pass.fs.evalPath = func(path string) (string, error) {
 			calls[path]++
 			return filepath.EvalSymlinks(path)
 		}
@@ -170,10 +116,10 @@ func TestListPassSharesGuestPathsAcrossSessionChecks(t *testing.T) {
 	}
 	pass := newPass()
 	for _, cwd := range []string{roomCwd, nestedCwd, roomCwd} {
-		if !n.roomStateIn(sessionState{Cwd: cwd}, pass) {
+		if !n.guestPaths(pass).RoomFor("", cwd) {
 			t.Fatalf("%q was not recognized as a room", cwd)
 		}
-		guest, room, _, _, _ := n.guestSessionInfoLookup("", cwd, false, pass)
+		guest, room, _, _, _ := n.guests(pass).Lookup("", cwd, false)
 		if !guest || !room {
 			t.Fatalf("guest lookup for %q returned guest=%t, room=%t", cwd, guest, room)
 		}
@@ -189,7 +135,7 @@ func TestListPassSharesGuestPathsAcrossSessionChecks(t *testing.T) {
 	if err := os.Symlink(t.TempDir(), rootLink); err != nil {
 		t.Fatal(err)
 	}
-	if n.roomStateIn(sessionState{Cwd: roomCwd}, newPass()) || calls[rootLink] != 2 {
+	if n.guestPaths(newPass()).RoomFor("", roomCwd) || calls[rootLink] != 2 {
 		t.Fatalf("new pass did not follow the retargeted room root, resolutions: %d", calls[rootLink])
 	}
 }
@@ -208,20 +154,20 @@ func TestGuestLookupChecksTheSessionRecordWithThePass(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	n.state.put(sidA, sessionState{Cwd: roomCwd})
-	n.state.put(sidB, sessionState{Cwd: mkdir(t, filepath.Join(home, "project"))})
+	recordtest.Put(n.state, sidA, recordtest.Row{Cwd: roomCwd})
+	recordtest.Put(n.state, sidB, recordtest.Row{Cwd: mkdir(t, filepath.Join(home, "project"))})
 
-	pass := newCodexListPass()
+	pass := newListRound()
 	resolved := map[string]int{}
-	pass.evalPath = func(path string) (string, error) {
+	pass.fs.evalPath = func(path string) (string, error) {
 		resolved[path]++
 		return filepath.EvalSymlinks(path)
 	}
 	for range 3 {
-		if guest, room, _, _, _ := n.guestSessionInfoLookup(sidA, "", false, pass); !guest || !room {
+		if guest, room, _, _, _ := n.guests(pass).Lookup(sidA, "", false); !guest || !room {
 			t.Fatalf("room session = guest %t, room %t, want both", guest, room)
 		}
-		if guest, _, _, _, _ := n.guestSessionInfoLookup(sidB, "", false, pass); guest {
+		if guest, _, _, _, _ := n.guests(pass).Lookup(sidB, "", false); guest {
 			t.Fatal("an ordinary session was taken for a guest")
 		}
 	}
@@ -229,8 +175,8 @@ func TestGuestLookupChecksTheSessionRecordWithThePass(t *testing.T) {
 		t.Fatalf("resolved the room root %d times in one pass, want one", resolved[rootLink])
 	}
 
-	allocs := testing.AllocsPerRun(20, func() { n.guestSessionInfoLookup(sidB, "", false, pass) })
-	fresh := testing.AllocsPerRun(20, func() { n.guestSessionInfoLookup(sidB, "", false, nil) })
+	allocs := testing.AllocsPerRun(20, func() { n.guests(pass).Lookup(sidB, "", false) })
+	fresh := testing.AllocsPerRun(20, func() { n.guests(nil).Lookup(sidB, "", false) })
 	if allocs*4 > fresh {
 		t.Fatalf("a lookup the pass has answered allocates %.0f times, %.0f without a pass: the session record is not using it", allocs, fresh)
 	}
@@ -238,17 +184,17 @@ func TestGuestLookupChecksTheSessionRecordWithThePass(t *testing.T) {
 
 func BenchmarkGuestLookupInListPass(b *testing.B) {
 	home := b.TempDir()
-	n := &Node{home: home, dir: filepath.Join(home, ".persona"), state: newState()}
+	n := &Node{home: home, dir: filepath.Join(home, ".persona"), state: newRecords()}
 	cwd := filepath.Join(home, "work", "project")
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		b.Fatal(err)
 	}
-	n.state.put(sidB, sessionState{Cwd: cwd})
+	recordtest.Put(n.state, sidB, recordtest.Row{Cwd: cwd})
 	b.ReportAllocs()
 	for b.Loop() {
-		pass := newCodexListPass()
+		pass := newListRound()
 		for range 300 {
-			n.guestSessionInfoLookup(sidB, cwd, false, pass)
+			n.guests(pass).Lookup(sidB, cwd, false)
 		}
 	}
 }
@@ -262,19 +208,18 @@ func TestListPassAssistantChecks(t *testing.T) {
 	const oldID, recentID = "agy-" + agyTestID, "agy-" + agyOtherTestID
 	now := time.Now()
 	for _, id := range []string{oldID, recentID} {
-		n.state.put(id, sessionState{Cwd: cwd, Launcher: agyAgent})
+		recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd, Launcher: agyAgent})
 	}
-	n.modes[recentID] = sessionModes{Mode: proto.ModePlan}
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, agyRuntimeID
-	n.runtimes.setSessions(h, []proto.Session{
+	n.settings.Note(recentID, proto.ModePlan, "", time.Now())
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
+	n.runtimes.SetSessions(h, []proto.Session{
 		{SessionID: oldID, Agent: agyAgent, SourceKind: proto.SourceRuntime, Cwd: cwd, Status: proto.StatusDone, UpdatedAt: now.Add(-2 * offlineWindow)},
 		{SessionID: recentID, Agent: agyAgent, SourceKind: proto.SourceRuntime, Cwd: cwd, Status: proto.StatusDone, UpdatedAt: now, PermissionMode: proto.ModeBypass},
 	})
 	writeTranscript(t, home, cwd, sidA, now.Add(-time.Hour), `{"type":"custom-title","customTitle":"Stopped work"}`,
 		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"`+strings.Repeat("done ", 600)+`"}]}}`)
-	n.state.put(sidA, sessionState{Cwd: room})
+	recordtest.Put(n.state, sidA, recordtest.Row{Cwd: room})
 
 	// A held lock makes a non-assistant row view only. Keep the external process scan out of the fixture.
 	n.agyOutside.Seed(now.Add(time.Hour), map[string]agyinput.OutsideHolder{})
@@ -288,15 +233,15 @@ func TestListPassAssistantChecks(t *testing.T) {
 		t.Fatalf("nil pass did not treat the offline row as an assistant: %+v", row)
 	}
 
-	pass := newCodexListPass()
-	pass.evalPath = func(path string) (string, error) {
+	pass := newListRound()
+	pass.fs.evalPath = func(path string) (string, error) {
 		if path == cwd {
 			return room, nil
 		}
 		return filepath.EvalSymlinks(path)
 	}
 	// Reverse the answer for the offline row so decorateIn leaves it eligible for markStoppedIn.
-	pass.guestDirs().seen[guestDirKey{name: "guest-meeting", cwd: room}] = false
+	pass.guests.Match("guest-meeting", room, pass.ownPersona(n).dirs, sessionassistant.DefaultPathResolver(), identity.NodePath, func(string, []string) bool { return false })
 	if n.runtimeAssistant(recentID) || !n.runtimeAssistantIn(recentID, pass) {
 		t.Fatal("the runtime row should only be an assistant with the pass")
 	}
@@ -329,9 +274,8 @@ func TestListPassAssistantChecksResolvePathsOnce(t *testing.T) {
 	if err := os.Symlink(before, n.dir); err != nil {
 		t.Fatal(err)
 	}
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, agyRuntimeID
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
 	now := time.Now()
 	var runtimes, stopped []proto.Session
 	paths := []string{n.dir, filepath.Dir(legacy), legacy, filepath.Join(n.dir, "guest-meeting"), filepath.Join(before, "guest-meeting")}
@@ -340,16 +284,16 @@ func TestListPassAssistantChecksResolvePathsOnce(t *testing.T) {
 		cwd := mkdir(t, filepath.Join(before, "guest-meeting", id))
 		paths = append(paths, cwd)
 		for _, sid := range []string{id, "agy-" + id} {
-			n.state.put(sid, sessionState{Cwd: cwd})
+			recordtest.Put(n.state, sid, recordtest.Row{Cwd: cwd})
 		}
 		runtimes = append(runtimes, proto.Session{SessionID: "agy-" + id, Agent: agyAgent, Status: proto.StatusDone, UpdatedAt: now})
 		stopped = append(stopped, proto.Session{SessionID: id, Agent: "claude", Status: proto.StatusOffline})
 	}
-	n.runtimes.setSessions(h, runtimes)
+	n.runtimes.SetSessions(h, runtimes)
 	calls := map[string]int{}
-	newPass := func() *codexListPass {
-		pass := newCodexListPass()
-		pass.evalPath = func(path string) (string, error) {
+	newPass := func() *listRound {
+		pass := newListRound()
+		pass.fs.evalPath = func(path string) (string, error) {
 			calls[path]++
 			return filepath.EvalSymlinks(path)
 		}
@@ -398,22 +342,20 @@ func TestListPassAssistantChecksForkableRuntime(t *testing.T) {
 	const id = "paseo-" + sidA
 	now := time.Now()
 	path := writeTranscript(t, home, cwd, sidA, now, `{"type":"custom-title","customTitle":"Runtime work"}`)
-	n.setPath(sidA, path)
-	n.state.put(id, sessionState{Cwd: room})
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, proto.EnginePaseo
-	h.setTranscripts(map[string]string{id: sidA})
-	n.runtimes.setSessions(h, []proto.Session{
-		{SessionID: id, SourceKind: proto.SourceRuntime, Agent: "claude", Cwd: cwd, Status: proto.StatusDone, UpdatedAt: now},
-	})
+	n.localTranscripts.Paths().SetNow(sidA, path)
+	recordtest.Put(n.state, id, recordtest.Row{Cwd: room})
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: proto.EnginePaseo})
+	n.runtimes.TakeSessionList(h, runtimeowner.NewListPush(
+		[]proto.Session{{SessionID: id, SourceKind: proto.SourceRuntime, Agent: "claude", Cwd: cwd, Status: proto.StatusDone, UpdatedAt: now}},
+	).WithExtras(&runtimewire.RowExtras{Transcripts: map[string]string{id: sidA}}), nil)
 
 	if row := byID(n.sessionListIn(t.Context(), false, nil))[id]; row.SessionID != id || row.CanFork {
 		t.Fatalf("nil pass should list the room runtime without fork: %+v", row)
 	}
 	// Make the same pass-local answer visible to the assistant check and the later guest check.
-	pass := newCodexListPass()
-	pass.guestDirs().seen[guestDirKey{name: "guest-meeting", cwd: room}] = false
+	pass := newListRound()
+	pass.guests.Match("guest-meeting", room, pass.ownPersona(n).dirs, sessionassistant.DefaultPathResolver(), identity.NodePath, func(string, []string) bool { return false })
 	if row := byID(n.sessionListIn(t.Context(), false, pass))[id]; row.SessionID != id || !row.CanFork {
 		t.Fatalf("the pass's ordinary transcript-backed runtime should be forkable: %+v", row)
 	}
@@ -435,9 +377,8 @@ func TestListPassGuestDirCanFork(t *testing.T) {
 	}
 	ordinary := mkdir(t, filepath.Join(home, "project"))
 
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, proto.EnginePaseo
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: proto.EnginePaseo})
 	now := time.Now()
 	transcripts := map[string]string{}
 	var sessions []proto.Session
@@ -449,18 +390,17 @@ func TestListPassGuestDirCanFork(t *testing.T) {
 		id := "paseo-" + tc.transcriptID
 		// All transcripts are ordinary, so the guest decision comes from the session's cwd.
 		path := writeTranscript(t, home, ordinary, tc.transcriptID, now, `{"type":"custom-title","customTitle":"Runtime work"}`)
-		n.setPath(tc.transcriptID, path)
-		n.state.put(id, sessionState{Cwd: tc.cwd})
+		n.localTranscripts.Paths().SetNow(tc.transcriptID, path)
+		recordtest.Put(n.state, id, recordtest.Row{Cwd: tc.cwd})
 		transcripts[id] = tc.transcriptID
 		sessions = append(sessions, proto.Session{
 			SessionID: id, SourceKind: proto.SourceRuntime, Agent: "claude", Cwd: tc.cwd, Status: proto.StatusDone, UpdatedAt: now,
 		})
 	}
-	h.setTranscripts(transcripts)
-	n.runtimes.setSessions(h, sessions)
+	n.runtimes.TakeSessionList(h, runtimeowner.NewListPush(sessions).WithExtras(&runtimewire.RowExtras{Transcripts: transcripts}), nil)
 
 	plain := byID(n.sessionListIn(t.Context(), false, nil))
-	pass := newCodexListPass()
+	pass := newListRound()
 	cached := byID(n.sessionListIn(t.Context(), false, pass))
 	for _, s := range sessions {
 		id := s.SessionID
@@ -472,7 +412,7 @@ func TestListPassGuestDirCanFork(t *testing.T) {
 	}
 	// The clean walk stops at Alias. Only the resolved walk reaches First/Work.
 	for _, key := range []struct{ dir, part string }{{guestRoot, "Alias"}, {filepath.Dir(first), filepath.Base(first)}} {
-		if !pass.diskNames.Cached(key.dir, key.part) {
+		if !pass.fs.diskNames.Cached(key.dir, key.part) {
 			t.Errorf("list pass did not memoize %q in %q", key.part, key.dir)
 		}
 	}
@@ -493,7 +433,7 @@ func TestListPassAssistantChecksDeletedTranscript(t *testing.T) {
 		}
 	}
 	stamp(now.Add(-time.Hour))
-	row := func(pass *codexListPass) proto.Session {
+	row := func(pass *listRound) proto.Session {
 		t.Helper()
 		s := byID(n.sessionListIn(t.Context(), false, pass))[sidA]
 		if s.Status != proto.StatusOffline {
@@ -507,7 +447,7 @@ func TestListPassAssistantChecksDeletedTranscript(t *testing.T) {
 		t.Fatalf("before deletion the row should be an assistant: %+v", s)
 	}
 	hit, calls := countedPollExistsPass(t, n, at)
-	if !transcriptFileExistsIn(path, hit) || calls[path] != 0 {
+	if !transcriptFileExistsIn(path, hit.files()) || calls[path] != 0 {
 		t.Fatalf("expected a warm existence-cache hit, got %d file probes", calls[path])
 	}
 
@@ -538,14 +478,14 @@ func TestListPassRefreshesScopePathsBetweenRounds(t *testing.T) {
 	}
 	// A missing leaf uses the existing ancestor with its link followed.
 	path := filepath.Join(link, "assistant")
-	pass := newCodexListPass()
+	pass := newListRound()
 	calls := map[string]int{}
-	pass.evalPath = func(path string) (string, error) {
+	pass.fs.evalPath = func(path string) (string, error) {
 		calls[path]++
 		return filepath.EvalSymlinks(path)
 	}
-	first := sessionScopePath(filepath.Join(before, "assistant"))
-	if got := sessionScopePathIn(path, pass); got != first {
+	first := nodeassistant.ScopePath(filepath.Join(before, "assistant"))
+	if got := nodeassistant.ScopePathIn(path, pass.files().evalSymlinks); got != first {
 		t.Fatalf("scope path = %q, want %q", got, first)
 	}
 	if err := os.Remove(link); err != nil {
@@ -554,14 +494,14 @@ func TestListPassRefreshesScopePathsBetweenRounds(t *testing.T) {
 	if err := os.Symlink(after, link); err != nil {
 		t.Fatal(err)
 	}
-	if got := sessionScopePathIn(path+string(filepath.Separator), pass); got != first {
+	if got := nodeassistant.ScopePathIn(path+string(filepath.Separator), pass.files().evalSymlinks); got != first {
 		t.Fatalf("scope path in the same pass = %q, want %q", got, first)
 	}
-	if got := pass.realPath(path); got != first || calls[path] != 1 || calls[link] != 1 {
+	if got := pass.files().realPath(path); got != first || calls[path] != 1 || calls[link] != 1 {
 		t.Fatalf("real path = %q, want %q with one lookup each of the path and its parent, got %d and %d", got, first, calls[path], calls[link])
 	}
-	second := sessionScopePath(filepath.Join(after, "assistant"))
-	if got := sessionScopePathIn(path, newCodexListPass()); got != second {
+	second := nodeassistant.ScopePath(filepath.Join(after, "assistant"))
+	if got := nodeassistant.ScopePathIn(path, newListRound().files().evalSymlinks); got != second {
 		t.Fatalf("scope path in a new pass = %q, want %q", got, second)
 	}
 }
@@ -581,9 +521,9 @@ func TestCodexListPassSharesRolloutStatsWithSort(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := map[string]int{}
-	newPass := func() *codexListPass {
-		pass := newCodexListPass()
-		pass.statPath = func(path string) (os.FileInfo, error) {
+	newPass := func() *listRound {
+		pass := newListRound()
+		pass.fs.statPath = func(path string) (os.FileInfo, error) {
 			calls[path]++
 			return os.Stat(path)
 		}
@@ -591,20 +531,20 @@ func TestCodexListPassSharesRolloutStatsWithSort(t *testing.T) {
 	}
 	pass := newPass()
 	for range 2 {
-		if got, err := resolveCodexRolloutPath(path, pass); err != nil || got != compressed {
+		if got, err := resolveCodexRolloutPath(path, pass.files()); err != nil || got != compressed {
 			t.Fatalf("rollout path = %q, %v, want %q", got, err, compressed)
 		}
 	}
 	// Stat must see the caller's spelling, including a separator that may require a directory.
 	withSeparator := compressed + string(filepath.Separator)
-	_, _ = pass.stat(withSeparator)
+	_, _ = pass.files().stat(withSeparator)
 	if calls[withSeparator] != 1 {
 		t.Fatalf("stat calls for %q = %d, want one", withSeparator, calls[withSeparator])
 	}
 	if err := os.Remove(compressed); err != nil {
 		t.Fatal(err)
 	}
-	if got := newestFirstIn([]string{older, compressed}, pass)[0]; got != compressed {
+	if got := newestFirstIn([]string{older, compressed}, pass.files())[0]; got != compressed {
 		t.Fatalf("newest rollout = %q, want %q from the same pass", got, compressed)
 	}
 	for _, file := range []string{path, compressed, older} {
@@ -615,7 +555,7 @@ func TestCodexListPassSharesRolloutStatsWithSort(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := resolveCodexRolloutPath(path, newPass()); err != nil || got != path || calls[path] != 2 {
+	if got, err := resolveCodexRolloutPath(path, newPass().files()); err != nil || got != path || calls[path] != 2 {
 		t.Fatalf("rollout in a new pass = %q, %v with %d stats, want %q with two", got, err, calls[path], path)
 	}
 }
@@ -626,23 +566,23 @@ func TestCodexListPassSharesInitialDirectoryStamps(t *testing.T) {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	pass := newCodexListPass()
+	pass := newListRound()
 	calls := 0
-	pass.statPath = func(path string) (os.FileInfo, error) {
+	pass.fs.statPath = func(path string) (os.FileInfo, error) {
 		if path == dir {
 			calls++
 		}
 		return os.Stat(path)
 	}
-	first := newMissLookIn(home, pass, false)
-	if stamp := dirStampsIn([]string{dir}, pass)[0]; stamp != first.stamp[len(first.stamp)-1] || calls != 1 {
+	first := newMissLookIn(home, pass.rolloutFacts(), false)
+	if stamp := dirStampsIn([]string{dir}, pass.files())[0]; stamp != first.stamp[len(first.stamp)-1] || calls != 1 {
 		t.Fatalf("initial stamp = %d with %d stats, want %d with one", stamp, calls, first.stamp[len(first.stamp)-1])
 	}
 	at := time.Now().Add(-time.Hour)
 	if err := os.Chtimes(dir, at, at); err != nil {
 		t.Fatal(err)
 	}
-	refreshed := newMissLookIn(home, pass, true)
+	refreshed := newMissLookIn(home, pass.rolloutFacts(), true)
 	if stamp := refreshed.stamp[len(refreshed.stamp)-1]; stamp == first.stamp[len(first.stamp)-1] {
 		t.Fatalf("renewed look reused the initial stamp %d", stamp)
 	}

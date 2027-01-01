@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -29,7 +31,7 @@ func TestCCPluginTakesTheOwnersMessage(t *testing.T) {
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
 	shortPeerWait(t, 2*time.Second)
-	shortPluginWaits(t)
+	shortPluginWaits(n)
 	p := bgTranscript(t, home, home, sidA, "plan")
 	inbox := newFakeInbox(t, p)
 	writeOutsideClaude(t, home, sidA, "claude-desktop", "idle", inbox, nil)
@@ -66,7 +68,7 @@ func TestCCPluginOnlyForTheOwner(t *testing.T) {
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
 	shortPeerWait(t, 2*time.Second)
-	shortPluginWaits(t)
+	shortPluginWaits(n)
 	p := bgTranscript(t, home, home, sidA, "plan")
 	inbox := newFakeInbox(t, p)
 	writeOutsideClaude(t, home, sidA, "cli", "idle", inbox, nil)
@@ -103,7 +105,7 @@ func TestCCPluginFallsBackToTheInbox(t *testing.T) {
 			n, f, home := herdrNode(t)
 			noPaneEnv(t)
 			shortPeerWait(t, 2*time.Second)
-			shortPluginWaits(t)
+			shortPluginWaits(n)
 			p := bgTranscript(t, home, home, sidA, "plan")
 			inbox := newFakeInbox(t, p)
 			writeOutsideClaude(t, home, sidA, "claude-desktop", c.status, inbox, nil)
@@ -226,17 +228,13 @@ func TestCCPluginDesktopEffortReadback(t *testing.T) {
 	poll("high", now)
 	check(sidA, "")
 	poll("max", now.Add(5*time.Millisecond))
-	n.mu.Lock()
-	n.agents[sidA] = host.Agent{Agent: "claude", PaneID: "w1:p2"}
-	n.mu.Unlock()
+	seedLiveAgent(n, sidA, host.Agent{Agent: "claude", PaneID: "w1:p2"})
 	if _, effort := n.modesOf(sidA); effort != "" {
 		t.Fatalf("Desktop effort leaked into terminal pane details: %q", effort)
 	}
-	n.mu.Lock()
-	delete(n.agents, sidA)
-	n.mu.Unlock()
+	deleteLiveAgent(n, sidA)
 	n.ccPlugins.Mu.Lock()
-	n.ccPlugins.Sessions[sidA].EffortSeen = now.Add(-ccPluginStale - time.Second)
+	n.ccPlugins.Sessions[sidA].EffortSeen = now.Add(-peer.PluginStale - time.Second)
 	n.ccPlugins.Mu.Unlock()
 	check(sidA, "")
 
@@ -333,7 +331,7 @@ func TestCCPluginQueuesBusyOwnerMessageAndAbortsTurn(t *testing.T) {
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
 	shortPeerWait(t, 2*time.Second)
-	shortPluginWaits(t)
+	shortPluginWaits(n)
 	p := bgTranscript(t, home, home, sidA, "auto")
 	inbox := newFakeInbox(t, p)
 	inbox.setMode(peerModeBypass) // would reject/hold unattested peer messages in headless desktop mode
@@ -449,7 +447,7 @@ func TestPeerSessionClassHonorsNewerProcessPermissionMode(t *testing.T) {
 		Entrypoint: "claude-desktop-3p",
 		dir:        filepath.Join(home, ".claude", "sessions"),
 	}
-	if got := peerSessionClass(n, proc, sidA); got != peerModeBypass {
+	if got := peerSessionClass(t.Context(), n, proc, sidA); got != peerModeBypass {
 		t.Fatalf("peerSessionClass = %q, want %q", got, peerModeBypass)
 	}
 }
@@ -462,7 +460,7 @@ func TestCCPluginQueuesBehindADialog(t *testing.T) {
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
 	shortPeerWait(t, 2*time.Second)
-	shortPluginWaits(t)
+	shortPluginWaits(n)
 	p := bgTranscript(t, home, home, sidA, "plan")
 	inbox := newFakeInbox(t, p)
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "waiting", inbox, map[string]any{"waitingFor": "permission prompt"})
@@ -492,7 +490,7 @@ func TestCCPluginUnconfirmedRelaySaysWhy(t *testing.T) {
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
 	shortPeerWait(t, 300*time.Millisecond)
-	shortPluginWaits(t)
+	shortPluginWaits(n)
 	p := bgTranscript(t, home, home, sidA, "plan")
 	inbox := newFakeInbox(t, p)
 	inbox.setMode("discard") // read, then nothing: dropped, refused or expired there
@@ -508,7 +506,7 @@ func TestCCPluginUnconfirmedRelaySaysWhy(t *testing.T) {
 	}
 	data := map[string]any{}
 	_ = json.Unmarshal(re.Data, &data)
-	if data["delivered"] != deliveredUnknown || data["delivered_as"] != deliveredRelayed || data["relay_reason"] != peer.RelayOutdated {
+	if data["delivered"] != sessionexec.DeliveredUnknown || data["delivered_as"] != peer.DeliveredRelayed || data["relay_reason"] != peer.RelayOutdated {
 		t.Errorf("error data %s", re.Data)
 	}
 	// Anyone else's message says nothing of a way it went.
@@ -527,19 +525,18 @@ func TestCCPluginWaitsForARestartedNodesPlugin(t *testing.T) {
 		as, reason         string
 		pluginGets, inboxN int
 	}{
-		{"plugin installed, node just started", true, true, deliveredUserInput, "", 1, 0},
-		{"plugin not installed there", false, true, deliveredRelayed, peer.RelayNoPlugin, 0, 1},
-		{"node running for a while", true, false, deliveredRelayed, peer.RelayNoPlugin, 0, 1},
+		{"plugin installed, node just started", true, true, peer.DeliveredUserInput, "", 1, 0},
+		{"plugin not installed there", false, true, peer.DeliveredRelayed, peer.RelayNoPlugin, 0, 1},
+		{"node running for a while", true, false, peer.DeliveredRelayed, peer.RelayNoPlugin, 0, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			n, f, home := herdrNode(t)
 			noPaneEnv(t)
 			shortPeerWait(t, 2*time.Second)
-			shortPluginWaits(t)
-			n.ccPlugins.rejoinWait = 3 * time.Second
+			n.pluginDelivery = ccplugin.NewDelivery(500*time.Millisecond, 300*time.Millisecond, 600*time.Millisecond, 3*time.Second)
 			entered := make(chan struct{})
 			var installed sync.Once
-			n.ccPlugins.installedFor = func(dir string) bool {
+			n.pluginInstalled = func(dir string) bool {
 				present := c.installed && sameDir(dir, filepath.Join(home, ".claude"))
 				if present {
 					installed.Do(func() { close(entered) })

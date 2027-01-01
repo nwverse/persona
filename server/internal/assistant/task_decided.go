@@ -10,7 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -32,8 +36,8 @@ func relayedDecisionRef(ctx context.Context) SessionRef {
 // without sending it again (decisionTold). A recurring check's decision goes to the task's supervisor either way
 // (checkDecided), and the tool's reply says so. Option "" is the owner's own words, with a verified quote (#33302).
 
-func manualDecisionError(a *acceptAsk, label string) error {
-	if findingDropCard(a.Reason, a.Options) {
+func manualDecisionError(a *acceptance.Ask, label string) error {
+	if a.IsFindingDrop() {
 		return errFindingDropOwnerRequired
 	}
 	// Free text cannot distinguish a decline from an attempt to grant execution.
@@ -80,24 +84,24 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 		if err != nil {
 			return "", err
 		}
-		if quote == nil || quoteExcerpt(quote.Text, oneLine(a.Said)) == "" {
+		if quote == nil || relayfold.QuoteExcerpt(quote.Text, oneLine(a.Said)) == "" {
 			return "", errors.New("said must quote the owner's verified message")
 		}
 		s.keepQuote(ctx, self, *quote)
-		proof.SourceMessage = ownerChatDecisionPrefix + quote.reference()
+		proof.SourceMessage = ownerChatDecisionPrefix + quote.Reference()
 	}
 	ctx = context.WithValue(ctx, ownerChatDecisionContextKey{}, proof)
 	// The decision it answers: a recurring check's goes to the supervisor, not the Agent (checkDecided), and the reply
 	// says so, so neither conversation takes the choice for one the Agent has. An open personal verification (user_check),
 	// or a closed task's round still waiting for the owner, has no multi-option decision ask: an explicit pass settles it.
-	asked, ok := s.askCopy(t.ID)
+	asked, ok := s.accept.Ask(t.ID)
 	if ok && asked.OutsideID != "" {
 		return "", fmt.Errorf("task %s is an outside decision: only its owner's Needs-you answer may settle it, not task_decided", t.ID)
 	}
-	if t.DoneAt == nil && t.Supervision.state(t) == reviewUserCheck || ok && t.DoneAt != nil && !decideAsk(&asked) && asked.AcceptedAt.IsZero() {
+	if t.DoneAt == nil && t.Supervision.StateOf(t) == todobook.ReviewUserCheck || ok && t.DoneAt != nil && !asked.IsDecision() && asked.AcceptedAt.IsZero() {
 		return s.toolTaskDecidedUserCheck(ctx, machine, self, t.ID, a.Option, a.Said)
 	}
-	if ok && decideAsk(&asked) && asked.AcceptedAt.IsZero() {
+	if ok && asked.IsDecision() && asked.AcceptedAt.IsZero() {
 		if err := manualDecisionError(&asked, a.Option); err != nil {
 			return "", err
 		}
@@ -109,7 +113,7 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	var result acceptResult
 	var err error
 	// AI tool settlement never mints a composite one-shot outbound send grant.
-	relayed := context.WithValue(withoutCompositeOneShot(ctx), relayedDecisionContextKey{}, SessionRef{MachineID: machine, SessionID: self})
+	relayed := context.WithValue(approvaldurable.WithoutCompositeOneShot(ctx), relayedDecisionContextKey{}, SessionRef{MachineID: machine, SessionID: self})
 	switch {
 	case a.ToldAgent:
 		result, err = s.decisionToldResult(ctx, t.ID, a.Option, machine, self, a.Said)
@@ -118,7 +122,7 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	default:
 		result, err = s.chooseOption(relayed, t.ID, asked.AskedAt.Format(timeKeyLayout), a.Option)
 	}
-	if ask, ok := s.askCopy(t.ID); errors.Is(err, errDecisionOption) && ok {
+	if ask, ok := s.accept.Ask(t.ID); errors.Is(err, errDecisionOption) && ok {
 		labels := make([]string, 0, len(ask.Options))
 		for _, o := range ask.Options {
 			labels = append(labels, o.Label)
@@ -153,17 +157,17 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 // verbally passed (passWords); other options are refused so the supervisor routes them to rework or agent_send.
 func (s *Service) toolTaskDecidedUserCheck(ctx context.Context, machine, self, id, option, said string) (string, error) {
 	if !passWords.MatchString(option) {
-		return "", fmt.Errorf("task %s is awaiting the owner's verification (user_check), not a multi-option decision: pass option \"Pass\" with the owner's approval words in said to pass and close it, or use task_review(verdict=%q) if they requested changes", id, reviewRework)
+		return "", fmt.Errorf("task %s is awaiting the owner's verification (user_check), not a multi-option decision: pass option \"Pass\" with the owner's approval words in said to pass and close it, or use task_review(verdict=%q) if they requested changes", id, todobook.ReviewRework)
 	}
-	policy := s.settings(ctx).OrchestrationPolicy
-	s.reviewDismissals.actions.acquire(id)
-	defer s.reviewDismissals.actions.release(id)
+	policy := s.settings(ctx).Permissions.SavedPolicy()
+	turn := s.accept.BeginTurn(id)
+	defer turn.End()
 	t, ok := s.todoNow(id)
-	asked, askOK := s.askCopy(id)
+	asked, askOK := s.accept.Ask(id)
 	closed := ok && t.DoneAt != nil // its review or the auto-judge closed it; the round may still wait (acceptAskEndedForPolicy)
-	if !ok || !closed && t.Supervision.state(t) != reviewUserCheck ||
-		!askOK || decideAsk(&asked) || asked.Conclusion && !closed || asked.AskedAt.IsZero() || !asked.AcceptedAt.IsZero() ||
-		acceptAskEndedForPolicy(&asked, t, policy) || acceptAskStale(&asked, t) {
+	if !ok || !closed && t.Supervision.StateOf(t) != todobook.ReviewUserCheck ||
+		!askOK || asked.IsDecision() || asked.Conclusion && !closed || asked.AskedAt.IsZero() || !asked.AcceptedAt.IsZero() ||
+		asked.Ended(taskFacts(t), policy) || asked.Stale(taskFacts(t)) {
 		return "", fmt.Errorf("task %s has no personal verification waiting for the owner (answered, re-asked or closed meanwhile): nothing recorded", id)
 	}
 	result, err := s.acceptTryAsDismissalLocked(ctx, id, "", asked.AskedAt, false)
@@ -205,8 +209,8 @@ func (s *Service) decisionTold(ctx context.Context, id, label, machine, session,
 }
 
 func (s *Service) decisionToldResult(ctx context.Context, id, label, machine, session, said string) (acceptResult, error) {
-	s.reviewDismissals.actions.acquire(id)
-	defer s.reviewDismissals.actions.release(id)
+	turn := s.accept.BeginTurn(id)
+	defer turn.End()
 	return s.decisionToldLocked(ctx, id, label, machine, session, said, decisionNow())
 }
 
@@ -224,11 +228,11 @@ func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, se
 		return acceptResult{}, errDecisionOption
 	}
 	t, _ := s.todoNow(id)
-	completeDismissal, err := s.prepareDismissalForAnswer(ctx, t)
+	completeDismissal, err := s.dismissals.Answering(ctx, t.ID, currentDecisionReview(t))
 	if err != nil {
 		return acceptResult{}, err
 	}
-	s.deadlineAnswered(ctx, id, a.AskedAt)
+	s.accept.AnsweredElsewhere(ctx, id, a.AskedAt)
 	row := s.toldDecisionRow(ctx, id, a, cmp.Or(label, said), machine, session, said)
 	if a.Check == "" {
 		row.CreatedAt = at.UTC()
@@ -238,11 +242,11 @@ func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, se
 		}
 	} else if err = s.recordToldDecision(ctx, id, a, row.Choice, machine, session, said); err == nil {
 		if err = s.checkDecided(ctx, t, a, row.Choice, true); err == nil {
-			delivery := decisionTextDelivery("")
+			delivery := string("")
 			if label == "" {
-				delivery = decisionTextAgent
+				delivery = acceptance.TextAgent
 			}
-			err = s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, delivery, nil)
+			err = s.endAsk(ctx, id, a.AskedAt, "", row.Choice, delivery, nil)
 		}
 	}
 	if err != nil {
@@ -255,24 +259,24 @@ func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, se
 // answerDecisionWords takes the owner's own words, said, for task id's waiting decision as their words on the card are
 // taken, without the owner-answer marker: a conversation's relay does not resume a stopped Agent (#24559).
 func (s *Service) answerDecisionWords(ctx context.Context, id, asked, said string) (acceptResult, error) {
-	s.reviewDismissals.actions.acquire(id)
-	defer s.reviewDismissals.actions.release(id)
+	turn := s.accept.BeginTurn(id)
+	defer turn.End()
 	st := s.todoDB()
 	if t, ok := s.todoNow(id); st != nil && ok {
 		_, result, err := s.answerDecisionTextLocked(ctx, st, t, asked, said, true)
 		return result, err
 	}
-	return acceptResult{}, errAcceptStore
+	return acceptResult{}, acceptance.ErrStore
 }
 
-func (s *Service) toldDecisionRow(ctx context.Context, id string, a *acceptAsk, label, machine, session, said string) db.TodoDecisionRow {
+func (s *Service) toldDecisionRow(ctx context.Context, id string, a *acceptance.Ask, label, machine, session, said string) db.TodoDecisionRow {
 	return db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id, CreatedAt: decisionNow(),
 		Question: cmp.Or(a.Reason, i18n.T(s.botLang(ctx), "assistant-reports.verdict_decide")), Choice: decisionText(label),
 		Reason: decisionText(said), Source: db.DecisionManual, SourceMachine: machine, SourceSession: session, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage}
 }
 
 // recordToldDecision records the owner's exact choice without sending it to the Agent.
-func (s *Service) recordToldDecision(ctx context.Context, id string, a *acceptAsk, label, machine, session, said string) error {
+func (s *Service) recordToldDecision(ctx context.Context, id string, a *acceptance.Ask, label, machine, session, said string) error {
 	if st := s.todoDB(); st != nil {
 		row := s.toldDecisionRow(ctx, id, a, label, machine, session, said)
 		if ok, err := s.insertDecision(ctx, st, row); err != nil {

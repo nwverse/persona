@@ -1,17 +1,17 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../../../spec/fixtures/entries/cases.json";
-import { assistantEntries, decisionLaterKey, isRunningItemActive, taskRequestRouting, type AssistantEntriesInput, type NeedsYouItem, type RunningItem } from "./assistant-entries";
+import { assistantEntries, decisionLaterKey, isRunningItemActive, taskRequestRouting, visibleWaitingParent, type AssistantEntriesInput, type NeedsYouItem, type RunningItem } from "./assistant-entries";
 import { needsYouBySupervisor } from "./assistant-entries-tray";
 import { buildRowSteps } from "./assistant-overview";
 import { computeConversationSubtaskStatuses, mergeLeaderCountsWithSubtasks } from "./conversation-subtask-status";
 import { parkedTaskRoots } from "./parked-task-roots";
 import { backgroundSupervisorTitle } from "./background-supervisor";
 import { directUserWaiting, projectDirectWaiting } from "./direct-waiting";
-import { ownerBadge, triageTodos } from "./todo-triage";
+import { ownerBadge, openByView, triageTodos } from "./todo-triage";
 import { makeSessionLookup } from "./todos";
 import { isAgentTask } from "./todo-lines";
 import type { FeedItem, TaskPlan } from "./feed";
-import type { Todo } from "./todos";
+import type { Todo, TodoDecisionLaterReceipt } from "./todos";
 import type { Interaction, Session } from "./types";
 
 it("keeps a partially started plan with deferred tasks in Needs you", () => {
@@ -460,6 +460,20 @@ describe("steps carried by an open request", () => {
       { supervisor: "main", items: mainEntries.needsYou },
     ]);
   });
+
+  it("recognizes a parent-carried can_wait-section step only when Can wait steps are included", () => {
+    const canWaitStep: Todo = {
+      ...confirmation, agents: [], part_of: parent.id,
+      ask: { outcome: "decide", verdict: "Pick later", asked_at: at, for_briefing: true },
+      view: { phase: "needs_you", section: "can_wait", reason: "can_wait", rank: 0 },
+    };
+    const byTodo = new Map([[parent.id, parent], [canWaitStep.id, canWaitStep]]);
+    const open = openByView([parent, canWaitStep]);
+    const slotIds = new Set([parent.id, canWaitStep.id]);
+    const canCarry = () => true;
+    expect(visibleWaitingParent(canWaitStep, slotIds, byTodo, open, canCarry)).toBeUndefined();
+    expect(visibleWaitingParent(canWaitStep, slotIds, byTodo, open, canCarry, { includeCanWait: true })).toBe(parent.id);
+  });
 });
 
 // Android reads the same fixture (AssistantEntriesFixtureTest): the two entries split the same input the same way.
@@ -633,6 +647,28 @@ describe("review dismissal with an interrupted Agent", () => {
   const session: Session = { machine_id: "box", session_id: "worker", title: "Example Agent", cwd: "/example", state: "idle", status: "idle", updated_at: at, turn_error: "Synthetic transient error", turn_error_kind: "transient" };
   const input = { conversation: "main", main: "main", todos: [todo], sessions: [session], interactions: [], plans: {}, feed: [],
     cards: [{ id: "task:task", todo_id: todo.id, at, updated_at: at, state: "working" as const }] };
+
+  it.each(["question", "permission"] as const)("honors decision rounds alongside a held %s", (kind) => {
+    const interactions: Interaction[] = [{ id: "held", machine_id: "box", session_id: "worker", kind, delegating: true, created_at: at }];
+    const entries = (task: Todo, deferred = {}) => assistantEntries({ ...input, todos: [task], interactions, deferred });
+    const pending: Todo = { ...todo, phase: "needs_you", needs: { kind: "decision" }, decision_review: { review_at: at } };
+    const local = { [decisionLaterKey(pending)]: true };
+    const later: Todo = { ...pending, decision_later: { round_at: at, later_until: "2099-01-01T00:00:00Z", receipt: "later" as TodoDecisionLaterReceipt } };
+    const dismissed: Todo = { ...todo, view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 } };
+    const sidebar = (deferred = {}) => computeConversationSubtaskStatuses({
+      mainId: "main", knownConversationIds: new Set(["direction"]), interactions, deferred,
+      todos: [{ ...pending, origin: "direction", supervision: { ...pending.supervision!, supervisor: "direction" } }],
+    }).get("direction");
+    expect(sidebar()?.needsYou).toBe(1);
+    expect(sidebar(local)?.needsYou ?? 0).toBe(0);
+    expect(entries(pending).needsYou).toMatchObject([{ status: "needs_you" }]);
+    expect(entries(later).needsYou).toEqual([]);
+    expect(entries(dismissed).needsYou).toEqual([]);
+    expect(entries(pending, local).needsYou).toEqual([]);
+    expect(entries({ ...pending, supervision: undefined }, local).needsYou).toEqual([]);
+    expect(entries({ ...later, delivery: { state: "pr", unblock: "user" } }, local).needsYou).toMatchObject([{ status: "needs_you" }]);
+    expect(entries({ ...pending, needs: { kind: "signin" } }, local).needsYou).toMatchObject([{ status: "needs_you" }]);
+  });
 
   it("honors a same-round dismissal despite an old runtime error", () => {
     expect(assistantEntries(input).needsYou).toEqual([]);
@@ -890,6 +926,21 @@ describe("what a supervisor holds in the Assistant's entries", () => {
     expect(keys(held.needsYou)).toEqual([]);
     expect(keys(held.running)).toEqual(["task:asks"]);
     expect(keys(run([withAgent({ supervision })], [card(false)]).needsYou)).toEqual(["task:asks"]);
+  });
+
+  it.each([
+    ["a To-dos view", { view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 } }],
+    ["a Core row", { phase: "needs_you", needs: { kind: "question", since: at } }],
+  ] as [string, Partial<Todo>][])("keeps the held card on a row the hub lists by %s, apart from its asks", (_, patch) => {
+    const held = card(true);
+    expect(run([withAgent({ supervision, ...patch })], [held]).needsYou).toMatchObject([{ key: "task:asks", asks: [], held: [held] }]);
+    const passed = run([withAgent({ supervision, ...patch })], [card(false)]).needsYou[0];
+    expect(passed).toMatchObject({ key: "task:asks", asks: [card(false)] });
+    expect(passed).not.toHaveProperty("held");
+    // one card of the owner's own is what the row asks; the held one stays with the supervisor
+    const both = run([withAgent({ supervision, ...patch })], [held, { ...card(false), id: "ix_2" }]).needsYou[0];
+    expect(both).toMatchObject({ asks: [{ id: "ix_2" }] });
+    expect(both).not.toHaveProperty("held");
   });
 });
 

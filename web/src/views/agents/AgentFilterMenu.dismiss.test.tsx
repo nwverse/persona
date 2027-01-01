@@ -7,10 +7,22 @@ import { overlayDepth } from "../../lib/back-close";
 import { NARROW_QUERY } from "../../ui/overlay";
 import { AgentFilterMenuHost, useAgentFilterMenu } from "./AgentFilterEntry";
 
-const gate = vi.hoisted(() => ({ release: () => {} }));
+const gate = vi.hoisted(() => {
+  let release = () => {};
+  let markLoaded = () => {};
+  const loaded = new Promise<void>((resolve) => { markLoaded = resolve; });
+  return {
+    release: () => release(),
+    loaded,
+    setRelease: (fn: () => void) => { release = fn; },
+    markLoaded: () => markLoaded(),
+  };
+});
 vi.mock("./AgentFilterMenu", async (load) => {
-  await new Promise<void>((resolve) => { gate.release = resolve; });
-  return load();
+  await new Promise<void>((resolve) => { gate.setRelease(resolve); });
+  const mod = await load();
+  gate.markLoaded();
+  return mod;
 });
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -60,6 +72,14 @@ afterEach(async () => {
   host.remove();
 });
 
+const flushBack = () => act(async () => {
+  const popped = new Promise<void>((resolve) => {
+    window.addEventListener("popstate", () => resolve(), { once: true });
+  });
+  history.back();
+  await Promise.race([popped, new Promise((resolve) => setTimeout(resolve, 200))]);
+});
+
 it("moves pending Back handling with the viewport width", async () => {
   await act(async () => root.render(
     <FilterHost />,
@@ -68,23 +88,26 @@ it("moves pending Back handling with the viewport width", async () => {
   const expanded = () => button().getAttribute("aria-expanded");
 
   await act(async () => button().click());
-  act(() => setNarrow(true));
-  await act(async () => Promise.resolve());
-  await act(async () => history.back());
+  await act(async () => setNarrow(true));
+  await flushBack();
   await vi.waitFor(() => expect(expanded()).toBe("false"));
 
   await act(async () => button().click());
-  act(() => setNarrow(false));
-  await act(async () => Promise.resolve());
-  await act(async () => history.back());
-  await act(async () => Promise.resolve());
+  await act(async () => setNarrow(false));
+  await flushBack();
   expect(expanded()).toBe("true");
 
   await act(async () => {
     gate.release();
+    await gate.loaded;
     await vi.dynamicImportSettled();
   });
-  await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
+  await vi.waitFor(async () => {
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    expect(document.querySelector('[role="menu"]')).not.toBeNull();
+  });
 });
 
 it("hands narrow Back to the loaded menu without a duplicate history entry", async () => {
@@ -96,13 +119,21 @@ it("hands narrow Back to the loaded menu without a duplicate history entry", asy
   await act(async () => button().click());
   await act(async () => {
     gate.release();
+    await gate.loaded;
     await vi.dynamicImportSettled();
   });
-  await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
+  await vi.waitFor(async () => {
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    expect(document.querySelector('[role="menu"]')).not.toBeNull();
+  });
   expect(overlayDepth(history.state)).toBe(1);
 
-  act(() => document.dispatchEvent(new Event("pointerdown", { bubbles: true })));
+  await act(async () => {
+    document.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+  });
   await vi.waitFor(() => expect(button().getAttribute("aria-expanded")).toBe("false"));
-  await act(async () => history.back());
+  await flushBack();
   await vi.waitFor(() => expect(overlayDepth(history.state)).toBe(0));
 });

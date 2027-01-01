@@ -2,6 +2,7 @@ package extension
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -9,7 +10,98 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"pgregory.net/rapid"
 )
+
+func TestBuiltinSuccessorMarketVersionPolicy(t *testing.T) {
+	official := Official
+	t.Cleanup(func() { Official = official })
+	Official.PreviousSigningKeys = []string{"retired-fixture-key"}
+	for _, id := range []string{"fixture-standard", "mail", "github", "voice", "imessage"} {
+		t.Run(id, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, from, to string
+				change         func(*Record, *Record)
+				want           bool
+			}{
+				{"major", "1.0.7", "2.0.1", nil, true},
+				{"zero major minor", "0.3.1", "0.4.0", nil, true},
+				{"downgrade", "2.0.1", "1.0.7", nil, false},
+				{"same version", "1.0.7", "1.0.7", nil, false},
+				{"invalid installed version", "invalid", "2.0.1", nil, false},
+				{"different market", "1.0.7", "2.0.1", func(_, next *Record) {
+					next.Origin = MarketOrigin("other", id)
+				}, false},
+				{"unsigned predecessor", "1.0.7", "2.0.1", func(old, _ *Record) {
+					old.MarketKey = ""
+				}, false},
+				{"no handoff", "1.0.7", "2.0.1", func(old, _ *Record) {
+					old.BuiltinPredecessor = false
+				}, false},
+				{"different official signing key", "1.0.7", "2.0.1", func(old, _ *Record) {
+					old.MarketKey = Official.PreviousSigningKeys[0]
+				}, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					old := Record{ID: id, Source: SourceInstalled, BuiltinPredecessor: true,
+						Origin: MarketOrigin("official", id), MarketKey: Official.SigningKey, Version: tc.from}
+					next := old
+					next.Version = tc.to
+					if tc.change != nil {
+						tc.change(&old, &next)
+					}
+					if got := old.CanUpgradeBuiltinSuccessor(next); got != tc.want {
+						t.Fatalf("in-place upgrade allowed = %v, want %v", got, tc.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestRapidBuiltinSuccessorUpgradeGate(t *testing.T) {
+	official := Official
+	t.Cleanup(func() { Official = official })
+	Official = OfficialMarket{SigningKey: "official-fixture"}
+	versions := rapid.SampledFrom([]string{
+		"", "bad", "1.0", "v1.2.3", "1.0.0+build", "0.3.1", "0.4.0",
+		"1.0.0", "1.0.1", "2.0.0", "2.0.1", "10.2.1", "2.0.0-rc.1",
+	})
+	rapid.Check(t, func(rt *rapid.T) {
+		installedVersion := versions.Draw(rt, "installed_version")
+		candidateVersion := versions.Draw(rt, "candidate_version")
+		handoff := rapid.Bool().Draw(rt, "handoff")
+		signed := rapid.Bool().Draw(rt, "signed")
+		marketOrigin := rapid.Bool().Draw(rt, "market_origin")
+		attached := rapid.Bool().Draw(rt, "attached")
+		sameProvider := rapid.Bool().Draw(rt, "same_provider")
+		old := Record{ID: "fixture-standard", Source: SourceInstalled, BuiltinPredecessor: handoff,
+			Origin: MarketOrigin("official", "fixture-standard"), PackageDigest: "package", Version: installedVersion}
+		if signed {
+			old.MarketKey = Official.SigningKey
+		}
+		if !marketOrigin {
+			old.Origin = "dir:fixture"
+		}
+		if attached {
+			old.Remote = &Remote{Package: true}
+		}
+		next := old
+		next.Version = candidateVersion
+		if !sameProvider {
+			next.MarketKey = "other-key"
+		}
+		installed, installedErr := ParseVersion(installedVersion)
+		candidate, candidateErr := ParseVersion(candidateVersion)
+		newer := installedErr == nil && candidateErr == nil && candidate.Compare(installed) > 0
+		want := handoff && signed && marketOrigin && !attached && sameProvider && newer
+		if got := old.CanUpgradeBuiltinSuccessor(next); got != want {
+			rt.Fatalf("upgrade allowed = %v, want %v (installed=%q candidate=%q)", got, want, installedVersion, candidateVersion)
+		}
+	})
+}
 
 // Exercise the same signature-verified, downloaded marketplace package and
 // registry preview as the public installation flow. A built-in starts with
@@ -248,6 +340,54 @@ func TestBuiltinHandoffRejectsStaleOwnerSnapshot(t *testing.T) {
 }
 
 type handoffShellStore struct{ *identityStore }
+
+var errStopShellLookup = errors.New("synthetic stop-shell lookup failure")
+
+type stopShellFaultStore struct{ *identityStore }
+
+func (s *stopShellFaultStore) HasUninstallStopShell(context.Context, string) (bool, error) {
+	return false, errStopShellLookup
+}
+
+func TestBuiltinHandoffStopShellLookupFailureAborts(t *testing.T) {
+	id := "old-example"
+	at := time.Date(2026, 12, 31, 1, 2, 3, 0, time.UTC)
+	saved := Record{ID: id, Source: SourceBuiltin, Enabled: false, InstalledAt: at, UpdatedAt: at}
+	store := &identityStore{memStore: newMemStore()}
+	store.rows[id] = saved
+	r := NewRegistry(t.TempDir(), &stopShellFaultStore{store}, rot13{}, 202611100000)
+	old := &Extension{Record: saved}
+	row := Record{}
+	if err := r.guardHandoff(t.Context(), old, &row); !errors.Is(err, errStopShellLookup) {
+		t.Fatalf("stop-shell lookup failure did not abort handoff: %v", err)
+	}
+}
+
+func TestUntouchedStopShellRevision(t *testing.T) {
+	at := time.Date(2026, 12, 31, 1, 2, 3, 0, time.UTC)
+	base := Record{Enabled: false, InstalledAt: at, UpdatedAt: at, Config: json.RawMessage(`{}`)}
+	for _, tc := range []struct {
+		name   string
+		change func(*Record)
+		want   bool
+	}{
+		{name: "untouched", want: true},
+		{name: "enabled", change: func(row *Record) { row.Enabled = true }},
+		{name: "configured", change: func(row *Record) { row.Config = json.RawMessage(`{"proxy":"proxy.example"}`) }},
+		{name: "missing installation", change: func(row *Record) { row.InstalledAt = time.Time{} }},
+		{name: "newer revision", change: func(row *Record) { row.UpdatedAt = at.Add(time.Microsecond) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := base
+			if tc.change != nil {
+				tc.change(&row)
+			}
+			if got := untouchedStopShellRevision(row); got != tc.want {
+				t.Fatalf("untouchedStopShellRevision = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 func (s *handoffShellStore) ReplaceExtensionWithBuiltin(_ context.Context, old Record, keep bool, shell Record) error {
 	if keep || old.ID != shell.ID || shell.Source != SourceBuiltin || shell.Enabled {

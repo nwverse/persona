@@ -9,13 +9,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
 // PERSONA_NODE_SESSION_DIR opts a second resident or stdio node into discovering
 // only its assistant's sessions. Each agent profile must be inside its own
 // PERSONA_HOME; the user's terminal hosts and global hooks stay with the primary node.
-const nodeSessionDirEnv = usagemeterlocal.NodeSessionDirEnv
 
 type nodeSessionScope struct {
 	dir    string
@@ -24,16 +24,16 @@ type nodeSessionScope struct {
 }
 
 func readNodeSessionScope(home, root string) (*nodeSessionScope, error) {
-	dir := os.Getenv(nodeSessionDirEnv)
+	dir := os.Getenv(usagemeterlocal.NodeSessionDirEnv)
 	if dir == "" {
 		return nil, nil
 	}
-	if !filepath.IsAbs(os.Getenv("PERSONA_HOME")) || !filepath.IsAbs(root) || sameScopePath(root, home) || sameScopePath(root, filepath.Join(home, ".persona")) || sameScopePath(root, filepath.Join(home, compat.StateDir)) {
-		return nil, fmt.Errorf("%s requires an independent absolute PERSONA_HOME", nodeSessionDirEnv)
+	if !filepath.IsAbs(os.Getenv("PERSONA_HOME")) || !filepath.IsAbs(root) || nodeassistant.SameScopePath(root, home) || nodeassistant.SameScopePath(root, filepath.Join(home, ".persona")) || nodeassistant.SameScopePath(root, filepath.Join(home, compat.StateDir)) {
+		return nil, fmt.Errorf("%s requires an independent absolute PERSONA_HOME", usagemeterlocal.NodeSessionDirEnv)
 	}
 	s := &nodeSessionScope{dir: dir, claude: os.Getenv("CLAUDE_CONFIG_DIR"), codex: os.Getenv("CODEX_HOME")}
-	for _, item := range []struct{ name, path string }{{nodeSessionDirEnv, s.dir}, {"CLAUDE_CONFIG_DIR", s.claude}, {"CODEX_HOME", s.codex}} {
-		if !filepath.IsAbs(item.path) || !sessionScopeWithin(root, item.path) || sameScopePath(root, item.path) {
+	for _, item := range []struct{ name, path string }{{usagemeterlocal.NodeSessionDirEnv, s.dir}, {"CLAUDE_CONFIG_DIR", s.claude}, {"CODEX_HOME", s.codex}} {
+		if !filepath.IsAbs(item.path) || !sessionScopeWithin(root, item.path) || nodeassistant.SameScopePath(root, item.path) {
 			return nil, fmt.Errorf("%s must be an absolute directory inside the independent PERSONA_HOME", item.name)
 		}
 	}
@@ -43,35 +43,15 @@ func readNodeSessionScope(home, root string) (*nodeSessionScope, error) {
 	return s, nil
 }
 
-// Resolve existing ancestors too: a not-yet-created profile beneath a symlink
-// must not escape the independent root.
-func sessionScopePath(p string) string {
-	return sessionScopePathIn(p, nil)
-}
-
-func sessionScopePathIn(p string, pass *codexListPass) string {
-	p = filepath.Clean(stripWinExtendedPath(p))
-	if real, err := pass.evalSymlinks(p); err == nil {
-		return stripWinExtendedPath(real)
-	}
-	parent := filepath.Dir(p)
-	if parent == p {
-		return p
-	}
-	return filepath.Join(sessionScopePathIn(parent, pass), filepath.Base(p))
-}
-
-func sameScopePath(a, b string) bool { return sessionScopePath(a) == sessionScopePath(b) }
-
 func sessionScopeWithin(root, p string) bool {
 	return sessionScopeWithinIn(root, p, nil)
 }
 
-func sessionScopeWithinIn(root, p string, pass *codexListPass) bool {
+func sessionScopeWithinIn(root, p string, pass *listFS) bool {
 	if p == "" {
 		return false
 	}
-	rel, err := filepath.Rel(sessionScopePathIn(root, pass), sessionScopePathIn(p, pass))
+	rel, err := filepath.Rel(nodeassistant.ScopePathIn(root, pass.evalSymlinks), nodeassistant.ScopePathIn(p, pass.evalSymlinks))
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
@@ -93,7 +73,7 @@ func (n *Node) assistantFallbackDir() string {
 // scope, and a conversation resumed there again dropped out of every list, so the manager ended each channel message
 // to it as gone after channel.MissingAfter.
 func (n *Node) unlistedAssistantDir(dir string) bool {
-	return n.sessionScope != nil && dir != "" && sameScopePath(dir, identity.AssistantDir(n.home)) && !n.sessionScopeAllows(dir)
+	return n.sessionScope != nil && dir != "" && nodeassistant.SameScopePath(dir, identity.AssistantDir(n.home)) && !n.sessionScopeAllows(dir)
 }
 
 func (n *Node) scopedTranscript(path string) bool {
@@ -102,8 +82,6 @@ func (n *Node) scopedTranscript(path string) bool {
 	}
 	return sessionScopeWithin(n.sessionScope.claude, path) || sessionScopeWithin(n.sessionScope.codex, path)
 }
-
-const scopeTranscriptHeaderLimit = usagemeterlocal.TranscriptHeaderLimit
 
 func scopeTranscriptCwd(reader io.Reader) string { return usagemeterlocal.TranscriptCwd(reader) }
 

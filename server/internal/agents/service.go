@@ -22,6 +22,7 @@ import (
 type Error struct {
 	Status int
 	Msg    string
+	code   string // ErrorCode
 	cause  error
 }
 
@@ -59,6 +60,7 @@ type Service struct {
 	listIndex sessionlist.Index
 	out       *outbox
 	prefs     *prefsStore
+	starts    *botChatStartBook  // the new chats of bots asked for (bot_chats.go)
 	onChange  func(ids []string) // sessions whose content changed: the apps re-pull them
 	logf      func(string, ...any)
 
@@ -76,7 +78,7 @@ type listing struct {
 }
 
 func NewService(kv KV, onChange func(ids []string), logf func(string, ...any), sources ...Source) *Service {
-	s := &Service{sources: map[string]Source{}, polls: map[string]*pollMarks{}, listings: map[string]listing{}, cache: newCache(20 * time.Second), out: &outbox{kv: kv}, prefs: &prefsStore{kv: kv},
+	s := &Service{sources: map[string]Source{}, polls: map[string]*pollMarks{}, listings: map[string]listing{}, cache: newCache(20 * time.Second), out: &outbox{kv: kv}, prefs: &prefsStore{kv: kv}, starts: &botChatStartBook{kv: kv},
 		onChange: onChange, logf: logf}
 	s.cache.onSessions = s.indexSessions
 	if s.onChange == nil {
@@ -254,14 +256,17 @@ func (s *Service) listNow(ctx context.Context, src Source, gen int) ([]Session, 
 }
 
 // Sessions lists sessions of every source (or one), optionally of one provider, ordered as the sources rank them,
-// less the ones the user removed (hidden.go). Of all of them, one that fails is left out (skipsFailed; its status says
+// the bots among themselves as botLead says, less the ones the user removed (hidden.go). Of all of them, one that fails is left out (skipsFailed; its status says
 // why) so it does not take the others' away; asked for by name, its error is the answer.
 func (s *Service) Sessions(ctx context.Context, source, provider string) ([]Session, error) {
 	list, err := s.listed(ctx, source, provider)
 	if err != nil {
 		return nil, err
 	}
-	return withoutHidden(list, s.hiddenNow(ctx)), nil
+	prefs := s.prefsNow(ctx)
+	list = withoutHidden(list, prefs.Hidden)
+	orderBots(list, prefs.Pins)
+	return list, nil
 }
 
 // allSessions is every source's list, removed ones included.
@@ -337,6 +342,9 @@ func (s *Service) Session(ctx context.Context, id string) (Session, error) {
 
 func (s *Service) Messages(ctx context.Context, id, cursor string, limit int) (*MessagePage, error) {
 	src, key, err := s.source(id)
+	if err == nil {
+		err = refusedSource(src) // before the page kept of it
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -452,6 +460,9 @@ func preview(s string) string {
 // or never got an answer is retried with the same clientId, which the Lark gateway itself deduplicates.
 func (s *Service) Send(ctx context.Context, id, clientID, text, origin string) (*SendResult, error) {
 	src, key, err := s.source(id)
+	if err == nil {
+		err = refusedSource(src) // before the outbox says what became of an earlier try
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -467,11 +478,12 @@ func (s *Service) Send(ctx context.Context, id, clientID, text, origin string) (
 		return nil, fail(http.StatusBadRequest, "agents: clientId must be a UUID")
 	}
 	clientID = strings.ToLower(clientID)
+	sum := textSHA256(text)
 	prev, seen := s.out.get(ctx, clientID)
 	if seen && prev.SessionID != id {
 		return nil, fail(http.StatusConflict, "agents: clientId %s was used for another session", clientID)
 	}
-	if seen && prev.TextSHA256 != "" && prev.TextSHA256 != textSHA256(text) {
+	if seen && prev.TextSHA256 != "" && prev.TextSHA256 != sum {
 		return nil, fail(http.StatusConflict, "agents: clientId %s was used for a different payload", clientID)
 	}
 	if seen && (prev.Status == OutSent || prev.Status == OutDeleted) {
@@ -481,6 +493,9 @@ func (s *Service) Send(ctx context.Context, id, clientID, text, origin string) (
 	if err != nil {
 		return nil, err
 	}
+	if sess.Bot != nil && sess.Bot.Blocked {
+		return nil, errBotBlocked // as its computer says, which knew before the manager did
+	}
 	if !sess.CanSend {
 		return nil, fail(http.StatusConflict, "agents: session %s cannot send now (canSend=false)", id)
 	}
@@ -489,27 +504,19 @@ func (s *Service) Send(ctx context.Context, id, clientID, text, origin string) (
 			return nil, err
 		}
 	}
-	now := time.Now().UTC()
-	e := prev
-	if !seen {
-		e = OutboxEntry{ClientID: clientID, SessionID: id, Preview: preview(text), Length: TextLen(text), Origin: origin, CreatedAt: now}
+	e, dup, conflict, perr := s.out.beginSend(ctx, id, clientID, text, sum, origin, time.Now().UTC())
+	if conflict != nil {
+		return nil, conflict
 	}
-	if e.TextSHA256 == "" {
-		e.TextSHA256 = textSHA256(text)
+	if dup {
+		return &SendResult{Entry: e, Duplicate: true}, nil
 	}
-	e.Status, e.Error, e.UpdatedAt = OutSending, "", now
-	e.Attempts++
-	if err := s.out.put(ctx, e); err != nil {
-		s.logf("agents: outbox: %v", err)
+	if perr != nil {
+		s.logf("agents: outbox: %v", perr)
 	}
 	up, err := src.Send(ctx, key, clientID, text)
-	e.UpdatedAt = time.Now().UTC()
-	if err != nil {
-		e.Status, e.Error = OutFailed, err.Error()
-	} else {
-		e.Status = OutSent
-	}
-	if perr := s.out.put(ctx, e); perr != nil {
+	e, perr = s.out.finishSend(ctx, e, err, time.Now().UTC())
+	if perr != nil {
 		s.logf("agents: outbox: %v", perr)
 	}
 	if err != nil {
@@ -534,10 +541,7 @@ func (s *Service) DeleteMessage(ctx context.Context, id, clientID string) error 
 	if err := src.DeleteMessage(ctx, key, clientID); err != nil {
 		return err
 	}
-	if e, ok := s.out.get(ctx, strings.ToLower(clientID)); ok {
-		e.Status, e.UpdatedAt = OutDeleted, time.Now().UTC()
-		_ = s.out.put(ctx, e)
-	}
+	_ = s.out.markDeleted(ctx, id, strings.ToLower(clientID), time.Now().UTC())
 	s.Updated(src.Name(), []string{key})
 	return nil
 }
@@ -561,6 +565,13 @@ func (s *Service) Outbox(ctx context.Context, id string, limit int) []OutboxEntr
 // Updated is a source reporting that these sessions changed (agent-bridge.updated, a send, the poll): drop
 // their cache and tell the apps. No keys means "something changed": only the list is dropped.
 func (s *Service) Updated(source string, keys []string) { s.report(source, keys, 0, nil) }
+
+// UpdatedBots is Updated for the rows of these bots' sources.
+func (s *Service) UpdatedBots(sources []string) {
+	for _, source := range sources {
+		s.Updated(source, []string{BotSessionKey})
+	}
+}
 
 // report drops what changed of source from the cache and tells the apps. The poll passes the list it found the
 // change in (asked at gen), which stays cached (cache.putChanged).

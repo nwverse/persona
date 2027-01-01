@@ -4,6 +4,8 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const (
@@ -53,6 +55,19 @@ const (
 type ExternalRefNode struct {
 	Kind ExternalRefKind `json:"kind"`
 	ID   ExternalRefID   `json:"id"`
+}
+
+// ExternalDebounceScope identifies the effective source/account/container slice scanned for trailing debounce.
+// When ContainerID is empty (for example message-ID mail events whose container was cleared), ChatTag, InboxID,
+// or EventKey narrows the durable scan to the same effective scope as WatchDebounceScopeKey.
+type ExternalDebounceScope struct {
+	Provider      ExternalProvider    `json:"provider"`
+	Channel       ExternalChannelID   `json:"channel,omitempty"`
+	ContainerKind ExternalRefKind     `json:"container_kind,omitempty"`
+	ContainerID   ExternalRefID       `json:"container_id,omitempty"`
+	ChatTag       string              `json:"chat_tag,omitempty"`
+	InboxID       ExternalInboxItemID `json:"inbox_id,omitempty"`
+	EventKey      string              `json:"event_key,omitempty"`
 }
 
 // UnmarshalJSON distinguishes omitted nodes from explicit empty nodes so a malformed item cannot select a parent.
@@ -122,11 +137,15 @@ type ExternalWatchInput struct {
 	Instruction     string                 `json:"instruction,omitempty"`
 	MachineID       ExternalWatchMachineID `json:"machine_id,omitempty"`
 	SessionID       ExternalWatchSessionID `json:"session_id,omitempty"`
+	TargetMachineID ExternalWatchMachineID `json:"target_machine_id,omitempty"`
+	TargetSessionID ExternalWatchSessionID `json:"target_session_id,omitempty"`
 	NewConversation bool                   `json:"new_conversation,omitempty"`
 	Space           string                 `json:"space,omitempty"`
 	AckText         string                 `json:"ack_text,omitempty"`
 	RunIf           *ExternalWatchRunIf    `json:"run_if,omitempty"`
 	DelaySeconds    int                    `json:"delay_seconds,omitempty"`
+	DebounceSeconds int                    `json:"debounce_seconds,omitempty"`
+	CooldownSeconds int                    `json:"cooldown_seconds,omitempty"`
 	// CreatorVisitor/CreatorDMVisitor are server-derived provenance of who created the rule (#34993):
 	// whether it was a non-owner conversation and, for a private-DM visitor's tree, the root the wake
 	// must open under. They are set only by the root dispatch and never read from client/model JSON
@@ -169,12 +188,13 @@ type ExternalPolicy struct {
 }
 
 type ExternalPreFilter struct {
-	Kinds         []string `json:"kinds,omitempty"`
-	Keywords      []string `json:"keywords,omitempty"`
-	Mentions      []string `json:"mentions,omitempty"`
-	Senders       []string `json:"senders,omitempty"`
-	ExcludeBots   bool     `json:"exclude_bots,omitempty"`
-	MatchBodyOnly bool     `json:"match_body_only,omitempty"`
+	Kinds         []string            `json:"kinds,omitempty"`
+	Keywords      []string            `json:"keywords,omitempty"`
+	Mentions      []string            `json:"mentions,omitempty"`
+	Senders       []string            `json:"senders,omitempty"`
+	Tags          map[string][]string `json:"tags,omitempty"`
+	ExcludeBots   bool                `json:"exclude_bots,omitempty"`
+	MatchBodyOnly bool                `json:"match_body_only,omitempty"`
 }
 
 const (
@@ -325,17 +345,19 @@ type ExternalEventKind string
 
 // ExternalInboxEvent is the durable routing input for one observed source event.
 type ExternalInboxEvent struct {
-	Key          string              `json:"key"`
-	Ref          ExternalRef         `json:"ref"`
-	EventID      ExternalEventID     `json:"event_id"`
-	Path         []ExternalRef       `json:"path"`
-	InboxID      ExternalInboxItemID `json:"inbox_id"`
-	Cursor       string              `json:"cursor"`
-	Title        string              `json:"title"`
-	Summary      string              `json:"summary"`
-	Kind         ExternalEventKind   `json:"kind,omitempty"`
-	Senders      []string            `json:"senders,omitempty"`
-	Mentions     []string            `json:"mentions,omitempty"`
+	Key      string              `json:"key"`
+	Ref      ExternalRef         `json:"ref"`
+	EventID  ExternalEventID     `json:"event_id"`
+	Path     []ExternalRef       `json:"path"`
+	InboxID  ExternalInboxItemID `json:"inbox_id"`
+	Cursor   string              `json:"cursor"`
+	Title    string              `json:"title"`
+	Summary  string              `json:"summary"`
+	Kind     ExternalEventKind   `json:"kind,omitempty"`
+	Senders  []string            `json:"senders,omitempty"`
+	Mentions []string            `json:"mentions,omitempty"`
+	// Tags holds trusted structured key->values metadata supplied by the source connector (never parsed from body text).
+	Tags         map[string][]string `json:"tags,omitempty"`
 	URL          string              `json:"url,omitempty"`
 	Signal       ExternalInboxSignal `json:"signal,omitempty"`
 	EntityState  ExternalEntityState `json:"entity_state,omitempty"`
@@ -371,16 +393,16 @@ type ExternalInboxDelivery struct {
 }
 
 // ExternalInboxPlan is the resumable routing decision kept in Postgres.
-// PendingWatches uses a tri-state pointer: nil means a pre-upgrade plan written
+// PendingWatches uses a tri-state OptionalBool: BoolUnset means a pre-upgrade plan written
 // before pending-watch tracking existed (treated conservatively as potentially
-// pending on non-FYI resume), while explicit false/true records whether delayed
+// pending on non-FYI resume), while explicit BoolFalse/BoolTrue records whether delayed
 // or failed watches still need to run.
 type ExternalInboxPlan struct {
 	Owner          *ExternalInboxDelivery  `json:"owner,omitempty"`
 	FYI            []ExternalInboxDelivery `json:"fyi,omitempty"`
 	Ask            bool                    `json:"ask,omitempty"`
 	Admitted       bool                    `json:"admitted,omitempty"`
-	PendingWatches *bool                   `json:"pending_watches,omitempty"`
+	PendingWatches proto.OptionalBool      `json:"pending_watches,omitzero"`
 }
 
 // ExternalInboxWork pairs an event with the outbox's clock and resumable decision.

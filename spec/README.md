@@ -19,9 +19,11 @@ spec/
     wire/             协议解码
     wire-envelope/    WebSocket 共享 Envelope 的宽容解码，iOS 源码推导并由 Rust / Kotlin host JNI 回放
     injected/         hub 注入给模型的消息怎么认
+    plan-continuation/ a to-do several plans ran: the cards each plan's line keeps, checked by the web, iOS and Android
     comments/         comment blocks a message leads with (web and iOS)
     sync/             chat sync scenarios: hub state, frames with faults, what each device shows
     sync-driver/      one hub group's reconnect, event cursor and lifecycle decisions
+    cache-window/     the two-question chat tail and its referenced subagent launches
     fold-changes/     the files a run of work changed, counted by the hub and the web alike
     fold-sources/     the web pages a run of work used, read by the hub and the web alike
     reply-language/   the language of a reply the hub sends (text_lang) and whether each app offers Translate under it
@@ -29,10 +31,14 @@ spec/
     graph-layout/     an extension graph's layout, reading order and folds, checked by the web, iOS, Android and the hub
     input-clip/       the whole-input bound after the hub and runtime SDK's two string passes
     attention/        Persona Link's "Needs you" summary against the web badge
+    link-routing/     cross-machine link routing: wire config samples and shared URL host classification
+    permission-title/ permission card localization keys and first-line fallback values
     counts/           every place a count is drawn, the count it draws, and how the clients' replays agree
-    entries/          the Assistant's two composer entries, Needs you and In progress, and the tray's groups and numbers
+    entries/          the Assistant's Needs you, In progress and Finished rows, platform differences and tray counts
+    inbox/            Inbox item state, ordering, filtered sections, segment choices, landing and search
     needs-you/        the Agents tab's Needs you: one row per waiting session, what its header, filter and badge count
-    triage/           the To-dos page's sections (status SOP), checked by the web app and the hub
+    side-fold/        Agent side sessions, folded states and card destinations
+    triage/           the To-do status table, related keys, grouped rows and counts shared by the hub and clients
     todo-view/        a to-do's view (phase, section, reason, line, asks) the manager works out, schema/wire/todo-view
     todo-counts/      the To-dos list's counts and places, schema/wire/todo-view
     todo-rounds/      a to-do's conversation in rounds, its results and what changed since the owner looked, schema/wire/todo-view
@@ -43,6 +49,7 @@ spec/
     todo-push/        a decision's push: what the manager sends → its category, mutable-content and todo, schema/wire/todo-view
     provider-import-link/ provider import links: what the web builds and what the hub reads
     deep-links/       links to Persona's pages: the hub's paths and what each client opens for a link
+    card-actions/     the hub's pending card classes and ordered secondary actions
     agent-bots/       the row of an Orca bot in Agents → Bots: what the server decides and every client decodes
     bot-sessions/     an Orca bot's session row (`bot` on Session, `state`, `awaits_reply`, `unseen_result`, `asks`) vs the same row without `bot`
     agent-names/      what every client calls each coding agent (names.json)
@@ -57,11 +64,14 @@ spec/
     minutes-wait/     what the minutes line says while the minutes wait for the final pass, with its progress, checked by the hub, iOS and web
     speakers-align/   speaker timeline numbering, overlap pairing, trimming, two-layer alignment, eligibility, stats and quality checks, checked by the hub (web and mock later)
     speakers-names/   speaker display-name four-row table (including also) and roster edit rules (naming, auto-merge, undo, no chains, clear), checked by the hub (web and mock later)
-    tool-names/       tool names, subjects and arguments in words, checked by Android (iOS later)
-    chat-search/      what search in chat and the assistant's chat index find of each item, checked by web (Go and Android later)
+    tool-names/       tool names, subjects, command lines and structured arguments; Android and native host replays
+    sidebar-chats/    ordered directions, pins, chat groups, Waiting and Recent in the Persona sidebar
+    background-fold/  which settled background rounds stay visible, why, and which item is marked
+    session-search/   ranked runtime session hits from a query, a complete local snapshot and an explicit clock
+    chat-search/      searchable fields and index text per hub item, checked by Go, Web, Android and the shared Rust core
     screen-link/      the live screen's session wire, checked by the node (Go) and the iPhone (PersonaScreenKit)
     runtime-policy-rotation/ when a rotating runtime starts a new native session for a changed policy and the node resends the full context, checked by the node (Go) and the OpenCode companion
-    file-kinds/       the kind of file a name says it is, for its icon and color, on the web and the iPhone
+    file-kinds/       the visual kind and optional named color of a filename, shared by Web, Apple and Rust
     file-types/       a .ts file's type from its bytes, TypeScript or an MPEG transport stream, checked by the node and the hub (Go)
     screen-udp/       the live screen's video over UDP: sealing, packets, Reed-Solomon blocks, checked by the node (Go) and the iPhone
     token-count/      how a count of model tokens reads (K / M / B / T) in every language, checked by the hub, the web and iOS
@@ -71,7 +81,9 @@ spec/
     markdown/         shared Markdown dialect fixtures (double-tilde-only strikethrough across web, Apple, Android, Go and Harmony)
     counterexamples/  minimized cross-client MBT counterexamples for shared UX invariants, replayed by Web and Go
     html-preview-reads/ which files beside an HTML page its preview reads with scripts and network on, checked by iOS and the web
+    preview-rtc/      remote browser preview WebRTC signaling, reference fallback FSM model and rolling-upgrade cases, checked by the hub (Go)
     session-info/     exact /info read-only detail decoding and HTTP error classification across hub, web, Apple and Android
+    people-lookup-bounds/ 128-code-point people_lookup URI parsing, legacy bare-ID fallback and hub wire-rewriting bounds across hub (Go), web and Android
     tokens/           设计 token 的校验夹具（如该领域提供）
   tokens/             设计 token 的来源文件，见 D7
 ```
@@ -92,12 +104,20 @@ spec/
 | review | [README](fixtures/review/README.md): the node's real `git.review` answers, empty `header` and base `hash` left out, written by the node's test and decoded by iOS (#8733) |
 | comments | [README](fixtures/comments/README.md): the `> Comment N` / `Code comment N` / `Element comment N` blocks a message leads with, written and read back by the web app and the iOS app (#151) |
 | attention | [README](fixtures/attention/README.md): Persona Link's "Needs you" summary counts what the web app's badge counts, checked by Go and the web app |
+| link-routing | [50 URL classifications](fixtures/link-routing/url-classification.json) replayed by Go, Web and the [native core](../native/app-core/README.md#link-classification-and-permission-titles-52421) through Rust, C11, host JNI and the ArkTS host. The hub and Web still check the [wire samples](fixtures/link-routing/config.json). DNS and consent checks remain server-side. |
+| permission-title | [Title rules](fixtures/permission-title/README.md): all [16 cases](fixtures/permission-title/cases.json) replay through Rust, C11, host JNI and the ArkTS host, including empty keys and fallback values. The [native manifest](../native/app-core/tests/link_routing_permission_title_manifest.json) pins only names and order for both domains. No permission or UI change. |
 | counts | [README](fixtures/counts/README.md): the surface table, every place a count is drawn on each client, the count it draws and whether drawing the manager's view would show today's number, held to the code by `scripts/test/test_counts_surfaces.py`; and the agreement report, which compares what the iOS and Android needs-you replays count (`scripts/test/counts_agreement.py`, #11900) |
-| session-search | [README](fixtures/session-search/README.md): ranked runtime-Agent search, explicit query operators and shared local/server matching (#7624) |
+| sidebar-chats | [Sidebar sections](fixtures/sidebar-chats/README.md): directions, pinned chats, ordered tag groups, Waiting and Recent. Web, Apple and [the Rust projection](../native/app-core/README.md#sidebar-chats-52106) share all 39 cases, replayed through C11, host JNI and the ArkTS host. Client-specific folding is separate. |
+| background-fold | [Settled background rounds](fixtures/background-fold/README.md): fold, lock and display mark for 20 shared cases. Go and Web are the reference readers. Rust, C11, host JNI and the ArkTS host replay the original inputs. |
+| session-search | [README](fixtures/session-search/README.md): 32 ranked runtime session queries (#7624). Go, Web and [the native projection](../native/app-core/README.md#runtime-session-search-51974) compare the complete ordered hits, including the C11, host JNI and ArkTS host replays. The [native manifest](../native/app-core/tests/session_search_manifest.json) pins only case names and order. |
+| chat-search | [README](fixtures/chat-search/README.md): 20 hub items with ordered `[group, text]` fields and a nullable plain-text index. Rust, the independent C11 client, host JNI and the registered ArkTS host hook compare both outputs to [the original cases](fixtures/chat-search/cases.json). The [native manifest](../native/app-core/tests/chat_search_manifest.json) pins only names and order. |
 | chat-export | [README](fixtures/chat-export/README.md): a conversation exported as Markdown (#7375): who wrote each part, merged replies, work steps on and off, cut text and fences, written by the web app |
-| entries | [README](fixtures/entries/README.md): which of the Assistant's two composer entries (Needs you, In progress) each task, Agent, plan and message card goes to, checked by the web app and Android (#3387); and the tray the web draws, with In progress's groups and each entry's number, in the shape the hub is to send it (`tray/cases.json`, #25810) |
-| needs-you | [README](fixtures/needs-you/README.md): the Agents tab's Needs you section, one row per session that waits for the user, and what its header, filter and badge count, checked by iOS and Android (#3580) |
-| triage | [README](fixtures/triage/README.md): the To-dos page's sections (the status SOP), related rows and counts, checked by the web app and the hub (#3483) |
+| inbox | [Inbox contracts](fixtures/inbox/README.md): the [native projection](../native/app-core/README.md#inbox-list-and-section-bar-52084), C11, host JNI and ArkTS host compare all 65 original `expected` objects across ten files. The [native manifest](../native/app-core/tests/inbox_manifest.json) pins names per file and supplies the list headings. This slice excludes localized follow-up text, showcase and handoff memory. |
+| entries | [Assistant composer entries](fixtures/entries/README.md): 64 shared snapshots for Go, web, Apple, Android and `persona_core::entries`, including the review, plan scope, message, activity and folded-child boundaries (#51978). Rust, C11, host JNI and the ArkTS host compare all 64 complete projections plus 13 tray-only cases, including interruption order without a hold record (#51873). The manager still owns the published tray. |
+| needs-you | [Agents rows](fixtures/needs-you/README.md): one row per waiting session, plus each sessionless card. The header, filter and badge count the same subset. The manager and `persona_core::needs_you` use the canonical expectations; the iOS and Android fallback tests retain their own `known_differences`. Rust, C11, host JNI and the ArkTS host replay all 18 cases, with `bot_homes` from [the counts samples](fixtures/counts/view_samples.json) (#51762). The nested [U8 event contract](fixtures/needs-you/u8/README.md) is separate. |
+| passed-up-cards | [README](fixtures/passed-up-cards/README.md): which conversations' Needs you list a card its reviewer passed up to the user with `ask_escalate`, checked by the web app and Android |
+| side-fold | [Side sessions](fixtures/side-fold/README.md): [the native projection](../native/app-core/README.md#side-session-folding-52194) replays 15 inventories and pages, including child counts, root states and card home/chat routes. Rust, C11, host JNI and the ArkTS host check the [same names in order](../native/app-core/tests/side_fold_manifest.json). |
+| triage | [To-do status SOP](fixtures/triage/README.md): 75 decisions (including activity where specified), 14 grouped lists with counts and 3 ordered key sets. Go, Web and [the Rust projection](../native/app-core/README.md#to-do-triage-52131) use the same cases. Rust, C11, host JNI and the ArkTS host check the [ordered manifest](../native/app-core/tests/triage_manifest.json) without platform skips. Web presents `pr` as `parked`. This replay does not switch the production lists. |
 | todo-view | [README](fixtures/todo-view/README.md): the view the manager works out for each to-do (phase, section, reason, line 2, times, marks, asks, steps) by the redesign's decision table, held to `schema/wire/todo-view.schema.json`, answered by the manager's projection (`server/internal/assistant/todo/projection`, `fixtures_test.go`) and read back by the generated Go, Kotlin and Swift types (#10226) |
 | todo-counts | [README](fixtures/todo-counts/README.md): a To-dos list's counts (N, open, in progress, rows per section), its places (All, Today, Upcoming, projects) and the order within each section, with the same schema and readers (#10226); its counting rules are replayed by the iOS app's `TodoCountsFallback` (#10465) |
 | todo-asks | [README](fixtures/todo-asks/README.md): an answer to one of a to-do's own asks through `POST /api/v1/todos/{id}/asks/{ask}/answer` (what waits, the ask's id and the answer → the status, code, reply and what it changed), held to `schema/wire/todo-view.schema.json`, replayed by the manager against its route (`server/internal/assistant/todo_asks_routes_test.go`) and read back by the generated Go types (#10465) |
@@ -107,14 +127,16 @@ spec/
 | todo-push | [README](fixtures/todo-push/README.md): a decision's push, the `todo` a manager sends → the push's category, whether it sets `mutable-content`, and its `todo` (an older manager's unchanged, the lock-screen rule, the options forwarded), answered by the hub (`TestDecisionPushFixtures`), held to the schema by `scripts/test/test_wire_schema.py` and read back by the generated Go, Swift and Kotlin types (#10465) |
 | sync | [README](fixtures/sync/README.md): stories of one chat on one or more devices (sends, cards, reconnects, hub restarts, wakes, long chats) with faults, checked at every step by Go, the clients and the end-to-end runs (#1073) |
 | sync-driver | [README](fixtures/sync-driver/README.md): single-group socket, retry, cursor and lifecycle decisions derived from iOS and replayed against the pure Rust driver (#9783) |
+| cache-window | [README](fixtures/cache-window/README.md): iOS-derived chat tails, replayed by Rust, Kotlin/JNI and the ArkTS host |
 | stream-chunks | [README](fixtures/stream-chunks/README.md): the pure Rust projection of iOS `StreamChunks.split`, with source-cited Apple cases (#8607) |
-| tool-names | [README](fixtures/tool-names/README.md): a tool no table names in words ("GitHub · Create issue"), what its call is about, a shell's command line and its arguments as a key/value list, checked by Android; iOS's own tests hold the same cases until it reads them (#4339) |
-| fold-changes | [README](fixtures/fold-changes/README.md): the files a run of work's successful edits changed and their lines, counted by the hub for a fold and by the web for the same calls unfolded (#5157) |
-| fold-sources | [README](fixtures/fold-sources/README.md): the web pages a run of work's successful web calls used, read by the hub for a fold and by the web for the same calls unfolded (#9132) |
+| tool-names | [README](fixtures/tool-names/README.md): eight checks for names, MCP labels and matching, subjects, shell commands and ordered argument rows. Android and the [Rust projection](../native/app-core/README.md#tool-call-presentation-52404), C11, host JNI and the ArkTS host replay the same 81 cases. The [native manifest](../native/app-core/tests/tool_names_manifest.json) pins names and order only. Swift is the reference; HarmonyOS's existing TypeScript reader covers three naming checks. |
+| fold-changes | [Changed files](fixtures/fold-changes/README.md): 13 cases for successful edits, ordered paths, line counts and clipping (#5157). Go and Web share these with the [Rust projection](../native/app-core/README.md#transcript-fold-summaries-52259), C11, host JNI and the ArkTS host. |
+| fold-sources | [Web sources](fixtures/fold-sources/README.md): 11 cases for opened pages, search results, clipping, titles and order (#9132). Go, Web, Rust, C11, host JNI and the ArkTS host read the same cases. The [native manifest](../native/app-core/tests/fold_summary_manifest.json) pins names and order for both summaries. |
 | reply-language | [README](fixtures/reply-language/README.md): the language a reply is written in as the hub reads it off its words (`text_lang`), and whether the web and the iPhone offer Translate under it in each interface language (#21695) |
 | input-clip | [README](fixtures/input-clip/README.md): the hub and runtime SDK's third tool-input pass, bounding encoded objects by dropping array tails and then object fields (#2907) |
 | provider-import-link | [README](fixtures/provider-import-link/README.md): provider import links (cindy v1), the payload and fragment the web builds for a provider and what the hub reads from a link, checked by Go, the mock hub and the web app (#5420) |
-| deep-links | [README](fixtures/deep-links/README.md): the route table of `docs/protocol/deep-links.md` (#9926): the paths the hub's builder writes, and the page each client opens for a web link to a paired hub, an app link (`persona://open<path>`) or an older form, checked by the hub, iOS, the web and the desktop app (Android with #9932) |
+| deep-links | [README](fixtures/deep-links/README.md): the [route table](../docs/protocol/deep-links.md) (#9926) shared by the hub, iOS, Android (#9932), Web and Desktop. [Rust](../native/app-core/README.md#deep-links-52246), C11, host JNI and the ArkTS host replay 28 canonical paths, 4 link pairs and 78 page or refusal results, including the 14 pinned Desktop routes. The [native manifest](../native/app-core/tests/deep_links_manifest.json) fixes only the names and order within each section. A separate [owner path suite](fixtures/deep-links/owner-paths.json) checks 12 Web-derived Settings URLs. |
+| card-actions | [README](fixtures/card-actions/README.md): the Go hub's pending card classes and secondary actions. [Rust](../native/app-core/README.md#pending-card-actions-52322), C11, host JNI and the ArkTS host replay the same 33 inputs in [manifest order](../native/app-core/tests/card_actions_manifest.json) and four [direction and review regressions](fixtures/card-actions/leader-and-review.json). No client dispatch or UI change. |
 | star-prompt | [README](fixtures/star-prompt/README.md): when the GitHub star prompts show, the empty Agents pill, the milestone card after enough Agents started and the onboarding toast, checked by the web app and Android (#5761; iOS with #5910) |
 | meeting-echo | [README](fixtures/meeting-echo/README.md): which transcript lines of a meeting are Persona's own answer heard by the microphone (they overlap a stretch it spoke in and their words match what it said; a stretch saved without text keeps the time rule), checked by the hub and the iOS app (#5905) |
 | meeting-transcription-problems | [README](fixtures/meeting-transcription-problems/README.md): why the hub isn't transcribing a meeting (#13446): the transcription contribution's error code, the `problem` code the manager passes on (refused, busy, unreachable, failed) and what the phone's fallback notice makes of it, checked by the hub and the iOS app |
@@ -124,7 +146,8 @@ spec/
 | speakers-align | [README](fixtures/speakers-align/README.md): speaker timeline rules (#17674), first-time numbering, overlap pairing, recording trimming, two-layer alignment, line eligibility (`spread` / holes / echo), original and merged stats, minor threshold and the four quality checks, checked by the hub (`server/internal/recordingspeakers/recordingspeakersadapt`) |
 | speakers-names | [README](fixtures/speakers-names/README.md): speaker display-name four-row table (including `also`) and roster edit rules (#17674), name trimming and length limits, duplicate-name auto-merge and server `undo`, manual merge chain flattening, unmerge returning unnamed, and `clear`, checked by the hub (`server/internal/recordingspeakers/recordingspeakersadapt`) |
 | screen-link | [README](fixtures/screen-link/README.md): the live screen's session wire (#6398), every message framed byte for byte alike by the node and the iPhone's client |
-| file-kinds | [README](fixtures/file-kinds/README.md): the extensions of each kind of file and the named color of its icon, one list for the web's and the iPhone's tables (#39885) |
+| model-names | [README](fixtures/model-names/README.md): the [Rust projection](../native/app-core/README.md#model-names-and-file-kinds-52423), C11, host JNI and the ArkTS host replay all 164 display, comparison and compact cases shared by Go, Web and the mobile clients. |
+| file-kinds | [README](fixtures/file-kinds/README.md): extensions and named icon colors shared by Web and the iPhone (#39885). Rust, C11, host JNI and the ArkTS host check all 208 extensions in two spellings plus ten plain files (#52423). |
 | file-types | [README](fixtures/file-types/README.md): a `.ts` / `.mts` / `.cts` file typed by its first bytes (#7974), a real TypeScript module and a real MPEG-TS segment, checked by the node and the hub (Go) |
 | graph-layout | [README](fixtures/graph-layout/README.md): an extension view's `graph` (UI version 10, #9727), each node's place in slots, the edges drawn, the reading order with depths, fold counts and group frames, written by the reference `scripts/gen/graph_layout.py` and checked by the web, iOS, Android and the hub |
 | organization-snapshot | [README](fixtures/organization-snapshot/README.md): the owner-only runtime tree, three-state availability mapping, open to-dos, concurrency, dated model observations, and complete or incomplete P0 lineage, replayed by the Go server and reserved for later client implementations |
@@ -134,10 +157,12 @@ spec/
 | markdown | [README](fixtures/markdown/README.md): shared Markdown dialect rules (`#23667`: double-tilde-only `~~...~~` strikethrough, keeping single-tilde approximations and ranges literal), replayed by Web, Server (Go), Android, Apple, and Harmony |
 | counterexamples | [README](fixtures/counterexamples/README.md): minimized cross-client MBT counterexamples for the shared UX review invariants (`docs/review/ux-invariants.md`), produced by the seeded MBT engine (`web/src/test/mbt-engine.ts`), checked by `scripts/test/test_counterexample_fixtures.py` and replayed by both the Go permission confirmation tests and the Web plan card tests (#40625) |
 | html-preview-reads | [README](fixtures/html-preview-reads/README.md): which files beside an `.html` page its preview reads when the page's scripts and network are both on: below the page's folder or the conversation's folder (not the home folder or above it), no hidden name, a web file type |
+| preview-rtc | [README](fixtures/preview-rtc/README.md): remote browser preview WebRTC signaling envelope, reference transport/fallback FSM model (`idle`/`connecting` -> `webrtc` -> `degraded_cdp`/`closed`, not yet instantiated by the Hub runtime) and `New Hub + Old Node` / `Old Hub + New Node` CDP fallback cases, replayed by `server/internal/hub/previeworigin` |
 | session-info | [README](fixtures/session-info/README.md): exact `/info` read-only detail decoding, identity-before-tombstone rejection, conflicting capability rejection, recoverable `session_hidden` vs permanent `conversation_deleted`, and confirmed-miss error gating for short-prefix archive lookup across hub (Go) and web |
 | agent-bots | [README](fixtures/agent-bots/README.md): the `bot` object of an Orca bot's row (#41188), a case for every status and for what is left out, checked by the server (Go) and iOS (Swift) |
 | bot-sessions | [README](fixtures/bot-sessions/README.md): an Orca bot's session row (`bot` on `Session`, `state`, `awaits_reply`, `unseen_result`, `asks`) for Home Chats and other bot chats vs the same row without `bot` (#42034), checked by the server (Go `fleetstate` and `proto`), Android (`WireFixturesTest`) and Web (`agent-bot.test.ts`) |
-| navigation | [README](fixtures/navigation/README.md): `/api/v1/navigation` `navigation_sidebar_visibility_v2` 跨端默认隐藏全部内置页（含 `settings`）与 `sidebar_enabled` 显式开启/恢复默认契约（#44362、#44501），由服务端（Go `navprefs`）与 Web（`ui-placements-behavior-fixtures.test.ts`）重放验证 |
+| navigation | [README](fixtures/navigation/README.md): `/api/v1/navigation` `navigation_sidebar_visibility_v2` 跨端默认隐藏全部侧边栏页面（含内置页、`settings` 与扩展页）与 `sidebar_enabled` 显式开启/恢复默认契约（#44362、#44501），由服务端（Go `navprefs`）与 Web（`ui-placements-behavior-fixtures.test.ts`）重放验证 |
+| people-lookup-bounds | [README](fixtures/people-lookup-bounds/README.md): 128-code-point `people_lookup` URI parsing, astral and percent-encoded UTF-8 bounds, older-hub bare-ID fallback, and Hub `providerWireQuery` rewriting bounds (#51808), replayed by Go (`service_test.go`), Web (`person-refs.test.ts`, `people-lookup.test.tsx`), and Android (`PersonRefsTest.kt`, `PeopleLookupRepositoryTest.kt`) |
 | tokens | 见各自 [README](tokens/README.md)；校验夹具如放在 `fixtures/tokens/`，结构由该领域 README 说明 |
 
 ## 夹具约定

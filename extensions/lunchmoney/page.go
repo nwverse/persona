@@ -55,6 +55,7 @@ func (a *app) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 	}
 	switch r.Action {
 	case "filter":
+		st.Mode, st.Kind = "", ""
 		st.StartDate, st.EndDate, st.Offset = strings.TrimSpace(r.Values["start_date"]), strings.TrimSpace(r.Values["end_date"]), 0
 		catRaw := strings.TrimSpace(r.Values["category_id"])
 		if catRaw == "" {
@@ -66,7 +67,10 @@ func (a *app) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 			return nil, errors.New("invalid category ID")
 		}
 	case "more":
-		st.Offset, err = strconv.Atoi(r.Values["offset"])
+		if st.Mode != "" {
+			return nil, errors.New("invalid next offset")
+		}
+		st.Offset, err = strconv.Atoi(strings.TrimSpace(r.Values["offset"]))
 		if err != nil || st.Offset < 50 || st.Offset > maxViewOffset {
 			return nil, errors.New("invalid next offset")
 		}
@@ -97,11 +101,22 @@ const (
 // list, longer. It stops at maxViewRecords to keep the view within the SDK's component limit, and HasMore reports
 // whether another batch can be loaded.
 func (a *app) collectTransactions(ctx context.Context, start, end string, categoryID int64, offset int) (transactionPage, error) {
-	cl := a.currentClient()
+	return a.collectTransactionsWithClient(ctx, a.currentClient(), start, end, categoryID, offset)
+}
+
+func (a *app) collectTransactionsWithClient(ctx context.Context, cl *client, start, end string, categoryID int64, offset int) (transactionPage, error) {
+	if cl == nil {
+		return transactionPage{}, errNotConfigured
+	}
+	if offset < 0 || offset > maxViewOffset {
+		return transactionPage{}, localQueryError{"invalid pagination offset"}
+	}
 	var out transactionPage
 	seen := make(map[int64]struct{})
 	for pos := 0; pos <= offset && len(out.Transactions) < maxViewRecords; pos += 50 {
+		seq, _ := a.nextSeq(cl)
 		batch, err := cl.transactions(ctx, start, end, categoryID, pos)
+		a.record(cl, seq, err)
 		if err != nil {
 			return transactionPage{}, err
 		}
@@ -128,7 +143,7 @@ func (a *app) collectTransactions(ctx context.Context, start, end string, catego
 	if len(out.Transactions) > maxViewRecords {
 		out.Transactions = out.Transactions[:maxViewRecords]
 	}
-	if len(out.Transactions) >= maxViewRecords {
+	if len(out.Transactions) >= maxViewRecords || offset+50 > maxViewOffset {
 		out.HasMore = false
 	}
 	return out, nil
@@ -137,12 +152,13 @@ func (a *app) collectTransactions(ctx context.Context, start, end string, catego
 func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.View, error) {
 	t := textsFor(r.Locale)
 	cl := a.currentClient()
-	if cl.token == "" {
+	if cl == nil || cl.token == "" {
 		return &wire.View{Sections: []wire.Section{{Items: []wire.Component{{Type: wire.ComponentEmpty, Title: t.missingConfig}}}}}, nil
 	}
 	if st.Mode == "categories" {
+		seq, _ := a.nextSeq(cl)
 		items, err := cl.categories(ctx)
-		a.record(err)
+		a.record(cl, seq, err)
 		if err != nil {
 			return nil, err
 		}
@@ -166,8 +182,9 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 		return &wire.View{Title: t.categories, State: ext.EncodeState(st), Sections: []wire.Section{section, {Items: []wire.Component{{Type: wire.ComponentButton, Title: t.back, Action: &wire.Action{ID: "back"}}}}}}, nil
 	}
 	if st.Mode == "accounts" {
+		seq, _ := a.nextSeq(cl)
 		items, err := cl.accounts(ctx, st.Kind)
-		a.record(err)
+		a.record(cl, seq, err)
 		if err != nil {
 			return nil, err
 		}
@@ -193,8 +210,7 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 	if st.Mode != "" {
 		return nil, errors.New("invalid finance view")
 	}
-	page, err := a.collectTransactions(ctx, st.StartDate, st.EndDate, st.CategoryID, st.Offset)
-	a.record(err)
+	page, err := a.collectTransactionsWithClient(ctx, cl, st.StartDate, st.EndDate, st.CategoryID, st.Offset)
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +225,7 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 	if len(section.Items) == 0 {
 		section.Items = append(section.Items, wire.Component{Type: wire.ComponentEmpty, Title: t.noTransactions})
 	}
-	if page.HasMore {
+	if page.HasMore && st.Offset+50 <= maxViewOffset {
 		section.More = &wire.More{Title: t.more, Action: wire.Action{ID: "more", Values: map[string]string{"offset": fmt.Sprint(st.Offset + 50)}}}
 	}
 	v.Sections = []wire.Section{{Title: t.filter, Items: []wire.Component{

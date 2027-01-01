@@ -1,16 +1,103 @@
-// The shared Rust core's old-hub AgentView fallback (persona_core::state::legacy_views) through the host replay
-// helper's state command, standing in for the app's NAPI coreProjectAgentViews. Set PERSONA_CORE_HOST_REPLAY to
+// Synchronous projection bridges using the same host_replay framing as core-host/host.mjs.
+// Set PERSONA_CORE_HOST_REPLAY to
 // native/app-core/target/debug/examples/host_replay (`cargo build -p persona-core-ohos --example host_replay`).
 import { spawnSync } from 'node:child_process';
 
 export const coreHelper = process.env.PERSONA_CORE_HOST_REPLAY;
 
 export function hostAgentViews(input) {
-  if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the core AgentView fallback');
-  const payload = Buffer.from(JSON.stringify({kind: 'agent_view', input: JSON.parse(input)}));
+  return project(11, 'agent_view', input);
+}
+
+export function hostNeedsYou(input) {
+  return project(12, 'needs_you', input);
+}
+
+export function hostEntries(input) {
+  return project(12, 'entries', input);
+}
+
+export function hostTriage(input) {
+  return project(12, 'triage', input);
+}
+
+export function hostSidebarChats(input) {
+  return project(12, 'sidebar_chats', input);
+}
+
+export function hostFoldChanges(input) {
+  return project(12, 'fold_changes', input);
+}
+
+export function hostFoldSources(input) {
+  return project(12, 'fold_sources', input);
+}
+
+export function hostBackgroundFold(input) {
+  return project(12, 'background_fold', input);
+}
+
+export function hostSessionSearch(input) {
+  return project(12, 'session_search', input);
+}
+
+export function hostChatSearch(input) {
+  return project(12, 'chat_search', input);
+}
+
+export function hostInbox(input) {
+  return project(12, 'inbox', input);
+}
+
+export function hostDeepLinks(input) {
+  return project(12, 'deep_links', input);
+}
+
+export function hostSideFold(input) {
+  return project(12, 'side_fold', input);
+}
+
+export function hostCardActions(input) {
+  return project(12, 'card_actions', input);
+}
+
+// Transport the original NAPI string, so the Rust decoder sees malformed and duplicate fields.
+export function hostLinkRouting(input) {
+  return project(12, 'link_routing_raw', JSON.stringify(input));
+}
+
+export function hostPermissionTitle(input) {
+  return project(12, 'permission_title_raw', JSON.stringify(input));
+}
+
+export function hostModelNames(input) {
+  return project(12, 'model_names', input);
+}
+
+export function hostFileKinds(input) {
+  return project(12, 'file_kinds', input);
+}
+
+export function hostCountsViews(input) {
+  return project(12, 'counts_views', input);
+}
+
+export function hostTokenCount(input) {
+  return project(12, 'token_count', input);
+}
+
+export function hostToolNames(input) {
+  return project(12, 'tool_names', input);
+}
+
+function project(command, kind, input) {
+  if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the host projection');
+  // Validate a single JSON document without discarding duplicate keys in the raw host replay.
+  JSON.parse(input);
+  const payload = Buffer.from(`{"kind":${JSON.stringify(kind)},"input":${input}}`);
   const frame = Buffer.alloc(5);
   frame.writeUInt32LE(payload.length + 1, 0);
-  frame[4] = 11;
+  frame[4] = command;
   const result = spawnSync(coreHelper, [], {input: Buffer.concat([frame, payload]), encoding: 'buffer', timeout: 10000,
     maxBuffer: 32 * 1024 * 1024});
   if (result.error || result.status !== 0) throw new Error('core helper failed');

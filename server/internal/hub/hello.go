@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/httpauth/healthstatus"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,6 +35,7 @@ type wsHello struct {
 	HubID             string                            `json:"hub_id"`
 	HubName           string                            `json:"hub_name"`
 	ImageLimits       proto.ImageLimitsTable            `json:"image_limits"`
+	Isolated          *bool                             `json:"isolated,omitempty"`
 	Locale            string                            `json:"locale"`
 	Mesh              wsHelloMesh                       `json:"mesh"`
 	MessageSendState  int                               `json:"message_send_state"`
@@ -68,18 +70,18 @@ func (h *Hub) health(w http.ResponseWriter, r *http.Request) {
 func (h *Hub) healthWithSource(w http.ResponseWriter, r *http.Request, sourceOf func(*http.Request) source) {
 	port, fp, fpNext := h.tlsPins()
 	healthstatus.Write(w, r, sourceOf(r) == sourcePublic, healthstatus.NewMetadata(
-		h.hubID(), h.hubName(), h.centerID(), port, fp, fpNext, h.version, h.healthMon.features.Soon(h.defaultOwnerOrErr, h.features), h.build, h.upd == nil || h.upd.IsConfirmed(),
+		h.hubID(), h.hubName(), h.peerComponent().CenterID(), port, fp, fpNext, h.version, h.healthMon.features.Soon(h.defaultOwnerOrErr, h.features), h.build, h.upd == nil || h.upd.IsConfirmed(),
 	), h.authorizeHealthStatus, func(r *http.Request, proof, tok, manager string) bool {
-		return h.extensionProof(r, proof, tok, manager) == proofOK
+		return h.proofSource().Valid(r, proof, tok, manager)
 	}, h.managerCaller(assistantwire.AssistantID))
 }
 
 func (h *Hub) authorizeHealthStatus(ctx context.Context, tok string) (healthstatus.Principal, bool) {
-	p, ok := h.authenticate(ctx, tok)
+	p, ok := h.devtok.devices.Authenticate[principal](ctx, tok, h.credentialLookupDeps())
 	switch p.Role {
 	case roleFull, roleAnswer, roleScoped, roleExtension:
 	case roleReadOnly:
-		ok = ok && h.readOnlyPrincipalAllowed(p.Kind)
+		ok = ok && httpauth.ReadOnlyEnabled(p.Kind, h.readOnlySessionsAllowed)
 	default:
 		ok = false
 	}
@@ -113,8 +115,8 @@ func (h *Hub) hello() wsHello {
 		FPNext:            fpNext,
 		// The hubs of this hub's mesh group, itself included (docs/archive/operations/plan-hub-mesh.md 2.6): only after authentication.
 		Mesh: wsHelloMesh{Hubs: h.meshHubs()},
-		// Push grading switch (hub.ln_mode / push_grading): synced on hello and on switch toggles.
-		PushGrading: h.push.pushGradingOn(),
+		// Push grading switch synced on hello and on switch toggles.
+		PushGrading: h.push.GradingOn(),
 		// the user's language (feature locale, locale.go)
 		Locale: string(h.userLang()),
 		// The pictures a message may carry (#12973): the clients size their pickers by them, the send routes check them.
@@ -171,9 +173,10 @@ func (h *Hub) pushFeatures() bool {
 func (h *Hub) helloFor(who principal) wsHello {
 	out := h.hello()
 	out.Features, out.UIPlacementsOwner = h.featuresFor(who.Role, out.Features)
-	out.NotifyReplay = ringable(who.ID) && who.Role != roleScoped && who.Role != roleReadOnly && !h.push.routed(who.ID)
+	out.NotifyReplay = ringable(who.ID) && who.Role != roleScoped && who.Role != roleReadOnly && !h.push.Routed(who.ID)
 	if who.Role == roleReadOnly {
 		out.ReadOnly = true
+		out.Isolated = new(false)
 		if !who.ExpiresAt.IsZero() {
 			out.ExpiresAt = who.ExpiresAt.UTC().Format(time.RFC3339)
 		}

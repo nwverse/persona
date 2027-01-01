@@ -114,9 +114,9 @@ func holdHub(t *testing.T, row proto.Session) (*Hub, *Machine, *holdManager) {
 			Error: "Will send when Studio Mac is back"}})
 		return nil, &rpc.Error{Code: devicewire.CodeHeld, Message: "Will send when Studio Mac is back", Data: data}
 	})
-	h.devices.mu.Lock()
-	h.devices.upOpen = map[string]bool{devicesOwner: true}
-	h.devices.mu.Unlock()
+
+	h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true})
+
 	return h, m, k
 }
 
@@ -444,7 +444,7 @@ func TestDeletingAnAgentWithHeldMessagesIsRefused(t *testing.T) {
 			t.Fatalf("%s: delete with held messages: %d %s", lang, w.Code, w.Body)
 		}
 	}
-	if _, gone := h.deletedAt("box")["held-0001"]; gone {
+	if _, gone := h.deletions().For("box").Lookup("held-0001"); gone {
 		t.Fatal("deleted all the same")
 	}
 	for _, sid := range []string{"plain-0002", "other-0003"} {

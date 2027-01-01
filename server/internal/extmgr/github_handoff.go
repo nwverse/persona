@@ -1,15 +1,13 @@
 package extmgr
 
 import (
-	"bytes"
-	"encoding/json"
-	"io"
 	"reflect"
 	"slices"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
 )
 
 // githubHandoffID is the reserved GitHub installation and connector id. The
@@ -91,9 +89,14 @@ func githubRepositoryProvider() extension.RepositoryProviderItem {
 	}
 }
 
+// githubPeopleLookup is the one people_lookup declaration the A2 package may add.
+func githubPeopleLookup() extension.PeopleLookupItem {
+	return extension.PeopleLookupItem{ID: githubHandoffID, Name: "GitHub", Prefixes: []string{githubHandoffID, "gh"}}
+}
+
 // githubHandoff admits a complete approved manifest: the legacy built-in /
 // compatible package, or the A2 top-level package with its two UI contributions
-// and, optionally, its repository provider.
+// and, optionally, its repository provider and people lookup.
 func githubHandoff(m *extension.Manifest) bool {
 	return githubHandoffManifest(m, true)
 }
@@ -107,7 +110,7 @@ func githubHandoffActive(m *extension.Manifest) bool {
 
 func githubHandoffManifest(m *extension.Manifest, complete bool) bool {
 	if m == nil || m.ID != githubHandoffID || m.Runtime == nil || !m.Runtime.SpeaksRPC() || m.Runtime.HTTP ||
-		m.Runtime.IsDeno() || m.Node != nil || len(m.Secrets) != 0 || len(m.HostIntegrations) != 0 ||
+		m.Runtime.IsDeno() || m.Node != nil || len(m.Secrets) != 0 ||
 		len(m.Tools) != 0 || m.Auth != nil {
 		return false
 	}
@@ -116,7 +119,7 @@ func githubHandoffManifest(m *extension.Manifest, complete bool) bool {
 		return false
 	}
 	var connectors []extension.ConnectorItem
-	if err := decodeGitHubContribution(rawConnectors, &connectors); err != nil || len(connectors) != 1 {
+	if err := moduleslot.DecodeStrict(rawConnectors, &connectors); err != nil || len(connectors) != 1 {
 		return false
 	}
 	a2, ok := githubConnectorShape(connectors[0])
@@ -127,18 +130,6 @@ func githubHandoffManifest(m *extension.Manifest, complete bool) bool {
 		return false
 	}
 	return true
-}
-
-func decodeGitHubContribution(raw json.RawMessage, out any) error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
-		return err
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return io.ErrUnexpectedEOF
-	}
-	return nil
 }
 
 // githubConnectorShape compares the whole connector, not only its capability
@@ -179,7 +170,11 @@ func githubContributionPoints(m *extension.Manifest, a2, complete bool) bool {
 				return false
 			}
 		case "repository_providers":
-			if !a2 || !githubRepositoryShape(m.Contributes[point]) {
+			if !a2 || !moduleslot.OnlyItem(m.Contributes[point], githubRepositoryProvider()) {
+				return false
+			}
+		case "people_lookup":
+			if !a2 || !moduleslot.OnlyItem(m.Contributes[point], githubPeopleLookup()) {
 				return false
 			}
 		default:
@@ -195,7 +190,7 @@ func githubContributionPoints(m *extension.Manifest, a2, complete bool) bool {
 	}
 	var items []extension.UIItem
 	if hasUI {
-		if err := decodeGitHubContribution(rawUI, &items); err != nil {
+		if err := moduleslot.DecodeStrict(rawUI, &items); err != nil {
 			return false
 		}
 	}
@@ -216,11 +211,6 @@ func githubContributionPoints(m *extension.Manifest, a2, complete bool) bool {
 		seen[item.ID] = true
 	}
 	return !complete || len(items) == 2 && seen[githubHandoffID] && seen["github-today"]
-}
-
-func githubRepositoryShape(raw json.RawMessage) bool {
-	var items []extension.RepositoryProviderItem
-	return decodeGitHubContribution(raw, &items) == nil && len(items) == 1 && reflect.DeepEqual(items[0], githubRepositoryProvider())
 }
 
 func githubPermissionShape(m *extension.Manifest, a2 bool) bool {

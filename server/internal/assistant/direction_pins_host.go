@@ -2,12 +2,11 @@ package assistant
 
 import (
 	"context"
-	"slices"
-	"strings"
-
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"slices"
+	"strings"
 )
 
 // switchAllConversation tells Switch all models sid's title, role and default purpose.
@@ -23,8 +22,8 @@ func switchAllConversation(s *Service, ctx context.Context, machine, sid string)
 			title = n
 		}
 	default:
-		if titles, ok := s.conversationTitles(); ok {
-			title = strings.TrimSpace(titles[sid].title)
+		if titles, ok := s.titles.Snapshot(); ok {
+			title = strings.TrimSpace(titles[sid].Title())
 		}
 	}
 	if title == "" {
@@ -85,7 +84,7 @@ func (s *Service) leadPinPick(ctx context.Context, machine, sid string) (models.
 		func(on, name string) string {
 			return s.models().LauncherAgent(models.WithUnhidden(ctx, name), on, name)
 		},
-		func() bool { return s.logicalAdapterPick(ctx, machine, row, l) == nil }, s.models().LauncherLeavesProfile(ctx))
+		func() bool { return s.logicalHistory().LogicalAdapterPick(ctx, machine, row, l) == nil }, s.models().LauncherLeavesProfile(ctx))
 }
 
 func (s *Service) logicalLeadPinPick(ctx context.Context, machine, sid, execMachine, curLauncher, curEngine, curModel string) (models.ModelPick, bool) {

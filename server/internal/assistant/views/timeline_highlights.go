@@ -99,7 +99,9 @@ func (c *Component) loadSessionStars(ctx context.Context, machine, session strin
 		if star.Machine != machine || star.Session != session {
 			continue
 		}
-		if proto.PositionalItemID(star.Item) && star.SourceFingerprint == "" {
+		// A bare navigation index has no generation for a numeric block.
+		// Only a client with the loaded record can verify that marker.
+		if saved.NumericInput(star.StarInput) || proto.PositionalItemID(star.Item) && star.SourceFingerprint == "" {
 			continue
 		}
 		out = append(out, star)
@@ -133,7 +135,7 @@ func (c *Component) OverlayTimelineHighlights(ctx context.Context, machine, sess
 	openPlans := c.host.OpenTaskPlansForSession(ctx, session)
 	stars := c.loadSessionStars(ctx, machine, session)
 
-	meta := c.host.LoadHighlightItemMeta(ctx, machine, session, index.History, index.Inputs, stars)
+	meta := c.loadHighlightItemMeta(ctx, machine, session, index.History, index.Inputs, stars)
 	turnTS := make([]time.Time, len(index.Inputs))
 	hasTurnTS := false
 	for i, pos := range index.Inputs {
@@ -320,7 +322,7 @@ func (c *Component) OverlayTimelineHighlights(ctx context.Context, machine, sess
 					}
 				}
 			}
-			if c.host.TimelineHighlightsEnabled(ctx) && c.host.IsTimelineImportanceEligible(ctx, machine, session) {
+			if c.host.TimelineHighlightsEnabled(ctx) && c.timelineImportanceEligible(ctx, machine, session) {
 				var tailIDs []proto.UserInputItemID
 				for _, pos := range index.Inputs {
 					if pos.Origin == "" && pos.ID != "" {

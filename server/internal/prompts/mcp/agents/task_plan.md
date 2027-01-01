@@ -1,6 +1,7 @@
-Main/lead,readonly,user_requested,preapproved start now; else/owner_step need 开始. Queued!=started. Edits:readonly=false. Org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
+Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
 
-wait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out, no wrong reply{{template "shared/mcp_language" .}}
+wait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;
+No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -34,33 +35,29 @@ wait_seconds observes only one immediate task dispatch inline ≤50s: completed(
           "why"
         ],
         "properties": {
+          "review_scope": {"type":"string","enum":["external_or_untracked"]},
           "task_type": {
             "type": "string",
             "enum": ["architecture", "complex_plan", "plan", "research", "development", "frontend", "review", "visual", "diagnose", "unknown"]
           },
           "read_scopes": {{template "shared/read_scopes_schema" .}},
-          "title": {
-            "type": "string",
-            "description": "{{if eq .Lang "en"}}English <20 chars{{else if eq .Lang "ja"}}カードに表示する日本語のタイトル（20文字未満）。{{else}}Chinese <20 chars{{end}}"
-          },
+          "title": {"type": "string"},
           "context": {"type": "string"},
           "prompt": {
             "type": "string"{{if .CollaborationRoles}},
             "description": "{{if eq .Lang "en"}}Match the role's `brief` granularity; see persona-work task-plan.{{else if eq .Lang "ja"}}ロールの `brief` 粒度に合わせる（詳細は task-plan）。{{else}}按角色 `brief` 粒度写，细则见 task-plan。{{end}}"{{end}}
           },
           "agent_notes": {{template "shared/agent_notes_schema" .}},
+          "project_memory_mode": {"type": "string", "enum": ["index", "full", "none"]},
           "skip_project_memory": {
             "type": "boolean",
-            "description": "default false; no project/direction memory in prompt"
+            "description": "default false;no project/direction memory prompt"
           },
 {{if .ExecutionPools}}          "pool": {
             "type": "string",
             "description": "id/alias"
           },
-{{end}}          "machine": {
-            "type": "string",
-            "description": "omit=auto"
-          },
+{{end}}          "machine": {"type": "string"},
           "machine_policy": {
             "type": "string",
             "enum": ["fixed", "flexible"]
@@ -77,12 +74,14 @@ wait_seconds observes only one immediate task dispatch inline ≤50s: completed(
               "required_clis": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
               "required_repo_origin": {"type": "string"},
               "required_egress_class": {"type": "string"},
-              "required_skill_fingerprint": {"type": "string"}
+              "required_skill_fingerprint": {"type": "string"},
+              "resource_lock": {"type": "string"}
             }
           },
+          "tool_env": {"type": "object", "additionalProperties": {"type": "string"}},
           "cwd": {
             "type": "string",
-            "description": "{{if eq .Lang "ja"}}絶対パスか ~/（Space は省略可）{{else}}abs/~/; Space opt{{end}}"
+            "description": "{{if eq .Lang "ja"}}絶対パスか ~/ が必須（scratch/backend/container/Space を除く）{{else}}abs/~/ req unless scratch/backend/container/Space{{end}}"
           },
           "workspace": {
             "type": ["string", "object"],
@@ -98,7 +97,7 @@ wait_seconds observes only one immediate task dispatch inline ≤50s: completed(
           },
           "runtime": {"type": "string"},
 {{if not .CollaborationRoles}}          "channel": {"type": "string"},
-{{end}}          "capability": {"type": "string", "enum": ["readonly", "plan", "workspace", "full"], "description": "Omit to inherit; narrow: permission=acceptEdits"},
+{{end}}          "capability": {"type": "string", "enum": ["readonly", "plan", "workspace", "full"], "description": "Omit to inherit;permission=acceptEdits"},
 {{if not .CollaborationRoles}}          "launcher": {
             "type": "string"
           },
@@ -146,33 +145,28 @@ wait_seconds observes only one immediate task dispatch inline ≤50s: completed(
             "type": "boolean"
           },
           "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"]},
-          "why": {
-            "type": "string",
-            "description": "{{if eq .Lang "en"}}English dir/model{{else if eq .Lang "ja"}}ディレクトリ・モデルの理由（日本語）。{{else}}Chinese dir/model{{end}}"
-          },
+          "why": {"type": "string"},
           "done_when": {
             "type": "array",
             "maxItems": 6,
             "items": {
               "type": "string"
             },
-            "description": "{{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}Checkable {{if eq .Lang "en"}}English{{else}}Chinese{{end}}{{end}}"
+            "description": "string[] {{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}Checkable {{if eq .Lang "en"}}en{{else}}zh{{end}}{{end}}"
           },
-          "goal": {
-            "type": "string",
-            "description": "{{if eq .Lang "en"}}English; readonly{{else if eq .Lang "ja"}}得られる結果（日本語）。読み取り専用タスクは必須。{{else}}Chinese; readonly{{end}}"
-          },
+          "goal": {"type": "string"},
           "out_of_bounds": {
             "type": "array",
             "maxItems": 6,
             "items": {
               "type": "string"
             },
-            "description": "{{if eq .Lang "en"}}Prompt-only English; enforce via boundary_constraints{{else if eq .Lang "ja"}}プロンプト助言のみ（日本語・強制は boundary_constraints）。{{else}}Prompt-only Chinese; enforce via boundary_constraints{{end}}"
+            "description": "{{if eq .Lang "ja"}}プロンプト助言のみ（日本語・強制は boundary_constraints）。{{else}}Advisory{{end}}"
           },
           "boundary_constraints": {
             "type": "object",
             "additionalProperties": false,
+            "description": "untrusted/restricted/readonly;no auto Full access",
             "properties": {
               "no_file_writes": {"type": "boolean"},
               "no_git_push_merge": {"type": "boolean"},
@@ -193,19 +187,11 @@ wait_seconds observes only one immediate task dispatch inline ≤50s: completed(
             "type": "array",
             "items": {
               "type": "object",
-              "required": [
-                "todo_id",
-                "reason"
-              ],
+              "required": ["todo_id", "reason"],
               "additionalProperties": false,
               "properties": {
-                "todo_id": {
-                  "type": "string"
-                },
-                "reason": {
-                  "type": "string",
-                  "minLength": 1
-                }
+                "todo_id": {"type": "string"},
+                "reason": {"type": "string", "minLength": 1}
               }
             }
           },
@@ -240,8 +226,8 @@ wait_seconds observes only one immediate task dispatch inline ≤50s: completed(
             "type": "string"
           },
           "tier": {
-            "type": "string",
-            "description": "{{if .CollaborationRoles}}Worker collaboration role handle. Omit to use the default role.{{else}}preset{{end}}"
+            "type": "string"{{if .CollaborationRoles}},
+            "description": "Worker collaboration role handle. Omit to use the default role."{{end}}
           },
           "speed": {"type": "string", "enum": ["standard", "fast", "ultrafast"]},
           "effort": {

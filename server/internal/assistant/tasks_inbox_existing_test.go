@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -90,16 +91,16 @@ func TestExistingTaskInboxOmittedSourceLeavesMultipleHandoffsUnlinked(t *testing
 				t.Fatal("unrelated handoffs blocked existing task work", err)
 			}
 			if name == "task_scope" {
-				after, _ := s.briefOfTodo(todo.ID)
+				after, _ := s.tbriefs.OfTodo(s, todo.ID)
 				if len(after.Log) != len(brief.Log)+1 {
 					t.Fatal("the scope change was not logged")
 				}
 			} else if len(sentToAgent(f)) != before+1 {
 				t.Fatal("the message was not sent exactly once")
 			}
-			s.inbox.mu.Lock()
+			s.inbox.Hold()
 			linked := a.Agent != nil && a.Agent.TodoID != "" || b.Agent != nil && b.Agent.TodoID != ""
-			s.inbox.mu.Unlock()
+			s.inbox.Release()
 			if linked {
 				t.Fatal("omitted source linked a historical handoff")
 			}
@@ -107,9 +108,9 @@ func TestExistingTaskInboxOmittedSourceLeavesMultipleHandoffsUnlinked(t *testing
 				t.Fatal(err)
 			}
 			assertExistingInboxLink(t, s, a.ID, todo)
-			s.inbox.mu.Lock()
+			s.inbox.Hold()
 			otherLinked := b.Agent != nil && b.Agent.TodoID != ""
-			s.inbox.mu.Unlock()
+			s.inbox.Release()
 			if otherLinked {
 				t.Fatal("explicit selection linked the other item")
 			}
@@ -131,16 +132,16 @@ func TestExistingTaskInboxHandoffDoesNotCrossContextOrPolicy(t *testing.T) {
 					machine = "another-machine"
 				}
 				it := taskInboxItem(t, s, "example:policy", machine, conversation)
-				s.inbox.mu.Lock()
+				s.inbox.Hold()
 				switch kind {
 				case "filed":
 					it.DoneAt = new(time.Now())
 				case "bot":
 					it.Kind = KindBot
 				case "already linked":
-					it.Agent = &InboxAgent{State: AgentSkipped, TodoID: "another-task"}
+					it.Agent = &record.InboxAgent{State: record.AgentSkipped, TodoID: "another-task"}
 				}
-				s.inbox.mu.Unlock()
+				s.inbox.Release()
 				before := len(sentToAgent(f))
 				if _, err := existingInboxCall(t, s, name, existingInboxArgs(name, todo, it.ID)); err == nil {
 					t.Fatal("explicit invalid handoff accepted")
@@ -152,9 +153,9 @@ func TestExistingTaskInboxHandoffDoesNotCrossContextOrPolicy(t *testing.T) {
 					if _, err := existingInboxCall(t, s, name, existingInboxArgs(name, todo, "")); err != nil {
 						t.Fatal("unrelated or ineligible items blocked ordinary work", err)
 					}
-					s.inbox.mu.Lock()
+					s.inbox.Hold()
 					linked := it.Agent != nil && it.Agent.TodoID != ""
-					s.inbox.mu.Unlock()
+					s.inbox.Release()
 					if linked {
 						t.Fatal("ordinary work adopted an unrelated or ineligible item")
 					}
@@ -172,22 +173,22 @@ func TestExistingTaskInboxHandoffRechecksBeforeLinkingAndKeepsProcessingConversa
 	if err := s.planInboxSource(t.Context(), "server", "conv1", &source); err != nil {
 		t.Fatal(err)
 	}
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	it.DoneAt = new(time.Now())
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 	ref := SessionRef{MachineID: todo.Agents[0].MachineID, SessionID: todo.Agents[0].SessionID}
 	if err := s.linkExistingTaskInbox(t.Context(), "conv1", source, todo.ID, todo.ID, []SessionRef{ref}); err == nil {
 		t.Fatal("filed item linked after preflight")
 	}
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	it.DoneAt = nil
-	it.Agent = &InboxAgent{State: AgentRunning, MachineID: "server", SessionID: "processing-conversation"}
-	s.inbox.mu.Unlock()
+	it.Agent = &record.InboxAgent{State: record.AgentRunning, MachineID: "server", SessionID: "processing-conversation"}
+	s.inbox.Release()
 	if err := s.linkExistingTaskInbox(context.Background(), "conv1", source, todo.ID, todo.ID, []SessionRef{ref}); err != nil {
 		t.Fatal(err)
 	}
-	s.inbox.mu.Lock()
-	defer s.inbox.mu.Unlock()
+	s.inbox.Hold()
+	defer s.inbox.Release()
 	if it.Agent.TodoID != todo.ID || it.Agent.SessionID != "processing-conversation" || it.Agent.MachineID != "server" {
 		t.Fatal("backlink overwrote the Inbox processing conversation", it.Agent)
 	}
@@ -201,8 +202,8 @@ func TestExistingTaskInboxHandoffFailedSendDoesNotClaimAnAgent(t *testing.T) {
 	if _, err := existingInboxCall(t, s, "agent_send", existingInboxArgs("agent_send", todo, it.ID)); err == nil {
 		t.Fatal("failed send reported success")
 	}
-	s.inbox.mu.Lock()
-	defer s.inbox.mu.Unlock()
+	s.inbox.Hold()
+	defer s.inbox.Release()
 	if it.Agent != nil && it.Agent.TodoID != "" {
 		t.Fatal("failed send claimed task ownership", it.Agent)
 	}
@@ -229,10 +230,10 @@ func TestExistingTaskInboxHandoffSaveFailureReportsPartialSuccessAndRollsBack(t 
 			if name == "agent_send" && (len(sentToAgent(f)) != before+1 || !strings.Contains(err.Error(), "do not resend")) {
 				t.Fatal("partial delivery was hidden, risking a duplicate send", err)
 			}
-			s.inbox.mu.Lock()
+			s.inbox.Hold()
 			linked := it.Agent != nil && it.Agent.TodoID != ""
-			chain := append([]InboxChainEntry(nil), it.Chain...)
-			s.inbox.mu.Unlock()
+			chain := append([]record.InboxChainEntry(nil), it.Chain...)
+			s.inbox.Release()
 			if linked {
 				t.Fatal("failed save left a success backlink in memory")
 			}
@@ -246,9 +247,9 @@ func TestExistingTaskInboxHandoffSaveFailureReportsPartialSuccessAndRollsBack(t 
 			if err := next.inboxReady(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			next.inbox.mu.Lock()
-			defer next.inbox.mu.Unlock()
-			got := next.inbox.items[it.ID]
+			next.inbox.Hold()
+			defer next.inbox.Release()
+			got := next.inbox.look().Items()[it.ID]
 			if got == nil || got.Agent != nil && got.Agent.TodoID != "" {
 				t.Fatal("failed save leaked an association into durable state", got)
 			}
@@ -262,7 +263,7 @@ type postSendInboxStore struct {
 }
 
 func (s *postSendInboxStore) PutInboxItem(ctx context.Context, id string, data []byte, at time.Time, done *time.Time) error {
-	var item InboxItem
+	var item record.InboxItem
 	if err := json.Unmarshal(data, &item); err != nil {
 		return err
 	}

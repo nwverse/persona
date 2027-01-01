@@ -8,11 +8,16 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// dispatchRecentClose is the window in which a just-closed to-do may still have its Agent linked.
+const dispatchRecentClose = 15 * time.Minute
 
 // dispatchOverlap keeps the full tool guidance while allowing a task card or HTTP start response to name the
 // existing task in plain language.
@@ -38,17 +43,23 @@ func (e dispatchOverlap) certaintyOrDefault() assistantwire.PlanOverlapCertainty
 // checkDispatchReuse requires a choice for an exact match or a high-confidence overlap before planning. Planning
 // keeps the #18725 contract: a distinct_from declaration can separate a writable follow-up from a read-only look
 // while the plan is drawn; the read-only scope gate is enforced again at start/dispatch.
-func (s *Service) checkDispatchReuse(ctx context.Context, self string, task PlanTask, request *BriefRequest) error {
-	return s.checkDispatchReuseAt(ctx, self, "", 0, task, request, false, false)
+func (s *Service) checkDispatchReuse(ctx context.Context, self string, task PlanTask, request *briefs.BriefRequest) error {
+	return s.checkDispatchReuseAt(ctx, self, "", 0, task, request, false)
 }
 
-// checkDispatchReuseForStart is the execution-time gate: a bare distinct_from reason cannot waive the read-only
-// scope gate once an Agent is actually started or a plan Start is resolved (#29999).
-func (s *Service) checkDispatchReuseForStart(ctx context.Context, self string, task PlanTask, request *BriefRequest) error {
-	return s.checkDispatchReuseAt(ctx, self, "", 0, task, request, true, false)
+// checkDispatchReuseForStart is the execution-time gate: the read-only scope gate is enforced again when an Agent is
+// actually started or a plan Start is resolved.
+func (s *Service) checkDispatchReuseForStart(ctx context.Context, self string, task PlanTask, request *briefs.BriefRequest) error {
+	return s.checkDispatchReuseAt(ctx, self, "", 0, task, request, true)
 }
 
-func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID string, taskIndex int, task PlanTask, request *BriefRequest, strictReadonly, background bool) error {
+func (b *todoBook) dispatchCandidates(self, excludePlanID string) []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.DispatchCandidates(b.todos, self, excludePlanID)
+}
+
+func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID string, taskIndex int, task PlanTask, request *briefs.BriefRequest, strictReadonly bool) error {
 	if task.Skipped || task.ReuseTodo != "" || strings.TrimSpace(task.Continues) != "" || self == "" {
 		return nil
 	}
@@ -72,62 +83,47 @@ func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID 
 	if request != nil {
 		tokens = dispatchmatch.RequestTokens(request.Text)
 	}
-	s.todos.mu.RLock()
-	var eligible []Todo
-	for _, todo := range s.todos.todos {
-		if todo.Cancelled() || todo.failedStart() || (excludePlanID != "" && todo.PlanID == excludePlanID) {
-			continue
-		}
-		if todo.Origin == self || todo.Supervision != nil && todo.Supervision.Supervisor == self {
-			eligible = append(eligible, copyTodoLocked(todo))
-		}
-	}
-	s.todos.mu.RUnlock()
+	eligible := s.todos.dispatchCandidates(self, excludePlanID)
+	isSelf := func(todo Todo) bool { return task.TodoID != "" && todo.ID == task.TodoID }
 
-	// Exact active/reusable title matches are deterministic evidence; a declaration alone creates no match.
-	remaining := eligible[:0]
-	distinct := distinctReasonMap(task)
-	var firstOverlap error
-	var missing []string
+	// Exact title candidates. Only a still-running Agent in the same machine/directory scope is a real duplicate;
+	// the read-only scope approval gate below still applies regardless of scope. Different scopes, stopped Agents
+	// and recently closed reusable to-dos only contribute receipt hints.
 	for _, todo := range eligible {
-		titleMatch := strings.TrimSpace(task.Title) != "" && dispatchmatch.SameTitle(task.Title, todo.Title)
-		activeSameTitle := titleMatch && todo.DoneAt == nil && s.todoHasActiveAgent(ctx, todo)
-		reusableSameTitle := titleMatch && (todo.DoneAt == nil || time.Since(*todo.DoneAt) <= dispatchRecentClose) && s.reusableDispatchAgent(ctx, todo)
-		sameTitle := activeSameTitle || reusableSameTitle
-		if !sameTitle {
-			remaining = append(remaining, todo)
+		if task.TodoID != "" && todo.ID == task.TodoID {
+			continue // continuing the same to-do must not match itself
+		}
+		if strings.TrimSpace(task.Title) == "" || !dispatchmatch.SameTitle(task.Title, todo.Title) {
 			continue
 		}
+		active := todo.DoneAt == nil && s.todoHasActiveAgent(ctx, todo)
+		reusable := !active && (todo.DoneAt == nil || time.Since(*todo.DoneAt) <= dispatchRecentClose) && s.reusableDispatchAgent(ctx, todo)
+		if !active && !reusable {
+			continue
+		}
+		running, confirmed := s.runningSameWork(ctx, self, task, todo)
 		certainty := assistantwire.PlanOverlapCertaintySuspected
-		if sameTitle && todo.DoneAt == nil && dispatchmatch.SameOriginOrDirection(self, task.DirectionID, todo.Origin, todo.DirectionID) && s.effectiveScopeMatches(ctx, self, task, todo) {
+		if confirmed {
 			certainty = assistantwire.PlanOverlapCertaintyConfirmed
 		}
-		if err := s.checkMatchedDispatchReuseAt(ctx, self, taskIndex, task, todo, false, certainty, false, strictReadonly, excludePlanID != ""); err != nil {
-			if firstOverlap == nil {
-				firstOverlap = err
-			}
-			if !dispatchmatch.Covered(todo.ID, distinct) {
-				missing = append(missing, todo.ID)
-			}
+		if err := s.checkMatchedDispatchReuseAt(ctx, self, taskIndex, task, todo, false, certainty, false, running, strictReadonly, excludePlanID != ""); err != nil {
+			return err
 		}
 	}
-	if firstOverlap != nil {
-		if len(missing) > 1 {
-			return fmt.Errorf("%w %s", firstOverlap, dispatchmatch.NeedsReason(missing))
-		}
-		return firstOverlap
-	}
-	// A declaration clears only its own candidate, never request, Inbox or semantic matches.
-	eligible = remaining
 
+	// One explicit task/session reference, the same originating message or the same Inbox item identifies the
+	// same launch operation; it returns the original entry. Multiple bindings stay advisory.
 	index, certainty, hardIdentity := dispatchmatch.RequestMatch(len(eligible), func(i int) (bool, bool, bool, bool) {
 		todo := eligible[i]
+		if isSelf(todo) {
+			return false, false, false, false
+		}
 		explicit := dispatchmatch.ExplicitToken(tokens, todo.ID, len(todo.Agents), func(j int) (string, bool) {
 			return todo.Agents[j].SessionID, todo.Agents[j].DismissedAt != nil
 		})
 		sameRequest := false
 		if todo.DoneAt == nil && request != nil && request.MessageID != "" && request.Conversation != "" {
-			if brief, ok := s.briefOfTodo(todo.ID); ok && brief.Request != nil {
+			if brief, ok := s.tbriefs.OfTodo(s, todo.ID); ok && brief.Request != nil {
 				sameRequest = brief.Request.Conversation == request.Conversation && brief.Request.MessageID == request.MessageID
 			}
 		}
@@ -135,13 +131,51 @@ func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID 
 		return explicit, sameRequest, sameInbox, sameRequest && dispatchmatch.SameTitle(task.Title, todo.Title)
 	})
 	if index >= 0 {
-		return s.checkMatchedDispatchReuseAt(ctx, self, taskIndex, task, eligible[index], false, certainty, hardIdentity, strictReadonly, excludePlanID != "")
+		todo := eligible[index]
+		running, confirmed := s.runningSameWork(ctx, self, task, todo)
+		if confirmed {
+			certainty = assistantwire.PlanOverlapCertaintyConfirmed
+		}
+		return s.checkMatchedDispatchReuseAt(ctx, self, taskIndex, task, todo, false, certainty, hardIdentity, running, strictReadonly, excludePlanID != "")
 	}
-	todo, found := s.similarDispatch(ctx, task, request, eligible, background)
-	if !found {
-		return nil
+	return nil
+}
+
+// activeScopeLocations lists the live agents' working locations for scope comparison.
+func (s *Service) activeScopeLocations(todo Todo) []dispatchmatch.Location {
+	var agents []dispatchmatch.Location
+	for _, a := range todo.Agents {
+		if a.Active() && a.StartError == "" {
+			agents = append(agents, dispatchmatch.NewLocation(a.MachineID, a.Cwd))
+		}
 	}
-	return s.checkMatchedDispatchReuseAt(ctx, self, taskIndex, task, todo, true, certainty, false, strictReadonly, excludePlanID != "")
+	return agents
+}
+
+// runningSameWork is the single definition of a blocking duplicate: same title, machine/directory scope and a
+// still-running Agent. confirmed=true for a real repository scope; a host/non-repository directory such as a
+// home matches as suspected so its plan card is shown but never auto-dismissed.
+func (s *Service) runningSameWork(ctx context.Context, self string, task PlanTask, todo Todo) (running bool, confirmed bool) {
+	if strings.TrimSpace(task.Title) == "" || !dispatchmatch.SameTitle(task.Title, todo.Title) {
+		return false, false
+	}
+	if todo.DoneAt != nil || !s.todoHasActiveAgent(ctx, todo) {
+		return false, false
+	}
+	// Scheduled rounds run in fresh conversations, so origin alone is not a reliable identity; the schedule
+	// layer (NoteRoundOverlap) verifies the same schedule before recording a skipped run. Title, directory and a
+	// live Agent are the blocking facts.
+	if s.effectiveScopeMatches(ctx, self, task, todo) {
+		return true, true
+	}
+	dir := taskRunDir(task)
+	if m, ok := s.machineByName(ctx, task.Machine); ok {
+		dir = proto.ExpandHome(dir, m.Home)
+	}
+	if dispatchmatch.SameDirectoryMatch(task.Machine, dir, s.activeScopeLocations(todo), func(a, b string) bool { return s.samePlanScopeMachine(ctx, a, b) }) {
+		return true, false
+	}
+	return false, false
 }
 
 func distinctReasonMap(task PlanTask) map[string]string {
@@ -151,55 +185,48 @@ func distinctReasonMap(task PlanTask) map[string]string {
 }
 
 func (s *Service) isInternalClosedReadonlyTodo(ctx context.Context, todo Todo) bool {
-	brief, ok := s.briefOfTodo(todo.ID)
+	brief, ok := s.tbriefs.OfTodo(s, todo.ID)
 	st, canRead := s.store().(taskapp.DeliveryDecisionLister)
-	if !ok || !canRead || todo.Origin == "" || !todo.closedForGood() || todo.Cancelled() || s.todoHasActiveAgent(ctx, todo) {
+	if !ok || !canRead || todo.Origin == "" || !todo.ClosedForGood() || todo.Cancelled() || s.todoHasActiveAgent(ctx, todo) {
 		return false
 	}
 	rows, err := st.ListTodoDecisions(ctx, todo.ID, false)
 	return err == nil && taskapp.InternalClosedReadonlyEligible(brief.StartedBy, brief.Trigger, brief.Reconstructed, todo.OwnerRequested || brief.Request != nil,
-		slices.ContainsFunc(brief.Log, func(e BriefEvent) bool { return e.Approval != nil || e.DecisionID != "" }), rows)
+		slices.ContainsFunc(brief.Log, func(e briefs.BriefEvent) bool { return e.Approval != nil || e.DecisionID != "" }), rows)
 }
 
-func (s *Service) checkMatchedDispatchReuseAt(ctx context.Context, caller string, taskIndex int, task PlanTask, todo Todo, similar bool, certainty assistantwire.PlanOverlapCertainty, hardIdentity, strictReadonly, fromPlan bool) error {
+func (s *Service) checkMatchedDispatchReuseAt(ctx context.Context, caller string, taskIndex int, task PlanTask, todo Todo, similar bool, certainty assistantwire.PlanOverlapCertainty, hardIdentity, runningDuplicate, strictReadonly, fromPlan bool) error {
 	reasons := distinctReasonMap(task)
-	readonlyMismatch := s.todoStages(ctx)[todo.ID].Readonly && !task.Readonly
-	parked := todo.Supervision != nil && todo.Supervision.state(todo) == reviewParked
 	// At execution/Start time the read-only scope gate is stronger than a bare distinct_from declaration (#29999).
 	// A parked historical investigation is the narrow exception: an explicit, non-internal distinct_from reason
 	// separates the new work without widening the parked task. Owner Start passes via override or closed distinct_from
 	// (#32128); a closed task_plan also passes with owner decision.
-	if strictReadonly && readonlyMismatch {
-		_, approved := s.readonlyWriteApproval(ctx, todo.ID)
-		if dispatchmatch.ReadonlyParkedDistinctSatisfied(todo.ID, todo.DoneAt != nil, parked, reasons, ownerOverlapOverrideReason) ||
-			dispatchmatch.ReadonlyGateSatisfied(todo.ID, todo.DoneAt != nil, reasons, ownerStarts(ctx), ownerOverlapOverrideReason) || dispatchmatch.ReadonlyClosedApproved(todo.ID, todo.closedForGood(), fromPlan, approved, reasons) {
-			return nil
+	if strictReadonly && s.taskStage(ctx, todo.ID).Readonly && !task.Readonly {
+		if s.readonlyOverlapBlocked(ctx, taskIndex, task, todo, reasons, fromPlan, readonlyOverlapPreview(ctx)) {
+			if hardIdentity {
+				s.observeReadonlyGuard(todo, caller)
+			}
+			return dispatchOverlap{error: i18n.Err(dispatchmatch.ReadonlyOverlapErrorKey(todo.DoneAt != nil), i18n.Args{"todo": todo.ID}),
+				todoID: todo.ID, todoTitle: todo.Title, taskIndex: taskIndex, certainty: assistantwire.PlanOverlapCertaintySuspected,
+				todoState: s.todoOverlapState(ctx, todo), hardIdentity: hardIdentity}
 		}
-		admit := taskapp.ReadonlyClosedFrom(ctx)
-		if dispatchmatch.ReadonlyClosedAutonomousAllowed(todo.ID, todo.closedForGood(), fromPlan, admit != nil, reasons, ownerOverlapOverrideReason) &&
-			(admit.WasApproved(taskIndex, todo.ID) || s.admitReadonlyReviews(ctx, admit, taskIndex, todo, reasons)) {
-			return nil
-		}
-		if hardIdentity {
-			s.observeReadonlyGuard(todo, caller)
-		}
-		return dispatchOverlap{error: i18n.Err(dispatchmatch.ReadonlyOverlapErrorKey(todo.DoneAt != nil), i18n.Args{"todo": todo.ID}),
-			todoID: todo.ID, todoTitle: todo.Title, taskIndex: taskIndex, certainty: assistantwire.PlanOverlapCertaintySuspected,
-			todoState: s.todoOverlapState(ctx, todo), hardIdentity: hardIdentity}
+		return nil
 	}
-	if dispatchmatch.Covered(todo.ID, reasons) {
-		// Only an owner Start may use the internal override wording. Another caller cannot mint it by quoting it.
-		if reasons[todo.ID] != ownerOverlapOverrideReason || ownerStarts(ctx) ||
-			!s.todoHasActiveAgent(ctx, todo) && !s.reusableDispatchAgent(ctx, todo) {
-			return nil
-		}
+	// At plan time a writable follow-up to a read-only to-do may be drawn; the read-only approval gate is
+	// enforced again at Start (strictReadonly above).
+	if !strictReadonly && s.taskStage(ctx, todo.ID).Readonly && !task.Readonly {
+		return nil
+	}
+	if !runningDuplicate {
+		// A same Inbox item or originating message, a stopped Agent or a different scope/title is only a hint.
+		return nil
 	}
 	target, canSend := s.overlapAuthorizedAgentSendTarget(ctx, caller, todo)
 	match := "matches this request"
 	if similar {
 		match = "has high overlap with this dispatch"
 	}
-	err := dispatchmatch.ExistingTodoErrorForState(todo.ID, todo.Title, match, target, canSend, todo.DoneAt != nil, dispatchmatch.Missing([]string{todo.ID}, reasons))
+	err := dispatchmatch.ExistingTodoEntryError(todo.ID, todo.Title, match, target, canSend, todo.DoneAt != nil)
 	return dispatchOverlap{
 		error:        err,
 		todoID:       todo.ID,
@@ -211,6 +238,48 @@ func (s *Service) checkMatchedDispatchReuseAt(ctx context.Context, caller string
 	}
 }
 
+type readonlyOverlapPreviewKey struct{}
+
+func withReadonlyOverlapPreview(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readonlyOverlapPreviewKey{}, true)
+}
+
+func readonlyOverlapPreview(ctx context.Context) bool {
+	on, _ := ctx.Value(readonlyOverlapPreviewKey{}).(bool)
+	return on
+}
+
+// readonlyOverlapBlocked reports whether a writable task matched a read-only to-do and none of the narrow
+// separation/approval exceptions clears the execution-time gate. ownerView is for open-card presentation only:
+// it evaluates the same owner Start exceptions without granting a dispatch or admitting an autonomous review.
+func (s *Service) readonlyOverlapBlocked(ctx context.Context, taskIndex int, task PlanTask, todo Todo, reasons map[string]string, fromPlan, ownerView bool) bool {
+	if !s.taskStage(ctx, todo.ID).Readonly || task.Readonly {
+		return false
+	}
+	parked := todo.Supervision != nil && todo.Supervision.StateOf(todo) == todobook.ReviewParked
+	approved := false
+	if todo.ClosedForGood() {
+		_, approved = s.readonlyWriteApproval(ctx, todo.ID)
+	}
+	if dispatchmatch.ReadonlyParkedDistinctSatisfied(todo.ID, todo.DoneAt != nil, parked, reasons, ownerOverlapOverrideReason) ||
+		dispatchmatch.ReadonlyGateSatisfied(todo.ID, todo.DoneAt != nil, reasons, ownerStarts(ctx) || ownerView, ownerOverlapOverrideReason) ||
+		dispatchmatch.ReadonlyClosedApproved(todo.ID, todo.ClosedForGood(), fromPlan, approved, reasons) {
+		return false
+	}
+	if ownerView {
+		if dispatchmatch.ReadonlyClosedAutonomousAllowed(todo.ID, todo.ClosedForGood(), fromPlan, s.isInternalClosedReadonlyTodo(ctx, todo), reasons, ownerOverlapOverrideReason) {
+			return false
+		}
+		return true
+	}
+	admit := taskapp.ReadonlyClosedFrom(ctx)
+	if dispatchmatch.ReadonlyClosedAutonomousAllowed(todo.ID, todo.ClosedForGood(), fromPlan, admit != nil, reasons, ownerOverlapOverrideReason) &&
+		(admit.WasApproved(taskIndex, todo.ID) || s.admitReadonlyReviews(ctx, admit, taskIndex, todo, reasons)) {
+		return false
+	}
+	return true
+}
+
 // A single winning match must not hide another closed read-only review named by this task.
 func (s *Service) admitReadonlyReviews(ctx context.Context, admit *taskapp.ReadonlyClosedAdmit, index int, matched Todo, reasons map[string]string) bool {
 	for id := range reasons {
@@ -220,14 +289,14 @@ func (s *Service) admitReadonlyReviews(ctx context.Context, admit *taskapp.Reado
 			return false
 		}
 		if id != matched.ID {
-			if !todo.closedForGood() || !readonly {
+			if !todo.ClosedForGood() || !readonly {
 				continue
 			}
 			if _, approved := s.readonlyWriteApproval(ctx, id); approved {
 				continue
 			}
 		}
-		if !dispatchmatch.ReadonlyClosedAutonomousAllowed(id, todo.closedForGood(), true, s.isInternalClosedReadonlyTodo(ctx, todo), reasons, ownerOverlapOverrideReason) ||
+		if !dispatchmatch.ReadonlyClosedAutonomousAllowed(id, todo.ClosedForGood(), true, s.isInternalClosedReadonlyTodo(ctx, todo), reasons, ownerOverlapOverrideReason) ||
 			!admit.Match(index, id) {
 			return false
 		}
@@ -238,7 +307,7 @@ func (s *Service) admitReadonlyReviews(ctx context.Context, admit *taskapp.Reado
 // A reusable original conversation keeps the agent's context; a full compactable context remains reusable.
 func (s *Service) reusableDispatchAgent(ctx context.Context, t Todo) bool {
 	for _, a := range t.Agents {
-		if a.DismissedAt != nil || a.SessionID == "" || !a.active() && (t.DoneAt == nil || time.Since(*t.DoneAt) > dispatchRecentClose) {
+		if a.DismissedAt != nil || a.SessionID == "" || !a.Active() && (t.DoneAt == nil || time.Since(*t.DoneAt) > dispatchRecentClose) {
 			continue
 		}
 		m, c, err := s.findAgent(ctx, a.MachineID, a.SessionID)

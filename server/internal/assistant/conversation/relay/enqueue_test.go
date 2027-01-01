@@ -32,7 +32,7 @@ func TestEnqueueFailedSave(t *testing.T) {
 		{"stopped after", after, true, before, with, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := newPost(&mail{queues: map[string][]note{"a": {{id: "first", says: "x"}}}, entries: map[string]string{"k": "told"}})
+			p := newPost(&mail{queues: filled(map[string][]note{"a": {{id: "first", says: "x"}}}), entries: map[string]string{"k": "told"}})
 			p.fault = tc.fault
 			waiting, err := enqueue(p, "a", note{id: "new", says: "k"}, tc.must)
 			if waiting != tc.waiting || (err != nil) != tc.failed {
@@ -74,12 +74,12 @@ func TestEnqueuePlace(t *testing.T) {
 		{"last of its tier", []note{{id: "a", tier: 1}, {id: "b", tier: 2}}, false, note{id: "n", tier: 1}, "a n b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := newPost(&mail{queues: map[string][]note{"to": tc.queue}})
+			p := newPost(&mail{queues: filled(map[string][]note{"to": tc.queue})})
 			p.sending["to"] = tc.sending
-			if n, err := enqueue(p, "to", tc.in, true); err != nil || n != len(p.disk.queues["to"]) {
+			if n, err := enqueue(p, "to", tc.in, true); err != nil || n != len(p.disk.queues["to"].queue) {
 				t.Fatalf("%d wait, %v", n, err)
 			}
-			if got := ids(p.disk.queues["to"]); got != tc.want {
+			if got := ids(p.disk.queues["to"].queue); got != tc.want {
 				t.Errorf("queue %q, want %q", got, tc.want)
 			}
 		})
@@ -91,7 +91,7 @@ func TestEnqueueOnce(t *testing.T) {
 		r, _ := p.receiver("a")
 		return r.EnqueueOnce(context.Background(), n)
 	}
-	p := newPost(&mail{queues: map[string][]note{"a": {{id: "sent", tier: 2}, {id: "low", tier: 2}}}})
+	p := newPost(&mail{queues: filled(map[string][]note{"a": {{id: "sent", tier: 2}, {id: "low", tier: 2}}})})
 	p.sending["a"] = true
 	if saved, added := once(p, note{id: "n", tier: 1}); !saved || !added {
 		t.Fatalf("saved %v, added %v", saved, added)
@@ -131,19 +131,19 @@ func TestEnqueueOnce(t *testing.T) {
 func TestEnqueueNoted(t *testing.T) {
 	noted := func(p *post) (bool, error) {
 		r, _ := p.receiver("a")
-		return EnqueueNoted(context.Background(), r, Record[string](p), func(entries map[string]string) (map[string]string, note, bool) {
+		return EnqueueNoted(context.Background(), r, Record[string](p), func(entries map[string]string, _ []note) (map[string]string, note, bool, bool) {
 			if entries["seen"] != "" {
-				return nil, note{}, false
+				return nil, note{}, false, false
 			}
 			next := maps.Clone(entries)
 			next["seen"] = "once"
 			delete(entries, "old") // what it is given is its own
-			return next, note{id: "n"}, true
+			return next, note{id: "n"}, true, true
 		})
 	}
 	const before, with = "a:first() old=1", "a:first() a:n() old=1 seen=once"
 	start := func() *post {
-		return newPost(&mail{queues: map[string][]note{"a": {{id: "first"}}}, entries: map[string]string{"old": "1"}})
+		return newPost(&mail{queues: filled(map[string][]note{"a": {{id: "first"}}}), entries: map[string]string{"old": "1"}})
 	}
 	for fault, disk := range map[string]string{refused: before, gone: before, unheard: with, after: with} {
 		p := start()

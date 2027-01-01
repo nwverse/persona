@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -34,7 +36,7 @@ func spinning(base time.Time, i int, activity ...string) proto.Session {
 		State: proto.StateWorking, UpdatedAt: at, Activity: line, ActivityAt: &at}
 }
 
-func kindsOf(list []superviseSignal) []string {
+func kindsOf(list []supervisequeue.Signal) []string {
 	var out []string
 	for _, g := range list {
 		out = append(out, g.Kind)
@@ -48,7 +50,7 @@ func TestNoProgressWhileOnlySleepingAndPolling(t *testing.T) {
 	s := withKnowledge(&Service{})
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
 	task := Todo{ID: "t", Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}} // 30 minutes
-	var first superviseSignal
+	var first supervisequeue.Signal
 	for i := 0; i <= 40; i++ {
 		now := base.Add(time.Duration(i) * time.Minute)
 		c := spinning(base, i)
@@ -67,17 +69,13 @@ func TestNoProgressWhileOnlySleepingAndPolling(t *testing.T) {
 			t.Fatalf("minute %d: the same stretch changed its key: %q, then %q", i, first.Key, g.Key)
 		}
 	}
-	if first.Kind != sigNoProgress || first.Minutes != 30 || first.Calls != 30 || first.Waits != 30 ||
+	if first.Kind != supervisequeue.SigNoProgress || first.Minutes != 30 || first.Calls != 30 || first.Waits != 30 ||
 		!strings.Contains(first.Detail, "./scripts/status.sh") || !strings.Contains(first.Detail, "在等待") {
 		t.Fatalf("the signal = %+v", first)
 	}
-	if !s.noProgressHolds(first) {
-		t.Fatal("the stretch it names should still hold")
-	}
+	failSupervisionIf(t, !s.noProgressHolds(first), "the stretch it names should still hold")
 	s.progressMade("box", "s1", base.Add(41*time.Minute)) // its supervisor told it something
-	if s.noProgressHolds(first) {
-		t.Fatal("a message to the agent should end the stretch the signal names: it is dropped before delivery")
-	}
+	failSupervisionIf(t, s.noProgressHolds(first), "a message to the agent should end the stretch the signal names: it is dropped before delivery")
 }
 
 // Real progress starts a new stretch; reading, searching and testing different things is not spinning; an agent that
@@ -160,7 +158,7 @@ func TestNoProgressPostPRPollingUsesShortWindow(t *testing.T) {
 		{
 			name: "recorded open PR",
 			task: Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
-				PRStatus:    &TodoPRStatus{URL: "https://github.com/o/r/pull/123", State: "open"},
+				PRStatus:    &stages.TodoPRStatus{URL: "https://github.com/o/r/pull/123", State: "open"},
 				Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}},
 		},
 		{
@@ -206,9 +204,7 @@ func TestNoProgressPrePRGitHubResearchIsNeutral(t *testing.T) {
 	s.supervise.progress.mu.Lock()
 	w := s.supervise.progress.m[[2]string{"box", "s1"}]
 	s.supervise.progress.mu.Unlock()
-	if w == nil || !w.HasCounts(0, 0) {
-		t.Fatalf("pre-PR research entered the polling denominator: %+v", w)
-	}
+	failSupervisionIf(t, w == nil || !w.HasCounts(0, 0), "pre-PR research entered the polling denominator: %+v", w)
 	if g, ok := s.noProgressSignal(task, spinning(base, 30, reads[0]), base.Add(30*time.Minute)); ok {
 		t.Fatalf("one repeated research call after 30 minutes raised: %+v", g)
 	}
@@ -235,7 +231,7 @@ func TestNoProgressPrePRRepeatedGitHubReadIsPolling(t *testing.T) {
 func TestNoProgressPostPRNeutralReadsDoNotDiluteWaitRatio(t *testing.T) {
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
 	task := Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
-		PRStatus:    &TodoPRStatus{URL: "https://github.com/o/r/pull/123", State: "open"},
+		PRStatus:    &stages.TodoPRStatus{URL: "https://github.com/o/r/pull/123", State: "open"},
 		Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
 	s := withKnowledge(&Service{})
 	for i := 0; i <= 10; i++ {
@@ -353,9 +349,7 @@ func TestNoProgressTaskBindingPrecedesObservation(t *testing.T) {
 	s.supervise.progress.mu.Lock()
 	w := s.supervise.progress.m[[2]string{"box", "s1"}]
 	s.supervise.progress.mu.Unlock()
-	if w == nil || !w.HasCounts(1, 1) {
-		t.Fatalf("the second task inherited post-PR classification: %+v", w)
-	}
+	failSupervisionIf(t, w == nil || !w.HasCounts(1, 1), "the second task inherited post-PR classification: %+v", w)
 
 	// Alternate new activities for both tasks; none of the second task's calls may inherit the first task's short window.
 	for i := 2; i <= 9; i++ {
@@ -389,7 +383,7 @@ func TestNoProgressPostPRWindow(t *testing.T) {
 		t.Run(tc.state, func(t *testing.T) {
 			base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
 			task := Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
-				PRStatus:    &TodoPRStatus{URL: "https://github.com/o/r/pull/123", State: tc.state},
+				PRStatus:    &stages.TodoPRStatus{URL: "https://github.com/o/r/pull/123", State: tc.state},
 				Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
 			s := withKnowledge(&Service{})
 			var c proto.Session
@@ -486,10 +480,8 @@ func TestNoProgressReachesTheSupervisor(t *testing.T) {
 			f.setSessions("box", c)
 			s.superviseWatch(ctx, now)
 			seen := supervisionOf(s, f, todo.ID)
-			if slices.Contains(seen.pending, sigStalled) || seen.told[todo.ID+"|"+sigStalled] != "" {
-				t.Fatalf("edit=%v minute %d: stalled for a session that moves", edit, i)
-			}
-			if slices.Contains(seen.pending, sigNoProgress) || seen.told[todo.ID+"|"+sigNoProgress] != "" {
+			failSupervisionIf(t, slices.Contains(seen.pending, supervisequeue.SigStalled) || seen.told[todo.ID+"|"+supervisequeue.SigStalled] != "", "edit=%v minute %d: stalled for a session that moves", edit, i)
+			if slices.Contains(seen.pending, supervisequeue.SigNoProgress) || seen.told[todo.ID+"|"+supervisequeue.SigNoProgress] != "" {
 				raisedAt = i
 			}
 		}
@@ -497,9 +489,7 @@ func TestNoProgressReachesTheSupervisor(t *testing.T) {
 		if edit {
 			want = -1 // 20 + 45 = 65: past the hour watched
 		}
-		if raisedAt != want {
-			t.Fatalf("edit=%v: no_progress raised at minute %d, want %d", edit, raisedAt, want)
-		}
+		failSupervisionIf(t, raisedAt != want, "edit=%v: no_progress raised at minute %d, want %d", edit, raisedAt, want)
 		if edit {
 			continue
 		}
@@ -524,7 +514,7 @@ func TestNoProgressSuperviseWatchBindsSharedSessionByTask(t *testing.T) {
 
 	s.todos.mu.Lock()
 	s.todos.todos[first.ID].PRURL = firstPR
-	s.todos.todos[first.ID].PRStatus = &TodoPRStatus{URL: firstPR, State: "open"}
+	s.todos.todos[first.ID].PRStatus = &stages.TodoPRStatus{URL: firstPR, State: "open"}
 	s.todos.todos[first.ID].Supervision.ExpectMinutes = 10
 	second := Todo{
 		ID: "second", Title: "second", Origin: "conv1", CreatedAt: base, UpdatedAt: base,
@@ -579,20 +569,16 @@ func TestNoProgressSuperviseWatchBindsSharedSessionByTask(t *testing.T) {
 	f.setSessions("box", spinning(base, 30, pollActivity(30)))
 	s.superviseWatch(ctx, base.Add(30*time.Minute))
 
-	var got superviseSignal
+	var got supervisequeue.Signal
 	s.supervise.mu.Lock()
 	for _, g := range s.supervise.pending {
-		if g.Todo == second.ID && g.Kind == sigNoProgress {
+		if g.Todo == second.ID && g.Kind == supervisequeue.SigNoProgress {
 			got = g
 		}
 	}
 	s.supervise.mu.Unlock()
-	if got.Kind == "" {
-		t.Fatal("the second task did not raise no_progress after the dry-run")
-	}
-	if got.Minutes != 30 {
-		t.Fatalf("dry-run reset the second task's ordinary window: %+v", got)
-	}
+	failSupervisionIf(t, got.Kind == "", "the second task did not raise no_progress after the dry-run")
+	failSupervisionIf(t, got.Minutes != 30, "dry-run reset the second task's ordinary window: %+v", got)
 }
 
 func TestNoProgressTracksBackgroundWorkflowAndSubagentProgress(t *testing.T) {
@@ -606,9 +592,7 @@ func TestNoProgressTracksBackgroundWorkflowAndSubagentProgress(t *testing.T) {
 		if _, ok := s.noProgressSignal(task, row, now); ok {
 			t.Fatal("live workflow raised no_progress")
 		}
-		if i == 0 && !s.lastProgressAt("box", "s1").IsZero() {
-			t.Fatal("initial observation counted")
-		}
+		failSupervisionIf(t, i == 0 && !s.lastProgressAt("box", "s1").IsZero(), "initial observation counted")
 	}
 	if got := s.lastProgressAt("box", "s1"); !got.Equal(base.Add(20 * time.Minute)) {
 		t.Fatal(got)
@@ -616,15 +600,11 @@ func TestNoProgressTracksBackgroundWorkflowAndSubagentProgress(t *testing.T) {
 	row := spinning(base, 41)
 	row.Workflows = []proto.Workflow{{RunID: "wf_1", Status: proto.WorkflowStalled, AgentsDone: 1, UpdatedAt: base}}
 	s.observeProgress(row, base.Add(41*time.Minute))
-	if taskprojection.AliveBackgroundWork(row, base.Add(41*time.Minute)) || !s.lastProgressAt("box", "s1").Equal(base.Add(20*time.Minute)) {
-		t.Fatal("stalled workflow counted")
-	}
+	failSupervisionIf(t, taskprojection.AliveBackgroundWork(row, base.Add(41*time.Minute)) || !s.lastProgressAt("box", "s1").Equal(base.Add(20*time.Minute)), "stalled workflow counted")
 	row.Workflows[0].Status = proto.WorkflowCompleted
 	row.Workflows[0].EndedAt = base.Add(42 * time.Minute)
 	s.observeProgress(row, row.Workflows[0].EndedAt)
-	if !s.lastProgressAt("box", "s1").Equal(row.Workflows[0].EndedAt) {
-		t.Fatal("missing completion")
-	}
+	failSupervisionIf(t, !s.lastProgressAt("box", "s1").Equal(row.Workflows[0].EndedAt), "missing completion")
 	row.Subagents = []proto.Subagent{{ID: "a", Running: true, Steps: 3}}
 	s.observeProgress(row, base.Add(43*time.Minute))
 	row.Subagents[0].Steps = 5

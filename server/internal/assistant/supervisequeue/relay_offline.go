@@ -1,13 +1,20 @@
 package supervisequeue
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // OfflineBackoffMax caps exponential retry backoff when a relay target's machine is offline
@@ -23,6 +30,51 @@ func IsOfflineRelayError(err error, code, machineOfflineCode string) bool {
 		return false
 	}
 	return errors.Is(err, apierr.ErrOffline) || (machineOfflineCode != "" && code == machineOfflineCode)
+}
+
+// ReceiverAway reports whether err says that nobody was there to answer: the computer is offline, its connection dropped or
+// comes back, or its node or the conversation's runtime starts again. It says nothing about the conversation itself.
+func ReceiverAway(err error) bool {
+	code, _ := ErrorCode(err)
+	return IsOfflineRelayError(err, code, assistantwire.CodeMachineOffline) || errors.Is(err, rpc.ErrClosed) ||
+		errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) || errors.Is(err, assistantwire.ErrNoDevice) ||
+		slices.Contains(awayCodes, code)
+}
+
+var awayCodes = []string{
+	assistantwire.CodeNodeClosed, devicewire.CodeNodeReconnecting, "node_restarting", "runtime_away", codeNotSent,
+	proto.CodeNotLoaded, // its runtime let go of the conversation, and reading would start it
+}
+
+// watchesReceipt reports whether the owner is waiting on a delivery receipt for a result or their own card answer:
+// an approval result (the prefix test, which keeps the approval path first) or an owner message of the ask-answer tool
+// that is not itself an approval result.
+func watchesReceipt[Q, R any](m *db.RelayMessage[Q, R], approvalPrefix, answerTool string) bool {
+	if strings.HasPrefix(m.From, approvalPrefix) {
+		return true
+	}
+	return m.Owner && m.Tool == answerTool && !IsApprovalAnswer(m, approvalPrefix)
+}
+
+// NobodyToRead keeps failed reads that say nothing about the conversation (ReceiverAway) out of what is told of a
+// watched receipt: only those in a row with it there count. It is looked for later all the same, as after any failed read.
+func NobodyToRead[Q, R any](m *db.RelayMessage[Q, R], approvalPrefix, answerTool string, err error) {
+	if watchesReceipt(m, approvalPrefix, answerTool) && ReceiverAway(err) {
+		m.ReadFailures = min(m.ReadFailures, 1)
+	}
+}
+
+// NoteUnreadable reports, once for each m, that a watched receipt was sent and nobody knows whether it arrived: the
+// transcript of c, which is there, could not be read limit times in a row, and longest is over since the first send. It
+// notes on m that this was told. m waits on and is looked for as before (#44556).
+func NoteUnreadable[Q, R any](m *db.RelayMessage[Q, R], approvalPrefix, answerTool string, c proto.Session, limit int, now time.Time, longest time.Duration) bool {
+	first := cmp.Or(m.DoubtedAt, m.TriedAt)
+	if m.UnreadableTold || !watchesReceipt(m, approvalPrefix, answerTool) || c.Status == proto.StatusOffline || c.Starting ||
+		m.ReadFailures < limit || first.IsZero() || now.Sub(first) <= longest {
+		return false
+	}
+	m.UnreadableTold = true
+	return true
 }
 
 type offlineEntry struct {

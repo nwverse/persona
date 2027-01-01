@@ -17,6 +17,13 @@ import (
 
 	"pgregory.net/rapid"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -48,7 +55,7 @@ func TestNeedsUserIsRefusedWithoutEachPartOfADecision(t *testing.T) {
 		{"blank prior decision", func(a map[string]any) { a["prior_decision"] = "  \n" }, "prior_decision"},
 		{"no new context", func(a map[string]any) { delete(a, "new_context") }, "new_context"},
 		{"rework carrying a decision also needs the brief", func(a map[string]any) {
-			a["verdict"], a["rework_kind"], a["note"] = reviewRework, "repeated_error", "missing evidence"
+			a["verdict"], a["rework_kind"], a["note"] = todobook.ReviewRework, "repeated_error", "missing evidence"
 			delete(a, "prior_decision")
 		}, "prior_decision"},
 		{"blank new context", func(a map[string]any) { a["new_context"] = "   " }, "new_context"},
@@ -76,7 +83,7 @@ func TestNeedsUserIsRefusedWithoutEachPartOfADecision(t *testing.T) {
 			t.Errorf("a bare needs_user: %v, want %q named", err, want)
 		}
 	}
-	if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending || len(v.Reviews) != 0 || askOf(s, todo.ID) != nil {
+	if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending || len(v.Reviews) != 0 || askOf(s, todo.ID) != nil {
 		t.Fatalf("a refused review changed the task: %+v, ask %+v", v, askOf(s, todo.ID))
 	}
 	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
@@ -84,7 +91,7 @@ func TestNeedsUserIsRefusedWithoutEachPartOfADecision(t *testing.T) {
 	}
 	// The ledger keeps what was asked (before #3804 a review kept only its note).
 	v := todoNow(s, todo.ID).Supervision
-	if r := v.Reviews[len(v.Reviews)-1]; v.State != reviewNeedsUser || r.WhyOwner != "priority" || r.Reason != "先灰度还是直接全量" ||
+	if r := v.Reviews[len(v.Reviews)-1]; v.State != todobook.ReviewNeedsUser || r.WhyOwner != "priority" || r.Reason != "先灰度还是直接全量" ||
 		r.Recommend != "先灰度 10%" || len(r.Options) != 2 || r.CostOfWaiting == "" {
 		t.Fatalf("review %+v", r)
 	}
@@ -94,9 +101,7 @@ func TestNeedsUserIsRefusedWithoutEachPartOfADecision(t *testing.T) {
 func TestDecisionIsOnTheTodoWithoutTheBot(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	ctx := context.Background()
-	if _, err := s.appendFeed(ctx, "conv1", feedRouted, todo.ID, map[string]string{"text": "登录页横屏崩了，先修这个"}); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, s, "conv1", feedRouted, todo.ID, map[string]string{"text": "登录页横屏崩了，先修这个"}, time.Now())
 	s.putWork(ctx, db.SessionWork{MachineID: "box", SessionID: "s1", Work: proto.WorkState{Line: "等灰度方案",
 		Closeout: &proto.Closeout{Status: proto.CloseoutBlocked, Did: []string{"修复已合并，预发验证通过"}}}})
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
@@ -171,9 +176,7 @@ func TestDecisionBackgroundDoesNotGuess(t *testing.T) {
 		t.Fatalf("the option chosen is not kept on the ask: %+v", a)
 	}
 	for _, body := range []map[string]string{{"text": "按 A 做", "from": routedFromAssistant}, {"text": "用户选了", "relay": routedRelay}, {"text": "后来补的一句"}} {
-		if _, err := s.appendFeed(ctx, "conv1", feedRouted, todo.ID, body); err != nil {
-			t.Fatal(err)
-		}
+		keepFeed(t, s, "conv1", feedRouted, todo.ID, body, time.Now())
 	}
 	if from, _ := s.decisionBackground(ctx, todoNow(s, todo.ID)); !from.ByAssistant || from.Message != "" {
 		t.Fatalf("a message that is not the owner's first was taken for it: %+v", from)
@@ -181,13 +184,13 @@ func TestDecisionBackgroundDoesNotGuess(t *testing.T) {
 	at := time.Date(2026, 11, 7, 9, 30, 0, 0, time.UTC)
 	en := en()
 	for _, tc := range []struct {
-		ask  acceptAsk
+		ask  acceptance.Ask
 		want string
 	}{
-		{acceptAsk{From: &askFrom{Main: true, At: at, ByAssistant: true}}, "Started by the assistant on 2026-11-07, in the main conversation"},
-		{acceptAsk{From: &askFrom{Title: "Billing", At: at, Message: "Fix the invoice total"}, Stands: "PR open, CI green"},
+		{acceptance.Ask{From: &assistantwire.TodoDecisionOrigin{Main: true, At: at, ByAssistant: true}}, "Started by the assistant on 2026-11-07, in the main conversation"},
+		{acceptance.Ask{From: &assistantwire.TodoDecisionOrigin{Title: "Billing", At: at, Message: "Fix the invoice total"}, Stands: "PR open, CI green"},
 			"From the conversation “Billing”, 2026-11-07: “Fix the invoice total” · Now: PR open, CI green"},
-		{acceptAsk{}, ""},
+		{acceptance.Ask{}, ""},
 	} {
 		if got := backgroundText(en, time.UTC, &tc.ask); got != tc.want {
 			t.Errorf("background %q, want %q", got, tc.want)
@@ -199,27 +202,20 @@ func TestDecisionBackgroundDoesNotGuess(t *testing.T) {
 func TestDecisionBackgroundReadsTheBrief(t *testing.T) {
 	asked := time.Date(2026, 11, 5, 8, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
-		rec         briefRecord
+		rec         briefs.BriefRecord
 		message, by string
 		assistant   bool
 	}{
-		{briefRecord{StartedBy: briefByOwner, Goal: "修登录崩溃", Request: &BriefRequest{Text: "iPad 横屏登录会崩，\n修一下", At: asked}}, "iPad 横屏登录会崩， 修一下", "", false},
-		{briefRecord{StartedBy: briefByRoutine, Goal: "修登录崩溃", Reason: "晨间巡检发现崩溃"}, "", briefByRoutine, true},
+		{briefs.BriefRecord{StartedBy: briefs.ByOwner, Goal: "修登录崩溃", Request: &briefs.BriefRequest{Text: "iPad 横屏登录会崩，\n修一下", At: asked}}, "iPad 横屏登录会崩， 修一下", "", false},
+		{briefs.BriefRecord{StartedBy: briefs.ByRoutine, Goal: "修登录崩溃", Reason: "晨间巡检发现崩溃"}, "", briefs.ByRoutine, true},
 	} {
 		s, _, todo := newSupervisedService(t)
 		ctx := context.Background()
 		// The brief the task was handed out with, as if that turn had followed this message or this routine.
-		s.tbriefs.mu.Lock()
-		tb := s.tbriefs.briefs[s.tbriefs.links[todo.ID].Brief]
-		if tb == nil {
-			s.tbriefs.mu.Unlock()
-			t.Fatal("the task has no brief")
-		}
-		tb.rec.StartedBy, tb.rec.Request, tb.rec.Reason = tc.rec.StartedBy, tc.rec.Request, tc.rec.Reason
-		s.tbriefs.mu.Unlock()
-		if _, err := s.appendFeed(ctx, "conv1", feedRouted, todo.ID, map[string]string{"text": "顺手把图标也换了"}); err != nil {
-			t.Fatal(err)
-		}
+		briefstest.ReplaceRecord(t, &s.tbriefs, s, todo.ID, func(rec *briefs.BriefRecord) {
+			rec.StartedBy, rec.Request, rec.Reason = tc.rec.StartedBy, tc.rec.Request, tc.rec.Reason
+		})
+		keepFeed(t, s, "conv1", feedRouted, todo.ID, map[string]string{"text": "顺手把图标也换了"}, time.Now())
 		from, _ := s.decisionBackground(ctx, todoNow(s, todo.ID))
 		if from.Message != tc.message || from.StartedBy != tc.by || from.ByAssistant != tc.assistant ||
 			tc.message != "" && !from.At.Equal(asked) {
@@ -242,7 +238,7 @@ func TestDeployedTurnDoesNotReplaceADecision(t *testing.T) {
 	// Its agent says once more that the work is deployed (a wake-up, an answer to the supervisor).
 	s.askAcceptance(context.Background(), todoNow(s, todo.ID), "box", "s1", "已经部署到预发并验证通过，PR https://github.com/o/r/pull/7 已合并")
 	a := askOf(s, todo.ID)
-	if a == nil || !decideAsk(a) || !a.AcceptedAt.IsZero() || !a.AskedAt.Equal(asked) || a.ByAssistant {
+	if a == nil || !a.IsDecision() || !a.AcceptedAt.IsZero() || !a.AskedAt.Equal(asked) || a.ByAssistant {
 		t.Fatalf("the decision was replaced: %+v", a)
 	}
 	if ask := listedAsk(t, s, todo.ID); ask == nil || ask["outcome"] != "decide" {
@@ -276,13 +272,10 @@ func (c verifyRace) check(t *testing.T, fatalf func(string, ...any)) {
 	read := todoNow(s, todo.ID)
 	read.Supervision = cmp.Or(c.read, read.Supervision)
 	if c.starts == 0 {
-		s.accept.mu.Lock()
-		s.loadAcceptLocked(ctx)
-		s.accept.asks[todo.ID] = &acceptAsk{} // askAcceptanceRound's claim, its model call still running
-		s.accept.mu.Unlock()
+		acceptancetest.Claim(s.accept, todo.ID) // askAcceptanceRound's claim, its model call still running
 	}
 	at := func(moment int) {
-		verify := acceptAsk{AskedAt: time.Now().UTC(), Changed: "登录页", How: "横屏打开登录页", MachineID: "box", SessionID: "s1"}
+		verify := acceptance.Ask{AskedAt: time.Now().UTC(), Changed: "登录页", How: "横屏打开登录页", MachineID: "box", SessionID: "s1"}
 		switch {
 		case c.starts > 0 && moment == c.starts: // it finds the question, and gives up before it is written
 			s.askAcceptance(ctx, read, "box", "s1", "已上线")
@@ -295,7 +288,7 @@ func (c verifyRace) check(t *testing.T, fatalf func(string, ...any)) {
 	}
 	var cards, failed, came atomic.Int32
 	during := func() { // others read the chat's state too: moment 1 is while the book holds the question's claim
-		if a := askOf(s, todo.ID); a != nil && !a.deciding.IsZero() && came.Add(1) == 1 {
+		if _, asked := s.accept.Ask(todo.ID); !asked && s.accept.DecisionPending(todo.ID, taskFacts(todoNow(s, todo.ID))) && came.Add(1) == 1 {
 			at(1)
 		}
 	}
@@ -322,7 +315,7 @@ func (c verifyRace) check(t *testing.T, fatalf func(string, ...any)) {
 	at(2)
 	s.retryAcceptance(time.Now()) // the next tick: a card that failed goes out now
 	a, listed := askOf(s, todo.ID), listedAsk(t, s, todo.ID)
-	if a == nil || !decideAsk(a) || !a.AcceptedAt.IsZero() || len(a.Options) != 2 || listed["outcome"] != "decide" || len(sentToAgent(f)) != sent {
+	if a == nil || !a.IsDecision() || !a.AcceptedAt.IsZero() || len(a.Options) != 2 || listed["outcome"] != "decide" || len(sentToAgent(f)) != sent {
 		fatalf("%+v: the question gave way or was taken: %+v, listed %v", c, a, listed)
 	}
 	if c.bot && (a.MessageID == "" || len(a.Messages) != 1 || slices.Contains(a.Earlier, a.MessageID)) {
@@ -332,8 +325,8 @@ func (c verifyRace) check(t *testing.T, fatalf func(string, ...any)) {
 
 func TestAQuestionStandsWheneverAPleaseVerifyEnds(t *testing.T) {
 	needsLarkLayer(t)
-	park := &Supervision{Reviews: []TaskReview{{Verdict: reviewParked, WaitingOn: parkOwnerPriority}}} // #9564
-	check := &Supervision{State: reviewUserCheck, Reviews: []TaskReview{{Verdict: reviewAccepted, UserCheck: true}}}
+	park := &Supervision{Reviews: []TaskReview{{Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkOwnerPriority}}} // #9564
+	check := &Supervision{State: todobook.ReviewUserCheck, Reviews: []TaskReview{{Verdict: todobook.ReviewAccepted, UserCheck: true}}}
 	for i, c := range []verifyRace{{ends: 1, bot: true}, {ends: 1, bot: true, owner: true}, {ends: 1, bot: true, fails: true}, {ends: 1, bot: true, owner: true, read: check},
 		{ends: 2, bot: true, read: park}, {starts: 2, ends: 2, bot: true, read: park}} { // each lost the question once
 		t.Run(fmt.Sprint(i), func(t *testing.T) { c.check(t, t.Fatalf) })
@@ -356,7 +349,7 @@ func TestAQuestionTakesItsOwnClaimAlone(t *testing.T) {
 		name := fmt.Sprintf("trouble %s, claims %d, ends first %v, cards fail %v", trouble, claims, ends, fails)
 		st := &conclusionFailStore{Store: planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}}
 		s, f, todo, _, _ := conclusionServiceOn(t, st, true)
-		first := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?", Recommend: "Approve"}
+		first := acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?", Recommend: "Approve"}
 		other, stands, read := first, first.AskedAt, todoNow(s, todo.ID)
 		other.AskedAt = first.AskedAt.Add(time.Minute)
 		caller, giveUp := context.WithCancel(t.Context())
@@ -368,12 +361,11 @@ func TestAQuestionTakesItsOwnClaimAlone(t *testing.T) {
 			read.DoneAt = &other.AskedAt
 		}
 		st.unavailable.Store(trouble == "not saved")
-		claim := func(a acceptAsk) {
-			s.accept.mu.Lock()
-			defer s.accept.mu.Unlock()
-			s.loadAcceptLocked(t.Context())
-			old := cmp.Or(s.accept.asks[todo.ID], &acceptAsk{})
-			s.accept.asks[todo.ID], stands = &acceptAsk{deciding: a.AskedAt, Earlier: old.Earlier}, a.AskedAt
+		claim := func(a acceptance.Ask) {
+			if _, _, ok := s.accept.ClaimConclusion(t.Context(), todo.ID, acceptance.Task{}, true, a.AskedAt); !ok {
+				t.Fatalf("%s: the question was not claimed", name)
+			}
+			stands = a.AskedAt
 		}
 		at := func(now int) {
 			if now == claims {
@@ -397,10 +389,10 @@ func TestAQuestionTakesItsOwnClaimAlone(t *testing.T) {
 		if trouble == "none" && claims == 1 {
 			t.Errorf("%s: the first one's card was not sent, so the other never claimed", name)
 		}
-		a := askOf(s, todo.ID)
-		if a.deciding.Equal(other.AskedAt) && a.prepared == nil { // untouched by the first: its own asking ends now
+		a, asked := s.accept.Ask(todo.ID)
+		if !asked && !s.accept.DecisionPending(todo.ID, taskFacts(todoNow(s, todo.ID))) { // the other's claim, untouched by the first: its own asking ends now
 			s.postAsk(t.Context(), todoNow(s, todo.ID), other)
-			a = askOf(s, todo.ID)
+			a, _ = s.accept.Ask(todo.ID)
 		}
 		if !a.AskedAt.Equal(stands) || slices.ContainsFunc(cards, func(id string) bool { return !slices.Contains(slices.Concat(a.Messages, a.Earlier), id) }) {
 			t.Errorf("%s: cards %v went out, in the book is %+v, want the question of %v", name, cards, a, stands)
@@ -468,7 +460,7 @@ func TestPriorityDecisionIsTakenAtItsDefaultTime(t *testing.T) {
 	if got := sentToAgent(f)[sent:]; len(got) != 1 || !strings.Contains(got[0], "先灰度 10%") {
 		t.Fatalf("to the agent: %q", got)
 	}
-	if a := askOf(s, todo.ID); !a.ByDefault || a.AcceptedAt.IsZero() || todoNow(s, todo.ID).Supervision.State == reviewNeedsUser {
+	if a := askOf(s, todo.ID); !a.ByDefault || a.AcceptedAt.IsZero() || todoNow(s, todo.ID).Supervision.State == todobook.ReviewNeedsUser {
 		t.Fatalf("ask %+v", a)
 	}
 	if listedAsk(t, s, todo.ID) != nil || len(pendingKinds(s, todo.ID)) != 0 {
@@ -505,7 +497,7 @@ func TestDefaultRecommendationWithStoppedAgentKeepsReminder(t *testing.T) {
 	s.sweepDecisionDeadlines(time.Now())
 	got := askOf(s, todo.ID)
 	if !got.AcceptedAt.IsZero() || got.ByDefault || got.DueAt.IsZero() ||
-		todoNow(s, todo.ID).Supervision.State != reviewNeedsUser || listedAsk(t, s, todo.ID) == nil ||
+		todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser || listedAsk(t, s, todo.ID) == nil ||
 		len(decidePushes(t, f)) != pushes+1 {
 		t.Fatalf("automatic default changed its reminder behavior: %+v", got)
 	}
@@ -549,7 +541,7 @@ func TestIrreversibleDecisionWaitsForFreshReviewAfterRecheck(t *testing.T) {
 			t.Fatalf("%s: told before a day passed: %v", why, pendingKinds(s, todo.ID))
 		}
 		s.sweepDecisionDeadlines(now.Add(24*time.Hour + time.Minute))
-		if !signalled(s, f, todo.ID, sigRecheck, "已交回督办") || len(decidePushes(t, f)) != pushes {
+		if !signalled(s, f, todo.ID, supervisequeue.SigRecheck, "已交回督办") || len(decidePushes(t, f)) != pushes {
 			t.Fatalf("%s: no recheck after a day, or the owner was raised it before the supervisor looked", why)
 		}
 		if ask := listedAsk(t, s, todo.ID); ask != nil {
@@ -560,7 +552,7 @@ func TestIrreversibleDecisionWaitsForFreshReviewAfterRecheck(t *testing.T) {
 			t.Fatalf("%s: the unrefreshed decision was pushed again: %d, want %d", why, got, pushes)
 		}
 		if a := askOf(s, todo.ID); len(sentToAgent(f)) != sent || !a.AcceptedAt.IsZero() || a.ByDefault || !a.RaisedAt.IsZero() ||
-			todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+			todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
 			t.Fatalf("%s: the stale round changed: %+v, to the agent %q", why, a, sentToAgent(f)[sent:])
 		}
 
@@ -622,7 +614,7 @@ func TestOldDecisionGoesBackToItsSupervisorOnce(t *testing.T) {
 	forgetSignals(t, s)
 	s.sweepDecisionAges(day.Add(time.Minute))
 	s.sweepDecisionAges(day.Add(72 * time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigRecheck) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigRecheck) {
 		t.Fatalf("handed back twice: %v", got)
 	}
 	// Re-issued, it is a new decision with a day of its own.
@@ -651,14 +643,14 @@ func TestUndecidableTaskGoesBackToItsSupervisorOnce(t *testing.T) {
 		// As a hub from before #3804 left it: needs_user, the whole matter in the note.
 		old := time.Now().Add(-92 * time.Hour).UTC()
 		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-			v.State = reviewNeedsUser
-			v.Reviews = append(v.Reviews, TaskReview{At: old, Verdict: reviewNeedsUser, Note: "草稿改动等用户看了再决定合不合"})
+			v.State = todobook.ReviewNeedsUser
+			v.Reviews = append(v.Reviews, TaskReview{At: old, Verdict: todobook.ReviewNeedsUser, Note: "草稿改动等用户看了再决定合不合"})
 			return true
 		}); err != nil {
 			t.Fatal(err)
 		}
 		if tc.ask {
-			s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: outcomeDecide, Note: "草稿改动等用户看了再决定合不合"})
+			s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: acceptance.OutcomeDecide, Note: "草稿改动等用户看了再决定合不合"})
 			if a := askOf(s, todo.ID); a == nil || a.Recommend != "" {
 				t.Fatalf("%s: ask %+v", tc.name, a)
 			}
@@ -679,7 +671,7 @@ func TestUndecidableTaskGoesBackToItsSupervisorOnce(t *testing.T) {
 		forgetSignals(t, s)
 		s.superviseWatch(ctx, time.Now().Add(time.Hour))
 		s.superviseWatch(ctx, time.Now().Add(48*time.Hour))
-		if got := pendingKinds(s, todo.ID); slices.Contains(got, sigUndecidable) {
+		if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigUndecidable) {
 			t.Fatalf("%s: handed back twice: %v", tc.name, got)
 		}
 	}
@@ -690,7 +682,7 @@ func TestUndecidableTaskGoesBackToItsSupervisorOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.superviseWatch(context.Background(), time.Now().Add(72*time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigUndecidable) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigUndecidable) {
 		t.Fatalf("an answerable decision was handed back as undecidable: %v", got)
 	}
 }
@@ -724,7 +716,7 @@ func TestOptionChosenGoesToTheAgent(t *testing.T) {
 		t.Fatalf("to the agent: %q", got)
 	}
 	if a := askOf(s, todo.ID); a.AcceptedAt.IsZero() || a.ByDefault || listedAsk(t, s, todo.ID) != nil ||
-		todoNow(s, todo.ID).Supervision.State == reviewNeedsUser {
+		todoNow(s, todo.ID).Supervision.State == todobook.ReviewNeedsUser {
 		t.Fatalf("the decision still waits: %+v", a)
 	}
 	if rec := answerAsk(s, todo.ID, map[string]string{"option": "先灰度 10%"}); rec.Code != http.StatusConflict {
@@ -834,7 +826,7 @@ func TestDecisionWithoutLiveAgentIsRecordedForSupervisor(t *testing.T) {
 				s.supervise.dedupMu.Unlock()
 				if tc.want == http.StatusAccepted {
 					if len(decisions) != 1 || askOf(s, todo.ID).AcceptedAt.IsZero() ||
-						todoNow(s, todo.ID).Supervision.State == reviewNeedsUser {
+						todoNow(s, todo.ID).Supervision.State == todobook.ReviewNeedsUser {
 						t.Fatalf("transient failure lost the decision: decisions=%+v ask=%+v", decisions, askOf(s, todo.ID))
 					}
 					return
@@ -849,7 +841,7 @@ func TestDecisionWithoutLiveAgentIsRecordedForSupervisor(t *testing.T) {
 					t.Fatalf("decisions %+v", decisions)
 				}
 				if got := askOf(s, todo.ID); got.AcceptedAt.IsZero() || listedAsk(t, s, todo.ID) != nil ||
-					todoNow(s, todo.ID).Supervision.State == reviewNeedsUser {
+					todoNow(s, todo.ID).Supervision.State == todobook.ReviewNeedsUser {
 					t.Fatalf("the decision still waits: %+v", got)
 				}
 				if (!pending || g.Key != key || !strings.Contains(g.Detail, option)) && !told {
@@ -883,7 +875,7 @@ func TestYouDecideHandsADecisionBackToTheSupervisor(t *testing.T) {
 	}
 	v := todoNow(s, todo.ID).Supervision
 	if a := askOf(s, todo.ID); len(sentToAgent(f)) != sent || a.AcceptedAt.IsZero() || a.Response != "decide_yourself" || a.ByDefault ||
-		v.State == reviewNeedsUser || v.Reviews[len(v.Reviews)-1].OwnerResponse != "decide_yourself" || listedAsk(t, s, todo.ID) != nil {
+		v.State == todobook.ReviewNeedsUser || v.Reviews[len(v.Reviews)-1].OwnerResponse != "decide_yourself" || listedAsk(t, s, todo.ID) != nil {
 		t.Fatalf("after \"You decide\": ask %+v, supervision %+v, to the agent %q", a, v, sentToAgent(f)[sent:])
 	}
 	pastDeadline(t, s, todo.ID)
@@ -896,7 +888,7 @@ func TestYouDecideHandsADecisionBackToTheSupervisor(t *testing.T) {
 	}
 	forgetSignals(t, s)
 	s.superviseWatch(context.Background(), time.Now().Add(time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigUndecidable) || slices.Contains(got, sigOwnerCannot) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigUndecidable) || slices.Contains(got, supervisequeue.SigOwnerCannot) {
 		t.Fatalf("told again: %v", got)
 	}
 	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err == nil || askOf(s, todo.ID).Response != "decide_yourself" {
@@ -929,7 +921,7 @@ func TestYouDecideNeverTakesAnIrreversibleDecision(t *testing.T) {
 		t.Fatalf("message:\n%s", n)
 	}
 	s.sweepDecisionDeadlines(time.Now().Add(72 * time.Hour))
-	if a := askOf(s, todo.ID); len(sentToAgent(f)) != sent || a.ByDefault || todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+	if a := askOf(s, todo.ID); len(sentToAgent(f)) != sent || a.ByDefault || todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatalf("an irreversible decision answered \"You decide\" was taken: %+v, to the agent %q", a, sentToAgent(f)[sent:])
 	}
 	if _, err := reviewErr(s, todo.ID, dropTableDecision()); err == nil || !strings.Contains(err.Error(), "exactly two options") {
@@ -954,7 +946,7 @@ func TestNotWhatIAskedHoldsTheAgentsFollowUps(t *testing.T) {
 	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
 		t.Fatal(err)
 	}
-	if s.followUpsHeld("box", "s1") {
+	if s.todos.followUpsHeld("box", "s1") {
 		t.Fatal("held before the owner said anything")
 	}
 	sent, before := len(sentToAgent(f)), len(f.notices())
@@ -966,8 +958,8 @@ func TestNotWhatIAskedHoldsTheAgentsFollowUps(t *testing.T) {
 		!strings.Contains(n, "任务来历（hub 记的）") {
 		t.Fatalf("message:\n%s", n)
 	}
-	if len(sentToAgent(f)) != sent || listedAsk(t, s, todo.ID) != nil || !s.followUpsHeld("box", "s1") {
-		t.Fatalf("after \"not what I asked\": to the agent %q, held %v", sentToAgent(f)[sent:], s.followUpsHeld("box", "s1"))
+	if len(sentToAgent(f)) != sent || listedAsk(t, s, todo.ID) != nil || !s.todos.followUpsHeld("box", "s1") {
+		t.Fatalf("after \"not what I asked\": to the agent %q, held %v", sentToAgent(f)[sent:], s.todos.followUpsHeld("box", "s1"))
 	}
 	// The work manager's guard refuses to act on the agent meanwhile.
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
@@ -980,7 +972,7 @@ func TestNotWhatIAskedHoldsTheAgentsFollowUps(t *testing.T) {
 	if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": "rework", "note": "只修登录页，别动别的页面"}); err != nil {
 		t.Fatal(err)
 	}
-	if s.followUpsHeld("box", "s1") {
+	if s.todos.followUpsHeld("box", "s1") {
 		t.Fatal("still held after the supervisor's review")
 	}
 }
@@ -1003,12 +995,10 @@ func TestExplainFirstKeepsTheDecision(t *testing.T) {
 	}
 	ask := listedAsk(t, s, todo.ID)
 	if ask == nil || ask["response"] != "explain_first" || ask["default"] != "never" || ask["deadline"] != nil ||
-		todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+		todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatalf("ask %v", ask)
 	}
-	s.accept.mu.Lock()
-	s.accept.asks[todo.ID].Deadline = time.Now().Add(-time.Minute)
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.Deadline = time.Now().Add(-time.Minute) })
 	s.sweepDecisionDeadlines(time.Now())
 	if len(sentToAgent(f)) != sent || !askOf(s, todo.ID).AcceptedAt.IsZero() {
 		t.Fatalf("taken by default while the owner waits for the background: %q", sentToAgent(f)[sent:])
@@ -1069,8 +1059,8 @@ func TestUndecidableUnderStopWaitsForTheUser(t *testing.T) {
 	waitsForReview(t, s, f, todo.ID, "做完了，等你看。")
 	old := time.Now().Add(-92 * time.Hour).UTC()
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.State = reviewNeedsUser
-		v.Reviews = append(v.Reviews, TaskReview{At: old, Verdict: reviewNeedsUser, Note: "草稿改动等用户看了再决定合不合"})
+		v.State = todobook.ReviewNeedsUser
+		v.Reviews = append(v.Reviews, TaskReview{At: old, Verdict: todobook.ReviewNeedsUser, Note: "草稿改动等用户看了再决定合不合"})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -1117,14 +1107,14 @@ func TestUndeliveredDecisionBypassesSupervisionBatchAndCooldown(t *testing.T) {
 		t.Fatalf("decision was not routed to supervision: %+v", g)
 	}
 	for _, batch := range []time.Duration{0, time.Hour} {
-		if wait, ok := digestWaitWithBatch(g.At, g.At, []superviseSignal{g}, s.superviseTimings(), batch); !ok || wait != 0 {
+		if wait, ok := digestWaitWithBatch(g.At, g.At, []supervisequeue.Signal{g}, s.superviseTimings(), batch); !ok || wait != 0 {
 			t.Fatalf("decision delayed by %s with batch %s", wait, batch)
 		}
 	}
 	s.supervise.mu.Lock()
 	s.supervise.told = map[string]time.Time{"conv1": g.At}
 	s.supervise.mu.Unlock()
-	groups := map[string][]superviseSignal{"conv1": {g}}
+	groups := map[string][]supervisequeue.Signal{"conv1": {g}}
 	if got := s.gateDigestBatches([]string{"conv1"}, groups, g.At, time.Hour, time.Hour); len(got) != 1 || got[0] != "conv1" {
 		t.Fatalf("the recipient's digest still waits: %v", got)
 	}

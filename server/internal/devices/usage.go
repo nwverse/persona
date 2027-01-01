@@ -17,7 +17,7 @@ import (
 // Token usage by machine (docs/server/machines.md "Token usage", #4973). The nodes meter their transcripts per minute,
 // model and launcher (node/usage.go) for the last 26 hours; the manager keeps them in memory for the island
 // (metrics.go's usageBook) and in Postgres: minute rows for 27 hours (the node's window and an hour), then a row each
-// 10 minutes for the week, then a row an hour for 53 weeks (usage_history.go). GET /api/v1/machines/{id}/usage draws a
+// 10 minutes for the week, then a row an hour for 55 weeks (usage_history.go). GET /api/v1/machines/{id}/usage draws a
 // machine's range from them, GET /api/v1/metrics carries each machine's last hour for its card (usageCard).
 
 const (
@@ -515,7 +515,7 @@ func (u *usageBook) card(machine string, now time.Time, loc *time.Location) *Usa
 		return nil
 	}
 	y, mo, dd := now.In(loc).Date()
-	today := time.Date(y, mo, dd, 0, 0, 0, 0, loc).Unix()
+	today := usageDayStart(y, mo, dd, loc).Unix()
 	minute := now.Unix() / 60 * 60
 	from := minute - tpmSpan*60
 	c := &UsageCard{Recent: make([]int64, 60)}

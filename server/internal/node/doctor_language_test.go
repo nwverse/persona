@@ -3,6 +3,9 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 )
 
 func TestDoctorRPCLocaleIsOptIn(t *testing.T) {
@@ -60,11 +64,11 @@ func TestDoctorRPCLocaleIsOptIn(t *testing.T) {
 
 // legacyGoldenDoctorOptions is a stable, mixed report captured from origin/main
 // (1e7cb6f6b). No path is read outside this non-existent fixture root.
-func legacyGoldenDoctorOptions(t *testing.T) DoctorOptions {
+func legacyGoldenDoctorOptions(t *testing.T) doctor.Options {
 	t.Helper()
 	agentSandboxFakes(t, sandbox.Support{OS: "linux", Why: "bwrap unavailable"})
 	items := []preflightItem{{kind: "dir", path: "/persona-test/work", role: preflightRoleWorkDir}}
-	return DoctorOptions{
+	return doctor.Options{
 		Dir:             "/persona-test/node",
 		Bin:             "/persona-test/personad",
 		NodeSock:        "/persona-test/node.sock",
@@ -72,7 +76,7 @@ func legacyGoldenDoctorOptions(t *testing.T) DoctorOptions {
 		ClaudeConfigDir: "/persona-test/claude",
 		ClaudeProbe:     func(context.Context) (string, bool) { return "2.0.9", false },
 		LaunchAgent:     "/persona-test/Library/LaunchAgents/com.persona.node.plist",
-		Preflight: func(_ context.Context, lang i18n.Lang) DoctorCheck {
+		Preflight: func(_ context.Context, lang i18n.Lang) doctor.Check {
 			return preflightCheckIn(preflightOutcome{results: []preflightResult{{
 				item: 0, path: "/persona-test/work", state: "hung",
 			}}}, items, preflightEnv{goos: "linux", stall: 3 * time.Second}, lang)
@@ -81,7 +85,7 @@ func legacyGoldenDoctorOptions(t *testing.T) DoctorOptions {
 }
 
 func TestDoctorLegacyOutputGolden(t *testing.T) {
-	rep := RunDoctor(context.Background(), legacyGoldenDoctorOptions(t))
+	rep := runDoctorTest(context.Background(), legacyGoldenDoctorOptions(t))
 	var jsonOut strings.Builder
 	enc := json.NewEncoder(&jsonOut)
 	enc.SetIndent("", "  ")
@@ -89,7 +93,7 @@ func TestDoctorLegacyOutputGolden(t *testing.T) {
 		t.Fatal(err)
 	}
 	var textOut strings.Builder
-	PrintDoctor(&textOut, rep)
+	doctor.Print(&textOut, rep)
 	wantJSON := readDoctorGolden(t, "doctor_legacy_output.json")
 	wantText := readDoctorGolden(t, "doctor_legacy_output.txt")
 	if jsonOut.String() != wantJSON || textOut.String() != wantText {
@@ -99,11 +103,11 @@ func TestDoctorLegacyOutputGolden(t *testing.T) {
 		t.Run("JSON "+locale, func(t *testing.T) {
 			setDoctorTestTerminal(t, locale)
 			var out strings.Builder
-			failed, err := doctor.RunCommand(context.Background(), []string{"--json"}, &out, func() (DoctorOptions, error) {
+			failed, err := doctor.RunCommand(context.Background(), []string{"--json"}, &out, func() (doctor.Options, error) {
 				opts := legacyGoldenDoctorOptions(t)
 				ensureDoctorPorts(&opts)
 				return opts, nil
-			}, preflightChild)
+			}, PreflightChild)
 			if !failed || err != nil {
 				t.Fatalf("failed %v, error %v", failed, err)
 			}
@@ -157,11 +161,11 @@ func TestDoctorCommandSpeaksEveryTerminalLanguage(t *testing.T) {
 		t.Run(tc.locale, func(t *testing.T) {
 			setDoctorTestTerminal(t, tc.locale)
 			var out strings.Builder
-			failed, err := doctor.RunCommand(context.Background(), nil, &out, func() (DoctorOptions, error) {
+			failed, err := doctor.RunCommand(context.Background(), nil, &out, func() (doctor.Options, error) {
 				opts := legacyGoldenDoctorOptions(t)
 				ensureDoctorPorts(&opts)
 				return opts, nil
-			}, preflightChild)
+			}, PreflightChild)
 			if !failed || err != nil {
 				t.Fatalf("failed %v, error %v", failed, err)
 			}
@@ -290,7 +294,7 @@ func TestAgentSandboxInnerReasonsSpeakDoctorLanguage(t *testing.T) {
 				if kind.agent == "claude" {
 					writeFile(t, filepath.Join(home, ".claude", "settings.json"), `{"sandbox":{"enabled":true}}`)
 				}
-				_, _, _, started := launchExec(kind.agent, "/opt/bin/"+kind.agent, []string{kind.agent}, nil)
+				_, _, _, started := launchers.NewCommand(kind.agent).Exec(sandboxLauncher, "/opt/bin/"+kind.agent, []string{kind.agent}, nil)
 				record := readAgentSandboxStatus(dir)[kind.where]
 				if started.State != sandbox.AgentSkipped || record.State != sandbox.AgentSkipped ||
 					record.Reason == nil || record.Reason.Key != kind.key {
@@ -317,6 +321,52 @@ func TestAgentSandboxInnerReasonsSpeakDoctorLanguage(t *testing.T) {
 					t.Errorf("doctor leaked canonical Chinese into %s: %+v", language.lang, got)
 				}
 			})
+		}
+	}
+}
+
+func TestNodePackageInitDoesNotTranslate(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				for _, value := range spec.(*ast.ValueSpec).Values {
+					ast.Inspect(value, func(n ast.Node) bool {
+						if _, lazy := n.(*ast.FuncLit); lazy {
+							return false // a function body runs at its call site, not during package initialization
+						}
+						call, ok := n.(*ast.CallExpr)
+						if !ok {
+							return true
+						}
+						sel, ok := call.Fun.(*ast.SelectorExpr)
+						if !ok {
+							return true
+						}
+						pkg, ok := sel.X.(*ast.Ident)
+						if ok && pkg.Name == "i18n" && sel.Sel.Name == "T" {
+							t.Errorf("%s: package initialization calls i18n.T", fset.Position(call.Pos()))
+						}
+						return true
+					})
+				}
+			}
 		}
 	}
 }

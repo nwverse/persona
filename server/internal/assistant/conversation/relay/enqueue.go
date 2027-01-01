@@ -3,7 +3,6 @@ package relay
 import (
 	"context"
 	"errors"
-	"maps"
 	"slices"
 )
 
@@ -26,8 +25,7 @@ type Entry[M, S any] interface {
 // Stock is how the state is stored. A change is made on the state in memory, and again on what another writer stored
 // since, so it may run more than once.
 type Stock[M, S any] interface {
-	QueueIn(st S) []M
-	SetQueueIn(st S, queue []M)
+	LinesIn(st S) *Lines[M]
 	// Admit saves change, and has it in memory once it is saved. must: whoever sends the message acts on the answer, so
 	// a save nobody knows the end of has the state read again.
 	Admit(change func(st S), must bool) error
@@ -49,16 +47,16 @@ func Enqueue[M, S any](ctx context.Context, r Receiver[M], stock Stock[M, S], e 
 	}
 	msg := e.Message()
 	change := func(st S) {
-		queue := stock.QueueIn(st)
+		queue := stock.LinesIn(st).of(b.To())
 		in, sending := b.Queued(msg, len(queue)+1), b.Sending()
 		next := slices.Clone(queue)
-		if at, joined, ok := e.Join(queue, in, sending); ok {
+		if at, joined, ok := e.Join(slices.Clone(queue), in, sending); ok {
 			next[at] = joined
 		} else {
-			next = append(next, e.Apart(queue, in))
+			next = append(next, e.Apart(slices.Clone(queue), in))
 		}
 		next = Order(next, sending || len(queue) > 0 && b.Tried(queue[0]), b.Tier)
-		stock.SetQueueIn(st, next)
+		stock.LinesIn(st).put(b.To(), next)
 		e.Admitted(st, in)
 		waiting = len(next)
 	}
@@ -68,7 +66,7 @@ func Enqueue[M, S any](ctx context.Context, r Receiver[M], stock Stock[M, S], e 
 		}
 		stock.Keep(change, err)
 	}
-	return max(waiting, len(b.Queue())), nil
+	return max(waiting, len(queueOf(b))), nil
 }
 
 // EnqueueOnce puts msg in the receiver's queue unless it waits there already, and reports whether a saved queue holds it,
@@ -83,10 +81,10 @@ func (r Receiver[M]) EnqueueOnce(ctx context.Context, msg M) (saved, added bool)
 	if holds(b, msg) {
 		return true, false
 	}
-	queue := b.Queue()
-	b.SetQueue(Insert(queue, b.Queued(msg, len(queue)+1), b.Sending() || len(queue) > 0 && b.Tried(queue[0]), b.Tier))
+	queue := queueOf(b)
+	setQueue(b, Insert(queue, b.Queued(msg, len(queue)+1), b.Sending() || len(queue) > 0 && b.Tried(queue[0]), b.Tier))
 	if b.Save() != nil {
-		b.SetQueue(queue)
+		setQueue(b, queue)
 		return false, false
 	}
 	return true, true
@@ -95,30 +93,57 @@ func (r Receiver[M]) EnqueueOnce(ctx context.Context, msg M) (saved, added bool)
 // Record is what one feature has saved beside the queues, by its own keys.
 type Record[R any] interface {
 	Entries() map[string]R
+	// Copy is a copy of them that shares nothing which is ever written to; nil when there is no record yet.
+	Copy() map[string]R
 	SetEntries(entries map[string]R)
 }
 
 // EnqueueNoted puts a message last in the receiver's queue together with the note its feature makes of it in record.
-// note returns the entries with that note and the message; false when they say that it is not to go. Both are saved
-// together, and when that fails both are as before.
-func EnqueueNoted[M, R any](ctx context.Context, r Receiver[M], record Record[R], note func(entries map[string]R) (map[string]R, M, bool)) (bool, error) {
+// note sees the record and the queue under the lock and returns the entries to save, the message and whether it goes
+// into the queue. enqueue false saves only the note (a retirement with no retry). false ok says the note is not to be
+// made at all. Both the note and the queue are saved together, and when that fails both are as before.
+func EnqueueNoted[M, R any](ctx context.Context, r Receiver[M], record Record[R], note func(entries map[string]R, queue []M) (map[string]R, M, bool, bool)) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	b := r.book
 	if !b.Load(ctx) {
 		return false, ErrUnreadable
 	}
-	entries, queue := record.Entries(), b.Queue()
-	noted, msg, ok := note(maps.Clone(entries))
+	entries, queue := record.Entries(), queueOf(b)
+	noted, msg, enqueue, ok := note(record.Copy(), slices.Clone(queue))
 	if !ok {
 		return false, nil
 	}
 	record.SetEntries(noted)
-	b.SetQueue(append(slices.Clone(queue), b.Queued(msg, len(queue)+1)))
+	if enqueue {
+		setQueue(b, append(slices.Clone(queue), b.Queued(msg, len(queue)+1)))
+	}
 	if err := b.Save(); err != nil {
 		record.SetEntries(entries)
-		b.SetQueue(queue)
+		setQueue(b, queue)
 		return false, err
 	}
 	return true, nil
+}
+
+type queueRecord[M any] struct{ Queues[M] }
+
+func (q queueRecord[M]) Entries() map[string][]M           { return all(q) }
+func (q queueRecord[M]) Copy() map[string][]M              { return shown(all(q)) }
+func (q queueRecord[M]) SetEntries(entries map[string][]M) { setAll(q, entries) }
+
+// EnqueueWithStoppedHead stores the sender notice and a retirement-only head
+// in the same write. A restart after the sender consumed the notice must not
+// enqueue it again. The receiver and the stopped queue must be distinct.
+func EnqueueWithStoppedHead[M any](ctx context.Context, r Receiver[M], queues Queues[M], target string, matches func(M) bool, stopped, notice M) bool {
+	ok, err := EnqueueNoted(ctx, r, queueRecord[M]{queues}, func(all map[string][]M, _ []M) (map[string][]M, M, bool, bool) {
+		q := all[target]
+		if len(q) == 0 || !matches(q[0]) {
+			return nil, notice, false, false
+		}
+		all[target] = slices.Clone(q)
+		all[target][0] = stopped
+		return all, notice, true, true
+	})
+	return ok && err == nil
 }

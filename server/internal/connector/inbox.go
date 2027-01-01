@@ -34,6 +34,7 @@ const (
 	TagBranch           = connectorwire.TagBranch
 	TagExternalObject   = connectorwire.TagExternalObject
 	TagChat             = connectorwire.TagChat
+	TagFeedGroup        = connectorwire.TagFeedGroup
 	TagRepo             = connectorwire.TagRepo
 	TagSender           = connectorwire.TagSender
 	TierAction          = connectorwire.TierAction

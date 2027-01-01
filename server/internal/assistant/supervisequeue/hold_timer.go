@@ -10,9 +10,18 @@ import (
 type HoldTimers map[string]*HoldTimer
 
 // HoldCallbacks accounts for both pending timers and drains in progress.
+// It also tracks per-conversation continuous usage-limit hold start times.
 type HoldCallbacks struct {
-	closed bool
-	active sync.WaitGroup
+	closed     bool
+	active     sync.WaitGroup
+	limitMu    sync.Mutex
+	limitWaits map[string]limitWaitEntry
+}
+
+type limitWaitEntry struct {
+	sourceAt    time.Time
+	observedAt  time.Time
+	recoveredAt time.Time
 }
 
 type HoldTimer struct {
@@ -43,6 +52,9 @@ func (c *HoldCallbacks) ScheduleLocked(mu *sync.Mutex, m HoldTimers, id string, 
 		return
 	}
 	m.StopLocked(id)
+	if wait >= PausedWait {
+		return
+	}
 	t := &HoldTimer{owner: c}
 	c.active.Add(1)
 	t.timer = time.AfterFunc(wait, func() {

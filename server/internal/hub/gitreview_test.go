@@ -59,7 +59,7 @@ func TestGitReviewRoute(t *testing.T) {
 	go func() { _ = nodePeer.Serve(ctx, nodeSide) }()
 	m := newMachine(h, MachineConfig{ID: "mac", Name: "Sample computer"})
 	m.peer = hubPeer
-	h.byID["mac"] = m
+	h.reg().PutMachine("mac", m)
 	handler := h.routes()
 	base := "/api/v1/machines/mac/git/review"
 

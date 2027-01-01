@@ -8,6 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,7 +28,7 @@ func TestBackgroundDoesNotHideAPersonWait(t *testing.T) {
 	f.setSessions("box", c)
 	triage(t, s, "s1")
 	w := entryOf(t, s, "s1").Work
-	if w.By != "rule" || w.Closeout == nil || w.Closeout.Unblock != unblockOther || w.On != proto.WaitExternal ||
+	if w.By != "rule" || w.Closeout == nil || w.Closeout.Unblock != stages.UnblockOther || w.On != proto.WaitExternal ||
 		w.Wait != w.Closeout.Waiting || !w.WakeAt.IsZero() {
 		t.Fatalf("a person wait with background work read as %+v", w)
 	}
@@ -97,7 +101,7 @@ func TestTaskAgentSettledPastBackgroundForAPersonWait(t *testing.T) {
 	if taskAgentSettled(base) {
 		t.Fatal("background work alone settled the turn")
 	}
-	person := &proto.Closeout{Status: proto.CloseoutBlocked, Unblock: unblockOther, Waiting: "a reviewer"}
+	person := &proto.Closeout{Status: proto.CloseoutBlocked, Unblock: stages.UnblockOther, Waiting: "a reviewer"}
 	c := base
 	c.Work = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: at, Closeout: person}
 	if !taskAgentSettled(c) {
@@ -108,7 +112,7 @@ func TestTaskAgentSettledPastBackgroundForAPersonWait(t *testing.T) {
 		t.Fatal("an earlier turn's closeout settled this one")
 	}
 	c.Work = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, TurnAt: at,
-		Closeout: &proto.Closeout{Status: proto.CloseoutNotDone, Unblock: unblockAgent, Waiting: "the job"}}
+		Closeout: &proto.Closeout{Status: proto.CloseoutNotDone, Unblock: stages.UnblockAgent, Waiting: "the job"}}
 	if taskAgentSettled(c) {
 		t.Fatal("a turn waiting on its own work settled")
 	}
@@ -137,7 +141,7 @@ func TestAgentTurnDuringNeedsUserWakesSupervisor(t *testing.T) {
 		}
 		return false
 	})
-	if got := todoNow(s, todo.ID); got.DoneAt != nil || got.Supervision.State != reviewNeedsUser {
+	if got := todoNow(s, todo.ID); got.DoneAt != nil || got.Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatalf("the turn changed the task: done=%v state=%q", got.DoneAt, got.Supervision.State)
 	}
 	if a := askOf(s, todo.ID); a == nil || !a.AcceptedAt.IsZero() || a.Superseded || !a.AskedAt.Equal(beforeAsk.AskedAt) {
@@ -175,14 +179,14 @@ func TestPersonWaitWithBackgroundGetsItsReceipt(t *testing.T) {
 func TestNeedsUserTurnKeepsTheOpenDecision(t *testing.T) {
 	s, _, todo, _, _ := setupNeedsUserTaskWithLark(t, nil)
 	holdDigest(s)
-	s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictNeedsUser, Reason: "The owner still needs to decide."}, nil)
+	s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: turns.VerdictNeedsUser, Reason: "The owner still needs to decide."}, nil)
 	current := todoNow(s, todo.ID)
-	if current.Supervision.State != reviewNeedsUser || current.Supervision.Waits != nil || listedAsk(t, s, todo.ID) == nil {
+	if current.Supervision.State != todobook.ReviewNeedsUser || current.Supervision.Waits != nil || listedAsk(t, s, todo.ID) == nil {
 		t.Fatal("the owner decision was replaced by a new wait")
 	}
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
-	if _, exists := s.supervise.pending[todo.ID+"|"+sigIdle]; exists {
+	if _, exists := s.supervise.pending[todo.ID+"|"+supervisequeue.SigIdle]; exists {
 		t.Fatal("the open decision generated another idle wake")
 	}
 }
@@ -192,7 +196,7 @@ func TestNeedsUserTurnKeepsTheOpenDecision(t *testing.T) {
 func TestTurnThatRaisedTheDecisionIsNoNews(t *testing.T) {
 	s, f, todo, _, _ := setupNeedsUserTaskWithLark(t, nil)
 	before := len(f.notices())
-	s.needsUserAgentTurn(context.Background(), todo, taskDoneCheck{Verdict: verdictNotDone, Reason: "The raising turn, judged again."}, nil)
+	s.needsUserAgentTurn(context.Background(), todo, turns.TaskDoneCheck{Verdict: verdictNotDone, Reason: "The raising turn, judged again."}, nil)
 	f.judge = `{"verdict":"not_done","reason":"A later turn found another route."}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "Found another route.", 0)

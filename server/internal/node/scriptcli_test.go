@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -31,8 +32,7 @@ type scriptHub struct {
 	created        []proto.Interaction
 	notified       []map[string]any
 	cancelled      []string
-	codexLists     [][]proto.Interaction
-	codexSkipLists [][]proto.CodexQuestionID
+	codexLists     []proto.CodexInteractions
 	decisions      []map[string]any
 	decisionNames  []string
 	decisionAnswer assistantwire.OutsideDecisionReply
@@ -130,8 +130,7 @@ func newScriptHub(t *testing.T, create func(ctx context.Context, ix proto.Intera
 			var p proto.CodexInteractions
 			_ = json.Unmarshal(params, &p)
 			h.mu.Lock()
-			h.codexLists = append(h.codexLists, p.Interactions)
-			h.codexSkipLists = append(h.codexSkipLists, p.SkippableQuestions)
+			h.codexLists = append(h.codexLists, p)
 			h.mu.Unlock()
 		}
 		var p struct {
@@ -210,7 +209,7 @@ func TestDecisionScriptSocketGetAndWithdraw(t *testing.T) {
 
 func TestDecisionScriptRejectsBeforeForwarding(t *testing.T) {
 	h := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
-	h.n.setBlockedAgentDirs([]string{"/work/blocked"})
+	testSetBlockedAgent(h.n, []string{"/work/blocked"})
 	for _, tc := range []struct {
 		name, method, input, code, message string
 	}{
@@ -221,14 +220,14 @@ func TestDecisionScriptRejectsBeforeForwarding(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want := assistantwire.OutsideDecisionReply{Code: tc.code, Error: tc.message}
-			if got := h.n.handleDecision(t.Context(), sockRequest{Kind: tc.method, Input: json.RawMessage(tc.input)}); got != want {
+			if got := hooks.NewScripts(h.n.peer, &h.n.hookOut, h.n).Decision(t.Context(), sockRequest{Kind: tc.method, Input: json.RawMessage(tc.input)}, true); got != want {
 				t.Errorf("reply = %+v, want %+v", got, want)
 			}
 		})
 	}
 	h.n.peer.SuspendCalls()
 	want := assistantwire.OutsideDecisionReply{Code: "unavailable", Error: rpc.ErrSuspended.Error()}
-	if got := h.n.handleDecision(t.Context(), sockRequest{Kind: "decision.get", Input: json.RawMessage(`{"id":"odc_example"}`)}); got != want {
+	if got := hooks.NewScripts(h.n.peer, &h.n.hookOut, h.n).Decision(t.Context(), sockRequest{Kind: "decision.get", Input: json.RawMessage(`{"id":"odc_example"}`)}, true); got != want {
 		t.Errorf("suspended peer reply = %+v, want %+v", got, want)
 	}
 	h.mu.Lock()
@@ -569,7 +568,7 @@ func TestAskNodeResumes(t *testing.T) {
 	if first.Resume || !second.Resume || !third.Resume || first.Pane != "w1:p1" {
 		t.Fatalf("only reconnects are resumes: %+v %+v %+v", first, second, third)
 	}
-	if scriptInteractionID(first.Attempt) != scriptInteractionID(third.Attempt) || scriptInteractionID("") == scriptInteractionID("") {
+	if hooks.ScriptInteractionID(first.Attempt) != hooks.ScriptInteractionID(third.Attempt) || hooks.ScriptInteractionID("") == hooks.ScriptInteractionID("") {
 		t.Fatal("one attempt is one card; no attempt is a random one")
 	}
 }
@@ -631,8 +630,8 @@ func TestScriptNotify(t *testing.T) {
 	if _, has := b["session_id"]; has {
 		t.Fatalf("no pane, no session: %v", b)
 	}
-	if got := len([]rune(b["body"].(string))); got != notifyBodyMost {
-		t.Fatalf("body of %d characters, want it cut to %d", got, notifyBodyMost)
+	if got := len([]rune(b["body"].(string))); got != hooks.NotifyBodyMost {
+		t.Fatalf("body of %d characters, want it cut to %d", got, hooks.NotifyBodyMost)
 	}
 }
 

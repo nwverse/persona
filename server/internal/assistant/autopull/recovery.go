@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // A manager keeps only the most recent causal event per task. A new card
@@ -57,7 +58,7 @@ func (b *Book) ObserveCard(ix proto.Interaction, status string, r proto.Resoluti
 
 // ObserveCardAfter includes the card's own ordered decision writes in its baseline.
 func (b *Book) ObserveCardAfter(ix proto.Interaction, status string, r proto.Resolution, last time.Time) {
-	if ix.TodoID == "" || ix.ID == "" || ix.CreatedAt.IsZero() || ix.Private || ix.MirrorOf != "" || ix.ToolName == "ask_user" && cardpolicy.QuestionOwnerSource(ix) == "" {
+	if ix.TodoID == "" || ix.ID == "" || ix.CreatedAt.IsZero() || ix.Private || ix.MirrorOf != "" || toolcaps.ForQuestion(ix.ToolName).Ask() && cardpolicy.QuestionOwnerSource(ix) == "" {
 		return
 	}
 	switch ix.Kind {
@@ -207,7 +208,7 @@ func (r Recovery) HoldsWait(phase assistantwire.TaskPhase, wait *assistantwire.T
 
 func RecoveryBusy(c proto.Session, now time.Time) bool {
 	return SessionInFlight(c) || c.BlocksSteer() || c.State == proto.StateWorking || c.AwaitsReply ||
-		len(c.Queued) > 0 || c.Activity != "" || c.ActivityAt != nil && now.Sub(*c.ActivityAt) < recoveryQuiet ||
+		proto.HasQueuedInput(c) || c.Activity != "" || c.ActivityAt != nil && now.Sub(*c.ActivityAt) < recoveryQuiet ||
 		now.Sub(c.UpdatedAt) < recoveryQuiet || StopBarsWake(c)
 }
 

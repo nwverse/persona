@@ -3,6 +3,9 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+
 	"context"
 	"encoding/json"
 	"io"
@@ -35,9 +38,9 @@ func stdioTestNode(t *testing.T, home string) *Node {
 		t.Fatal(err)
 	}
 	n.logger.SetOutput(io.Discard)
-	n.cdirs.scan = func() map[int]procEnv { return nil }
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
 	return n
 }
 
@@ -48,6 +51,7 @@ func stdioTestNode(t *testing.T, home string) *Node {
 // during the barrier, and then ends the connection as a planned restart, with no error, for the hub's next
 // connection to be relayed to the resident node.
 func TestStdioNodeMovesToAResidentNodeThatStartsLater(t *testing.T) {
+	shortenSocketCheckEvery(t, 200*time.Millisecond)
 	home := shortHome(t)
 	n := stdioTestNode(t, home)
 	look := residentLookEvery
@@ -249,7 +253,7 @@ func TestResidentPendingNeedsTheSocketAndALook(t *testing.T) {
 	if !slices.Contains(n.capabilities(), nodeproto.ResidentPending) {
 		t.Fatal("not announced with a resident node's socket on the computer")
 	}
-	n.keeperState = newAssistantKeeper() // a resident node's Node
+	residentOf(n) // a resident node's Node
 	if slices.Contains(n.capabilities(), nodeproto.ResidentPending) {
 		t.Fatal("a resident node's own Node announced it")
 	}

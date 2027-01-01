@@ -8,13 +8,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
-	"syscall"
+	"strings"
 	"time"
 )
 
@@ -23,6 +22,10 @@ type traceSourceSpec struct {
 	Root    string
 	Globs   []string
 }
+
+// claudeTraceGlobs are the Claude Code transcript paths below a config directory: ~/.claude and each
+// managed launcher profile in <persona home>/profiles/<launcher> use the same layout.
+var claudeTraceGlobs = []string{"projects/*/*.jsonl", "projects/*/*/subagents/*.jsonl"}
 
 var defaultTraceSources = []traceSourceSpec{
 	{
@@ -33,7 +36,7 @@ var defaultTraceSources = []traceSourceSpec{
 	{
 		Runtime: RuntimeClaudeCode,
 		Root:    ".claude",
-		Globs:   []string{"projects/*/*.jsonl", "projects/*/*/subagents/*.jsonl"},
+		Globs:   claudeTraceGlobs,
 	},
 	{
 		Runtime: RuntimeAntigravity,
@@ -53,12 +56,13 @@ func DefaultParsers() map[string]ParserFunc {
 
 // Cursor tracks incremental read progress for one local trace file.
 type Cursor struct {
-	Inode       string
-	Pos         int64
-	Fingerprint string
-	StateJSON   []byte
-	SeenUnix    int64
-	Bad         int64
+	Inode          string
+	Pos            int64
+	Fingerprint    string
+	StateJSON      []byte
+	SeenUnix       int64
+	Bad            int64
+	DiscardingLine bool
 }
 
 // Fact stores one deduplicated step/turn telemetry observation on the local computer.
@@ -85,8 +89,14 @@ func newNodeStore() *NodeStore {
 	}
 }
 
+const maxNodeStoreBytes = 64 << 20
+
 func loadNodeStore(path string) (*NodeStore, error) {
-	f, err := os.Open(path)
+	return loadNodeStoreWithLimit(path, maxNodeStoreBytes)
+}
+
+func loadNodeStoreWithLimit(path string, maxBytes int64) (*NodeStore, error) {
+	f, err := openRegularNoFollow(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return newNodeStore(), nil
@@ -94,8 +104,11 @@ func loadNodeStore(path string) (*NodeStore, error) {
 		return nil, err
 	}
 	defer f.Close()
+	if maxBytes <= 0 {
+		return newNodeStore(), nil
+	}
 	var st NodeStore
-	if err := gob.NewDecoder(f).Decode(&st); err != nil {
+	if err := gob.NewDecoder(io.LimitReader(f, maxBytes)).Decode(&st); err != nil {
 		// Corrupted local cache: start fresh rather than blocking future scans.
 		return newNodeStore(), nil
 	}
@@ -105,15 +118,189 @@ func loadNodeStore(path string) (*NodeStore, error) {
 	if st.Facts == nil {
 		st.Facts = map[string]Fact{}
 	}
+	for k, cur := range st.Cursors {
+		if cur.Pos < 0 || cur.Bad < 0 || (cur.Pos == 0 && cur.DiscardingLine) {
+			delete(st.Cursors, k)
+		}
+	}
+	for id, fact := range st.Facts {
+		if !countersConsistent(fact.Counters) {
+			delete(st.Facts, id)
+		}
+	}
 	return &st, nil
 }
 
-func saveNodeStore(dir string, st *NodeStore) error {
+func encodeNodeStore(st *NodeStore) ([]byte, error) {
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(st); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// fitNodeStoreToLimit encodes st within maxBytes, mutating st in place so memory and disk
+// state stay aligned. When over budget, oldest facts are evicted first while preserving file
+// cursors to avoid triggering full rescans; only if cursors alone exceed maxBytes are the
+// oldest cursors evicted so an unreadable state.gob is never written.
+func fitNodeStoreToLimit(st *NodeStore, maxBytes int64) ([]byte, error) {
+	if st == nil {
+		return nil, errors.New("nil node store")
+	}
+	if maxBytes <= 0 {
+		return nil, errors.New("invalid node store size limit")
+	}
+	if st.Cursors == nil {
+		st.Cursors = map[string]Cursor{}
+	}
+	if st.Facts == nil {
+		st.Facts = map[string]Fact{}
+	}
+
+	raw, err := encodeNodeStore(st)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) <= maxBytes {
+		return raw, nil
+	}
+
+	if len(st.Facts) > 0 {
+		baseRaw, err := encodeNodeStore(&NodeStore{
+			Version: st.Version,
+			Cursors: st.Cursors,
+			Facts:   map[string]Fact{},
+		})
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(baseRaw)) <= maxBytes {
+			ordered := make([]string, 0, len(st.Facts))
+			for id := range st.Facts {
+				ordered = append(ordered, id)
+			}
+			// Sort oldest-first, breaking equal-timestamp ties deterministically by fact ID.
+			slices.SortFunc(ordered, func(a, b string) int {
+				fa, fb := st.Facts[a], st.Facts[b]
+				if fa.AtMs != fb.AtMs {
+					if fa.AtMs < fb.AtMs {
+						return -1
+					}
+					return 1
+				}
+				return strings.Compare(a, b)
+			})
+
+			n := len(ordered)
+			lo, hi := 1, n-1
+			bestKeep := 0
+			bestRaw := baseRaw
+			for lo <= hi {
+				mid := lo + (hi-lo)/2
+				cand := make(map[string]Fact, mid)
+				for _, id := range ordered[n-mid:] {
+					cand[id] = st.Facts[id]
+				}
+				candRaw, err := encodeNodeStore(&NodeStore{
+					Version: st.Version,
+					Cursors: st.Cursors,
+					Facts:   cand,
+				})
+				if err != nil {
+					return nil, err
+				}
+				if int64(len(candRaw)) <= maxBytes {
+					bestKeep = mid
+					bestRaw = candRaw
+					lo = mid + 1
+				} else {
+					hi = mid - 1
+				}
+			}
+
+			for _, id := range ordered[:n-bestKeep] {
+				delete(st.Facts, id)
+			}
+			return bestRaw, nil
+		}
+	}
+
+	// Extreme fallback: cursors alone exceed maxBytes. Verify empty store fits before mutating.
+	emptyRaw, err := encodeNodeStore(&NodeStore{
+		Version: st.Version,
+		Cursors: map[string]Cursor{},
+		Facts:   map[string]Fact{},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(emptyRaw)) > maxBytes {
+		return nil, errors.New("node store limit too small for empty store")
+	}
+
+	clear(st.Facts)
+	if len(st.Cursors) == 0 {
+		return emptyRaw, nil
+	}
+
+	orderedCur := make([]string, 0, len(st.Cursors))
+	for k := range st.Cursors {
+		orderedCur = append(orderedCur, k)
+	}
+	slices.SortFunc(orderedCur, func(a, b string) int {
+		ca, cb := st.Cursors[a], st.Cursors[b]
+		if ca.SeenUnix != cb.SeenUnix {
+			if ca.SeenUnix < cb.SeenUnix {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+
+	m := len(orderedCur)
+	lo, hi := 1, m-1
+	bestKeep := 0
+	bestRaw := emptyRaw
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		cand := make(map[string]Cursor, mid)
+		for _, k := range orderedCur[m-mid:] {
+			cand[k] = st.Cursors[k]
+		}
+		candRaw, err := encodeNodeStore(&NodeStore{
+			Version: st.Version,
+			Cursors: cand,
+			Facts:   map[string]Fact{},
+		})
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(candRaw)) <= maxBytes {
+			bestKeep = mid
+			bestRaw = candRaw
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+
+	for _, k := range orderedCur[:m-bestKeep] {
+		delete(st.Cursors, k)
+	}
+	return bestRaw, nil
+}
+
+func saveNodeStore(dir string, st *NodeStore) error {
+	return saveNodeStoreWithLimit(dir, st, maxNodeStoreBytes)
+}
+
+func saveNodeStoreWithLimit(dir string, st *NodeStore, maxBytes int64) error {
+	data, err := fitNodeStoreToLimit(st, maxBytes)
+	if err != nil {
 		return err
 	}
-	return writeAtomicFile(filepath.Join(dir, "state.gob"), buf.Bytes(), 0o600)
+	return writeAtomicFile(filepath.Join(dir, "state.gob"), data, 0o600)
 }
 
 func writeAtomicFile(dest string, data []byte, mode os.FileMode) error {
@@ -160,22 +347,18 @@ type discoveredFile struct {
 	Path    string
 }
 
-type devIno struct {
-	dev uint64
-	ino uint64
-}
-
 // discoverSources finds trace files modified at or after sinceUnix without following any symlinks below each trace root.
-func discoverSources(home string, sinceUnix int64) []discoveredFile {
+// Besides the runtime directories under home it reads the Claude Code transcripts of Persona's managed launcher
+// profiles (<persona home>/profiles/<launcher>) under profilesRoot, with the same rules.
+func discoverSources(home, profilesRoot string, sinceUnix int64) []discoveredFile {
 	var out []discoveredFile
-	for _, spec := range defaultTraceSources {
-		rawBase := filepath.Join(home, spec.Root)
+	seen := map[string]bool{}
+	collect := func(runtime, rawBase string, globs []string) {
 		base, err := filepath.EvalSymlinks(rawBase)
 		if err != nil {
-			continue
+			return
 		}
-		seen := map[devIno]bool{}
-		for _, pattern := range spec.Globs {
+		for _, pattern := range globs {
 			matches, err := filepath.Glob(filepath.Join(base, pattern))
 			if err != nil {
 				continue
@@ -189,21 +372,29 @@ func discoverSources(home string, sinceUnix int64) []discoveredFile {
 				if err != nil || resolved != match {
 					continue
 				}
-				sys, ok := linfo.Sys().(*syscall.Stat_t)
+				id, ok := fileInodeKey(match, linfo)
 				if !ok {
 					continue
 				}
-				id := devIno{dev: uint64(sys.Dev), ino: uint64(sys.Ino)}
 				if seen[id] {
 					continue
 				}
 				seen[id] = true
 				out = append(out, discoveredFile{
 					Mtime:   linfo.ModTime().Unix(),
-					Runtime: spec.Runtime,
+					Runtime: runtime,
 					Path:    match,
 				})
 			}
+		}
+	}
+	for _, spec := range defaultTraceSources {
+		collect(spec.Runtime, filepath.Join(home, spec.Root), spec.Globs)
+	}
+	if profilesRoot != "" {
+		profiles, _ := filepath.Glob(filepath.Join(profilesRoot, "*"))
+		for _, profile := range profiles {
+			collect(RuntimeClaudeCode, profile, claudeTraceGlobs)
 		}
 	}
 	// Scan newest files first so bounded budgets prioritize recent activity.
@@ -255,9 +446,10 @@ type ScanSummary struct {
 	Partial  bool
 }
 
-// RunLocalScan incrementally scans local trace files under home, persisting cursor and fact state
-// in stateDir with flock protection, and returns the derived 30-day Snapshot.
-func RunLocalScan(home, stateDir string, parsers map[string]ParserFunc, now time.Time, tzName string, budget int64) (*ScanSummary, error) {
+// RunLocalScan incrementally scans local trace files under home and the managed launcher profiles in profilesRoot
+// (default home/.persona/profiles), persisting cursor and fact state in stateDir with flock protection, and returns
+// the derived 30-day Snapshot.
+func RunLocalScan(home, stateDir string, parsers map[string]ParserFunc, now time.Time, tzName string, budget int64, profilesRoot ...string) (*ScanSummary, error) {
 	if budget <= 0 {
 		budget = DefaultBudget
 	}
@@ -268,17 +460,11 @@ func RunLocalScan(home, stateDir string, parsers map[string]ParserFunc, now time
 		return nil, err
 	}
 
-	lockFile, err := os.OpenFile(filepath.Join(stateDir, "scan.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	lockFile, err := acquireScanLock(stateDir)
 	if err != nil {
 		return nil, err
 	}
-	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return nil, ErrScanBusy
-	}
-	defer func() {
-		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-	}()
+	defer releaseScanLock(lockFile)
 
 	st, err := loadNodeStore(filepath.Join(stateDir, "state.gob"))
 	if err != nil {
@@ -308,7 +494,14 @@ func RunLocalScan(home, stateDir string, parsers map[string]ParserFunc, now time
 		counts[rt] = 0
 	}
 
-	files := discoverSources(home, startSec)
+	profiles := ""
+	if len(profilesRoot) > 0 {
+		profiles = profilesRoot[0]
+	}
+	if profiles == "" {
+		profiles = filepath.Join(home, ".persona", "profiles")
+	}
+	files := discoverSources(home, profiles, startSec)
 	var consumed int64
 	var scanErrors int64
 	more := false
@@ -379,21 +572,27 @@ func ensureSafeStateDir(dir string) error {
 	if linfo.Mode()&os.ModeSymlink != 0 {
 		return errors.New("unsafe state directory: symlink")
 	}
-	if sys, ok := linfo.Sys().(*syscall.Stat_t); ok && int(sys.Uid) != os.Getuid() {
-		return errors.New("unsafe state directory: wrong owner")
+	if err := verifyStateDirOwner(linfo); err != nil {
+		return err
 	}
 	return os.Chmod(dir, 0o700)
 }
 
 func scanOneFile(st *NodeStore, path, runtime string, parser ParserFunc, startMs, endMs, budget int64) (int64, bool, error) {
+	return scanOneFileWithLineLimit(st, path, runtime, parser, startMs, endMs, budget, MaxLineBytes)
+}
+
+func scanOneFileWithLineLimit(st *NodeStore, path, runtime string, parser ParserFunc, startMs, endMs, budget int64, maxLineBytes int) (int64, bool, error) {
+	if maxLineBytes <= 0 {
+		maxLineBytes = MaxLineBytes
+	}
 	key := UID(runtime, path)
 	prevCur, hasPrev := st.Cursors[key]
 
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openRegularNoFollow(path)
 	if err != nil {
 		return 0, false, err
 	}
-	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
 
 	info, err := f.Stat()
@@ -403,22 +602,23 @@ func scanOneFile(st *NodeStore, path, runtime string, parser ParserFunc, startMs
 	if !info.Mode().IsRegular() {
 		return 0, false, errors.New("not a regular file")
 	}
-	sys, ok := info.Sys().(*syscall.Stat_t)
+	inode, ok := fileInodeKey(path, info)
 	if !ok {
 		return 0, false, errors.New("missing file stat")
 	}
-	inode := fmt.Sprintf("%d:%d", sys.Dev, sys.Ino)
 	size := info.Size()
 
 	var pos int64
 	var bad int64
+	var discardingLine bool
 	parserState := map[string]any{"file": key}
 
-	if hasPrev && prevCur.Inode == inode && prevCur.Pos <= size {
+	if hasPrev && prevCur.Inode == inode && prevCur.Pos >= 0 && prevCur.Pos <= size && prevCur.Bad >= 0 && !(prevCur.Pos == 0 && prevCur.DiscardingLine) {
 		fp, fpErr := fileFingerprint(f, prevCur.Pos)
 		if fpErr == nil && fp == prevCur.Fingerprint {
 			pos = prevCur.Pos
 			bad = prevCur.Bad
+			discardingLine = prevCur.DiscardingLine
 			if size == pos {
 				return 0, false, nil
 			}
@@ -433,15 +633,16 @@ func scanOneFile(st *NodeStore, path, runtime string, parser ParserFunc, startMs
 		return 0, false, err
 	}
 
-	// Stage facts per file so a parse/IO failure never commits partial mutations.
+	// Stage facts per file so an IO failure never commits partial mutations.
+	// Invalid or inconsistent emitted counters are counted as bad records rather than
+	// aborting the whole file or poisoning daily aggregates at the Hub.
 	staged := map[string]Fact{}
-	var emitErr error
 	emit := func(eventKey string, atMs int64, model, effort string, c Counters) {
 		if atMs < startMs || atMs >= endMs {
 			return
 		}
-		if !c.Valid() {
-			emitErr = errors.New("invalid counter")
+		if !countersConsistent(c) {
+			bad++
 			return
 		}
 		factID := UID(runtime, eventKey)
@@ -455,10 +656,29 @@ func scanOneFile(st *NodeStore, path, runtime string, parser ParserFunc, startMs
 	}
 
 	initial := pos
-	reader := bufio.NewReaderSize(f, 64*1024)
+	budgetExhausted := false
+	readerBufSize := min(64*1024, max(16, maxLineBytes))
+	reader := bufio.NewReaderSize(f, readerBufSize)
 
-	for pos < size && pos-initial < budget {
-		line, complete, tooLong, sawNL, readErr := readBoundedLine(reader, MaxLineBytes)
+	for pos < size && (pos-initial) < budget {
+		if discardingLine {
+			maxDiscard := max(budget-(pos-initial), int64(0))
+			d, foundNL, hitLimit, dErr := discardUntilNewline(reader, maxDiscard)
+			if dErr != nil && !errors.Is(dErr, io.EOF) {
+				return 0, false, dErr
+			}
+			pos += d
+			if foundNL {
+				discardingLine = false
+				continue
+			}
+			if hitLimit || (pos-initial) >= budget {
+				budgetExhausted = true
+			}
+			break
+		}
+
+		line, complete, tooLong, sawNL, readErr := readBoundedLine(reader, maxLineBytes)
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return 0, false, readErr
 		}
@@ -466,22 +686,17 @@ func scanOneFile(st *NodeStore, path, runtime string, parser ParserFunc, startMs
 			break
 		}
 		if tooLong {
-			// Discard the remainder of the oversized line only when its terminating newline
-			// has not already been consumed by the final ReadSlice. Otherwise the next read
-			// starts at the following record and must not be discarded.
-			var discarded int64
+			// Count the oversized line once and advance pos immediately so multi-round
+			// budget-bounded skipping makes persistent forward progress.
+			bad++
+			pos += int64(len(line))
 			if !sawNL {
-				d, foundNL, dErr := discardUntilNewline(reader)
-				if dErr != nil && !errors.Is(dErr, io.EOF) {
-					return 0, false, dErr
-				}
-				if !foundNL {
+				discardingLine = true
+				if (pos - initial) >= budget {
+					budgetExhausted = true
 					break
 				}
-				discarded = d
 			}
-			bad++
-			pos += int64(len(line)) + discarded
 			continue
 		}
 		if !complete {
@@ -494,9 +709,6 @@ func scanOneFile(st *NodeStore, path, runtime string, parser ParserFunc, startMs
 			bad++
 		} else if obj != nil {
 			parser(obj, parserState, emit)
-			if emitErr != nil {
-				return 0, false, emitErr
-			}
 		}
 	}
 
@@ -522,16 +734,17 @@ func scanOneFile(st *NodeStore, path, runtime string, parser ParserFunc, startMs
 		st.Facts[id] = fact
 	}
 	st.Cursors[key] = Cursor{
-		Inode:       inode,
-		Pos:         pos,
-		Fingerprint: fp,
-		StateJSON:   stateJSON,
-		SeenUnix:    info.ModTime().Unix(),
-		Bad:         bad,
+		Inode:          inode,
+		Pos:            pos,
+		Fingerprint:    fp,
+		StateJSON:      stateJSON,
+		SeenUnix:       info.ModTime().Unix(),
+		Bad:            bad,
+		DiscardingLine: discardingLine,
 	}
 
 	consumed := pos - initial
-	pending := pos < size && consumed >= budget
+	pending := pos < afterInfo.Size() && (budgetExhausted || consumed >= budget)
 	return consumed, pending, nil
 }
 
@@ -549,6 +762,9 @@ func readBoundedLine(r *bufio.Reader, limit int) (line []byte, complete bool, to
 			line = append(line, frag...)
 			continue
 		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return line, false, false, false, readErr
+		}
 		if len(frag) > 0 {
 			if len(line)+len(frag) > limit {
 				line = append(line, frag...)
@@ -562,28 +778,30 @@ func readBoundedLine(r *bufio.Reader, limit int) (line []byte, complete bool, to
 			return line, true, false, true, nil
 		}
 		if errors.Is(readErr, io.EOF) {
-			return line, len(line) > 0 && line[len(line)-1] == '\n', false,
-				len(line) > 0 && line[len(line)-1] == '\n', io.EOF
+			hasNL := len(line) > 0 && line[len(line)-1] == '\n'
+			return line, hasNL, false, hasNL, io.EOF
 		}
-		return line, false, false, false, readErr
 	}
 }
 
-func discardUntilNewline(r *bufio.Reader) (int64, bool, error) {
+func discardUntilNewline(r *bufio.Reader, maxBytes int64) (int64, bool, bool, error) {
 	var total int64
 	for {
+		if maxBytes >= 0 && total >= maxBytes {
+			return total, false, true, nil
+		}
 		frag, err := r.ReadSlice('\n')
 		total += int64(len(frag))
 		if err == nil {
-			return total, true, nil
+			return total, true, false, nil
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
 		if errors.Is(err, io.EOF) {
-			return total, false, io.EOF
+			return total, false, false, io.EOF
 		}
-		return total, false, err
+		return total, false, false, err
 	}
 }
 

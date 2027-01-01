@@ -3,7 +3,9 @@ package node
 import (
 	"context"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
 
 func init() {
@@ -26,36 +28,36 @@ func (n *Node) promoteSide(ctx context.Context, id string, assistant bool) (map[
 	}
 	unlock := n.execution().Recovery().Take(id)
 	defer unlock()
-	st, exists := n.state.get(id)
-	if !exists || (st.SideOf == "" && !st.SidePromoted) || (n.isAssistantSession(id) != assistant) {
-		return nil, refusal("side_unsupported", "That conversation is not a side question", nil)
+	st, exists := n.state.Get(id)
+	if !exists || (st.SideOf() == "" && !st.SidePromoted()) || (n.isAssistantSession(id) != assistant) {
+		return nil, sessionexec.Refusal("side_unsupported", "That conversation is not a side question", nil)
 	}
-	if st.SidePromoted {
+	if st.SidePromoted() {
 		return map[string]string{"session_id": id}, nil
 	}
 	session, listed := n.sideParent(ctx, id)
 	if !listed || nodekit.SideRunning(session) || n.assistantBusy(id) || n.runtimeSideBusy(id) {
-		return nil, refusal("conversation_busy", "Wait for the side question to finish before continuing as a regular conversation", nil)
+		return nil, sessionexec.Refusal("conversation_busy", "Wait for the side question to finish before continuing as a regular conversation", nil)
 	}
 	if assistant {
-		if st.Origin != originAside {
-			return nil, refusal("aside_unsupported", "That conversation is not a side question", nil)
+		if st.Origin() != originAside {
+			return nil, sessionexec.Refusal("aside_unsupported", "That conversation is not a side question", nil)
 		}
 		n.forgetCacheWarm(id)
 		n.cancelAssistantRecovery(id)
-		if p := n.takeAssistant(id); p != nil {
-			if stopAndWait([]*assistantProc{p}) != 0 {
-				return nil, refusal("conversation_busy", "The side question process is still stopping", nil)
+		n.mu.Lock()
+		p, busy := n.takeUnlessTurningLocked(id)
+		n.mu.Unlock()
+		if busy { // a message went in since the look above
+			return nil, sessionexec.Refusal("conversation_busy", "Wait for the side question to finish before continuing as a regular conversation", nil)
+		}
+		if p != nil {
+			if stopAndWait([]*nodeassistant.Process{p}) != 0 {
+				return nil, sessionexec.Refusal("conversation_busy", "The side question process is still stopping", nil)
 			}
 		}
 	}
-	n.state.update(id, func(v *sessionState) bool {
-		v.SideOf, v.SidePromoted = "", true
-		if assistant {
-			v.Origin, v.OriginKnown = "user", true
-		}
-		return true
-	})
+	n.state.PromoteSide(id, assistant)
 	n.notifySessions()
 	return map[string]string{"session_id": id}, nil
 }
@@ -63,6 +65,6 @@ func (n *Node) promoteSide(ctx context.Context, id string, assistant bool) (map[
 // runtimeSideBusy: a runtime is running a turn of side chat id even though its last listed row has not said so yet
 // (an Antigravity companion keeps the turn on its connection until the row's next snapshot).
 func (n *Node) runtimeSideBusy(id string) bool {
-	h, _, _ := n.runtimes.belongs(id)
-	return h != nil && h.assistant() && n.runtimes.agyTurnActive(h, id)
+	h, _, _ := n.runtimes.Belongs(id)
+	return h != nil && h.Assistant() && n.runtimes.AgyTurnActive(h, id)
 }

@@ -177,10 +177,49 @@ type Assignment[M, G any] interface {
 	Merge(older, newer []G) []G
 }
 
+// Retarget updates the address fields of a non-ask signal. Escalations
+// retain their owner, and replies bound to a conversation follow only
+// an explicit direction handoff. Reset batching for a fresh destination.
+func Retarget(old, target string, to, recipient, raisedBy *string, escalation, bound, review bool, destination func() string) (changed, reset bool) {
+	replace := func(address *string) {
+		if old != "" && *address == old {
+			*address, changed = target, true
+		}
+	}
+	switch {
+	case escalation:
+		replace(raisedBy)
+		replace(recipient)
+	case bound && old != "":
+		replace(to)
+		reset = changed
+	case destination() == target || old != "" && (*to == old || *recipient == old):
+		changed, reset = *to != target, true
+		*to = target
+		if review && *recipient != "" && *recipient != target {
+			*recipient, changed = target, true
+		}
+		replace(recipient)
+		replace(raisedBy)
+	}
+	return changed, reset
+}
+
+// Reassign adapts the service's routing rules to the same queue rewrite as a static assignment.
+func Reassign[M, G any](mail Mail[M, G], fresh []G, live map[string]G, id func(G) string, merge func([]G, []G) []G,
+	meant func(G) (G, bool), leaves func(string, G, G) bool, stale func(string, M) bool) *Reassigned[M, G] {
+	return &Reassigned[M, G]{mail: mail, fresh: fresh, live: live,
+		id: id, merge: merge, meant: meant, leaves: leaves, stale: stale}
+}
+
 // Reassigned takes the signals an assignment moves out of the queues, and has them pending for whom they are meant now.
 type Reassigned[M, G any] struct {
 	mail                   Mail[M, G]
-	to                     Assignment[M, G]
+	id                     func(G) string
+	merge                  func([]G, []G) []G
+	meant                  func(G) (G, bool)
+	leaves                 func(string, G, G) bool
+	stale                  func(string, M) bool
 	fresh                  []G
 	live                   map[string]G
 	moved, queued, pending []G
@@ -188,7 +227,7 @@ type Reassigned[M, G any] struct {
 
 // NewReassigned also has fresh pending, and live, the signals gathered in memory.
 func NewReassigned[M, G any](mail Mail[M, G], to Assignment[M, G], fresh []G, live map[string]G) *Reassigned[M, G] {
-	return &Reassigned[M, G]{mail: mail, to: to, fresh: fresh, live: live}
+	return Reassign(mail, fresh, live, to.ID, to.Merge, to.Meant, to.Leaves, to.Stale)
 }
 
 // Changed is the signals that left a queue, those it changed in one, and those it changed while they were pending.
@@ -202,16 +241,16 @@ func (w *Reassigned[M, G]) Take(to string, msg M) (M, bool) {
 	}
 	signals, structured := w.mail.Signals(msg)
 	if !structured {
-		return msg, !w.to.Stale(to, msg)
+		return msg, !w.stale(to, msg)
 	}
 	var kept []G
 	for _, g := range signals {
-		now, changed := w.to.Meant(g)
+		now, changed := w.meant(g)
 		if changed {
 			w.queued = append(w.queued, now)
 		}
-		if w.to.Leaves(to, g, now) {
-			w.moved = w.to.Merge(w.moved, []G{now})
+		if w.leaves(to, g, now) {
+			w.moved = w.merge(w.moved, []G{now})
 		} else {
 			kept = append(kept, now)
 		}
@@ -224,19 +263,19 @@ func (w *Reassigned[M, G]) Take(to string, msg M) (M, bool) {
 
 // Enter merges what is pending over what left the queues: a pending signal is newer than a queued one.
 func (w *Reassigned[M, G]) Enter(entries map[string]G) bool {
-	next := w.to.Merge(w.moved, w.fresh)
+	next := w.merge(w.moved, w.fresh)
 	for _, from := range []map[string]G{entries, w.live} {
 		for _, g := range from {
-			now, changed := w.to.Meant(g)
+			now, changed := w.meant(g)
 			if changed {
 				w.pending = append(w.pending, now)
 			}
-			next = w.to.Merge(next, []G{now})
+			next = w.merge(next, []G{now})
 		}
 	}
 	clear(entries)
 	for _, g := range next {
-		entries[w.to.ID(g)] = g
+		entries[w.id(g)] = g
 	}
 	return true
 }
@@ -247,8 +286,8 @@ func Tells[M, G any](mail Mail[M, G], msg M) bool {
 	return mail.Ours(msg) && structured && len(signals) > 0
 }
 
-// Locate is queue without absorbed, and where msg is in it as it was read; false when it is not. Only with anywhere may
-// it be behind the first place.
+// Locate is queue without absorbed, and where msg is in rest; false when msg or any absorbed entry is missing.
+// Only with anywhere may msg be behind the first place, and absorbed entries never consume queue[0] or the located msg.
 func Locate[M any](queue []M, msg M, absorbed []M, anywhere bool, same func(a, b M) bool) (rest []M, at int, ok bool) {
 	at = slices.IndexFunc(queue, func(queued M) bool { return same(queued, msg) })
 	if at < 0 || at > 0 && !anywhere {
@@ -257,8 +296,42 @@ func Locate[M any](queue []M, msg M, absorbed []M, anywhere bool, same func(a, b
 	if len(absorbed) == 0 {
 		return queue, at, true
 	}
-	rest, ok = RemoveAbsorbed(queue, absorbed, same)
-	return rest, at, ok
+	if at == 0 {
+		rest, ok = RemoveAbsorbed(queue, absorbed, same)
+		return rest, 0, ok
+	}
+	if len(queue) <= len(absorbed)+1 {
+		return nil, 0, false
+	}
+	matched := make([]bool, len(queue))
+	for _, target := range absorbed {
+		found := false
+		for i := 1; i < len(queue); i++ {
+			if i == at || matched[i] {
+				continue
+			}
+			if same(queue[i], target) {
+				matched[i] = true
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, 0, false
+		}
+	}
+	rest = make([]M, 0, len(queue)-len(absorbed))
+	newAt := 0
+	for i, m := range queue {
+		if matched[i] {
+			continue
+		}
+		if i == at {
+			newAt = len(rest)
+		}
+		rest = append(rest, m)
+	}
+	return rest, newAt, true
 }
 
 // Undelivered is moved without the messages whose every signal their receiver has: has tells. It is false when a receiver

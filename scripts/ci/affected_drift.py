@@ -26,6 +26,7 @@ check-fast plans with stub go, node and bun on PATH, so the plan does not depend
 import argparse
 import bisect
 from collections import Counter, defaultdict, namedtuple
+import concurrent.futures
 import fnmatch
 from functools import cached_property
 import os
@@ -118,7 +119,7 @@ def ALLOWED_ROWS(lane_paths):
     ("server", "ci", ("scripts/ci/*", "scripts/test/go_trimpath.sh", ".github/workflows/*"),
      "the lane's own runner and workflow: their unittests run instead"),
     ("web", "ci", ("scripts/ci/web.sh", ".github/workflows/*"), "the lane's own runner and workflow"),
-    ("runtimes", "ci", ("scripts/ci/runtimes.sh", ".github/workflows/*"), "the lane's own runner and workflow"),
+    ("runtimes", "ci", ("scripts/ci/runtimes.sh", "scripts/ci/opencode-contract.mjs", "scripts/ci/node-test-shard-hook.mjs", ".github/workflows/*"), "the lane's own runner and workflow"),
     # CI's selection itself changed: CI runs every lane.
     ("server", "ci", tuple(lane_paths.SHARED), "CI's selection itself: every lane runs"),
     ("web", "ci", tuple(lane_paths.SHARED), "CI's selection itself: every lane runs"),
@@ -330,8 +331,8 @@ def _stub_tools(directory):
         tool.chmod(0o755)
 
 
-def check_fast_plans(path_list, root=ROOT):
-    """{path: [check-fast's plan lines for that path alone]} from one check-fast --dry-run --each."""
+def _check_fast_plans_chunk(path_list, root=ROOT):
+    """Run one check-fast --dry-run --each process for a disjoint chunk of paths."""
     if str(ROOT / "scripts") not in sys.path:
         sys.path.insert(0, str(ROOT / "scripts"))
     import host_bash
@@ -352,6 +353,24 @@ def check_fast_plans(path_list, root=ROOT):
             plans[current] = []
         elif current is not None:
             plans[current].append(line)
+    return plans
+
+
+def check_fast_plans(path_list, root=ROOT):
+    """{path: [check-fast's plan lines for that path alone]} from check-fast --dry-run --each."""
+    path_list = list(path_list)
+    if not path_list:
+        return {}
+    # For large probe sets (e.g. test_affected_drift's ~1,300 probes), fan out across bounded parallel
+    # check-fast --each workers because bash's per-path planning loop is CPU-bound on a single core.
+    workers = 4 if len(path_list) >= 400 else 1
+    if workers == 1:
+        return _check_fast_plans_chunk(path_list, root=root)
+    chunks = [path_list[i::workers] for i in range(workers)]
+    plans = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        for part in pool.map(lambda chunk: _check_fast_plans_chunk(chunk, root=root), chunks):
+            plans.update(part)
     return plans
 
 
@@ -433,12 +452,68 @@ def reader_plan(path_list, root=ROOT):
     return {path: (sorted(server[path]), sorted(runtime[path])) for path in path_list}
 
 
+def _script_importers_index(path_list, root=ROOT):
+    """For each scripts/*.py in path_list, the sorted scripts/**/test_*.py files that import it, matching
+    check-fast.sh's script_importers() rule using one git grep over tracked test suites instead of one per path."""
+    targets = {}
+    for path in path_list:
+        if not (path.startswith("scripts/") and path.endswith(".py")):
+            continue
+        mod = posixpath.basename(path)[:-3]
+        if not re.fullmatch(r"[A-Za-z0-9_]+", mod):
+            continue
+        targets.setdefault(mod, []).append(path)
+    importers = {path: set() for path in path_list}
+    if not targets:
+        return importers
+    result = subprocess.run(
+        ["git", "grep", "-nE",
+         r"^[[:space:]]*(from[[:space:]]+[A-Za-z0-9_]+[[:space:]]+import|import[[:space:]]+[A-Za-z0-9_]+)",
+         "--", "scripts/*test_*.py"],
+        cwd=root, capture_output=True, text=True, timeout=120,
+    )
+    if result.returncode not in (0, 1):
+        raise RuntimeError("the --each script importer index could not search tracked suites: " + result.stderr[-500:])
+    candidates = defaultdict(set)
+    for line in result.stdout.splitlines():
+        suite, _, rest = line.partition(":")
+        if not suite.startswith("scripts/") or not fnmatch.fnmatchcase(posixpath.basename(suite), "test_*.py"):
+            continue
+        text = rest.partition(":")[2]
+        for single, listed in _IMPORT.findall(text):
+            names = [single] if single else [name.strip() for name in listed.split(",")]
+            for name in names:
+                for path in targets.get(name, ()):
+                    if suite != path:
+                        candidates[suite].add(path)
+    for suite, paths_for_suite in candidates.items():
+        suite_dir = posixpath.dirname(suite)
+        suite_text = None
+        for path in paths_for_suite:
+            mod_dir = posixpath.dirname(path)
+            if suite_dir == mod_dir:
+                importers[path].add(suite)
+                continue
+            if suite_text is None:
+                try:
+                    data = (Path(root) / suite).read_bytes()
+                    suite_text = "" if b"\0" in data else data.decode("utf-8", "replace")
+                except OSError:
+                    suite_text = ""
+            if mod_dir in suite_text or re.search(r'/\s*"%s"' % re.escape(posixpath.basename(mod_dir)), suite_text):
+                importers[path].add(suite)
+    return importers
+
+
 def write_reader_plan(path_list, output, root=ROOT):
-    """Write path, server and runtime fields, each NUL terminated."""
-    for path, (server, runtime) in reader_plan(path_list, root=root).items():
+    """Write path, server, runtime, and script importer fields, each NUL terminated."""
+    readers = reader_plan(path_list, root=root)
+    importers = _script_importers_index(path_list, root=root)
+    for path, (server, runtime) in readers.items():
         output.buffer.write(path.encode("utf-8", "surrogateescape") + b"\0")
         output.buffer.write("\n".join(server).encode("utf-8", "surrogateescape") + b"\0")
         output.buffer.write("\n".join(runtime).encode("utf-8", "surrogateescape") + b"\0")
+        output.buffer.write("\n".join(sorted(importers[path])).encode("utf-8", "surrogateescape") + b"\0")
 
 
 def fast_lanes(lines):

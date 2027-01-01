@@ -17,6 +17,13 @@ whether there's a pending interaction, and whether the user has looked at it in 
 | `interrupted` Interrupted by restart | Was running before a restart, and the restart took herdr's panes with it (#1917) | — | The record has a pane, no explicit clean stop cause (`task_completed`, `exit`, `idle`, `user`, `timeout`), the session predates the actual machine boot or terminal-host restart boundary (rather than a `personad`-only hot restart, #40735), its last running sighting (when present) falls inside the restart window, and there's no live agent now. "No live agent" needs evidence (#25955): the pane's host has answered this node since it started (a host that fails or times out has not; until then the row stays `offline` and no stop cause is recorded), and no claude process has the session open | Light gray, with "Continue" |
 | `unknown` Unknown | The host recognized the agent but can't tell its state | `unknown` | — | Gray |
 
+After an Antigravity turn ends, a known future timer or cron wake from `schedule` can also give the session
+`background_waiting`. Every remaining non-daemon task must be a confirmed scheduled wait. An active command,
+other Monitor, subagent, workflow, or foreground turn takes precedence. Direction tree rows carry the same optional
+`background_waiting` flag for their Agents and filed sessions. A waiting Agent stays listed under its open task.
+Direction `running` keeps counting working rows, including waits, for older clients. The optional `executing` signal
+reports active work and can be explicitly false. Clients that use it fall back to `running` when it is absent.
+
 A session or summary row may also carry `unseen_result: true` while a card is pending.
 The manager sets it when this session's host finished a reply the owner has not opened,
 using the same two-second allowance as Unread. A running or blocked turn never sets it.
@@ -215,7 +222,7 @@ as Working while the app-server it is connected to runs a turn in its thread (`t
 `turn/start`, or the status its read every 5 seconds gives), or while its terminal title shows Codex's spinner (one of
 `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏` as a word of its own, what herdr's `osc_title_working` rule reads; a title with "Action Required" never
 counts). `blocked` and `working` stay the host's, botmux's sessions keep botmux's state, and a Working whose rollout says
-the turn ended more than 30 seconds ago is still listed as done (`codexStatus` and `codexTurnOver` in `server/internal/node/`).
+the turn ended more than 30 seconds ago is still listed as done (`codexCLI.status` and `codexTurnOverIn` in `server/internal/node/`).
 So a message sent from the phone or the web is listed Working as soon as `turn/start` answers.
 
 ### Non-Claude herdr agents (opencode, pi, unrecognized agents)
@@ -226,7 +233,7 @@ Deciding "Needs you" / "done" and pushing are the hub's existing logic (based on
 - **opencode** (`docs/integrations/opencode.md`): herdr's opencode plugin reports `working` (turn start, tool execution, after a permission answer), `blocked` (`permission.asked`, `question.asked`, errors) and `idle` (turn end).
   With Persona's plugin installed, the plugin also reports `blocked` while it's waiting on a permission card (or a question that can only be answered in the terminal); node combines both: herdr's word stands, and the plugin saying `blocked` counts as "Needs you".
 - **pi** (`docs/integrations/pi.md`): same; the extension having a card waiting on the phone counts as "Needs you".
-- **Cursor CLI** (`server/internal/node/agentexec/cursor/cursor_pane.go`, `cursorStatus`): herdr's word, corrected by the turn Persona's
+- **Cursor CLI** (`server/internal/node/agentexec/cursor/cursor_pane.go`, `cursorCLI.status`): herdr's word, corrected by the turn Persona's
   Cursor hooks report. Between beforeSubmitPrompt and stop the row is `working` even when herdr reads the screen as
   idle, unless the transcript has since written `turn_ended`; a `blocked` while the hooks say no turn runs (after a stop,
   or before the first prompt) is an answered approval's words still on screen and reads `idle`. Without hooks, a linked
@@ -305,7 +312,7 @@ Decisions (when herdr says `done` / `idle` / `unknown`; `blocked` and `working` 
    turn is over at once, with or without hooks, and the message's items are marked withdrawn.
 1. The end of the transcript has an end marker written **after** this prompt (`[Request interrupted by user]` or `turn_duration`): ended.
 2. The title has no spinner glyph, the transcript has been quiet for 8 seconds since the prompt or the last write, and the title shows Claude's waiting mark ✳: ended (✳ is Claude's own "waiting for input" mark, strong enough evidence).
-3. Same but the title isn't recognizable (old version, user-changed title): ends only after 90 seconds of quiet (`2 × claudeFresh`), because long tool calls can go a long time without writing the transcript.
+3. Same but the title isn't recognizable (old version, user-changed title): ends only after 90 seconds of quiet (`2 × hooks.ClaudeFresh`), because long tool calls can go a long time without writing the transcript.
 4. The title has a spinner glyph: counts as Working indefinitely, so long silent tool calls aren't misjudged.
 
 A `UserPromptSubmit` without a `Stop` (whether local commands do this hasn't been tested) takes the same path.

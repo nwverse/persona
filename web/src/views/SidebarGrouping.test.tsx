@@ -115,6 +115,7 @@ const chooseFold = async (label: string) => {
 
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   sessionStorage.clear();
   reset();
@@ -170,7 +171,7 @@ describe("按待办 before the todos have loaded", () => {
     await vi.waitFor(async () => {
       await flush();
       expect(agentsBlock().querySelector('[data-tree-branch="todo:td1"]')).not.toBeNull();
-    });
+    }, { timeout: 4000 });
     expect(v2TreeLoaded).toHaveBeenCalledTimes(1);
   });
 

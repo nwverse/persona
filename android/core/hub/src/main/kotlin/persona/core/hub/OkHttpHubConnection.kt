@@ -86,6 +86,8 @@ data class HubConnectionConfig(
     val os: JsonObject? = null,
     val requiredFeatures: Set<String> = emptySet(),
     val clientFeatures: Set<String> = emptySet(),
+    /** What kind of device this is (`xr`), only for clients the hub treats differently from a phone. */
+    val deviceFormFactor: String? = null,
     val heartbeatPolicy: HeartbeatPolicy = HeartbeatPolicy(),
     /** How long a drop keeps showing Online and how fast a restarting hub is retried (#1574). */
     val reconnectPolicy: ReconnectPolicy = ReconnectPolicy(),
@@ -138,6 +140,7 @@ class OkHttpHubConnection(
     private val access: (hubId: String) -> HubAccess? = { null },
     /** GroupRuntime defers the first dial until its data and reconciliation collectors are installed. */
     private val connectOnCreation: Boolean = true,
+    private val observer: ConnectionObserver? = null,
 ) : HubConnection, ConnectionDiagnosticsSource, AutoCloseable {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val lock = Any()
@@ -173,6 +176,16 @@ class OkHttpHubConnection(
     override val compatibility = _compatibility.asStateFlow()
     private val _currentHello = MutableStateFlow<SocketHello?>(null)
     override val currentHello = _currentHello.asStateFlow()
+    private val _offeredHello = MutableStateFlow<SocketHello?>(null)
+    /**
+     * [currentHello] with the features and public layout owner the hub names now (`features_changed`). [currentHello]
+     * keeps what the socket opened with: it is the socket's identity, and a new one ends what runs on the old one.
+     */
+    val offeredHello = _offeredHello.asStateFlow()
+    private fun publishHello(hello: SocketHello?) {
+        _currentHello.value = hello
+        _offeredHello.value = hello
+    }
     private val _serverFeatures = MutableStateFlow<Set<String>>(emptySet())
     val serverFeatures = _serverFeatures.asStateFlow()
     private val _imageLimits = MutableStateFlow(ImageLimitsTable.Standard)
@@ -243,6 +256,7 @@ class OkHttpHubConnection(
     @Volatile private var network = initialNetwork
     @Volatile private var foreground = true
     @Volatile private var socket: WebSocket? = null
+    private var socketGeneration: Long = 0L
     private var socketDrop: (() -> Unit)? = null
     @Volatile private var mailbox: Channel<Signal>? = null
     /** Completed by [onWake] to cut a retry backoff short: the user is looking at hub content right now. */
@@ -343,7 +357,7 @@ class OkHttpHubConnection(
     }
 
     private fun clearRoute() {
-        if (_currentHello.value != null) _currentHello.value = null
+        if (_currentHello.value != null) publishHello(null)
         _route.value = null
         _tunnel.value = null
         updateDiagnostics { it.copy(currentPath = null, fingerprint = null, heartbeatSeconds = null, pongTimeoutSeconds = null) }
@@ -525,6 +539,17 @@ class OkHttpHubConnection(
         val preferred: String?,
     )
 
+    // No snapshot allocation or extra clock read on the ordinary path. A diagnostics failure cannot fail a dial.
+    private inline fun observe(decision: () -> ConnectionDecision) {
+        val sink = observer ?: return
+        val _ = runCatching { sink.observe(clockMillis(), _state.value, decision()) }
+    }
+
+    private fun observeFailure(failure: HubFailure, delayMillis: Long?, sample: Double? = null) = observe {
+        val grace = synchronized(lock) { heldSince?.let { stateDeadline - it } }
+        ConnectionDecision.Failure(failure.status, delayMillis, sample, grace, failure.retryAfterSeconds != null)
+    }
+
     override fun reconnect() {
         restartConnection()
     }
@@ -541,6 +566,7 @@ class OkHttpHubConnection(
             runner?.cancel()
             toCancel = socket
             socket = null
+            socketGeneration = 0L
             if (promotion == null) {
                 _compatibility.value = HubCompat.Ok
                 recoveryTarget = null
@@ -559,6 +585,7 @@ class OkHttpHubConnection(
             if (network == value) return
             network = value
             _networkAvailable.value = value.available
+            observe { ConnectionDecision.Path(value.available) }
             recoveryTarget = null
             val compat = _compatibility.value
             if (compat == HubCompat.AppTooOld) {
@@ -685,16 +712,34 @@ class OkHttpHubConnection(
     fun setForeground(value: Boolean) {
         if (foreground == value) return
         foreground = value
+        observe { ConnectionDecision.Visibility(value, socket != null) }
         mailbox?.trySend(Signal.Foreground)
     }
 
     /** Validate the live connection when the Android service is woken after sleeping. */
     fun onWake() {
         val box = mailbox
+        observe { ConnectionDecision.Wake(box != null) }
         if (box != null) box.trySend(Signal.Wake) else retryWait?.complete(Unit)
     }
 
     override fun send(message: JsonObject): Boolean = socket?.send(message.toString()) ?: false
+
+    override val requiresSocketGeneration: Boolean get() = true
+
+    override fun sendOnGeneration(expectedSocketGeneration: Long?, message: JsonObject): Boolean {
+        if (expectedSocketGeneration == null || expectedSocketGeneration <= 0L) return false
+        val payload = message.toString()
+        // Serialize non-blocking WebSocket queue enqueue with logical socket retirement
+        // (reconnect/close/retireSocket/onClosing/onFailure). OkHttp RealWebSocket.send only
+        // appends to its outbound queue without invoking listener callbacks synchronously.
+        return synchronized(lock) {
+            if (closed || revoked || socketGeneration != expectedSocketGeneration) return false
+            if (_currentHello.value?.generation != expectedSocketGeneration) return false
+            val target = socket ?: return false
+            target.send(payload)
+        }
+    }
 
     /** Sharing keeps the authenticated owner opaque and fences center, credential and socket generations. */
     internal fun captureSharingFence(): HubSharingFence = synchronized(lock) {
@@ -788,7 +833,7 @@ class OkHttpHubConnection(
         require(base.hubPath(url)?.startsWith("/api/") == true) { "Expected an API path" }
         val request = Request.Builder().url(url).apply {
             headers.forEach { (name, value) -> header(name, value) }
-        }.header("Authorization", "Bearer ${owner.token}").method(method, compatibleRequestBody(path, body)).build()
+        }.header("Authorization", "Bearer ${owner.token}").method(method, body).build()
         return clientForTimeout(readTimeoutSeconds, writeTimeoutSeconds).newCall(request) to owner
     }
 
@@ -971,17 +1016,25 @@ class OkHttpHubConnection(
                         deferFailedDirectRoute(routes, attemptNetwork.transport, failedRoute, failure, promoting?.route)
                 }
                 if (failure.kind == HubError.Timeout) http.evictConnections()
-                if (recovered) continue
+                if (recovered) { observeFailure(failure, 0); continue }
                 // A hub of the group refusing its credential is dropped; the next round tries the others at once.
-                if (recordFailure(failure)) { backoff = 1L; continue }
-                if (!failure.retryable || revoked) return
+                if (recordFailure(failure)) { observeFailure(failure, 0); backoff = 1L; continue }
+                if (!failure.retryable || revoked) { observeFailure(failure, null); return }
                 // A restarting hub is back within seconds: retry soon and steadily, and do not count it toward the backoff.
                 if (policy.restarting(restartSince, clockMillis())) {
-                    waitToRetry(policy.restartDelay(restartAttempts++))
+                    val attempt = restartAttempts++
+                    if (observer == null) waitToRetry(policy.restartDelay(attempt)) else {
+                        val sample = Random.nextDouble()
+                        val delay = policy.restartDelay(attempt) { sample }
+                        observeFailure(failure, delay, sample)
+                        waitToRetry(delay)
+                    }
                     continue
                 }
+                var factor: Double? = null
                 val retryMillis = failure.retryAfterSeconds?.let { it.coerceAtMost(86400) * 1000 }
-                    ?: (backoff * 1000 * Random.nextDouble(0.8, 1.0)).toLong()
+                    ?: (backoff * 1000 * Random.nextDouble(0.8, 1.0).also { factor = it }).toLong()
+                if (observer != null) observeFailure(failure, retryMillis, factor?.let { (it - 0.8) / 0.2 })
                 backoff = if (waitToRetry(retryMillis)) 1L else (backoff * 2).coerceAtMost(20)
             }
         }
@@ -1046,7 +1099,8 @@ class OkHttpHubConnection(
         )
         resumed = false
         _heartbeat.value = Heartbeat(20, 15)
-        _currentHello.value = null
+        publishHello(null)
+        observe { ConnectionDecision.Dial(state.socketNumber, state.resumeFrom) }
         val ws = webSocketFactory.newWebSocket(
             authorized(socketUrl(selected.endpoint.baseUrl(), state.resumeFrom), state.owner).build(),
             object : WebSocketListener() {
@@ -1105,10 +1159,14 @@ class OkHttpHubConnection(
                     recordSocketDrop(state)
                     synchronized(lock) {
                         state.ended = true
-                        if (socket === webSocket) _currentHello.value = null
+                        if (socket === webSocket) {
+                            socketGeneration = 0L
+                            publishHello(null)
+                        }
                     }
                     // 1001 "going away": the hub is stopping (a deploy) and the next one takes over within seconds.
                     if (code == 1001) markRestart()
+                    observe { ConnectionDecision.Closing(state.socketNumber, code) }
                     webSocket.close(code, null)
                     val compatReason = reason.takeIf { HubCompat.fromErrorCode(it) != null }
                     if (code == 1008 && (compatReason != null || _compatibility.value != HubCompat.Ok)) {
@@ -1127,7 +1185,10 @@ class OkHttpHubConnection(
                     recordSocketDrop(state)
                     synchronized(lock) {
                         state.ended = true
-                        if (socket === webSocket) _currentHello.value = null
+                        if (socket === webSocket) {
+                            socketGeneration = 0L
+                            publishHello(null)
+                        }
                     }
                     val error = response?.use { HubFailure.from(it) } ?: HubFailure.from(t)
                     state.messages.trySend(Signal.Failed(error))
@@ -1139,6 +1200,7 @@ class OkHttpHubConnection(
                 state.ws = ws
                 socketDrop = { recordSocketDrop(state) }
                 socket = ws
+                socketGeneration = state.socketNumber
                 mailbox = state.messages
                 true
             }
@@ -1190,7 +1252,7 @@ class OkHttpHubConnection(
                 outgoing.trySend(Drained(drained))
             }
             state.activity.close()
-            synchronized(lock) { if (socket === ws) { socket = null; _currentHello.value = null } }
+            synchronized(lock) { if (socket === ws) { socket = null; socketGeneration = 0L; publishHello(null) } }
             if (mailbox === state.messages) mailbox = null
         }
     }
@@ -1299,6 +1361,7 @@ class OkHttpHubConnection(
                     state.freshStream = null
                 }
                 if (!_weakNetwork.value) onlineIfLiveSocket(state, state.ws!!)
+                observe { ConnectionDecision.Synced(state.socketNumber, resumePoint) }
                 val previous = lastOverloadedSocket.get()
                 if (previous in 1L until state.socketNumber) {
                     refreshVisibleSnapshotsSocket(state)
@@ -1315,6 +1378,7 @@ class OkHttpHubConnection(
                     // A slow answer on a live socket, not a drop: shown as soon as it always was.
                     publishState(ConnectionState.Connecting, policy.otherStateDelayMillis)
                 }
+                observe { ConnectionDecision.Probe(state.socketNumber, signal.timely, _weakNetwork.value) }
             }
             is Signal.Failed -> throw signal.error
             Signal.Oversized -> {
@@ -1343,6 +1407,14 @@ class OkHttpHubConnection(
                 EventStreamRule.resumePoint(eventStream ?: state.freshStream, lastEventSeq.get())?.let { state.cursor = it }
             }
         }
+        if (type != null && type != "hello") observe {
+            val kind = when (type) {
+                "extension_ui_stream" -> ConnectionDecision.Kind.Private
+                "hub_restarting" -> ConnectionDecision.Kind.Restart
+                else -> ConnectionDecision.Kind.Broadcast
+            }
+            ConnectionDecision.Frame(state.socketNumber, kind, (raw["event_seq"] as? JsonPrimitive)?.longOrNull, state.cursor)
+        }
         if (type == "hub_restarting") {
             markRestart()
             return
@@ -1357,6 +1429,14 @@ class OkHttpHubConnection(
                 val applied = applySocketHello(state, raw, event)
                 incompatibleHelloCode = applied.incompatibleCode
                 appliedHello = applied.hello
+            }
+            is persona.core.contracts.FeaturesChangedEvent -> {
+                val opened = _currentHello.value?.takeIf { it.generation == state.socketNumber } ?: return
+                readFeatures(state, event.features)
+                synchronized(lock) {
+                    if (_currentHello.value === opened) _offeredHello.value =
+                        opened.copy(hello = opened.hello.copy(features = event.features, uiPlacementsOwner = event.uiPlacementsOwner))
+                }
             }
             is ClientHelloAck -> if ("client_hello" in state.features && "heartbeat" in state.features &&
                 event.heartbeat.interval > 0 && event.heartbeat.pongTimeout > 0) {
@@ -1475,9 +1555,7 @@ class OkHttpHubConnection(
         event.mesh?.hubs?.firstOrNull { it.center == true }?.hubId?.let { learnedCenter ->
             centerHubId = learnedCenter
         }
-        state.features = event.features.toSet()
-        _serverFeatures.value = state.features
-        if (CountsViewFeature !in state.features) synchronized(countsViewsLock) { latestCountsByManager.clear() }
+        readFeatures(state, event.features)
         _imageLimits.value = event.imageLimits ?: ImageLimitsTable.Standard
         if (!state.features.containsAll(config.requiredFeatures)) {
             throw HubFailure(HubError.Incompatible, retryable = false)
@@ -1487,7 +1565,7 @@ class OkHttpHubConnection(
             if (socket === ws && state.scope.isActive && network === state.attemptNetwork &&
                 !closed && !revoked && !state.ended) {
                 if (_route.value == null) routeOwner?.first?.let(::publishRoute)
-                _currentHello.value = SocketHello(state.socketNumber, hello)
+                publishHello(SocketHello(state.socketNumber, hello))
             }
         }
         state.helloDeadline?.cancel()
@@ -1524,6 +1602,10 @@ class OkHttpHubConnection(
                 "ws_notify_replay_v1" in state.features && (raw["notify_replay"] as? JsonPrimitive)?.booleanOrNull == true
             state.canReplayOverflow.set(state.notifyReplay && state.replayThrough == null)
         }
+        observe {
+            ConnectionDecision.Hello(state.socketNumber, event.eventStream, event.eventSeq, event.resumed == true,
+                decision, state.cursor, "client_hello" in state.features)
+        }
         if (foreground) probeSocket(state, ws)
         else probeSocket(state, ws, immediate = false)
         if (state.syncing == null && !state.draining.get()) state.syncing = state.scope.launch {
@@ -1536,6 +1618,13 @@ class OkHttpHubConnection(
             catch (error: Exception) { state.messages.send(Signal.Failed(HubFailure.from(error))) }
         }
         return AppliedHello(hello)
+    }
+
+    /** The hub's features, from a hello or the `features_changed` that replaces it. */
+    private fun readFeatures(state: SocketRunState, features: List<String>) {
+        state.features = features.toSet()
+        _serverFeatures.value = state.features
+        if (CountsViewFeature !in state.features) synchronized(countsViewsLock) { latestCountsByManager.clear() }
     }
 
     /** Queues one decoded event for the outgoing subscriber channel, choosing/awaiting its backlog budget. */
@@ -1588,7 +1677,8 @@ class OkHttpHubConnection(
             synchronized(lock) {
                 state.ended = true
                 if (socket === webSocket && !closed && !revoked) {
-                    _currentHello.value = null
+                    socketGeneration = 0L
+                    publishHello(null)
                     _failure.value = HubFailure(HubError.Timeout)
                     setState(ConnectionState.Connecting)
                 }
@@ -1746,13 +1836,15 @@ class OkHttpHubConnection(
         put("client_protocol", HubCompat.ClientProtocol)
         put("min_hub_protocol", HubCompat.MinHubProtocol)
         config.deviceId?.let { put("device_id", it) }
+        config.deviceFormFactor?.let { put("device_form_factor", it) }
         config.build?.let { put("build", it) }
         config.os?.let { put("os", it) }
         // The language the app shows (docs/protocol/i18n.md "Protocol"): this socket's notices, and the user's language.
         put("locale", persona.core.contracts.ClientLanguage.tag)
         putJsonArray("features") {
             (setOf("endpoints", "ws_notify", "app_ping", "elicitation", "approval_mirrors", persona.core.contracts.api.AgentMessageHoldFeature,
-                persona.core.contracts.generated.ExtensionHubCapability.TOOL_VIEWS, ProtocolCompatibility.CAPABILITY, CountsViewFeature, persona.core.contracts.SessionLiveFeature, persona.core.contracts.TodoSendStateFeature) + config.clientFeatures).forEach { add(it) }
+                persona.core.contracts.generated.ExtensionHubCapability.TOOL_VIEWS, ProtocolCompatibility.CAPABILITY, CountsViewFeature, persona.core.contracts.SessionLiveFeature, persona.core.contracts.TodoSendStateFeature,
+                persona.core.contracts.FeaturesChangedFeature) + config.clientFeatures).forEach { add(it) }
             if ("ws_notify_replay_v1" in features) add("ws_notify_replay_v1")
         }
         if ("heartbeat" in features) {
@@ -1766,7 +1858,7 @@ class OkHttpHubConnection(
     /** The socket's URL; with the stream and last broadcast seen, so the hub replays what was missed (#1574). */
     internal fun socketUrl(base: HttpUrl, resumeFrom: Pair<String, Long>?): HttpUrl =
         base.hubUrl("/api/v1/ws").newBuilder().apply {
-            addQueryParameter("features", "sessions_list,sessions_hierarchy,extension_ui_stream_v1,approval_mirrors,${ProtocolCompatibility.CAPABILITY},${persona.core.contracts.generated.ExtensionHubCapability.TOOL_VIEWS},$CountsViewFeature,${SocketSnapshot.Feature},${persona.core.contracts.UIPlacementsFeature},${persona.core.contracts.SessionLiveFeature},${persona.core.contracts.TodoSendStateFeature}")
+            addQueryParameter("features", "sessions_list,sessions_hierarchy,extension_ui_stream_v1,approval_mirrors,${ProtocolCompatibility.CAPABILITY},${persona.core.contracts.generated.ExtensionHubCapability.TOOL_VIEWS},$CountsViewFeature,${SocketSnapshot.Feature},${persona.core.contracts.UIPlacementsFeature},${persona.core.contracts.SessionLiveFeature},${persona.core.contracts.TodoSendStateFeature},${persona.core.contracts.FeaturesChangedFeature}")
             resumeFrom?.let { (stream, seq) ->
                 EventStreamRule.streamOf(stream)?.let { nonEmpty ->
                     addQueryParameter("event_stream", nonEmpty)
@@ -1921,6 +2013,7 @@ class OkHttpHubConnection(
                 updateDiagnostics { it.copy(lastDisconnectReason = error.message, lastAttemptFailure = endpointResultLabel(error.kind)) }
                 toCancel = socket
                 socket = null
+                socketGeneration = 0L
                 clearRoute()
                 publishState(if (network.available) ConnectionState.Connecting else ConnectionState.WaitingForNetwork)
             }
@@ -1947,6 +2040,7 @@ class OkHttpHubConnection(
                     runner?.cancel()
                     toCancel = socket
                     socket = null
+                    socketGeneration = 0L
                     recoveryTarget = null
                     clearRoute()
                     publishState(ConnectionState.Revoked)
@@ -1957,6 +2051,7 @@ class OkHttpHubConnection(
                     runner?.cancel()
                     toCancel = socket
                     socket = null
+                    socketGeneration = 0L
                     clearRoute()
                     setState(incompatibleState(compat, network.available))
                 }
@@ -1993,7 +2088,12 @@ class OkHttpHubConnection(
         lateinit var job: Job
         job = scope.launch(start = CoroutineStart.LAZY) {
             delay((deadline - clockMillis()).coerceAtLeast(0))
-            synchronized(lock) { if (pendingState === job) setState(value) }
+            synchronized(lock) {
+                if (pendingState === job) {
+                    setState(value)
+                    observe { ConnectionDecision.PhaseDeadline }
+                }
+            }
         }
         pendingState = job
         job.start()
@@ -2066,11 +2166,14 @@ class OkHttpHubConnection(
             runner?.cancel()
             toCancel = socket
             socket = null
+            socketGeneration = 0L
             recoveryTarget = null
             clearRoute()
             scope.cancel()
         }
         toCancel?.cancel()
+        observe { ConnectionDecision.Stop(toCancel != null) }
+        observer?.let { sink -> val _ = runCatching { sink.close() } }
         http.close()
         closeTunnels(forget = false)
     }

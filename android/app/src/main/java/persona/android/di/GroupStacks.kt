@@ -11,6 +11,7 @@ import persona.android.PersonaApp
 import persona.core.contracts.*
 import persona.core.contracts.api.*
 import persona.core.data.AgentBotsRepository
+import persona.core.data.BotChatsRepository
 import persona.core.data.ChatDataRepositories
 import persona.core.data.CountsViewRepository
 import persona.core.data.ScopedHubData
@@ -144,6 +145,14 @@ class GroupStacks @Inject constructor(
             override fun reconnect() = group.reconnect()
             override fun send(message: JsonObject) = connection.send(message)
         }
+        val botChats = HttpBotChats(connection) { current() }
+        val exactRows = HttpChatActions(connection)
+        val agentBots = AgentBotsRepository(HttpAgentBots(connection) { current() }, view, data.coroutineScope, repositories.snapshots,
+            outbox = data.messages.outbox, sessions = repositories.sessions.sinceRestored, cards = repositories.interactions.pending,
+            refusals = connection.http.refusedBotChats, chats = botChats,
+            owner = { chat -> exactRows.completeRow(Session(chat.machineId, chat.sessionId))?.bot })
+        repositories.connectBots(agentBots)
+        data.messages.connectBots(agentBots.orcaOnly, agentBots::refused)
         val plain = createChatWiring(data, repositories, connection, view, ::current,
             usage = app.quota.machines(data, connection)::usageWindows,
             // The conversation's Undo of the assistant's calendar write (iOS `CalendarTool.remove`): this phone's own
@@ -151,6 +160,7 @@ class GroupStacks @Inject constructor(
             // only phone these cards can undo on: a card made on another phone has no event here and says so.
             quickResults = persona.core.contracts.api.PhoneQuickResults { id -> AndroidPhoneTools(app) { true }.removeCalendarEvent(id) },
             translationSettings = translationSettings)
+            .copy(bots = agentBots, botChats = BotChatsRepository(botChats, data.botChats, data.coroutineScope, agentBots::refused))
         val sidebarNavigation = SidebarNavigationRepository(
             api = HttpNavigationApi(connection) { current() },
             connection = view,
@@ -163,7 +173,6 @@ class GroupStacks @Inject constructor(
             scope = data.coroutineScope,
             snapshots = repositories.snapshots,
         )
-        val agentBots = AgentBotsRepository(HttpAgentBots(connection) { current() }, view, data.coroutineScope, repositories.snapshots)
         return GroupStack(group, data, connection, repositories, plain.inGroup(names), plain, sidebarNavigation, countsViews, agentBots)
     }
 
@@ -171,6 +180,7 @@ class GroupStacks @Inject constructor(
         app.scope.launch { val _ = runCatching { stack.repositories.close() } }
         // Its forwarded ports' listeners, or the next pairing cannot bind the same numbers (#3483).
         (stack.plainBindings.ports as? AutoCloseable)?.let { ports -> runCatching { ports.close() } }
+        stack.plainBindings.peopleLookup?.reset()
     }
 
     /** The open group a merged-list machine id belongs to. */

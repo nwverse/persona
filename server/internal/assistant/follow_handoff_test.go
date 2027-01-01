@@ -1,13 +1,14 @@
 package assistant
 
 import (
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"testing"
 	"time"
 )
 
 func TestFollowHandoffIsOffByDefault(t *testing.T) {
 	var v Settings
-	if v.FollowDefaultsAcrossAgents != nil {
+	if string(v.Following.Image()) != "null" {
 		t.Fatal("follow_defaults_across_agents is set by default")
 	}
 }
@@ -28,7 +29,7 @@ func TestSwitchAllFollowsAcrossAgentsOnlyWithSegments(t *testing.T) {
 	if !s.followHandoffOn(ctx) {
 		t.Fatal("does not follow across agents with the setting and segments on")
 	}
-	if err := d.PutSetting(ctx, conversationSegmentsKey, map[string]bool{"enabled": false}); err != nil {
+	if err := d.PutSetting(ctx, convswitch.SegmentsKey, map[string]bool{"enabled": false}); err != nil {
 		t.Fatal(err)
 	}
 	if s.followHandoffOn(ctx) {

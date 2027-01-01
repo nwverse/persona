@@ -3,20 +3,18 @@ package assistant
 import (
 	"context"
 	"errors"
-	"strings"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/db"
+	"strings"
+	"time"
 )
 
 // followAcrossAgents: assistant.follow_defaults_across_agents is on.
 func (s *Service) followAcrossAgents(ctx context.Context) bool {
-	v := s.settings(ctx).FollowDefaultsAcrossAgents
-	return v != nil && *v
+	return s.settings(ctx).Following.AcrossAgents()
 }
 
 // followHandoffOn: a conversation on another kind of agent can be handed off to its defaults' launcher, which takes
@@ -52,7 +50,7 @@ func (s *Service) followHandoff(ctx context.Context, machine, sid string, p map[
 	if !ok {
 		return false
 	}
-	switch _, err = s.beginLogicalSwitchWithBinding(ctx, machine, sid, req, &binding); {
+	switch _, err = s.logicalHistory().BeginLogicalSwitchWithBinding(ctx, machine, sid, req, &binding); {
 	case isLogicalRefusal(err, "busy") || errors.Is(err, db.ErrConversationSwitchBusy):
 		s.logf("[%s] %s: busy, handing it off to %s on a later message", machine, short(sid), req.Launcher)
 		return false

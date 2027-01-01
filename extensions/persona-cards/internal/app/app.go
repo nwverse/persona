@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata" // the hub names the owner's time zone; its host may have no zoneinfo database
 
 	"github.com/nwverse/persona-extensions/extensions/persona-cards/internal/i18n"
 	"github.com/nwverse/persona-extensions/extensions/persona-cards/internal/store"
@@ -113,6 +114,7 @@ type Plugin struct {
 	refresh *scanJob // a running proposals refresh
 
 	pendingMu sync.Mutex // serializes saves, proposal decisions, and pending refresh
+	cardMu    sync.Mutex // short file RMW lock for cards/*.json (lock order: pendingMu -> cardMu)
 	propMu    sync.Mutex // short file RMW lock for proposals.json (lock order: pendingMu -> propMu)
 	wmMu      sync.Mutex // short file RMW lock for watermarks.json
 }

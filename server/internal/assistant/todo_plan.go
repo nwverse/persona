@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
@@ -12,11 +11,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
-	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -27,102 +27,13 @@ import (
 // /api/v1/todos, the assistant through its todo_* tools (todo_tools.go). remindLoop pushes each reminder once, when it is
 // due: claimed in the store first, so neither a restart nor a second manager pushes it again.
 
-// dayLayout is how a due day is written (the API's due_date, the tools' due).
-const dayLayout = "2006-01-02"
-
-// setPlan takes the plan of row (a stored todo, or one made in memory), the project it is in (todo_project.go), when
-// the owner last saw it (todo_seen.go) and their restore and Someday (todo_marks.go).
-func (t *Todo) setPlan(row db.TodoRow) {
-	t.DueAt, t.DueDate = row.DueAt, ""
-	if row.DueDate != nil {
-		t.DueDate = row.DueDate.UTC().Format(dayLayout)
-	}
-	t.RemindAt, t.RemindedAt, t.Priority = row.RemindAt, row.RemindedAt, row.Priority
-	t.OwnerRequested, t.OwnerPriorityOverride = row.OwnerRequested, row.OwnerPriorityOverride
-	t.Project = row.Project
-	t.Kind = row.Kind
-	t.SeenAt = row.SeenAt
-	t.AutoSeenUndone = row.AutoSeenUndone
-	t.RestoredAt, t.SomedayUntil = row.RestoredAt, row.SomedayUntil
-	t.InboxItem = row.InboxItem
-	t.PartOf, t.After = row.PartOf, slices.Clone(row.After)
-	t.RequireAcceptedAfter = row.RequireAcceptedAfter
-	t.Responsible = todolist.CloneResponsible(row.Responsible)
-	t.Audience = row.Audience
-	t.DirectionID, t.directionStored = row.DirectionID, row.DirectionStored
-	t.ConversationID = row.ConversationID
-	t.WaitingKind, t.WaitingOn = row.WaitingKind, row.WaitingOn
-	t.SplitFrom, t.MergedInto = row.SplitFrom, row.MergedInto
-	t.CoveredBy = row.CoveredBy
-	t.ItemType = row.ItemType
-	t.Quiet = row.Quiet
-	t.StateRevision = row.StateRevision
-}
-
-// keepPlan writes t's plan, project and the owner's marks (seen, restored, Someday) into row: a row made in memory for a
-// change that is not to them keeps them.
-func (t *Todo) keepPlan(row *db.TodoRow) {
-	row.DueAt, row.DueDate = t.DueAt, nil
-	if d, err := time.Parse(dayLayout, t.DueDate); err == nil {
-		row.DueDate = &d
-	}
-	row.RemindAt, row.RemindedAt, row.Priority = t.RemindAt, t.RemindedAt, t.Priority
-	row.OwnerRequested, row.OwnerPriorityOverride = t.OwnerRequested, t.OwnerPriorityOverride
-	row.Project = t.Project
-	row.Kind = t.Kind
-	row.SeenAt = t.SeenAt
-	row.AutoSeenUndone = t.AutoSeenUndone
-	row.RestoredAt, row.SomedayUntil = t.RestoredAt, t.SomedayUntil
-	row.InboxItem = t.InboxItem
-	row.PartOf, row.After = t.PartOf, slices.Clone(t.After)
-	row.RequireAcceptedAfter = t.RequireAcceptedAfter
-	row.Responsible = todolist.CloneResponsible(t.Responsible)
-	row.Audience = t.Audience
-	row.DirectionID, row.DirectionStored = t.DirectionID, t.directionStored
-	row.ConversationID = t.ConversationID
-	row.WaitingKind, row.WaitingOn = t.WaitingKind, t.WaitingOn
-	row.SplitFrom, row.MergedInto = t.SplitFrom, t.MergedInto
-	row.CoveredBy = t.CoveredBy
-	row.ItemType = t.ItemType
-	row.Quiet = t.Quiet
-	row.StateRevision = t.StateRevision
-}
-
 // todoRowOf is todo t as a row (what memory has of it; the store-less PATCH changes it).
 func todoRowOf(t Todo) db.TodoRow {
 	row := db.TodoRow{ID: t.ID, Title: t.Title, Notes: t.Notes, DoneAt: t.DoneAt, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
 		Origin: t.Origin, PlanID: t.PlanID, StartError: t.StartError, DoneBy: t.DoneBy, DoneReason: t.DoneReason,
 		ReopenedAt: t.ReopenedAt, ExternalRun: cloneExternalRun(t.ExternalRun)}
-	t.keepPlan(&row)
+	t.KeepPlan(&row)
 	return row
-}
-
-// dueBy is the moment todo t is due by in loc: its due_at, or the end of its due day there; false without either.
-func (t Todo) dueBy(loc *time.Location) (time.Time, bool) {
-	if t.DueAt != nil {
-		return *t.DueAt, true
-	}
-	if d, err := time.ParseInLocation(dayLayout, t.DueDate, loc); err == nil {
-		return d.AddDate(0, 0, 1).Add(-time.Second), true
-	}
-	return time.Time{}, false
-}
-
-// overdue: t is open and its due moment has passed.
-func (t Todo) overdue(now time.Time, loc *time.Location) bool {
-	by, ok := t.dueBy(loc)
-	return ok && t.DoneAt == nil && !now.Before(by)
-}
-
-// dueText is t's due date as the user reads it ("" without one): "11-12 18:00" or the day "11-12".
-func (t Todo) dueText(loc *time.Location) string {
-	if t.DueAt != nil {
-		return t.DueAt.In(loc).Format("01-02 15:04")
-	}
-	if d, err := time.Parse(dayLayout, t.DueDate); err == nil {
-		return d.Format("01-02")
-	}
-	return ""
 }
 
 // todoPlanIn is the wire shape of a POST or PATCH plan; parsing and the Core Task write-boundary checks live in
@@ -243,10 +154,10 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 	if err := taskapp.ValidateWaitingEdit(cur.WaitingKind, cur.WaitingOn, e); err != nil {
 		return Todo{}, err
 	}
-	if e.Done != nil && *e.Done && !cur.closedForGood() && !lifecycleapi.HasOwnerOutsideWithdraw(ctx) && s.outsideBackingPending(id) {
+	if e.Done != nil && *e.Done && !cur.ClosedForGood() && !lifecycleapi.HasOwnerOutsideWithdraw(ctx) && s.accept.OutsideWaits(id) {
 		return Todo{}, errOutsideDecisionPending
 	}
-	if cur.isConcern() && cur.DoneAt == nil && e.Done != nil && *e.Done {
+	if cur.IsConcern() && cur.DoneAt == nil && e.Done != nil && *e.Done {
 		return Todo{}, db.ErrConcernUnreported // only its report closes it (concerns.go); the store checks it again
 	}
 	links := e.PartOf != nil || e.After != nil || e.RequireAcceptedAfter != nil
@@ -265,16 +176,16 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 	}
 	var staleChecked []TodoAgent
 	var staleGone bool
-	if e.Done != nil && *e.Done && !cur.closedForGood() {
+	if e.Done != nil && *e.Done && !cur.ClosedForGood() {
 		staleChecked, staleGone = s.probeConfirmedStaleWorkers(ctx, cur)
 	}
-	var ow *ownerOutsideWithdrawal
-	if e.Done != nil && *e.Done && !cur.closedForGood() && !cur.isConcern() && lifecycleapi.HasOwnerOutsideWithdraw(ctx) {
+	var ow *acceptance.OutsideClosing
+	if e.Done != nil && *e.Done && !cur.ClosedForGood() && !cur.IsConcern() && lifecycleapi.HasOwnerOutsideWithdraw(ctx) {
 		var err error
-		if ow, err = s.beginOwnerOutsideWithdraw(ctx, id); err != nil {
+		if ow, err = s.accept.CloseOutside(ctx, id); err != nil {
 			return Todo{}, err
 		}
-		defer ow.release()
+		defer ow.End()
 	}
 	// The idle-close fence is checked with the to-do writer held. Waiting releases it before taking the ledger
 	// writer, so terminal review and guarded park can still enter in to-do → ledger order.
@@ -304,7 +215,7 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 		}
 	}
 	if e.Done != nil && *e.Done {
-		if current, ok := s.todoNow(id); ok && !current.closedForGood() {
+		if current, ok := s.todoNow(id); ok && !current.ClosedForGood() {
 			if err := s.investigationCloseErrorWithProbe(ctx, current, staleChecked, staleGone); err != nil {
 				unlock()
 				return Todo{}, err
@@ -354,7 +265,7 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 			return Todo{}, err
 		}
 	}
-	if ow != nil && ow.pending {
+	if ow.Pending() {
 		live, ok := s.todoNow(id)
 		if !ok {
 			unlock()
@@ -368,7 +279,7 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 			unlock()
 			return Todo{}, err
 		}
-		if err := ow.commit(ctx); err != nil {
+		if err := ow.Withdraw(ctx); err != nil {
 			unlock()
 			return Todo{}, err
 		}
@@ -376,6 +287,9 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 	var categoryBefore Todo
 	if e.Title != nil || e.Project != nil {
 		categoryBefore, _ = s.todoNow(id)
+	}
+	if e.Done != nil && *e.Done {
+		s.accept.CancelRework(id)
 	}
 	var row *db.TodoRow
 	if st := s.todoDB(); st != nil {
@@ -388,7 +302,7 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 			row, err = st.EditTodo(ctx, id, e, now)
 		}
 		if err != nil {
-			ow.rollback(ctx)
+			ow.Undo(ctx)
 			unlock()
 			return Todo{}, err
 		}
@@ -397,17 +311,17 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 		// again from the copy read before the lock)
 		base, ok := s.todoNow(id)
 		if !ok {
-			ow.rollback(ctx)
+			ow.Undo(ctx)
 			unlock()
 			return Todo{}, db.ErrTodoNotFound
 		}
 		if err := e.CheckRevision(base.UpdatedAt); err != nil {
-			ow.rollback(ctx)
+			ow.Undo(ctx)
 			unlock()
 			return Todo{}, err
 		}
 		if err := db.CheckExpectedVersion(e.ExpectedVersion, base.StateRevision); err != nil {
-			ow.rollback(ctx)
+			ow.Undo(ctx)
 			unlock()
 			return Todo{}, err
 		}
@@ -416,7 +330,12 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 		r.StateRevision++
 		edges, _ := s.store().(topology.Edges)
 		if err := blockers.write(ctx, edges, id, e.After, now); err != nil {
-			ow.rollback(ctx)
+			ow.Undo(ctx)
+			unlock()
+			return Todo{}, err
+		}
+		if err := taskapp.CapturePersonalFields(ctx, s.personalStore(), id, e.OnPersonalFields); err != nil {
+			ow.Undo(ctx)
 			unlock()
 			return Todo{}, err
 		}
@@ -425,7 +344,7 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 	var hold error
 	var wasOpen, wasTerminal bool
 	beforeWrite := func(live *Todo) bool {
-		wasOpen, wasTerminal = live.DoneAt == nil, live.closedForGood()
+		wasOpen, wasTerminal = live.DoneAt == nil, live.ClosedForGood()
 		if closeGuard != nil && s.todoDB() == nil {
 			hold = closeGuard(*live)
 		}
@@ -436,13 +355,13 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 	}
 	out, doneKeys, applied := s.setTodoRow(id, *row, beforeWrite)
 	if hold != nil {
-		ow.rollback(ctx)
+		ow.Undo(ctx)
 		unlock()
 		return Todo{}, hold
 	}
 	unlock()
-	ow.release()
-	ow.notify(ctx)
+	ow.End()
+	s.outsideWithdrawnByClose(ctx, ow)
 	if applied {
 		if categoryBefore.ID != "" && (categoryBefore.Title != out.Title || categoryBefore.Project != out.Project) {
 			s.categoryAfterTodoWrite(ctx, id)
@@ -454,7 +373,7 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 			}
 			s.markRound(ctx, id, time.Time{}) // its new round starts where its links are now
 		}
-		if cur.failedStart() && !out.failedStart() {
+		if cur.FailedStart() && !out.FailedStart() {
 			s.republishTodoPlan(ctx, cur)
 			if row.DoneAt != nil {
 				s.evaluateTodoAfterDependents(ctx, id)
@@ -462,7 +381,7 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 			}
 		}
 	}
-	if applied && !wasTerminal && out.closedForGood() {
+	if applied && !wasTerminal && out.ClosedForGood() {
 		s.syncRolePipelineLifecycle(ctx, out, rolepipeline.TaskReviewClosed, now)
 	}
 	if wasOpen && row.DoneAt != nil {
@@ -473,11 +392,11 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 		s.resetTodoReadyWake(ctx, id)
 		s.resetParentCloseoutWake(ctx, id)
 		s.clearDriftCheck(id)
-		s.clearPlaceholderState(ctx, id, false)
+		s.tasks.turns.ClearPlaceholder(ctx, id, false)
 	}
 	// Unified due-commit point: every owner/API/tool/import/appointment/personal-module due edit lands here on success;
 	// the hub's own estimate-derived edit carries AutoDue and stays resettable. Mark the current plan record committed.
-	if e.SetDue && out.Supervision != nil && !out.overdue(time.Now(), s.location(ctx)) {
+	if e.SetDue && out.Supervision != nil && !out.Overdue(time.Now(), s.location(ctx)) {
 		s.updateStuckLedger(ctx, func(doc *stuckLedger) bool {
 			return doc.Incidents.ForgetDeadline(id)
 		})
@@ -533,7 +452,7 @@ func (s *Service) deleteTodoIn(ctx context.Context, personal db.PersonalTodoStor
 	if !ok {
 		return db.ErrTodoNotFound
 	}
-	if s.outsideBackingPending(id) {
+	if s.accept.OutsideWaits(id) {
 		return errOutsideDecisionPending
 	}
 	if err := s.removeTodoIn(ctx, personal, id, check, true); err != nil {
@@ -545,9 +464,12 @@ func (s *Service) deleteTodoIn(ctx context.Context, personal db.PersonalTodoStor
 
 func afterTodoRemoved(ctx context.Context, s *Service, cur Todo) {
 	s.todoPushOver(cur.ID)
+	if cur.FailedStart() {
+		s.resolveCard(taskFailedCardID(cur.ID))
+	}
 	s.clearDriftCheck(cur.ID)
-	s.clearPlaceholderState(ctx, cur.ID, true)
-	s.revokeCompositeOneShotsForTodo(cur.ID)
+	s.tasks.turns.ClearPlaceholder(ctx, cur.ID, true)
+	s.oneShot.RevokeTodo(cur.ID)
 	s.askTodoClosed(context.WithoutCancel(ctx), cur.ID, cur.Title) // a question's to-do deleted unanswered (ask_todo.go)
 	s.onTodoWorkspaceReleased(ctx, cur, false)
 }
@@ -695,14 +617,14 @@ func (s *Service) reminderLarkText(ctx context.Context, t Todo, at, now time.Tim
 
 func (s *Service) reminderTextWithNotes(ctx context.Context, t Todo, at, now time.Time, notes, sep string) (string, string) {
 	loc := s.location(ctx)
-	return lifecycleapi.FormatReminderText(s.lang(ctx), loc, t.Title, t.dueText(loc), t.overdue(now, loc), notes, sep, at, now, remindLate)
+	return lifecycleapi.FormatReminderText(s.lang(ctx), loc, t.Title, t.DueText(loc), t.Overdue(now, loc), notes, sep, at, now, remindLate)
 }
 
 func (s *Service) afterTodoClosed(ctx context.Context, cur, out Todo, row db.TodoRow, cancelled bool, now time.Time) {
 	var runningReviewID string
-	if out.Supervision != nil && out.Supervision.AutoReview != nil && out.Supervision.AutoReview.State == autoRunning {
+	if out.Supervision != nil && out.Supervision.AutoReview != nil && out.Supervision.AutoReview.State == todobook.AutoRunning {
 		runningReviewID = out.Supervision.AutoReview.ID
-	} else if cur.Supervision != nil && cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == autoRunning {
+	} else if cur.Supervision != nil && cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == todobook.AutoRunning {
 		runningReviewID = cur.Supervision.AutoReview.ID
 	}
 	if runningReviewID != "" {
@@ -713,7 +635,7 @@ func (s *Service) afterTodoClosed(ctx context.Context, cur, out Todo, row db.Tod
 	}
 	s.todoPushOver(row.ID)
 	s.clearDriftCheck(row.ID)
-	s.clearPlaceholderState(ctx, row.ID, true)
+	s.tasks.turns.ClearPlaceholder(ctx, row.ID, true)
 	s.askTodoClosed(context.WithoutCancel(ctx), row.ID, row.Title)
 	s.onTodoWorkspaceReleased(ctx, cur, row.StartError == "" && row.DoneBy != db.DoneByCancelled)
 	s.evaluateTodoAfterDependents(ctx, row.ID)
@@ -733,10 +655,10 @@ func (s *Service) cancelTodo(ctx context.Context, id, reason string, expectedVer
 		func() func() { s.todos.writing.Lock(); return s.todos.writing.Unlock },
 		func() (Todo, int64, bool, bool, bool, bool) {
 			b, ok := s.todoNow(id)
-			return b, b.StateRevision, b.isConcern(), b.DoneAt == nil, b.closedForGood(), ok
+			return b, b.StateRevision, b.IsConcern(), b.DoneAt == nil, b.ClosedForGood(), ok
 		},
 		func(base Todo) error { return s.receivedFindingsCancelError(ctx, base) },
-		func(base Todo) (db.TodoRow, bool, bool) { return todoRowOf(base), base.isConcern(), true },
+		func(base Todo) (db.TodoRow, bool, bool) { return todoRowOf(base), base.IsConcern(), true },
 		func(base Todo) func(context.Context, db.TodoRow, *db.TodoSupervisionRow, []db.TodoDecisionRow) error {
 			return lifecycleapi.WrapCancelDecisionGuard(id, func(gctx context.Context, cur db.TodoRow, sup *db.TodoSupervisionRow) error {
 				return s.receivedFindingsCancelError(gctx, refreshCancelTodo(base, cur, sup))
@@ -757,30 +679,24 @@ func prepareOutsideCancel(ctx context.Context, s *Service, id string, remove boo
 	if !ok {
 		return Todo{}, nil, nil, nil, nil, db.ErrTodoNotFound
 	}
-	var ow *ownerOutsideWithdrawal
-	if (!cur.closedForGood() || remove) && !cur.isConcern() {
+	var ow *acceptance.OutsideClosing
+	if (!cur.ClosedForGood() || remove) && !cur.IsConcern() {
 		var err error
-		if ow, err = s.beginOwnerOutsideWithdraw(ctx, id); err != nil {
+		if ow, err = s.accept.CloseOutside(ctx, id); err != nil {
 			return Todo{}, nil, nil, nil, nil, err
 		}
 	}
-	commitOW := func(c context.Context) error {
-		if ow != nil && ow.pending {
-			return ow.commit(c)
-		}
-		return nil
-	}
-	return cur, ow.release, commitOW, ow.rollback, ow.notify, nil
+	return cur, ow.End, ow.Withdraw, ow.Undo, func(ctx context.Context) { s.outsideWithdrawnByClose(ctx, ow) }, nil
 }
 
 func finishCancelledTodo(ctx context.Context, s *Service, cur, out Todo, row db.TodoRow, reason string, doneKeys [][2]string, applied, wasOpen bool, now time.Time) {
 	if applied {
 		s.todoRowSet(ctx, doneKeys)
-		if cur.failedStart() && !out.failedStart() {
+		if cur.FailedStart() && !out.FailedStart() {
 			s.republishTodoPlan(ctx, cur)
 		}
 		if out.DoneAt != nil && cur.DoneAt == nil {
-			s.syncRolePipelineTaskReview(ctx, out, reviewCancelled, reason, now)
+			s.syncRolePipelineTaskReview(ctx, out, todobook.ReviewCancelled, reason, now)
 		}
 	}
 	if wasOpen && row.DoneAt != nil {
@@ -796,7 +712,7 @@ func (s *Service) todoCloseBlockers(t Todo, work *taskCloseWork, now time.Time) 
 	if work != nil {
 		agentSummary, agentRef = work.items, work.session
 	}
-	if pk := t.Supervision.parked(); pk != nil {
+	if pk := t.Supervision.ParkedOf(); pk != nil {
 		parkedReason = pk.Reason
 		if pk.Evidence != nil {
 			parkedRef = pk.Evidence.URL

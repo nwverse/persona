@@ -100,9 +100,10 @@ func (rl *codexRateLimits) fullUntil() (until time.Time, ok bool) {
 }
 
 type codexItem struct {
-	Type    string `json:"type"`
-	ID      string `json:"id"`
-	Content []struct {
+	Type     string `json:"type"`
+	ID       string `json:"id"`
+	ClientID string `json:"client_id"` // UserMessage: the id its sender gave it
+	Content  []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 		Path string `json:"path"`
@@ -468,6 +469,9 @@ func parseCodexLine(seq int, line []byte, meta *Meta) []proto.Item {
 		return meta.codexGoalUpdated(p.Goal, l.Timestamp, func() proto.Item { return mk(0, "", "system", proto.KindNotice) })
 	case "context_compacted", "compacted":
 		meta.ContextTokens, meta.ContextCompacted, meta.ContextAt = 0, true, time.Time{}
+		if !l.Timestamp.IsZero() && l.Timestamp.After(meta.LastCompactAt) {
+			meta.LastCompactAt = l.Timestamp
+		}
 		meta.ContextStats.ResetCompacted()
 		return nil
 	case "item_completed":
@@ -571,6 +575,13 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 			meta.codexTurnID, meta.codexUserID = turnID, ""
 		}
 		midTurn := meta.TurnOpen && meta.codexUserID != "" && sameTurn
+		// A turn that nobody's message opened (a goal's) has other items before a refusal; codexSeen has this one already.
+		if text, ok := it.saidByPersona(meta.TurnOpen && meta.codexUserID == "" && len(meta.codexSeen) <= 1); ok {
+			meta.observeUserText(text, true)
+			n := mk(0, it.ID, "system", proto.KindNotice)
+			n.Text = RefusedNotice
+			return []proto.Item{n}
+		}
 		var parts, images []string
 		for _, c := range it.Content {
 			switch {
@@ -799,6 +810,9 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 	case "ContextCompaction":
 		meta.Compactions++
 		meta.ContextTokens, meta.ContextCompacted, meta.ContextAt = 0, true, time.Time{}
+		if !ts.IsZero() && ts.After(meta.LastCompactAt) {
+			meta.LastCompactAt = ts
+		}
 		meta.ContextStats.ResetCompacted()
 		n := mk(0, it.ID, "system", proto.KindNotice)
 		n.Text = CompactedNotice

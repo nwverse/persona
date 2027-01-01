@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -102,7 +103,7 @@ func TestStuckWatchWaitsForOpenAndQueuedPlans(t *testing.T) {
 	p.State = planStarted
 	p.Tasks[0].TodoID = task.TodoID
 	p.Tasks[0].Queue = &TaskQueue{Key: workspaceQueueKey}
-	if moved, err := s.movePlan(ctx, p, planOpen); err != nil || !moved {
+	if moved, err := s.movePlanVersion(ctx, p, planOpen, nil); err != nil || !moved {
 		t.Fatalf("save admitted plan: %t, %v", moved, err)
 	}
 	if got := s.stuckWatch(ctx, wakeAt, nil); len(got) != 0 {
@@ -110,7 +111,7 @@ func TestStuckWatchWaitsForOpenAndQueuedPlans(t *testing.T) {
 	}
 	s.clearAdmissionQueue(ctx, p.ID, 0, task.TodoID)
 	if got := s.stuckWatch(ctx, wakeAt, nil); len(got) != 1 || got[0].Todo != task.TodoID ||
-		got[0].Kind != sigStuck || !strings.HasPrefix(got[0].Key, stuckNotStarted+"@") {
+		got[0].Kind != supervisequeue.SigStuck || !strings.HasPrefix(got[0].Key, stuckNotStarted+"@") {
 		t.Fatalf("a lost start after the queue cleared should wake supervision: %+v", got)
 	}
 }
@@ -130,9 +131,9 @@ func TestStuckWatchDropsUndispatchedSignalsFromPreviousVersion(t *testing.T) {
 		}
 		return true
 	})
-	for _, g := range []superviseSignal{
-		{Todo: task.TodoID, Kind: sigStuck, Key: key, At: at},
-		{Todo: task.TodoID, Kind: sigStuckEscalated, Key: "escalated@" + key, At: at.Add(stuckEscalateAfter)},
+	for _, g := range []supervisequeue.Signal{
+		{Todo: task.TodoID, Kind: supervisequeue.SigStuck, Key: key, At: at},
+		{Todo: task.TodoID, Kind: supervisequeue.SigStuckEscalated, Key: "escalated@" + key, At: at.Add(stuckEscalateAfter)},
 	} {
 		if _, ok := s.digestEntry(ctx, g, ""); ok {
 			t.Errorf("a previously queued %s could still be delivered", g.Kind)
@@ -177,12 +178,12 @@ func TestStuckWatchDispatchedStartWithoutAgent(t *testing.T) {
 			}
 			wakeAt := now.Add(stuckAfter + time.Minute)
 			wake := s.stuckWatch(ctx, wakeAt, nil)
-			if len(wake) != 1 || wake[0].Todo != task.TodoID || wake[0].Kind != sigStuck ||
+			if len(wake) != 1 || wake[0].Todo != task.TodoID || wake[0].Kind != supervisequeue.SigStuck ||
 				!strings.HasPrefix(wake[0].Key, stuckNotStarted+"@") {
 				t.Fatalf("dispatched start wake = %+v", wake)
 			}
 			escalation := s.stuckWatch(ctx, wakeAt.Add(stuckEscalateAfter+time.Minute), nil)
-			if len(escalation) != 1 || escalation[0].Todo != task.TodoID || escalation[0].Kind != sigStuckEscalated || escalation[0].To != "conv1" {
+			if len(escalation) != 1 || escalation[0].Todo != task.TodoID || escalation[0].Kind != supervisequeue.SigStuckEscalated || escalation[0].To != "conv1" {
 				t.Fatalf("dispatched start escalation = %+v", escalation)
 			}
 		})

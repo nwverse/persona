@@ -16,10 +16,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -30,42 +32,39 @@ import (
 // (MCP _meta -> session.resolve_call, CLI env -> macOS empty-env session.resolve_call), Turn-1 session.verify,
 // cross-conversation spoofing, and companion-offline actionable refusals.
 func TestAgyDesktopCallerAuthorizationMatrix(t *testing.T) {
-	n, _ := runtimeNode(t)
-	n.sessionScope = nil
-	n.home = t.TempDir()
-
-	origEnv := paneEnvOfPID
-	origHubPIDs := agyDesktopHubPIDsOf
-	origIdentify := identifyHostPID
-	origStillIs := hostPIDStillIs
-	t.Cleanup(func() {
-		paneEnvOfPID = origEnv
-		agyDesktopHubPIDsOf = origHubPIDs
-		identifyHostPID = origIdentify
-		hostPIDStillIs = origStillIs
-	})
-	agyDesktopHubPIDsOf = func(string) []int { return nil }
-
 	const (
 		rawA     = "aaaa1111-1111-4111-8111-111111111111"
 		rawB     = "bbbb2222-2222-4222-8222-222222222222"
 		rawTurn1 = "cccc3333-3333-4333-8333-333333333333"
 		langPID  = 5000
 	)
+	var hostAlive atomic.Bool
+	hostAlive.Store(true)
+	n, _ := runtimeNodeTimed(t, runtimeowner.NewTiming().WithHostPIDVerifier(
+		func(pid int) osproc.ProcIdentity {
+			if pid == langPID {
+				return osproc.ProcIdentity{Start: "linux:100"}
+			}
+			return osproc.ProcIdentity{}
+		},
+		func(id osproc.ProcIdentity, pid int) bool {
+			return hostAlive.Load() && pid == langPID && id.Start == "linux:100"
+		},
+	))
+	n.sessionScope = nil
+	n.home = t.TempDir()
+
+	origEnv := paneEnvOfPID
+	origHubPIDs := agyDesktopHubPIDsOf
+	t.Cleanup(func() {
+		paneEnvOfPID = origEnv
+		agyDesktopHubPIDsOf = origHubPIDs
+	})
+	agyDesktopHubPIDsOf = func(string) []int { return nil }
+
 	sessA := agyDesktopPrefix + rawA
 	sessB := agyDesktopPrefix + rawB
 	sessTurn1 := agyDesktopPrefix + rawTurn1
-
-	hostAlive := true
-	identifyHostPID = func(pid int) osproc.ProcIdentity {
-		if pid == langPID {
-			return osproc.ProcIdentity{Start: "linux:100"}
-		}
-		return osproc.ProcIdentity{}
-	}
-	hostPIDStillIs = func(id osproc.ProcIdentity, pid int) bool {
-		return hostAlive && pid == langPID && id.Start == "linux:100"
-	}
 
 	// Build a fake Antigravity Desktop companion supporting caps.verify_session and caps.resolve_call.
 	hello := map[string]any{
@@ -139,7 +138,7 @@ func TestAgyDesktopCallerAuthorizationMatrix(t *testing.T) {
 		{SessionID: sessB, Status: proto.StatusIdle},
 	})
 	waitFor(t, "initial desktop sessions owned", func() bool {
-		return n.runtimes.ownerOf(sessA) != nil && n.runtimes.ownerOf(sessB) != nil
+		return n.runtimes.OwnerOf(sessA) != nil && n.runtimes.OwnerOf(sessB) != nil
 	})
 
 	envs := map[int]map[string]string{
@@ -262,7 +261,7 @@ func TestAgyDesktopCallerAuthorizationMatrix(t *testing.T) {
 		{SessionID: sessB, Status: proto.StatusIdle, Archived: true},
 	})
 	waitFor(t, "sessions marked offline/archived", func() bool {
-		return !n.runtimes.ownsLive(n.runtimes.ownerOf(sessA), sessA) && !n.runtimes.ownsLive(n.runtimes.ownerOf(sessB), sessB)
+		return !n.runtimes.LiveOwner(n.runtimes.OwnerOf(sessA), sessA) && !n.runtimes.LiveOwner(n.runtimes.OwnerOf(sessB), sessB)
 	})
 	if auth := n.authorizeDesktopCaller(ctx, cliA, sockRequest{Name: assistantwire.ArtifactToolName}, "", "cli"); auth.sessionID != "" {
 		t.Fatalf("offline session should be refused: %+v", auth)
@@ -273,7 +272,7 @@ func TestAgyDesktopCallerAuthorizationMatrix(t *testing.T) {
 	// Restore sessA live, then verify session.verify returning active:false revokes immediately.
 	pushDesktopRows([]proto.Session{{SessionID: sessA, Status: proto.StatusWorking}})
 	waitFor(t, "sessA live again", func() bool {
-		return n.runtimes.ownsLive(n.runtimes.ownerOf(sessA), sessA)
+		return n.runtimes.LiveOwner(n.runtimes.OwnerOf(sessA), sessA)
 	})
 	mu.Lock()
 	activeInDesktop[sessA] = false
@@ -286,16 +285,16 @@ func TestAgyDesktopCallerAuthorizationMatrix(t *testing.T) {
 	mu.Unlock()
 
 	// 10. PID reuse (ProcIdentity mismatch after original language_server exited) is refused immediately.
-	hostAlive = false
+	hostAlive.Store(false)
 	if auth := n.authorizeDesktopCaller(ctx, directMCP, sockRequest{Name: assistantwire.ArtifactToolName, MCPConversationID: rawA}, "", "mcp"); auth.isDesktop || auth.sessionID != "" {
 		t.Fatalf("recycled host PID should not match: %+v", auth)
 	}
-	hostAlive = true
+	hostAlive.Store(true)
 
 	// 11. Runtime disconnects while hub_<port>.json still detects Desktop -> actionable companion-offline refusal.
 	_ = rt.conn.Close()
 	waitFor(t, "desktop runtime disconnected", func() bool {
-		return !n.runtimes.connected(agyDesktopRuntimeID)
+		return !n.runtimes.Connected(agyDesktopRuntimeID)
 	})
 	agyDesktopHubPIDsOf = func(string) []int { return []int{langPID} }
 	auth = n.authorizeDesktopCaller(ctx, directMCP, sockRequest{Name: assistantwire.ArtifactToolName, MCPConversationID: rawA}, "", "mcp")
@@ -584,7 +583,7 @@ func TestAgyDesktopWebPublishEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "desktop session live in node", func() bool {
-		return n.runtimes.ownsLive(n.runtimes.ownerOf(sessID), sessID)
+		return n.runtimes.LiveOwner(n.runtimes.OwnerOf(sessID), sessID)
 	})
 
 	// 1. Desktop MCP tools/list exposes ONLY web_publish (unfolded, eager), even if caller sends assistant=true.
@@ -705,7 +704,7 @@ func TestAgyDesktopWebPublishEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "desktop session ended", func() bool {
-		return n.runtimes.ownerOf(sessID) == nil
+		return n.runtimes.OwnerOf(sessID) == nil
 	})
 	for _, tc := range []struct {
 		role string
@@ -730,7 +729,7 @@ func TestAgyDesktopWebPublishEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "desktop session restored", func() bool {
-		return n.runtimes.ownsLive(n.runtimes.ownerOf(sessID), sessID)
+		return n.runtimes.LiveOwner(n.runtimes.OwnerOf(sessID), sessID)
 	})
 	var restoredRes proto.ToolResult
 	if err := json.Unmarshal(askAs("mcp-child", map[string]any{
@@ -746,7 +745,7 @@ func TestAgyDesktopWebPublishEndToEnd(t *testing.T) {
 	// 8. After Desktop companion disconnects, calls fail immediately.
 	_ = rt.conn.Close()
 	waitFor(t, "desktop runtime disconnected", func() bool {
-		return !n.runtimes.connected(agyDesktopRuntimeID)
+		return !n.runtimes.Connected(agyDesktopRuntimeID)
 	})
 	for _, tc := range []struct {
 		role string

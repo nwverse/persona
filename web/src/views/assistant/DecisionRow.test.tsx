@@ -4,7 +4,7 @@
 // input under the options, and the answers that are no option in the ⋯ menu. An ask without options keeps the row it had.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { getFeedState, loadFeed, setRoute, type FeedItem, type TaskPlan } from "../../lib/feed";
@@ -140,6 +140,10 @@ async function mount() {
     }, { timeout: 5000, interval: 20 });
   }
 }
+
+beforeAll(async () => {
+  await Promise.all([import("./TaskDecision"), import("../shell/overlays/AssistantTrayContents")]);
+}, 30_000);
 
 beforeEach(() => {
   resetSignedURLCache();
@@ -282,6 +286,7 @@ describe("a decision in the Needs you tray", () => {
     ["agent_unknown", () => t("assistant-tasks.plan_permission_agent_unknown", { launcher: "cc-wrap" }), "assistant-decisionrow.execution_agent_unknown_next"],
     ["agent_settings", () => t("assistant-decisionrow.execution_agent_settings"), "assistant-decisionrow.execution_new_task_next"],
     ["computer_offline", () => t("assistant-tasks.plan_permission_offline", { name: "demo" }), "assistant-decisionrow.execution_offline_next"],
+    ["launch_failed", () => t("assistant-tasks.plan_permission_launch_failed", { name: "demo" }), "assistant-decisionrow.execution_launch_failed_next"],
     ["target_unresolved", () => t("assistant-tasks.plan_permission_target"), "assistant-decisionrow.execution_target_next"],
     ["card_outdated", () => t("assistant-decisionrow.execution_outdated"), "assistant-decisionrow.execution_outdated_next"],
   ] as const)("says why an unverified offer is blocked and what to do: %s", async (cause, why, next) => {
@@ -845,7 +850,8 @@ describe("a decision in the Needs you tray", () => {
     await flush();
     expect(posts).toEqual([{ path: expect.stringContaining(`/tasks/decision-task/asks/${encodeURIComponent(`todo:decision@${at}`)}/answer`), body: { outcome: "decline" } }]);
     expect(row()).toBeNull();
-    expect(host.querySelector('[data-tray-entry="needs"]')?.textContent).toBe(t("lib-state-labels.needs_you"));
+    // With nothing left waiting, the Needs you capsule is not drawn (zero counts hide it).
+    expect(host.querySelector('[data-tray-entry="needs"]')).toBeNull();
     expect(toast).toHaveBeenCalledWith(t("assistant-brief.recorded_not_delivered"), "ok");
     toast.mockRestore();
   });

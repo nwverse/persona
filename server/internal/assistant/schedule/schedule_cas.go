@@ -13,7 +13,7 @@ import (
 )
 
 // The schedule's half of the settings compare-and-swap (shared.go copies the helpers it shares with the relay's half,
-// which the root's state_cas.go keeps; mergeJSONObject and settingBatchRevisionCAS, which only the schedule uses, are
+// which conversation/relay's commit.go keeps; mergeJSONObject and settingBatchRevisionCAS, which only the schedule uses, are
 // here): the tasks, the run history and the failure notices are saved by row revision, and a conflict re-reads the
 // row and replays only what this writer changed.
 
@@ -45,7 +45,7 @@ func (c *Component) admitDueLocked(ctx context.Context, sc *Schedule, batch dueB
 		pending[index] = newOccurrenceWait(item.t, item.due, now, ready, item.manual)
 	}
 	if cas, ok := store.(admissionStore); ok {
-		writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		writeCtx, cancel := context.WithTimeout(ctx, admissionTimeout)
 		defer cancel()
 		c.delayedMu.Lock()
 		err := sc.commitDue(writeCtx, cas, batch, pending)

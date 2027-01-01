@@ -9,6 +9,10 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -16,45 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
-
-// acceptanceRecheckStatus is a read projection of the review ledger, not separate state.
-type acceptanceRecheckStatus struct {
-	Reason      string    `json:"reason"`
-	RequestedAt time.Time `json:"requested_at"`
-	Queued      bool      `json:"queued"`
-}
-
-// deliveryRecheck belongs to the accepted review in the existing durable ledger.
-// A subsequent accepted review supersedes it; ordinary reads never create a request.
-type deliveryRecheck struct {
-	Key      string          `json:"key"`
-	At       time.Time       `json:"at"`
-	Reason   string          `json:"reason"`
-	Delivery *reviewDelivery `json:"delivery"`
-	QueuedAt *time.Time      `json:"queued_at,omitempty"`
-}
-
-func ownerDeliveryReview(v *Supervision) *TaskReview {
-	if v == nil {
-		return nil
-	}
-	for i := len(v.Reviews) - 1; i >= 0; i-- {
-		if v.Reviews[i].Verdict == reviewAccepted {
-			if v.Reviews[i].UserCheck {
-				return &v.Reviews[i]
-			}
-			return nil
-		}
-	}
-	return nil
-}
-
-func pendingDeliveryRecheck(v *Supervision) *deliveryRecheck {
-	if r := ownerDeliveryReview(v); r != nil {
-		return r.DeliveryRecheck
-	}
-	return nil
-}
 
 func deliveryRecheckKey(at time.Time, delivery *reviewDelivery) string {
 	var keyDelivery *reviewDelivery
@@ -93,16 +58,16 @@ func deliveryChangeReason(before, after *reviewDelivery) string {
 }
 
 func (s *Service) currentRecheckDelivery(ctx context.Context, t Todo) (*reviewDelivery, error) {
-	brief, _ := s.committedBriefOfTodo(t.ID)
+	brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
 	links, issues, excluded, revision, err := s.todoLinkedDeliveryRefs(ctx, t.ID, t.PRURL)
 	if err != nil {
 		return nil, err
 	}
-	prs := deliveryPRURLs(t, links, excluded)
+	prs := deliveryPRURLs(t, links, excluded, s.settings(ctx).PRValidation)
 	return s.deliveryProof(ctx, t, brief.CompletionModeNow, revision, prs, issues)
 }
 
-func (s *Service) attestationForAnswer(ctx context.Context, t Todo, a *acceptAsk, label, id string) *assistantwire.TodoOwnerAttestation { // #33743
+func (s *Service) attestationForAnswer(ctx context.Context, t Todo, a *acceptance.Ask, label, id string) *assistantwire.TodoOwnerAttestation { // #33743
 	if a == nil || a.ByDefault {
 		return nil
 	}
@@ -119,7 +84,7 @@ func (s *Service) attestationForAnswer(ctx context.Context, t Todo, a *acceptAsk
 }
 
 func (s *Service) liftingAttestation(t Todo, p *reviewDelivery) *assistantwire.TodoOwnerAttestation {
-	a, ok := s.askCopy(t.ID)
+	a, ok := s.accept.Ask(t.ID)
 	if !ok || a.Answer == nil || a.Answer.Attestation == nil || p == nil || t.ReopenedAt != nil && a.Answer.Attestation.AttestedAt.Before(*t.ReopenedAt) {
 		return nil
 	}
@@ -130,12 +95,12 @@ func (s *Service) liftingAttestation(t Todo, p *reviewDelivery) *assistantwire.T
 	return nil
 }
 
-func (s *Service) finishAcceptanceAttestation(ctx context.Context, id string, askedAt time.Time, a *acceptAsk, receipt decisionAnswerReceipt) (acceptResult, error) {
+func (s *Service) finishAcceptanceAttestation(ctx context.Context, id string, askedAt time.Time, a *acceptance.Ask, receipt agentdelivery.DecisionAnswerReceipt) (acceptResult, error) {
 	receipt.Delivery = decisionAnswerNone
 	if err := s.updateDecisionAnswerDelivery(ctx, id, askedAt, receipt); err != nil {
 		return acceptResult{}, err
 	}
-	s.signal(superviseSignal{Todo: id, Kind: sigCheck, Report: checkDecidedReport, Key: "acceptance_attested@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Detail: receipt.Choice, Decision: s.signalDecision(ctx, a)})
+	s.signal(supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigCheck, Report: supervisequeue.CheckDecidedReport, Key: "acceptance_attested@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Detail: receipt.Choice, Decision: s.signalDecision(ctx, a)})
 	return acceptSucceeded(), nil
 }
 
@@ -235,7 +200,7 @@ func (s *Service) requestAcceptanceRecheck(ctx context.Context, id string) error
 	if !ok {
 		return db.ErrTodoNotFound
 	}
-	review := ownerDeliveryReview(t.Supervision)
+	review := todobook.OwnerDeliveryReview(t.Supervision)
 	if review == nil || t.DoneAt != nil {
 		return nil
 	}
@@ -245,12 +210,12 @@ func (s *Service) requestAcceptanceRecheck(ctx context.Context, id string) error
 	}
 	at := review.At
 	key := deliveryRecheckKey(at, current)
-	proofGuard := current.guard(db.TodoReviewGuard{})
+	proofGuard := reviewDeliveryGuard(current, db.TodoReviewGuard{})
 	_, _, err = s.updateSupervisionGuarded(ctx, id, func(cur Todo) bool {
-		r := ownerDeliveryReview(cur.Supervision)
+		r := todobook.OwnerDeliveryReview(cur.Supervision)
 		return cur.DoneAt == nil && r != nil && r.At.Equal(at)
 	}, func(v *Supervision) bool {
-		r := ownerDeliveryReview(v)
+		r := todobook.OwnerDeliveryReview(v)
 		if r.DeliveryRecheck != nil && r.DeliveryRecheck.Key == key {
 			return false
 		}
@@ -263,26 +228,24 @@ func (s *Service) requestAcceptanceRecheck(ctx context.Context, id string) error
 	return s.enqueueAcceptanceRecheck(ctx, id)
 }
 
-const sigAcceptanceRecheck = "acceptance_recheck"
-
 func (s *Service) enqueueAcceptanceRecheck(ctx context.Context, id string) error {
 	t, ok := s.todoNow(id)
 	if !ok || t.DoneAt != nil {
 		return nil
 	}
-	pending := pendingDeliveryRecheck(t.Supervision)
+	pending := todobook.PendingDeliveryRecheck(t.Supervision)
 	if pending == nil || t.Supervision.Supervisor == "" {
 		return nil
 	}
-	if !s.signalReplacing(nil, superviseSignal{Todo: id, Kind: sigAcceptanceRecheck, Key: pending.Key, At: pending.At, To: t.Supervision.Supervisor}) {
+	if !s.signalReplacing(nil, supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigAcceptanceRecheck, Key: pending.Key, At: pending.At, To: t.Supervision.Supervisor}) {
 		return nil
 	}
 	key := pending.Key
 	_, _, err := s.updateSupervisionGuarded(ctx, id, func(cur Todo) bool {
-		p := pendingDeliveryRecheck(cur.Supervision)
+		p := todobook.PendingDeliveryRecheck(cur.Supervision)
 		return cur.DoneAt == nil && p != nil && p.Key == key
 	}, func(v *Supervision) bool {
-		r := ownerDeliveryReview(v)
+		r := todobook.OwnerDeliveryReview(v)
 		if r.DeliveryRecheck.QueuedAt != nil {
 			return false
 		}
@@ -298,30 +261,30 @@ func (s *Service) enqueueAcceptanceRecheck(ctx context.Context, id string) error
 // A ledger write can precede its outbox write across a crash or a temporary refusal.
 // Reconciliation resumes that request; the existing durable signal fingerprint prevents a second delivery.
 func (s *Service) sweepAcceptanceRechecks(ctx context.Context) {
-	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil && pendingDeliveryRecheck(t.Supervision) != nil }) {
+	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil && todobook.PendingDeliveryRecheck(t.Supervision) != nil }) {
 		if err := s.requestAcceptanceRecheck(ctx, t.ID); err != nil {
 			s.logf("task %s: retry acceptance recheck: %v", t.ID, err)
 		}
 	}
 }
 
-func (s *Service) acceptanceRecheckDigestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
+func (s *Service) acceptanceRecheckDigestEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
 	t, ok := s.todoNow(g.Todo)
 	if !ok || t.DoneAt != nil {
 		return prompts.SuperviseEntry{}, false, false
 	}
-	p := pendingDeliveryRecheck(t.Supervision)
+	p := todobook.PendingDeliveryRecheck(t.Supervision)
 	if p == nil || p.Key != g.Key {
 		return prompts.SuperviseEntry{}, false, false
 	}
-	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: sigReview, Link: todoLink(web, t.ID), DoneWhen: t.Supervision.DoneWhen,
+	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: supervisequeue.SigReview, Link: todoLink(web, t.ID), DoneWhen: t.Supervision.DoneWhen,
 		Detail: prompts.RenderAcceptanceRecheck(prompts.AcceptanceRecheck{Language: answerLanguage(string(s.botLang(ctx))), TodoID: t.ID, Key: p.Key, Reason: p.Reason})}
 	s.setEntryTaskContext(ctx, t, web, &e)
 	return e, true, false
 }
 
 func (s *Service) confirmAcceptanceRecheck(ctx context.Context, t Todo, key string) error {
-	p := pendingDeliveryRecheck(t.Supervision)
+	p := todobook.PendingDeliveryRecheck(t.Supervision)
 	stale := errors.New(i18n.T(s.lang(ctx), "assistant-reports.acceptance_recheck_stale", nil))
 	if p == nil || key == "" || key != p.Key {
 		return stale
@@ -330,7 +293,7 @@ func (s *Service) confirmAcceptanceRecheck(ctx context.Context, t Todo, key stri
 	if err != nil {
 		return err
 	}
-	review := ownerDeliveryReview(t.Supervision)
+	review := todobook.OwnerDeliveryReview(t.Supervision)
 	if deliveryRecheckKey(review.At, current) != p.Key {
 		if err := s.requestAcceptanceRecheck(ctx, t.ID); err != nil {
 			return err

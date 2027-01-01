@@ -18,10 +18,14 @@ type starHost struct{ onStore }
 func (starHost) PendingInteractionsForSession(string, string) []proto.Interaction { return nil }
 func (starHost) OpenTaskPlansForSession(context.Context, string) []time.Time      { return nil }
 
-func (starHost) LoadHighlightItemMeta(context.Context, string, string, string, []proto.UserInputPosition, []saved.Star) map[string]db.ConversationItemSummary {
-	return map[string]db.ConversationItemSummary{
-		"segment:two:line1#0": {Seq: 1, SourceFingerprint: "segment:two:abcdef0123456789abcdef0123456789"},
-		"segment:two:line2#0": {Seq: 2, SourceFingerprint: "segment:two:abcdef0123456789abcdef0123456789"},
+func (starHost) TimelineHistory(context.Context) TimelineHistoryStore {
+	history := "h"
+	return &timelineHistoryFake{
+		history: &history,
+		meta: map[string]db.ConversationItemSummary{
+			"segment:two:line1#0": {Seq: 1, SourceFingerprint: "segment:two:abcdef0123456789abcdef0123456789"},
+			"segment:two:line2#0": {Seq: 2, SourceFingerprint: "segment:two:abcdef0123456789abcdef0123456789"},
+		},
 	}
 }
 
@@ -40,6 +44,10 @@ func TestPositionalStarsStayInTheOverlayForFingerprintChecks(t *testing.T) {
 		star("segment:two:line2#0", "segment:two:00000000000000000000000000000000", 2),
 		star("segment:two:line3#0", "", 3),
 		star("segment:two:stable", "", 0),
+		{StarInput: saved.StarInput{
+			StarSource: saved.StarSource{Machine: "server", Session: "chat", Conversation: "agent", Item: "3#0", InputGeneration: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			Role:       "user", Seq: 3,
+		}},
 	}
 	if err := store.PutSetting(ctx, saved.StarredKey, map[string][]saved.Star{"stars": stars}); err != nil {
 		t.Fatal(err)

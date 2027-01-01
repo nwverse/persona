@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -94,8 +93,8 @@ func newReturnBench(t *testing.T, device string, capture *recordingwire.MeetingC
 	devices := 1
 	b := &returnBench{store: store, host: &returnHost{notify: assistantwire.NotifyResult{OK: true, Devices: &devices}}}
 	ports := &Ports{knowledge: c5eKnowledge{engine: &kb.Engine{Store: store}}}
-	runtime := NewRecordingRuntime(true, WriterCandidate, ports)
-	ports = ports.WithC5c2Assistant(b.host).WithRoomHost(moduleswitch.Set{},
+	runtime := NewRecordingRuntime(true, true, ports)
+	ports = ports.WithC5c2Assistant(b.host).WithRoomHost(
 		func(context.Context) i18n.Lang { return i18n.En }, nil, func() *RecordingRuntime { return runtime })
 	b.capture, b.backend = runtime.Capture(), &c5c2Backend{ports: ports}
 	return b
@@ -233,8 +232,8 @@ func TestOwnerReadDocumentsAreFilteredBeforeTheyAreStored(t *testing.T) {
 		{name: "as the owner, filter unavailable", knowledge: brokenKnowledge{}, url: plainURL, owner: true, refused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runtime := NewRecordingRuntime(true, WriterCandidate, &Ports{knowledge: tc.knowledge})
-			runtime.BindCandidateRun("run-1", 1)
+			runtime := NewRecordingRuntime(true, true, &Ports{knowledge: tc.knowledge})
+			runtime.BindCandidateRun("run-1", 1, nil, func() bool { return true })
 			bridge := &upsertBridge{}
 			if err := runtime.BindCandidateCapture("run-1", 1, bridge); err != nil {
 				t.Fatal(err)

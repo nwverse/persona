@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -17,12 +19,12 @@ func TestRetainedQuoteRequiresSourceVerification(t *testing.T) {
 	d := newDispatchPolicyHarness(t)
 	ctx := context.Background()
 	oldID := "old-garden-note"
-	oldKey := quoteRef(d.mainID, oldID)
+	oldKey := relayfold.QuoteRef(d.mainID, oldID)
 	book := map[string]any{oldKey: map[string]any{
-		"request": BriefRequest{Text: "Map the new garden", Conversation: d.mainID, MessageID: oldID},
+		"request": briefs.BriefRequest{Text: "Map the new garden", Conversation: d.mainID, MessageID: oldID},
 		"at":      time.Now().UTC(),
 	}}
-	if err := d.s.store().PutSetting(ctx, relayQuotesKey, book); err != nil {
+	if err := d.s.store().PutSetting(ctx, relayfold.RelayQuotesKey, book); err != nil {
 		t.Fatal(err)
 	}
 	owner := ownerItem("new-garden-note", "Map the orchard")
@@ -31,7 +33,7 @@ func TestRetainedQuoteRequiresSourceVerification(t *testing.T) {
 		t.Fatal("legacy record with unknown provenance was retained")
 	}
 	var saved map[string]json.RawMessage
-	if _, err := d.s.store().Setting(ctx, relayQuotesKey, &saved); err != nil || saved[oldKey] != nil {
+	if _, err := d.s.store().Setting(ctx, relayfold.RelayQuotesKey, &saved); err != nil || saved[oldKey] != nil {
 		t.Fatalf("historical quote cleanup: saved keys %d, error %v", len(saved), err)
 	}
 	request, err := d.s.resolveQuote(ctx, d.mainID, owner.ID)
@@ -86,11 +88,11 @@ func TestReceivedWholeAndPartHaveSeparateSelectors(t *testing.T) {
 func TestRetainedQuoteMixedStoreAfterUpgrade(t *testing.T) {
 	ctx := context.Background()
 	store := todoTestDB(t)
-	book := map[string]relayQuote{
-		quoteRef("garden", "unmarked"): {Request: BriefRequest{MessageID: "unmarked", Text: "Plant carrots"}},
-		quoteRef("garden", "checked"):  {Request: BriefRequest{MessageID: "checked", Text: "Plant beans"}, SourceChecked: true},
+	book := map[string]relayfold.QuoteRecord[briefs.BriefRequest]{
+		relayfold.QuoteRef("garden", "unmarked"): {Request: briefs.BriefRequest{MessageID: "unmarked", Text: "Plant carrots"}},
+		relayfold.QuoteRef("garden", "checked"):  {Request: briefs.BriefRequest{MessageID: "checked", Text: "Plant beans"}, SourceChecked: true},
 	}
-	if err := store.PutSetting(ctx, relayQuotesKey, book); err != nil {
+	if err := store.PutSetting(ctx, relayfold.RelayQuotesKey, book); err != nil {
 		t.Fatal(err)
 	}
 	service := New(Options{Hub: newFakeHub(), Store: func() Store { return store }})
@@ -98,8 +100,8 @@ func TestRetainedQuoteMixedStoreAfterUpgrade(t *testing.T) {
 	if got == nil || got.Text != "Plant beans" || service.verifiedQuote(ctx, "garden", "unmarked") != nil {
 		t.Fatalf("mixed retained quotes after restart: checked = %+v", got)
 	}
-	var durable map[string]relayQuote
-	if _, err := store.Setting(ctx, relayQuotesKey, &durable); err != nil || len(durable) != 1 || !durable[quoteRef("garden", "checked")].SourceChecked {
+	var durable map[string]relayfold.QuoteRecord[briefs.BriefRequest]
+	if _, err := store.Setting(ctx, relayfold.RelayQuotesKey, &durable); err != nil || len(durable) != 1 || !durable[relayfold.QuoteRef("garden", "checked")].SourceChecked {
 		t.Fatalf("persisted upgrade contains %d quotes, error %v", len(durable), err)
 	}
 }

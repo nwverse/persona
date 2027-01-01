@@ -72,10 +72,31 @@ def _remind_state(value):
     return "normal" if value else "muted"
 
 
+def _auto_muted(info):
+    """Whether Feishu's whole-chat large-group auto-mute is active (Chat.userAutoMuteSetting.largeChatAutoMute.isMute).
+
+    Feishu keeps legacy Chat.isRemind / ChatSetting.isRemind as True when largeChatAutoMute is enabled.
+    botAutoMutes is per-bot and noticeType only controls badge style, so neither counts as whole-chat mute.
+    """
+    for key in ("userAutoMuteSetting", "chatAutoMuteSetting"):
+        auto_mute = info.get(key)
+        if not isinstance(auto_mute, dict):
+            continue
+        large = auto_mute.get("largeChatAutoMute")
+        if isinstance(large, dict) and large.get("isMute") is True:
+            return True
+    return False
+
+
 def mute_of(info):
-    """Whole-chat reminder state from a Chat dict ('normal', 'muted', or 'unknown')."""
+    """Whole-chat reminder state from a Chat dict ('normal', 'muted', or 'unknown').
+
+    isMuteAtAll, botAutoMutes and noticeType are distinct settings and are never used here.
+    """
     if not isinstance(info, dict):
         return "unknown"
+    if _auto_muted(info):
+        return "muted"
     states = []
     settings = info.get("userSetting")
     if isinstance(settings, dict):
@@ -98,8 +119,8 @@ def classify_chat(info, card=None):
         "MY_AI": 12, "APP_FEED": 13, "KNOWLEDGE_AI": 14,
     })
     chat_type = _enum_int(info.get("type"), {"P2P": 1, "GROUP": 2, "TOPIC_GROUP": 3})
-    chat_mode = _enum_int(info.get("chatMode"), {"DEFAULT": 1, "THREAD_V2": 2})
-    is_topic = chat_type == 3 or chat_mode == 2
+    chat_mode = _enum_int(info.get("chatMode"), {"DEFAULT": 1, "THREAD": 2, "THREAD_V2": 3})
+    is_topic = chat_type == 3 or chat_mode in (2, 3)
 
     if card_type in _BOT_CARD_TYPES or info.get("isP2pAi") or info.get("isP2pOfficialBotAi"):
         return "bot", True, False
@@ -114,31 +135,72 @@ def classify_chat(info, card=None):
     return "group", False, is_topic
 
 
-def unread_count(info):
-    """Non-negative unread count for a Chat dict, reconciling readPosition and badge counters."""
-    if not isinstance(info, dict):
-        return 0
-    last_pos = _int(info.get("lastMessagePosition"))
-    read_pos = _int(info.get("readPosition"))
+def topic_mode(info):
+    """Whether a chat is a topic group: True or False, None when Feishu gives no mode, or one newer than larkx knows."""
+    if classify_chat(info)[2]:
+        return True
+    return False if _enum_int(info.get("chatMode"), {"DEFAULT": 1}) == 1 else None
+
+
+_UNREAD_COUNTER_KEYS = (
+    "readPosition", "lastMessagePositionBadgeCount", "readPositionBadgeCount",
+    "newMessageCount", "noBadgedNewMessageCount",
+    "readThreadPosition", "lastThreadPositionBadgeCount", "readThreadPositionBadgeCount",
+    "newThreadCount", "noBadgedNewThreadCount",
+)
+
+
+def has_unread_counters(info):
+    """Whether a Chat dict carries explicit read-position, badge, or new-message counters from Feishu."""
+    return isinstance(info, dict) and any(key in info for key in _UNREAD_COUNTER_KEYS)
+
+
+def _stream_unread(info, last_key, read_key, last_badge_key, read_badge_key, new_key, no_badge_key):
+    """Compute unread count from one stream's counters (main message stream or topic thread stream), or None."""
+    last_pos = _int(info.get(last_key))
+    read_pos = _int(info.get(read_key))
     if last_pos > 0 and read_pos >= last_pos:
         return 0
-    has_badge = "lastMessagePositionBadgeCount" in info and "readPositionBadgeCount" in info
-    if has_badge:
-        last_badge = _int(info.get("lastMessagePositionBadgeCount"), -1)
-        read_badge = _int(info.get("readPositionBadgeCount"), -1)
+    if last_badge_key in info and read_badge_key in info:
+        last_badge = _int(info.get(last_badge_key), -1)
+        read_badge = _int(info.get(read_badge_key), -1)
         if last_badge >= 0 and read_badge >= 0:
             diff = max(0, last_badge - read_badge)
             if diff > 0:
                 return diff
-    new_count = _int(info.get("newMessageCount"))
+    new_count = _int(info.get(new_key))
     if new_count > 0:
+        no_badge = _int(info.get(no_badge_key))
+        if 0 < no_badge < new_count:
+            return new_count - no_badge
         return new_count
-    no_badge = _int(info.get("noBadgedNewMessageCount"))
+    no_badge = _int(info.get(no_badge_key))
     if no_badge > 0:
         return no_badge
     if last_pos > read_pos > 0:
         return last_pos - read_pos
-    return 0
+    return None
+
+
+def unread_count(info):
+    """Non-negative unread count for a Chat dict, reconciling main-stream and topic-group (THREAD_V2) counters."""
+    if not isinstance(info, dict):
+        return 0
+    main = _stream_unread(
+        info,
+        "lastMessagePosition", "readPosition",
+        "lastMessagePositionBadgeCount", "readPositionBadgeCount",
+        "newMessageCount", "noBadgedNewMessageCount",
+    )
+    if main is not None:
+        return main
+    thread = _stream_unread(
+        info,
+        "lastThreadPosition", "readThreadPosition",
+        "lastThreadPositionBadgeCount", "readThreadPositionBadgeCount",
+        "newThreadCount", "noBadgedNewThreadCount",
+    )
+    return thread if thread is not None else 0
 
 
 def parse_feed_card(card, chat_info, *, default_feed_type=1, collapsed_override=False):
@@ -158,7 +220,8 @@ def parse_feed_card(card, chat_info, *, default_feed_type=1, collapsed_override=
     chat_id = str(card.get("id") or (chat_info or {}).get("id") or "").strip()
     if not chat_id or chat_id == "0":
         return None
-    info = chat_info if isinstance(chat_info, dict) else {}
+    has_info = isinstance(chat_info, dict)
+    info = chat_info if has_info else {}
     kind, is_bot, is_topic = classify_chat(info, card)
     feed_type = _enum_int(card.get("feedType"), {"INBOX": 1, "DONE": 2}) or default_feed_type
     parent_card = _int(card.get("parentCardId"))
@@ -170,7 +233,7 @@ def parse_feed_card(card, chat_info, *, default_feed_type=1, collapsed_override=
         _timestamp(card.get("updateTimeMs"), card.get("updateTime")),
         _timestamp(info.get("updateTimeMs"), info.get("updateTime")),
     )
-    return {
+    out = {
         "id": chat_id,
         "name": str(info.get("name") or "").strip(),
         "kind": kind,
@@ -179,7 +242,6 @@ def parse_feed_card(card, chat_info, *, default_feed_type=1, collapsed_override=
         "mute": mute_of(info),
         "collapsed": collapsed,
         "done": done,
-        "unread": unread_count(info),
         "read_position": read_pos,
         "last_position": last_pos,
         "estimate": max(0, last_pos),
@@ -187,6 +249,9 @@ def parse_feed_card(card, chat_info, *, default_feed_type=1, collapsed_override=
         "last_message_id": str(info.get("lastMessageId") or "").strip(),
         "is_dissolved": bool(info.get("isDissolved")),
     }
+    if has_info:
+        out["unread"] = unread_count(info)
+    return out
 
 
 def parse_feed_cards_response(resp, *, default_feed_type=1, collapsed=False):
@@ -628,3 +693,144 @@ def parse_thread_summary_response(resp, thread_id):
         "reply_count": max(0, _int(t.get("replyCount"))),
         "raw_messages": raw,
     }
+
+
+# Personal custom feed groups (feed.PullFeedGroupsResponse / feed.PullFeedGroupItemsResponse)
+
+_FEED_GROUP_TYPES = {"UNKNOWN": 0, "NORMAL": 1, "KEYWORD": 2}
+_FEED_CARD_TYPES = {
+    "UNKNOWN_TYPE": 0, "CHAT": 1, "MAIL": 2, "DOC": 3, "THREAD": 4, "BOX": 5,
+    "OPENAPP": 6, "TOPIC": 7, "APP_CHAT": 8, "SUBSCRIPTION": 10, "MSG_THREAD": 11,
+    "MY_AI": 12, "APP_FEED": 13, "KNOWLEDGE_AI": 14,
+}
+
+
+def _clean_feed_group_id(val):
+    if val is None or isinstance(val, bool):
+        return ""
+    s = str(val).strip()
+    return "" if s in ("", "0") else s
+
+
+def parse_feed_groups_response(resp):
+    """Parse feed.PullFeedGroupsResponse into (groups, deleted_ids, has_more, next_cursor, need_rebuilding)."""
+    if not isinstance(resp, dict):
+        return [], set(), False, "", False
+    groups = []
+    for entry in resp.get("feedGroups") or ():
+        if not isinstance(entry, dict):
+            continue
+        gid = _clean_feed_group_id(entry.get("id"))
+        name = str(entry.get("name") or "").strip()
+        if not gid or not name:
+            continue
+        gtype = _enum_int(entry.get("type"), _FEED_GROUP_TYPES)
+        groups.append({
+            "id": gid,
+            "name": name,
+            "type": gtype,
+            "is_default": bool(entry.get("isDefault")),
+        })
+    deleted_ids = set()
+    for entry in resp.get("deletedGroups") or ():
+        if isinstance(entry, dict):
+            gid = _clean_feed_group_id(entry.get("id"))
+            if gid:
+                deleted_ids.add(gid)
+        else:
+            gid = _clean_feed_group_id(entry)
+            if gid:
+                deleted_ids.add(gid)
+    has_more = bool(resp.get("hasMore"))
+    next_cursor = str(resp.get("nextCursor") or "").strip()
+    need_rebuilding = bool(resp.get("needRebuilding"))
+    return groups, deleted_ids, has_more, next_cursor, need_rebuilding
+
+
+def match_feed_groups(groups, configured_specs):
+    """Match non-default personal feed groups against configured names (case-insensitive) or exact group IDs."""
+    wanted_names = set()
+    wanted_ids = set()
+    for raw in configured_specs or ():
+        if not isinstance(raw, str):
+            continue
+        spec = raw.strip()
+        if not spec:
+            continue
+        wanted_names.add(spec.casefold())
+        if spec.isdecimal():
+            wanted_ids.add(spec)
+    if not wanted_names and not wanted_ids:
+        return {}
+    matched = {}
+    for group in groups or ():
+        if not isinstance(group, dict) or group.get("is_default"):
+            continue
+        gid = _clean_feed_group_id(group.get("id"))
+        name = str(group.get("name") or "").strip()
+        if not gid or not name:
+            continue
+        if name.casefold() in wanted_names or gid in wanted_ids:
+            matched[gid] = name
+    return matched
+
+
+def _lookup_feed_group_items_data(resp, group_id):
+    data = resp.get("data") if isinstance(resp, dict) else None
+    gid = _clean_feed_group_id(group_id)
+    if not gid or data is None:
+        return None
+    if isinstance(data, dict):
+        for key in (gid, int(gid) if gid.isdecimal() else None):
+            if key is not None and key in data and isinstance(data[key], dict):
+                return data[key]
+        for k, v in data.items():
+            if _clean_feed_group_id(k) == gid and isinstance(v, dict):
+                return v
+        return None
+    if isinstance(data, list):
+        for entry in data:
+            if isinstance(entry, dict) and _clean_feed_group_id(entry.get("key")) == gid:
+                val = entry.get("value")
+                if isinstance(val, dict):
+                    return val
+    return None
+
+
+def parse_feed_group_items_response(resp, group_id):
+    """Parse one group's feed.PullFeedGroupItemsResponse entry.
+
+    Returns (found, chat_ids, excluded_or_deleted_ids, has_more, next_cursor, need_rebuilding).
+    Only CHAT cards (feedCardType == CHAT) without exclude=True are admitted.
+    """
+    entry = _lookup_feed_group_items_data(resp, group_id)
+    if not isinstance(entry, dict):
+        return False, set(), set(), False, "", False
+    chat_ids = set()
+    removed = set()
+    for item in entry.get("feedGroupItems") or ():
+        if not isinstance(item, dict):
+            continue
+        card_type = _enum_int(item.get("feedCardType"), _FEED_CARD_TYPES)
+        if card_type != 1:
+            continue
+        cid = _clean_feed_group_id(item.get("feedCardId"))
+        if not cid:
+            continue
+        if item.get("exclude"):
+            removed.add(cid)
+        else:
+            chat_ids.add(cid)
+    for item in entry.get("deletedFeedGroupItems") or ():
+        if not isinstance(item, dict):
+            continue
+        card_type = _enum_int(item.get("feedCardType"), _FEED_CARD_TYPES)
+        if card_type not in (0, 1):
+            continue
+        cid = _clean_feed_group_id(item.get("feedCardId"))
+        if cid:
+            removed.add(cid)
+    has_more = bool(entry.get("hasMore"))
+    next_cursor = str(entry.get("nextCursor") or "").strip()
+    need_rebuilding = bool(entry.get("needRebuilding"))
+    return True, chat_ids, removed, has_more, next_cursor, need_rebuilding

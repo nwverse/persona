@@ -12,9 +12,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Against a real claude pane: PERSONA_LIVE_PANE=<pane> PERSONA_LIVE_WANT=<code or ""> [PERSONA_LIVE_CLEAR=<draft>]
@@ -25,7 +27,7 @@ func TestLiveCheckPane(t *testing.T) {
 		t.Skip("PERSONA_LIVE_PANE not set")
 	}
 	n := &Node{hosts: herdrHosts(herdr.New())}
-	err := n.checkPane(context.Background(), pane, "claude", os.Getenv("PERSONA_LIVE_CLEAR"))
+	err := n.terminalInput().Check(context.Background(), pane, n.cli("claude"), inputwire.SendOptions{ClearDraft: os.Getenv("PERSONA_LIVE_CLEAR")})
 	code := ""
 	if err != nil {
 		code, _ = refusalOf(t, err)
@@ -43,7 +45,7 @@ func TestLiveAnswerDialog(t *testing.T) {
 	if pane == "" || option == "" {
 		t.Skip("PERSONA_LIVE_PANE / PERSONA_LIVE_OPTION not set")
 	}
-	n := &Node{hosts: herdrHosts(herdr.New()), agents: map[string]host.Agent{"live": {PaneID: pane}}}
+	n := &Node{hosts: herdrHosts(herdr.New()), panes: panes.SeededForTest(nil, map[string]host.Agent{"live": {PaneID: pane}}, nil)}
 	ctx := context.Background()
 	text, err := n.readPane(ctx, pane, "visible", screen.DialogLines)
 	if err != nil {
@@ -54,28 +56,28 @@ func TestLiveAnswerDialog(t *testing.T) {
 		t.Fatalf("no dialog on\n%s", text)
 	}
 	t.Logf("dialog %q rev %s options %+v", d.Question, d.Rev, d.Options)
-	if _, _, err := n.dialogKeys(ctx, "live", "000000000000", option); err == nil {
+	if _, _, _, err := n.dialogKeys(ctx, "live", "000000000000", option); err == nil {
 		t.Fatal("a wrong revision must refuse")
 	}
-	keys, pre, err := n.dialogKeys(ctx, "live", d.Rev, option)
+	_, keys, pre, err := n.dialogKeys(ctx, "live", d.Rev, option)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("keys %v pre %v", keys, pre)
-	if err := n.sendKeys(ctx, pane, keys...); err != nil {
+	if err := n.paneIO().SendKeys(ctx, pane, keys...); err != nil {
 		t.Fatal(err)
 	}
 }
 
 // PERSONA_LIVE_PANE=<pane> PERSONA_LIVE_CHECK=<keys, comma-separated> [PERSONA_LIVE_TEXT=<free text>]: answers the
-// multi-select question on the pane the way a card does (dialogmulti.go) — rev checked, one key at a time from
+// multi-select question on the pane the way a card does (claude.AnswerMulti) — rev checked, one key at a time from
 // whatever the terminal shows — and checks the question is gone afterwards (submitted, or the next one shown).
 func TestLiveMultiSelect(t *testing.T) {
 	pane, check := os.Getenv("PERSONA_LIVE_PANE"), os.Getenv("PERSONA_LIVE_CHECK")
 	if pane == "" {
 		t.Skip("PERSONA_LIVE_PANE not set")
 	}
-	n := &Node{hosts: herdrHosts(herdr.New()), agents: map[string]host.Agent{"live": {PaneID: pane}}}
+	n := &Node{hosts: herdrHosts(herdr.New()), panes: panes.SeededForTest(nil, map[string]host.Agent{"live": {PaneID: pane}}, nil)}
 	ctx := context.Background()
 	text, err := n.readPane(ctx, pane, "visible", screen.DialogLines)
 	if err != nil {
@@ -90,11 +92,11 @@ func TestLiveMultiSelect(t *testing.T) {
 	if check != "" {
 		want = strings.Split(check, ",")
 	}
-	if err := n.dialogMulti(ctx, "live", "000000000000", want, ""); err == nil {
+	if err := n.dialogMulti(ctx, "live", "000000000000", want, "", time.Now().Add(claude.AnswerWait)); err == nil {
 		t.Fatal("a wrong revision must refuse")
 	}
 	start := time.Now()
-	if err := n.dialogMulti(ctx, "live", d.Rev, want, os.Getenv("PERSONA_LIVE_TEXT")); err != nil {
+	if err := n.dialogMulti(ctx, "live", d.Rev, want, os.Getenv("PERSONA_LIVE_TEXT"), time.Now().Add(claude.AnswerWait)); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("answered in %s", time.Since(start).Round(time.Millisecond))
@@ -113,7 +115,7 @@ func TestLiveAnswerDangerousPrompt(t *testing.T) {
 	if pane == "" || option == "" || os.Getenv("PERSONA_LIVE_DANGER") == "" {
 		t.Skip("PERSONA_LIVE_PANE / PERSONA_LIVE_OPTION / PERSONA_LIVE_DANGER not set")
 	}
-	n := &Node{hosts: herdrHosts(herdr.New()), agents: map[string]host.Agent{"live": {PaneID: pane}}}
+	n := &Node{hosts: herdrHosts(herdr.New()), panes: panes.SeededForTest(nil, map[string]host.Agent{"live": {PaneID: pane}}, nil)}
 	ctx := context.Background()
 	text, err := n.readPane(ctx, pane, "visible", screen.DialogLines)
 	if err != nil {
@@ -125,11 +127,11 @@ func TestLiveAnswerDangerousPrompt(t *testing.T) {
 	}
 	t.Logf("question %q rev %s deadline %q", d.Question, d.Rev, d.Deadline)
 	time.Sleep(4 * time.Second)
-	keys, pre, err := n.dialogKeys(ctx, "live", d.Rev, option)
+	_, keys, pre, err := n.dialogKeys(ctx, "live", d.Rev, option)
 	if err != nil {
 		t.Fatalf("refused after the countdown moved: %v", err)
 	}
-	if err := n.sendKeys(ctx, pane, append(pre, keys...)...); err != nil {
+	if err := n.paneIO().SendKeys(ctx, pane, append(pre, keys...)...); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(2 * time.Second)
@@ -157,8 +159,8 @@ func TestLiveRewind(t *testing.T) {
 	if v, err := strconv.Atoi(os.Getenv("PERSONA_LIVE_AFTER")); err == nil {
 		o.PromptsAfter = &v
 	}
-	n := &Node{hosts: herdrHosts(herdr.New()), state: newState(),
-		agents: map[string]host.Agent{"live": {PaneID: pane, Agent: "claude", AgentStatus: "idle"}}}
+	n := &Node{hosts: herdrHosts(herdr.New()), state: newRecords(),
+		panes: panes.SeededForTest(nil, map[string]host.Agent{"live": {PaneID: pane, Agent: "claude", AgentStatus: "idle"}}, nil)}
 	res, err := n.rewind(context.Background(), "live", o)
 	t.Logf("result %v, error %v", res, err)
 	if want := os.Getenv("PERSONA_LIVE_WANT"); want != "" {
@@ -192,10 +194,9 @@ func TestLiveTerminalRewind(t *testing.T) {
 	paneDialogEvery = time.Second
 	t.Cleanup(func() { paneDialogEvery = old })
 	ctx := context.Background()
-	n := &Node{hosts: herdrHosts(herdr.New()), state: newState(),
-		agents: map[string]host.Agent{id: {PaneID: pane, Agent: "claude", AgentStatus: "done"}},
-		paths:  map[string]string{id: path}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{},
-		files: map[string]*transcript.File{}, watches: map[string]*watch{}}
+	n := &Node{hosts: herdrHosts(herdr.New()), state: newRecords(),
+		panes: panes.SeededForTest(nil, map[string]host.Agent{id: {PaneID: pane, Agent: "claude", AgentStatus: "done"}}, nil)}
+	n.localTranscripts.Paths().Replace(map[string]string{id: path}, nil)
 	row := func() proto.Session {
 		for _, s := range n.sessionList(ctx, false) {
 			if s.SessionID == id {
@@ -230,14 +231,14 @@ func TestLiveTerminalRewind(t *testing.T) {
 		return ""
 	}
 	keys := func(k ...string) {
-		if err := n.sendKeys(ctx, pane, k...); err != nil {
+		if err := n.paneIO().SendKeys(ctx, pane, k...); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if os.Getenv("PERSONA_LIVE_RETYPE") != "" {
 		// No rewind: the last prompt's words typed into the box again. Not taken for one.
 		_, _, was := f.Page(0, 1)
-		if err := n.sendText(ctx, pane, target.Text); err != nil {
+		if err := n.paneIO().SendText(ctx, pane, target.Text); err != nil {
 			t.Fatal(err)
 		}
 		for end := time.Now().Add(8 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
@@ -257,7 +258,7 @@ func TestLiveTerminalRewind(t *testing.T) {
 		time.Sleep(150 * time.Millisecond)
 		keys("esc")
 	} else {
-		if err := n.sendText(ctx, pane, "/rewind"); err != nil {
+		if err := n.paneIO().SendText(ctx, pane, "/rewind"); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(300 * time.Millisecond)
@@ -309,9 +310,9 @@ func TestLiveTerminalRewind(t *testing.T) {
 		}
 	}
 	n.mu.Lock()
-	m := n.metas[path]
+	m := n.transcriptMetaCache.Metas().Value(path)
 	m.readAt = time.Time{}
-	n.metas[path] = m
+	n.transcriptMetaCache.Metas().Put(path, m)
 	n.mu.Unlock()
 	again := row()
 	items, _, span2 := f.Page(0, 1000)

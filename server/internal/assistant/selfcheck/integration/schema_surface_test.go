@@ -27,7 +27,8 @@ import (
 func TestMCPSchemaSurfaceRoundTrip(t *testing.T) {
 	node := grouptest.Inventory("server", "conv1")
 	f := newEvidenceFixture(t, nil, "")
-	cfg := assistant.Settings{MachineID: "server", Main: "conv1", ToolSurface: assistantwire.ToolSurfaceCompact}
+	cfg := assistant.Settings{MachineID: "server", Main: "conv1"}
+	cfg.Tools.UseSurface("", assistantwire.ToolSurfaceUpdate{Mode: assistantwire.ToolSurfaceCompact, ExpectedMode: assistantwire.ToolSurfaceLegacy})
 	if err := f.store.PutSetting(t.Context(), "assistant", cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -83,6 +84,12 @@ func TestMCPSchemaSurfaceRoundTrip(t *testing.T) {
 				t.Error("missing compact discovery flags")
 			}
 			_ = enc.Encode(directory)
+			return
+		}
+		if req.Kind == "mcp.opening_list" {
+			// The MCP server advertises its frozen opening document through this node RPC; the fixture only
+			// exercises schema round-tripping, so an empty answer keeps the server's own catalog.
+			_ = enc.Encode(assistantwire.MCPOpeningList{})
 			return
 		}
 		raw, _ := json.Marshal(req.MCPCallParams("conv1", true, false, req.OpID))

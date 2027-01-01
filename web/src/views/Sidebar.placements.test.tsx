@@ -371,6 +371,7 @@ describe("sidebar placement pure projections", () => {
       showArchives: true,
       showMarkAllSeen: true,
       showSnoozed: false,
+      showHiddenSessions: false,
       showHistory: false,
       showTerminal: true,
     });
@@ -431,6 +432,7 @@ describe("sidebar placement pure projections", () => {
       showArchives: true,
       showMarkAllSeen: true,
       showSnoozed: false,
+      showHiddenSessions: false,
       showHistory: false,
       showTerminal: false,
     });
@@ -870,7 +872,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     resetDirectionNames();
     resetDirectionTree();
     resetSidebarRowDisplay();
-    setShellEntry(true);
+    setShellEntry(false);
     setRecentCount(5);
     Reflect.deleteProperty(document, "fullscreenEnabled");
     Reflect.deleteProperty(document, "exitFullscreen");
@@ -994,7 +996,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
 
     // With a subtask badge the inline marks still precede it in the right trailing column.
     const withSubtask = drawRow({ ...chats[2]!, session_id: "dir-subtask", title: "Direction Subtask Chat" }, {
-      subtask: { phase: "running", needsYou: 0, running: 2, starting: 0, activeCount: 2, userCheck: 0, items: [] },
+      subtask: { phase: "running", needsYou: 0, running: 2, starting: 0, queued: 0, activeCount: 2, userCheck: 0, deferred: 0, deferredItems: [], items: [] },
     });
     const subtaskBadge = withSubtask.querySelector("[data-subtask-badge]");
     const subtaskDirBadge = withSubtask.querySelector("[data-direction-indicator]");
@@ -1127,6 +1129,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(localStorage.getItem("persona.conversation-topics-bar")).toBe("true");
     expect(localStorage.getItem("persona.sidebar-usage")).toBe("0");
     localStorage.clear();
+    localStorage.setItem("sidebar.agents.always_show", "1");
   });
 
   it("reorders, hides, and pins header controls while keeping AssistantSwitcher host-protected", () => {
@@ -1471,6 +1474,9 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
   it("keeps Persona chat ordering out of code-projects mode when the Agents section is hidden (#44888)", async () => {
     localStorage.setItem(CODE_PROJECTS_LABS_KEY, "1");
     localStorage.setItem(CODE_PROJECTS_VIEW_KEY, "1");
+    placementsState.sessions = {
+      m1: [{ machine_id: "m1", session_id: "agent-1", title: "Worker 1", cwd: "/work", status: "idle", state: "idle" }],
+    };
     placementsState.assistant = {
       machine_id: "m1",
       main: "main-chat",
@@ -1524,6 +1530,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
 
   it("wires Phase 8-1 conversation sections, direction to-dos/details, row todo tag, and synced row metadata with SidebarRowDisplayMenu compatibility", async () => {
     localStorage.clear();
+    localStorage.setItem("sidebar.agents.always_show", "1");
     resetSidebarRowDisplay();
     placementsState.assistant = {
       machine_id: "m1",
@@ -1714,9 +1721,11 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
       await vi.dynamicImportSettled();
       await Promise.resolve();
     });
-    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_DIRECTION_DETAILS}"]`)).not.toBeNull();
+    // The bottom "Direction details" link is retired from sidebar disclosure (moved to chat header overflow menu).
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_DIRECTION_DETAILS}"]`)).toBeNull();
+    expect(host.querySelector("[data-direction-view-all]")).toBeNull();
 
-    // Hiding direction-details removes only the footer link while keeping the bound to-do subtree.
+    // Hiding row todo tag removes it while keeping the direction disclosure subtree intact.
     placementsState.value = makeSnapshot(
       [
         {
@@ -1751,6 +1760,28 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     );
     renderDirections();
     expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_DIRECTION_TODOS}"]`)).toBeNull();
+  });
+
+  it("keeps grouped spawned chats in Scheduled when tag groups are hidden in derived navigation", async () => {
+    placementsState.assistant = {
+      ...placementsState.assistant,
+      sidebar_derived_nav: true,
+      features: [{ id: "sidebar_derived_nav", stage: "beta", effective: true, source: "override" }],
+      conversation_groups: [{ tag: "Work", color: "blue" }],
+      conversations: [{ ...chats[0], origin: "spawned", tags: ["Work"] }, chats[1]],
+    };
+    placementsState.value = makeSnapshot([{
+      scope: uIPlacementScope("web:regular"),
+      region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+      entries: [{ id: uIPlacementID(NAV_CONVERSATION_TAG_GROUPS), visibility: "hidden" }],
+    }], { includePhase8: true });
+    await act(async () => { root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />); });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const panel = host.querySelector("[data-sidebar-chats-panel]")!;
+    expect(panel.querySelector('a[href="/persona/chat-1"]')).toBeNull();
+    expect(panel.querySelector('a[href="/persona/chat-2"]')).not.toBeNull();
+    await act(async () => { panel.querySelector<HTMLButtonElement>('[data-chat-sub-tab="tasks"]')!.click(); });
+    expect(panel.querySelector('a[href="/persona/chat-1"]')).not.toBeNull();
   });
 
   it("folds hidden Waiting and Tag Groups into Recent and keeps Forward in the sidebar's current profile and order", async () => {
@@ -1985,6 +2016,9 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
 
   it("defaults to single-column, preserves legacy three-column opt-ins, and always honors explicit ui_placements variants", async () => {
     const baseAssistant = placementsState.assistant!;
+    placementsState.sessions = {
+      m1: [{ machine_id: "m1", session_id: "agent-1", title: "Worker 1", cwd: "/work", status: "idle", state: "idle" }],
+    };
     // 1. Default branch: fresh baseline ("default" or unset) with no legacy opt-in renders single-column ("default").
     const freshBaseline = makeSnapshot();
     freshBaseline.layout.baseline = [

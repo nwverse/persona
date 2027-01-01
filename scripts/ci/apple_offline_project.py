@@ -3,7 +3,7 @@
 
 The ordinary project remains unchanged. The full offline project keeps the real
 Persona host and every PersonaTests source/selector, but excludes UI-test and
-unreferenced Watch/Share/Vision/About targets instead of compiling them again.
+unreferenced Watch/Share/Vision targets instead of compiling them again.
 Only explicitly focused lanes narrow test sources to their executed suites and
 reviewed shared helpers; command-line -only-testing flags alone cannot do that.
 """
@@ -20,10 +20,10 @@ PROFILES = ("full", "focused", "ipad-diagnostic", "terminal-feed")
 EXCLUDED = {
     "PersonaWatch", "PersonaWatchWidgets", "PersonaShare",
     "PersonaVision", "PersonaVisionWidgets", "PersonaVisionNotify", "PersonaVisionShare", "PersonaVisionUITests",
-    "PersonaUITests", "AboutVersionAccessibilityHost", "AboutVersionAccessibilityUITests",
+    "PersonaUITests",
 }
 CANONICAL_SCHEMES = {
-    "Persona", SCHEME, "AboutVersionVisualTests", "AboutVersionAccessibilityHost", "PersonaWatch", "PersonaVision",
+    "Persona", SCHEME, "PersonaWatch", "PersonaVision",
 }
 PACKAGES = {
     "MarkdownUI": {"url": "https://github.com/gonzalezreal/swift-markdown-ui", "from": "2.4.1"},
@@ -31,6 +31,11 @@ PACKAGES = {
     "PersonaSSH": {"path": "Packages/PersonaSSH"},
     "PersonaKit": {"path": "Packages/PersonaKit"},
     "PersonaWire": {"path": "Packages/PersonaWire"},
+    "PersonaClientInfo": {"path": "Packages/PersonaClientInfo"},
+    "PersonaAppCore": {"path": "Packages/PersonaAppCore"},
+    "PersonaSettings": {"path": "Packages/PersonaSettings"},
+    "PersonaChat": {"path": "Packages/PersonaChat"},
+    "PersonaAssistant": {"path": "Packages/PersonaAssistant"},
     "PersonaCore": {"path": "Packages/PersonaCore"},
     "PersonaTerminalVT": {"path": "Packages/PersonaTerminalVT"},
     "PersonaScreenKit": {"path": "Packages/PersonaScreenKit"},
@@ -56,7 +61,6 @@ SOURCES = {
     ],
     "PersonaTests": [
         {"path": "PersonaTests", "excludes": ["*.json", "*.py"]},
-        {"path": "../android/refract/about/AboutVersionRow.swift"},
     ],
     "PersonaWidgets": [
         *({"path": path} for path in (
@@ -66,7 +70,7 @@ SOURCES = {
             "Shared/ExtensionUIContext.swift", "Shared/ExtensionSystemAPI.swift", "Shared/ExtensionSystemLink.swift",
             "Shared/ExtensionSurfaceStore.swift", "Shared/ExtensionSurfaceClient.swift",
             "Shared/ExtensionQuickActionClient.swift",
-            "Shared/RequestClientMetadata.swift", "Shared/ExtensionSurfaceEntities.swift",
+            "Shared/ExtensionSurfaceEntities.swift",
             "Shared/ExtensionSurfaceView.swift", "Shared/ExtensionSystemWidget.swift",
             "Shared/Design/ExtensionSurfaceTokens.swift", "Shared/Design/PersonaFace.swift", "Shared/HomeWidgets",
             # The Home Screen and Live Activity recording allowance is part of the real widget target (#15214).
@@ -82,12 +86,24 @@ SOURCES = {
         {"path": "Shared/ExtensionNotificationActions.swift"},
     ],
 }
+# Keep the direct identity product even when a target also consumes extension DTOs.
+# The host and PersonaTests both name SessionKey; neither imports it through the other.
+WIRE_PRODUCTS = (
+    {"package": "PersonaWire"},
+    {"package": "PersonaWire", "product": "PersonaExtensionWire"},
+)
 DEPENDENCIES = {
     "Persona": [
         {"target": "PersonaWatch"},
         {"target": "PersonaShare"},
         {"sdk": "LiveCommunicationKit.framework", "weak": True},
-        {"package": "PersonaWire"},
+        *WIRE_PRODUCTS,
+        {"package": "PersonaClientInfo"},
+        {"package": "PersonaAppCore"},
+        # The host renders charts; the geometry suite runs in SwiftPM, not in PersonaTests.
+        {"package": "PersonaSettings"},
+        {"package": "PersonaChat"},
+        {"package": "PersonaAssistant"},
         {"target": "PersonaWidgets"},
         {"target": "PersonaNotify"},
         *({"package": name} for name in (
@@ -103,7 +119,10 @@ DEPENDENCIES = {
         {"package": "TasksKernel", "product": "TaskWorkspace"},
     ],
     "PersonaTests": [
-        {"package": "PersonaWire"},
+        *WIRE_PRODUCTS,
+        {"package": "PersonaClientInfo"},
+        {"package": "PersonaAppCore"},
+        {"package": "PersonaAssistant"},
         {"package": "PersonaModuleAPI"},
         {"package": "PersonaNavigationSchedules"},
         {"package": "PersonaIntegrations"},
@@ -116,8 +135,13 @@ DEPENDENCIES = {
         {"package": "PersonaCore", "product": "PersonaCoreTestSupport"},
         {"package": "PersonaTerminalVT"},
     ],
-    "PersonaWidgets": [{"package": "PersonaWire"}],
-    "PersonaNotify": [{"package": "PersonaWire"}],
+    "PersonaWidgets": [
+        *WIRE_PRODUCTS,
+        {"package": "PersonaClientInfo"},
+    ],
+    "PersonaNotify": [
+        *WIRE_PRODUCTS,
+    ],
 }
 OFFLINE_ACTION = {
     "build": {"targets": {"Persona": "all", "PersonaTests": ["test"]}},
@@ -128,8 +152,6 @@ OFFLINE_ACTION = {
 # these focused lanes execute, including both readiness probes and the regular
 # iPad fixture, while leaving the ordinary full-test target byte-for-byte alone.
 FOCUSED_FILES = (
-    "AboutVersionRefractSupport.swift",  # AboutVersionVisualHost's production/shared models.
-    "AboutVersionRefractTests.swift",   # Compact and regular visual suites share this file.
     "FakeHub.swift",                    # StarredMessagesTests constructs its real API client here.
     "LauncherModelChoiceTests.swift",
     "OmpNewAgentTests.swift",
@@ -140,13 +162,10 @@ FOCUSED_FILES = (
     "TypeScaleTests.swift",             # Both iPhone and iPad readiness probes.
 )
 FOCUSED_SUITES = {
-    "AboutVersionRefractTests.swift": (
-        "AboutVersionCompactVisualTests", "AboutVersionRegularVisualTests",
-    ),
-    **{name + "Tests.swift": (name + "Tests",) for name in (
+    name + "Tests.swift": (name + "Tests",) for name in (
         "LauncherModelChoice", "OmpNewAgent", "PageSearchable",
         "PaseoPermissionModes", "PaseoProviders", "StarredMessages", "TypeScale",
-    )},
+    )
 }
 IPAD_DIAGNOSTIC_SUITES = {
     "AssistantHTMLCardTests.swift": ("AssistantHTMLCardTests",),
@@ -183,8 +202,6 @@ def focused_sources(project, source_root=None, profile="focused"):
                 raise ValueError(f"focused suite {suite} is missing from {name}; review the source list")
     canonical = project["targets"]["PersonaTests"]["sources"]
     sources = [{"path": canonical[0]["path"], "includes": files}]
-    if profile != "terminal-feed":
-        sources.append(deepcopy(canonical[1]))  # The About tests compile the shared row.
     return sources
 
 
@@ -243,7 +260,7 @@ def filtered(project, profile="full", source_root=None):
     if set(project["targets"]) - set(project["schemes"]) != {
         "PersonaTests", "PersonaWidgets", "PersonaNotify", "PersonaWatchWidgets",
         "PersonaVisionWidgets", "PersonaVisionNotify", "PersonaVisionShare", "PersonaShare", "PersonaUITests",
-        "AboutVersionAccessibilityUITests", "PersonaVisionUITests",
+        "PersonaVisionUITests",
     }:
         raise ValueError("the canonical project targets changed; regenerate and review the offline graph")
     validate_canonical_graph(project)

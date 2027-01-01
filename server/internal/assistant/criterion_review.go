@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -35,7 +36,7 @@ func artifactViews(t Todo, artifacts []assistantwire.CriterionArtifact, proofAt 
 		// Expiry requires a pinned revision and provider evidence, never an old claim flag.
 		a.Stale = false
 
-		for _, observation := range t.criterionObservations {
+		for _, observation := range t.CriterionObservations {
 			if observation.Kind != a.Kind || triageNormalizePRURL(observation.URL) != triageNormalizePRURL(a.URL) || a.Kind == assistantwire.CriterionArtifactKindDeploy && observation.HeadOid != a.HeadOid {
 				continue
 			}
@@ -99,7 +100,7 @@ func projectCriterionReviews(t *Todo) {
 }
 
 // observeCriterionPR adds reference facts without changing delivery roles or the supervision activity clock.
-func (s *Service) observeCriterionPR(ctx context.Context, id string, status TodoPRStatus) {
+func (s *Service) observeCriterionPR(ctx context.Context, id string, status stages.TodoPRStatus) {
 	task, ok := s.todoNow(id)
 	if !ok || !slices.ContainsFunc(criterionPRs(task), func(u string) bool { return triageNormalizePRURL(u) == triageNormalizePRURL(status.URL) }) {
 		return

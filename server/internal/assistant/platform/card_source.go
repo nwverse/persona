@@ -9,11 +9,11 @@ const CardSourceSpendingCap = "spending_cap"
 // CardSourceTerminalCooldown is the shared card-ledger source for a terminal model cooldown owner notice (#32524).
 const CardSourceTerminalCooldown = "terminal_cooldown"
 
+// CardSourceTerminalReview is the owner maintenance reminder for Codex hooks awaiting terminal review.
+const CardSourceTerminalReview = "launcher_terminal_review"
+
 // CardSourceMemoryMerge is the shared card-ledger source for the memory merge report's notice (#9440).
 const CardSourceMemoryMerge = "memory_merge"
-
-// CardSourceHealthTellFailed is the isolated Health track's unconfirmed-sent notice.
-const CardSourceHealthTellFailed = "health_tell_failed"
 
 // Card source context carries the ledger source code point (internal/assistant/card_layers.go) from a component that
 // pushes through Base.Push back to the assistant root, which owns the card ledger. The key lives here so the root and

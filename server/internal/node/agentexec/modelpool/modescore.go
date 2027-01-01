@@ -6,10 +6,10 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/agentdesc"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // This file owns the pure decision / parsing cores extracted from the node's modes.go: argv flag reads, mode and
@@ -127,39 +127,6 @@ func tuiPromptingScreen(text string) bool { return claude.TuiPromptingScreen(tex
 // TuiMode reads the permission mode off the TUI's footer: the lines under the input box's bottom rule.
 func TuiMode(screenText string) string { return claude.TuiMode(screenText) }
 
-// TuiPromptEmpty reports whether nothing is typed in the TUI's input box (the hint text on a fresh session counts as
-// empty), so the /effort command is not appended to someone's draft.
-func TuiPromptEmpty(screenText string) bool {
-	text, ok := TuiPromptText(screenText)
-	return ok && PromptTextEmpty(text)
-}
-
-// PromptTextEmpty reports whether the box's text (TuiPromptText) is nothing typed: no text, or the new-session tip.
-func PromptTextEmpty(text string) bool { return text == "" || strings.HasPrefix(text, `Try "`) }
-
-// TuiPromptText is the text of the last `❯` row of a plain screen, with the rows under it when a rule closes them (the
-// box's bottom rule: a draft that wraps or has several lines), trimmed; ok is false when no row starts with `❯`.
-func TuiPromptText(screenText string) (string, bool) {
-	lines := strings.Split(screenText, "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		rest, ok := strings.CutPrefix(strings.TrimSpace(lines[i]), "❯")
-		if !ok {
-			continue
-		}
-		rows := []string{strings.TrimSpace(rest)}
-		for j, l := range lines[i+1:] {
-			if strings.HasPrefix(strings.TrimSpace(l), "──") {
-				for _, r := range lines[i+1 : i+1+j] {
-					rows = append(rows, strings.TrimSpace(r))
-				}
-				break
-			}
-		}
-		return strings.TrimSpace(strings.Join(rows, "\n")), true
-	}
-	return "", false
-}
-
 // ClipDraft is a box's text as a refusal names it: its first 200 characters.
 func ClipDraft(text string) string {
 	if r := []rune(text); len(r) > 200 {
@@ -215,10 +182,9 @@ func pickerKeys(levels []string, effort string) []string {
 }
 
 // EffortSliderTitleRe and EffortSliderFooterRe are the 2.1.330 slider heading/footer rules. The node keeps its own
-// copies of the same literals for effort_picker.go's close-watcher (this package may not import node), matching the
+// copies of the same literals for the picker's close-watcher (this package may not import node), matching the
 // split already used for the classification regexes in classify.go.
 var (
-	effortSliderTitleRe  = lazyre.New(`(?m)^[\t ]*Effort[\t ]*\r?$`)
 	effortSliderFooterRe = lazyre.New(`(?i)^←/→ (?:to )?adjust · (?:(s) (?:to )?use this session only · enter (?:to )?save|enter (?:to )?use this session only) · esc(?:ape)? (?:to )?cancel$`)
 )
 
@@ -226,7 +192,7 @@ var (
 // It returns an empty string when the heading or footer is missing. Joining fields handles narrow panes.
 func effortSliderConfirmKey(screenText string) string {
 	start := strings.LastIndex(screenText, "←/→")
-	if start < 0 || !effortSliderTitleRe.MatchString(screenText[:start]) {
+	if start < 0 || !screen.EffortSliderTitle(screenText[:start]) {
 		return ""
 	}
 	match := effortSliderFooterRe.FindStringSubmatch(strings.Join(strings.Fields(screenText[start:]), " "))
@@ -237,28 +203,6 @@ func effortSliderConfirmKey(screenText string) string {
 		return "s"
 	}
 	return "enter"
-}
-
-// EffortPickerShown reports whether the bottom of a plain screen is Claude Code's /effort picker: its "Effort" heading
-// above the "←/→ to adjust … Esc to cancel" footer (whatever the confirm keys between, which change with the version
-// and the level), with only blank lines or rules under that footer. A footer in the scrollback with the input box
-// under it does not count, so a picker that already closed is never closed again.
-func EffortPickerShown(s string) bool {
-	i := strings.LastIndex(s, "←/→")
-	if i < 0 || !effortSliderTitleRe.MatchString(s[:i]) {
-		return false
-	}
-	tail := strings.ToLower(s[i:])
-	j := strings.LastIndex(tail, "cancel")
-	if j < 0 || !strings.Contains(tail[:j], "adjust") || !strings.Contains(tail[:j], "esc") {
-		return false
-	}
-	for _, l := range strings.Split(tail[j+len("cancel"):], "\n") {
-		if t := strings.TrimSpace(l); t != "" && !strings.HasPrefix(t, "─") {
-			return false
-		}
-	}
-	return true
 }
 
 // effortPicker says which /effort picker is on screen: "list" and "session-slider" confirm for this session with "s",
@@ -287,46 +231,4 @@ func effortPicker(screenText string) string {
 		return "slider"
 	}
 	return ""
-}
-
-// effortStatusRe matches Claude's effort indicator above the input box, even if the result text scrolled off.
-var effortAckRe = lazyre.New(`effort level to (low|medium|high|xhigh|max)\b`)
-var effortStatusRe = lazyre.New(`(?m)^[\t ]*[○◐●◉◈][\t ]+(low|medium|high|xhigh|max)[\t ]+·[\t ]+/effort[\t ]*\r?$`)
-
-// EffortOutcome reads what Claude Code printed once the picker closed. An effort set in the environment
-// (CLAUDE_CODE_EFFORT_LEVEL: the env block of Claude's settings.json, or a launcher) wins over the session's: say so
-// instead of claiming it changed. Auto lands on whichever level is the model's default, so any level counts.
-func EffortOutcome(screenText, effort string) error {
-	flat := strings.Join(strings.Fields(screenText), " ")
-	if i := strings.LastIndex(flat, "CLAUDE_CODE_EFFORT_LEVEL="); i >= 0 {
-		fields := strings.Fields(flat[i+len("CLAUDE_CODE_EFFORT_LEVEL="):])
-		if len(fields) == 0 {
-			return i18n.ErrEnglish("assistant-models.err_effort_unsupported")
-		}
-		v := strings.TrimRight(fields[0], ".,;:")
-		if v != effort && strings.Contains(flat[i:], "overrides") {
-			if !slices.Contains(effortPickerLevels, v) {
-				return i18n.ErrEnglish("assistant-models.err_effort_unsupported")
-			}
-			return fmt.Errorf("这台电脑设了 CLAUDE_CODE_EFFORT_LEVEL=%s（Claude 的 settings.json 的 env 或启动器里），它优先于会话里改的值，要改得先去掉它", v)
-		}
-	}
-	// A new CLI acknowledgement may appear below the previous footer (or
-	// a newer footer below an older acknowledgement). Trust the last one.
-	acks := effortAckRe.FindAllStringSubmatchIndex(screenText, -1)
-	statuses := effortStatusRe.FindAllStringSubmatchIndex(screenText, -1)
-	var last []int
-	if len(acks) != 0 {
-		last = acks[len(acks)-1]
-	}
-	if len(statuses) != 0 && (last == nil || statuses[len(statuses)-1][0] > last[0]) {
-		last = statuses[len(statuses)-1]
-	}
-	if last != nil {
-		if effort == EffortAuto || screenText[last[2]:last[3]] == effort {
-			return nil
-		}
-		return i18n.ErrEnglish("assistant-models.err_effort_unsupported")
-	}
-	return fmt.Errorf("思考强度可能没改成 %s，请在终端里确认", effort)
 }

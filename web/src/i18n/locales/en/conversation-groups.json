@@ -7,8 +7,6 @@
   "move_up": "Move up",
   "move_down": "Move down",
   "ungroup": "Ungroup",
-  "ungrouped": "Ungrouped {name}",
-  "undo": "Undo",
   "new_title": "New group",
   "edit_title": "Edit group",
   "name_placeholder": "Group name",
@@ -37,6 +35,5 @@
   "hold_saving": "Your last change to the groups is still being saved.",
   "hold_loading": "The latest groups haven't loaded yet. Try again in a moment.",
   "hold_changed": "The groups just changed. Please try again.",
-  "hold_task": "Chats from scheduled tasks can't be put in a group.",
-  "hold_pinned": "Unpin this chat first to put it in a group."
+  "hold_task": "Chats from scheduled tasks can't be put in a group."
 }

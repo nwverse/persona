@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -128,7 +130,7 @@ func TestAgyContextBreakdown(t *testing.T) {
 		agyTestFile(t, n.agyDataRoot(), agyTestID, raw)
 		s := proto.Session{Agent: agyAgent}
 		s.SetContextBreakdown(existing)
-		n.mergeAgyTranscript(&s, agyTestID)
+		n.mergeAgyTranscriptIn(&s, agyTestID, nil)
 		return s.ContextBreakdown()
 	}
 	bd := merge(t, firstTurn+secondTurn, nil)
@@ -186,7 +188,7 @@ func TestAgyPaneSessionTokensAndInfo(t *testing.T) {
 	resetAgyModelWindowCache(t)
 	n, herdr, home := herdrNode(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
-	n.state.put(agyTestRow, sessionState{Launcher: "my-agy", Cwd: home, Model: "gemini-4-carbon-high", StartedAt: time.Now()})
+	recordtest.Put(n.state, agyTestRow, recordtest.Row{Launcher: "my-agy", Cwd: home, Model: "gemini-4-carbon-high", StartedAt: time.Now()})
 	seedAgents(t, n, herdr, agyTestAgent(agyTestPane, home, agyTestID))
 
 	agyTestFile(t, n.agyDataRoot(), agyTestID, ""+
@@ -243,7 +245,7 @@ func TestAgyPaneSessionTokensAndInfo(t *testing.T) {
 		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-11-21T10:00:00Z","content":"Hi"}`+"\n"+
 		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-21T10:00:01Z","model":"unknown-model-high","content":"Hello","input_tokens":8000,"output_tokens":90}`+"\n")
 	seedAgents(t, n, herdr, agyTestAgent(agyTestPane, home, agyOtherTestID))
-	n.state.put(agyTestRow, sessionState{Launcher: "agy", Cwd: home, StartedAt: time.Now()})
+	recordtest.Put(n.state, agyTestRow, recordtest.Row{Launcher: "agy", Cwd: home, StartedAt: time.Now()})
 	row = listed(t, n)[agyTestRow]
 	if row.ContextTokens != 8000 || row.ContextWindow != 0 || row.OutputTokensValue() != 90 {
 		t.Fatalf("unknown model row = ctx:%d/%d out:%d, want 8000/0 out 90", row.ContextTokens, row.ContextWindow, row.OutputTokensValue())
@@ -480,15 +482,14 @@ func TestAgyPanePrefersCompanionProjectedUsageOverUnfilteredDisk(t *testing.T) {
 		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-21T10:00:02Z","model":"stale-rewound","content":"Abandoned","input_tokens":400000,"output_tokens":5000}`+"\n")
 	seedAgents(t, n, herdr, agyTestAgent(agyTestPane, home, agyTestID))
 
-	n.runtimes = newRuntimeRegistry()
-	runtime := n.runtimes.add(nil)
-	runtime.ready, runtime.hello.Runtime, runtime.hello.Agent = true, agyAgent, agyAgent
+	n.runtimes = newRuntimeDir()
+	runtime := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent, Agent: agyAgent})
 	companion := proto.Session{
 		SessionID: agyAgent + "-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle,
 		Model: "claude-opus-5-5-high", ContextTokens: 12_000,
 	}
 	companion.SetOutputTokens(110)
-	n.runtimes.setSessions(runtime, []proto.Session{companion})
+	n.runtimes.SetSessions(runtime, []proto.Session{companion})
 
 	var row proto.Session
 	for _, r := range listSessions(t, n) {
@@ -512,7 +513,7 @@ func TestAgyPanePrefersCompanionProjectedUsageOverUnfilteredDisk(t *testing.T) {
 		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Hi"}`+"\n"+
 		`{"step_index":1,"type":"PLANNER_RESPONSE","model":"claude-opus-5-5-high","content":"Done","input_tokens":12000,"output_tokens":110}`+"\n")
 	companion.ContextWindow = 1_000_000
-	n.runtimes.setSessions(runtime, []proto.Session{companion})
+	n.runtimes.SetSessions(runtime, []proto.Session{companion})
 	row = listed(t, n)[agyTestRow]
 	estimate := &proto.ContextBreakdown{Source: proto.ContextBreakdownEstimated, Conversation: proto.Int(12_000), Free: proto.Int(988_000)}
 	if got := row.ContextBreakdown(); !got.Equal(estimate) {
@@ -521,7 +522,7 @@ func TestAgyPanePrefersCompanionProjectedUsageOverUnfilteredDisk(t *testing.T) {
 
 	exact := &proto.ContextBreakdown{Source: proto.ContextBreakdownExact, Conversation: proto.Int(12_000), Free: proto.Int(988_000)}
 	companion.SetContextBreakdown(exact)
-	n.runtimes.setSessions(runtime, []proto.Session{companion})
+	n.runtimes.SetSessions(runtime, []proto.Session{companion})
 	row = listed(t, n)[agyTestRow]
 	if got := row.ContextBreakdown(); !got.Equal(exact) {
 		t.Fatalf("pane row changed companion's exact breakdown: %+v", got)
@@ -532,7 +533,7 @@ func TestAgyPanePrefersCompanionProjectedUsageOverUnfilteredDisk(t *testing.T) {
 	}
 
 	// Full rewind on the companion row must also keep pane row and session.info cleared instead of reading stale disk.
-	n.runtimes.setSessions(runtime, []proto.Session{{
+	n.runtimes.SetSessions(runtime, []proto.Session{{
 		SessionID: agyAgent + "-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle,
 	}})
 	row = proto.Session{}
@@ -617,12 +618,11 @@ func TestAgyPaneUpdatedAtFromRuntimeAndTranscript(t *testing.T) {
 
 	// With a companion runtime row, the herdr agy pane inherits UpdatedAt and LastText from the runtime row
 	// and sorts ahead of older companion-only agy sessions.
-	n.runtimes = newRuntimeRegistry()
-	runtime := n.runtimes.add(nil)
-	runtime.ready, runtime.hello.Runtime, runtime.hello.Agent = true, agyAgent, agyAgent
+	n.runtimes = newRuntimeDir()
+	runtime := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent, Agent: agyAgent})
 	olderAt := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
 	newerAt := time.Date(2026, 11, 24, 18, 30, 0, 0, time.UTC)
-	n.runtimes.setSessions(runtime, []proto.Session{
+	n.runtimes.SetSessions(runtime, []proto.Session{
 		{SessionID: agyAgent + "-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking, UpdatedAt: newerAt, LastText: "Latest reply"},
 		{SessionID: agyAgent + "-older-companion", Agent: agyAgent, Cwd: home, Status: proto.StatusDone, UpdatedAt: olderAt, LastText: "Old reply"},
 	})
@@ -645,14 +645,14 @@ func TestAgyPaneUpdatedAtFromRuntimeAndTranscript(t *testing.T) {
 
 	companion := proto.Session{SessionID: agyAgent + "-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusDone,
 		UpdatedAt: newerAt.Add(time.Minute), LastText: "BOTMUX_NOTHING_TO_SEND"}
-	n.runtimes.setSessions(runtime, normalizeRuntimeSessions(runtime, []proto.Session{companion}))
+	n.runtimes.SetSessions(runtime, normalizeRuntimeSessions(runtime, []proto.Session{companion}))
 	if got := findPane(); got.LastText != "Latest reply" || !got.UpdatedAt.Equal(companion.UpdatedAt) {
 		t.Fatalf("pane after a delivery marker: last text %q, updated %v", got.LastText, got.UpdatedAt)
 	}
 	// A transcript with no step timestamps uses its modification time.
 	companion.LastText = "Earlier companion reply"
 	companion.UpdatedAt = transcriptAt.Add(-time.Minute)
-	n.runtimes.setSessions(runtime, []proto.Session{companion})
+	n.runtimes.SetSessions(runtime, []proto.Session{companion})
 	if got := findPane(); got.LastText != "Hi there" {
 		t.Fatalf("older companion snapshot displaced transcript preview: %q", got.LastText)
 	}
@@ -666,7 +666,7 @@ func TestAgyPaneUpdatedAtFromRuntimeAndTranscript(t *testing.T) {
 	}
 	companion.LastText = "Companion update"
 	companion.UpdatedAt = transcriptAt.Add(2 * time.Hour)
-	n.runtimes.setSessions(runtime, []proto.Session{companion})
+	n.runtimes.SetSessions(runtime, []proto.Session{companion})
 	if got := findPane(); got.LastText != "Companion update" {
 		t.Fatalf("checkpoint displaced newer companion preview: %q", got.LastText)
 	}
@@ -674,7 +674,7 @@ func TestAgyPaneUpdatedAtFromRuntimeAndTranscript(t *testing.T) {
 	agyTestAppend(t, transcriptPath, `{"step_index":4,"type":"PLANNER_RESPONSE","created_at":"2026-11-24T14:00:00Z","content":"Transcript update"}`+"\n")
 	companion.UpdatedAt = transcriptAt.Add(5 * time.Hour)
 	companion.LastText = "BOTMUX_NOTHING_TO_SEND"
-	n.runtimes.setSessions(runtime, normalizeRuntimeSessions(runtime, []proto.Session{companion}))
+	n.runtimes.SetSessions(runtime, normalizeRuntimeSessions(runtime, []proto.Session{companion}))
 	if got := findPane(); got.LastText != "Transcript update" || !got.UpdatedAt.Equal(companion.UpdatedAt) {
 		t.Fatalf("marker displaced transcript preview: %q, updated %v", got.LastText, got.UpdatedAt)
 	}
@@ -723,12 +723,11 @@ func TestAgyPaneRevFollowsTheTranscript(t *testing.T) {
 	}
 
 	// A companion row supplies its own step-count rev; the pane keeps the transcript's size instead.
-	n.runtimes = newRuntimeRegistry()
-	runtime := n.runtimes.add(nil)
-	runtime.ready, runtime.hello.Runtime, runtime.hello.Agent = true, agyAgent, agyAgent
+	n.runtimes = newRuntimeDir()
+	runtime := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent, Agent: agyAgent})
 	companion := proto.Session{SessionID: agyAgent + "-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking,
 		UpdatedAt: time.Now().UTC(), Rev: 7}
-	n.runtimes.setSessions(runtime, []proto.Session{companion})
+	n.runtimes.SetSessions(runtime, []proto.Session{companion})
 	if got, want := findPane().Rev, size(); got != want {
 		t.Fatalf("pane with a companion row rev = %d, want the transcript's %d, not the companion's %d", got, want, companion.Rev)
 	}
@@ -745,5 +744,82 @@ func TestAgyPaneRevFollowsTheTranscript(t *testing.T) {
 	}
 	if got := findPane().Rev; got != 0 {
 		t.Fatalf("pane without a transcript rev = %d, want 0", got)
+	}
+}
+
+func TestAgyRuntimeContextBreakdownLiveDeltaMappedConversationAndRewind(t *testing.T) {
+	resetAgyModelWindowCache(t)
+	n, _ := runtimeNode(t)
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
+	t.Cleanup(freshOffline)
+
+	const (
+		convID  = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+		aliasID = "agyd-us-live-mapped"
+	)
+	profileRoot := t.TempDir()
+	agyTestFile(t, profileRoot, convID, ""+
+		`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"Follow repo conventions."}`+"\n"+
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Investigate context breakdown drop."}`+"\n"+
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"claude-opus-5-5-high","content":"Reading logs.","input_tokens":460000,"output_tokens":12000,"tool_calls":[{"name":"read_file","args":{"path":"usageorch.go"}}]}`+"\n"+
+		`{"step_index":3,"type":"GENERIC","status":"DONE","content":"`+strings.Repeat("tool output payload ", 40)+`"}`+"\n")
+
+	rt := dialRuntime(t, n, map[string]any{
+		"runtime": "agyd-us", "name": "Antigravity US", "agent": agyAgent, "launcher": "agyd-us",
+		"data_dir": profileRoot,
+		"caps":     map[string]any{"send": true, "interrupt": true},
+	})
+	pushRow := func(ctxTokens, outTokens int) proto.Session {
+		t.Helper()
+		row := map[string]any{
+			"session_id": aliasID, "agent": agyAgent, "cwd": n.home, "status": "working", "launcher": "agyd-us",
+			"model": "claude-opus-5-5-high", "context_window": 500_000,
+			"agy_conversation": convID,
+		}
+		if ctxTokens > 0 {
+			row["context_tokens"] = ctxTokens
+		}
+		if outTokens > 0 {
+			row["output_tokens"] = outTokens
+		}
+		_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{row}})
+		waitFor(t, "agyd-us session updated", func() bool {
+			s := listed(t, n)[aliasID]
+			return s.SessionID == aliasID && int(s.ContextTokens) == ctxTokens && int(s.OutputTokensValue()) == outTokens
+		})
+		return listed(t, n)[aliasID]
+	}
+
+	// Live streaming / ACP usage_update leads disk (489K vs 460K, output 12350 vs 12000):
+	// breakdown is resolved via mapped agyRuntimeConversation and scaled to live 489K.
+	live := pushRow(489_000, 12_350)
+	bd := live.ContextBreakdown()
+	if bd == nil || bd.Source != proto.ContextBreakdownEstimated ||
+		bd.SystemAndRules == nil || bd.Conversation == nil || bd.ToolOutputs == nil || bd.Free == nil {
+		t.Fatalf("live delta breakdown = %+v, want scaled estimated breakdown", bd)
+	}
+	if sum := *bd.SystemAndRules + *bd.Conversation + *bd.ToolOutputs; sum != 489_000 {
+		t.Fatalf("live delta breakdown sum = %d, want 489000", sum)
+	}
+	if *bd.Free != 11_000 {
+		t.Fatalf("live delta free = %d, want 11000", *bd.Free)
+	}
+
+	// Rewind where cumulative output dropped below disk (even if live context >= disk) must drop breakdown.
+	rewoundOut := pushRow(470_000, 4_000)
+	if bd := rewoundOut.ContextBreakdown(); bd != nil {
+		t.Fatalf("rewound output breakdown = %+v, want nil", bd)
+	}
+
+	// Rewind or pre-flush compaction where live context dropped below disk must drop breakdown.
+	rewoundCtx := pushRow(80_000, 12_350)
+	if bd := rewoundCtx.ContextBreakdown(); bd != nil {
+		t.Fatalf("rewound context breakdown = %+v, want nil", bd)
+	}
+
+	// Cleared session (context_tokens=0) must stay nil.
+	cleared := pushRow(0, 0)
+	if bd := cleared.ContextBreakdown(); bd != nil {
+		t.Fatalf("cleared session breakdown = %+v, want nil", bd)
 	}
 }

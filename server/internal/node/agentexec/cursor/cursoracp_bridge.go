@@ -915,7 +915,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 		func(rctx context.Context, method string, raw json.RawMessage) (any, *acpRPCError) {
 			return b.handleACPRequest(rctx, s, method, raw)
 		},
-		func(exitErr error) { b.onProcExit(s, exitErr) },
+		func(exiting *cursorACPProc, exitErr error) { b.onProcExit(s, exiting, exitErr) },
 	)
 	if err != nil {
 		return nil, mapCursorACPError(err)
@@ -984,6 +984,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	if s.acpMode == "" {
 		s.acpMode = "agent"
 	}
+	s.updateContextUsageLocked(b.contextWindowLookup)
 	s.mu.Unlock()
 
 	// Apply requested ACP mode (e.g., plan mode) before the first turn.
@@ -2028,7 +2029,7 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 		func(rctx context.Context, method string, raw json.RawMessage) (any, *acpRPCError) {
 			return b.handleACPRequest(rctx, s, method, raw)
 		},
-		func(exitErr error) { b.onProcExit(s, exitErr) },
+		func(exiting *cursorACPProc, exitErr error) { b.onProcExit(s, exiting, exitErr) },
 	)
 	if err != nil {
 		lock.Release()
@@ -2150,6 +2151,7 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 			// Truthfully report what Cursor ACP is actually running instead of showing stale values.
 			s.mu.Lock()
 			s.syncModelFromConfigLocked()
+			s.updateContextUsageLocked(b.contextWindowLookup)
 			s.mu.Unlock()
 		} else {
 			s.mu.Lock()
@@ -2448,6 +2450,8 @@ func (b *cursorACPBridge) applySessionModelAndEffort(ctx context.Context, s *cur
 	uuid := s.uuid
 	modelConfigID := s.modelConfigID
 	modelValues := slices.Clone(s.modelValues)
+	prevACPModel := s.acpModel
+	prevACPContext := s.acpContext
 	s.mu.Unlock()
 
 	// Parameterized ACP mode (real cursor-agent acp with _meta.parameterizedModelPicker=true):
@@ -2536,6 +2540,11 @@ func (b *cursorACPBridge) applySessionModelAndEffort(ctx context.Context, s *cur
 		}
 
 		s.mu.Lock()
+		if s.acpModel != prevACPModel || !strings.EqualFold(s.acpContext, prevACPContext) {
+			// Clear any stale PreCompact window from a previous model/context tier so the
+			// newly active ACP context option (e.g. 300k vs 1m) takes effect immediately.
+			s.recordedWindow = 0
+		}
 		if usedParamModel && s.acpModel != "" {
 			// Derive canonical s.model & s.effort directly from ACP's authoritative ConfigOptions
 			// so App display, persisted state, and respawn --model always match Cursor's real runtime state.
@@ -2548,6 +2557,7 @@ func (b *cursorACPBridge) applySessionModelAndEffort(ctx context.Context, s *cur
 				s.effort = normalizeCursorACPEffort(eff)
 			}
 		}
+		s.updateContextUsageLocked(b.contextWindowLookup)
 		s.modelGen++
 		s.rev++
 		s.mu.Unlock()
@@ -2566,6 +2576,7 @@ func (b *cursorACPBridge) applySessionModelAndEffort(ctx context.Context, s *cur
 		}
 	}
 	s.mu.Lock()
+	s.updateContextUsageLocked(b.contextWindowLookup)
 	s.modelGen++
 	s.mu.Unlock()
 	return nil
@@ -2742,6 +2753,7 @@ func (b *cursorACPBridge) runTurnLoop(baseCtx context.Context, s *cursorACPSessi
 		if len(s.queued) > 0 {
 			cur = s.queued[0]
 			s.queued = s.queued[1:]
+			s.status = proto.StatusWorking
 			s.rev++
 			s.updatedAt = time.Now().UTC()
 			s.mu.Unlock()
@@ -3669,9 +3681,9 @@ func (s *cursorACPSession) stopWorker() int {
 	return rootPID
 }
 
-func (b *cursorACPBridge) onProcExit(s *cursorACPSession, _ error) {
+func (b *cursorACPBridge) onProcExit(s *cursorACPSession, proc *cursorACPProc, _ error) {
 	s.mu.Lock()
-	if s.detaching {
+	if s.detaching || (proc != nil && s.proc != proc) {
 		s.mu.Unlock()
 		return
 	}
@@ -3690,11 +3702,11 @@ func (b *cursorACPBridge) onProcExit(s *cursorACPSession, _ error) {
 		flushed = s.flushAllLocked(false)
 	}
 	history := s.historyTokenLocked()
+	// runTurnLoop (and explicit stopWorker) owns s.busy and active-turn status
+	// until s.queued finishes draining; clearing s.busy here would let a second
+	// runTurnLoop or idle reclaim race with queued follow-ups after a crash.
 	wasBusy := s.busy
-	if s.busy {
-		s.busy = false
-	}
-	if s.status == proto.StatusWorking || s.status == proto.StatusBlocked {
+	if !s.busy && (s.status == proto.StatusWorking || s.status == proto.StatusBlocked) {
 		s.status = proto.StatusIdle
 	}
 	live := s.live

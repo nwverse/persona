@@ -1,17 +1,16 @@
 import { useRpgRoleIcons } from "../../../ui/RpgRoleIcon";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { rolePipelineInConversation, rolePipelineVisibleInDock } from "../../assistant/role-pipeline-open";
-import { rolePipelineNeedsOwner } from "../../assistant/role-pipeline-attention";
+import { rolePipelineDockOwnsCount, rolePipelineHasLiveDirectAsk } from "../../assistant/role-pipeline-attention";
 import type { AssistantView } from "../../../lib/extension-wire";
-import { summaryStatus } from "../../../lib/summary-card";
 import { LiveCard } from "../../../ui/AssistantCard";
 import { t } from "../../../i18n";
-import { conversationHandedOutIds, type AssistantEntries, type NeedsYouItem, type RunningTask } from "../../../lib/assistant-entries";
+import { conversationHandedOutIds, directUserInteraction, type AssistantEntries, type NeedsYouItem, type RunningTask } from "../../../lib/assistant-entries";
 import { needsYouBySupervisor } from "../../../lib/assistant-entries-tray";
 import { buildRowSteps, partitionRunningDetails, sanitizeOneLine, type QueuedRunningTask } from "../../../lib/assistant-overview";
 import { type BackgroundWork } from "../../../lib/background-work";
 import { backgroundWorkLine } from "../../../lib/background-work-line";
-import { field, useFeed } from "../../../lib/feed";
+import { draftSourceLabel, field, useFeed } from "../../../lib/feed";
 import { clearFinishedBatch, unclearFinishedBatch } from "../../../lib/finished-cleared";
 import { sessionTitle } from "../../../lib/format";
 import { openAgent, openTask } from "../../../lib/handoff";
@@ -22,7 +21,9 @@ import { moveDecisionFocus } from "../../assistant/decision-option-keys";
 import { focusOpenedPermission } from "../../chat/permission-action-keys";
 import { EDITABLE } from "../../../lib/shortcuts";
 import { stateName } from "../../../lib/state-labels";
-import { useStore } from "../../../lib/store";
+import { supervisorHeld } from "../../../lib/supervisor-held";
+import { assistantSessionRows, useStore } from "../../../lib/store";
+import { useStoreRows } from "../../../lib/store-rows";
 import { openAsk } from "../../../lib/todos";
 import { personalVerificationAsk } from "../../../lib/todos-ask";
 import { rowDecisionAsk } from "../../../lib/decision-card";
@@ -32,7 +33,8 @@ import { acceptanceRecheckText } from "../../assistant/acceptance-recheck";
 import { useCachedDirectionNames } from "../../../lib/direction-names";
 import type { InboxItem } from "../../../lib/inbox";
 import type { Interaction, Session } from "../../../lib/types";
-import { Button, cx, IconButton, Loading, pillClass, toast } from "../../../ui/atoms";
+import { Button, cx, IconButton, Loading, pillClass, toast, useNow } from "../../../ui/atoms";
+import { CodingAgentAvatar } from "../../../ui/CodingAgentAvatar";
 import { askConfirm } from "../../../ui/confirm";
 import { ACCEPT_ALL_MIN, acceptAllItems, acceptVerifications } from "../../../lib/accept-verifications";
 import { sameManager, useShownManager } from "../../../lib/manager-choice";
@@ -40,9 +42,10 @@ import { errorText } from "../../../lib/api";
 import { Icon } from "../../../ui/icons";
 import { StatusMark } from "../../../ui/StatusMark";
 import { cardLine } from "../../chat/dock";
+import { ProgressAgentMetaLine, useProgressAgentIdentity } from "../../assistant/ProgressAgentMeta";
 import { TaskActivityDetail } from "../../assistant/TaskActivityDetail";
-import type { AssistantTray } from "../../assistant/Tasks";
-import { AssistantReviewRow, FinishedTasks, isDecision, NeedsYouBody, openWaitingSession, ParkedTasks, ProgressTaskRow, waitingSessionTitle, waitsLabel, WrapUpTasks } from "../../assistant/TaskRows";
+import { useTaskLookup, type AssistantTray } from "../../assistant/Tasks";
+import { AssistantReviewRow, FinishedTasks, heldCards, isDecision, NeedsYouBody, openWaitingSession, ParkedTasks, ProgressTaskRow, waitingSessionTitle, waitsLabel, WrapUpTasks } from "../../assistant/TaskRows";
 import { DisclosureChevron } from "../../../ui/Disclosure";
 import { DisclosureBody, DisclosureHeader } from "../../../ui/DisclosureSection";
 import { conversationTitle } from "../../assistant/conversations";
@@ -52,6 +55,15 @@ import { interactionTime, needsYouTime, needsYouTimeParts, type NeedsYouTime } f
 import { subscribeVerifyDrawer, verifyDrawerEnabled } from "../../../lib/labs";
 import { taskStory, taskStoryDecisionLine, taskStoryVerificationLine, type StoryConfidence } from "../../../lib/task-story";
 import { openPanel } from "../../../lib/panel";
+
+/** What the summary says under its title: the text of its leading section keyed `status` (its update time), "" without
+ *  one. The hub's words. */
+export function summaryStatus(card: AssistantView | undefined): string {
+  const first = card?.view.sections?.[0];
+  if (first?.key !== "status") return "";
+  for (const it of first.items ?? []) if (it?.type === "text" && typeof it.text === "string" && it.text) return it.text;
+  return "";
+}
 
 const VerifyDrawer = lazy(() => import("../../assistant/VerifyDrawer").then((module) => ({ default: module.VerifyDrawer })));
 const RolePipelineMiniRail = lazy(() => import("../../assistant/RolePipelineMiniRail"));
@@ -69,8 +81,8 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
     const first = item.plan.tasks[0]?.title ?? t("assistant-tasks.plan_single");
     return { title: item.plan.tasks.length > 1 ? t("assistant-tasks.needs_more", { title: first, count: item.plan.tasks.length - 1 }) : first, kicker: t("assistant-tasks.plan_waiting") };
   }
-  if (item.kind === "message") return { title: [field(item.item, "sender"), field(item.item, "chat")].filter(Boolean).join(" · ") || t("assistant-tasks.task_fallback"), line: field(item.item, "text"), kicker: stateName("needs_you") };
-  if (item.kind === "agent") return item.asks.length ? { title: waitingSessionTitle(item.session), line: cardLine(item.asks[0]), kicker: interactionKicker(item.asks[0]) } : undefined;
+  if (item.kind === "message") return { title: draftSourceLabel(field(item.item, "sender"), field(item.item, "chat")) || t("assistant-tasks.task_fallback"), line: field(item.item, "text"), kicker: stateName("needs_you") };
+  if (item.kind === "agent") return item.asks.length ? { title: waitingSessionTitle(item.session, item.asks[0]), line: cardLine(item.asks[0]), kicker: interactionKicker(item.asks[0]) } : undefined;
   if (item.asks.length) return { title: item.todo.title, line: cardLine(item.asks[0]), kicker: interactionKicker(item.asks[0]) };
   if (!item.approvalElsewhere && ownerDeliveryApproval(item.todo)) {
     const decision = rowDecisionAsk(item.todo, item.decisionDeferred);
@@ -93,6 +105,10 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
     return { title: item.todo.title, line: recheck || taskStoryVerificationLine(item.todo, Date.now()) || ask?.verdict || item.todo.supervision?.reviews?.at(-1)?.note, kicker: t(item.todo.supervision?.acceptance_recheck ? "assistant-brief.recheck_waiting" : "assistant-tasks.review_user_check"), confidence };
   }
   if (ask) return { title: item.todo.title, line: ask.verdict, kicker: ask.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
+  // a question can be answered while the assistant looks at it, so it leads; the words are the opened card's own
+  const cards = heldCards(item);
+  const held = cards.find((ix) => !supervisorHeld(ix)) ?? cards[0];
+  if (held) return { title: item.todo.title, line: cardLine(held), kicker: t(supervisorHeld(held) ? "chat-delegate.supervisor_held" : "chat-delegate.looking") };
   return { title: item.todo.title, kicker: waitsLabel(item.todo, item.status), danger: item.status === "failed" || item.status === "interrupted" };
 }
 
@@ -293,21 +309,42 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
 /** An Agent that belongs to no task, working: one row of In progress that opens its page. */
 function RunningAgentRow({ session, activity }: { session: Session; activity?: BackgroundWork }) {
   const rpgIcons = useRpgRoleIcons();
+  const machines = useStore((s) => s.machines);
+  const shown = useShownManager();
+  const manager = session.manager ?? shown;
+  useNow(60_000, true);
+  const identity = useProgressAgentIdentity({
+    session,
+    machineId: session.machine_id,
+    rolesEnabled: false,
+    manager,
+    machines,
+    hasAgent: true,
+  });
+  const title = sessionTitle(session);
   const detail = backgroundWorkLine(activity) ?? session.activity?.trim();
   return (
-    <button type="button" data-running-agent={`${session.machine_id}/${session.session_id}`} onClick={() => openAgent(session.machine_id, session.session_id)} className="flex w-full min-w-0 items-center gap-3 rounded-control px-2.5 py-2.5 text-left hover:bg-hover">
+    <button type="button" data-running-agent={`${session.machine_id}/${session.session_id}`} onClick={() => openAgent(session.machine_id, session.session_id)} className="flex w-full min-w-0 items-center gap-3 rounded-control px-3 py-2.5 text-left hover:bg-hover">
       {rpgIcons ? (
-        <span className="relative inline-flex shrink-0" data-rpg-avatar-badge="">
+        <span className="relative flex size-7 shrink-0 items-center justify-center" data-rpg-avatar-badge="">
           <rpgIcons.RpgRoleIcon role={rpgIcons.sessionRpgRole(session)} size={20} />
           <span className="absolute -bottom-0.5 -right-0.5 flex rounded-full bg-surface p-[1px] ring-1 ring-surface">
             <StatusMark state="working" size="sm" />
           </span>
         </span>
       ) : (
-        <span className="flex w-4 shrink-0 justify-center"><StatusMark state="working" /></span>
+        <span className="relative flex size-7 shrink-0 items-center justify-center">
+          <CodingAgentAvatar session={identity.avatarSession} size={28} ring="surface" status={{ state: "working" }} machine={identity.machine} decorative />
+        </span>
       )}
       <div className="min-w-0 flex-1">
-        <div className="truncate text-sm font-semibold">{sessionTitle(session)}</div>
+        <div className="truncate text-sm font-semibold" title={title}>{title}</div>
+        <ProgressAgentMetaLine
+          binding={identity.binding}
+          deviceName={identity.deviceName}
+          deviceOffline={identity.deviceOffline}
+          timeText={identity.timeText}
+        />
         {detail && <TaskActivityDetail activity={activity} detail={detail} />}
       </div>
       <span className="max-w-[40%] shrink-0 truncate text-right text-xs text-ink-2">{stateName("working")}</span>
@@ -637,13 +674,9 @@ export function AssistantTrayContents({ tray, id, label, count, openTodos, close
   const foldBackground = useStore((s) => s.assistant?.main_background_folded) !== false;
   const conversations = useStore((s) => s.assistant?.conversations);
   const todos = useStore((s) => s.todos);
-  const useSummaries = useStore((s) => s.features.includes("sessions_list"));
-  const sessionSummaries = useStore((s) => s.sessionSummaries);
-  const sessionsByMachine = useStore((s) => s.sessions);
-  const sessions = useMemo(
-    () => (useSummaries ? sessionSummaries : Object.values(sessionsByMachine).flat()),
-    [useSummaries, sessionSummaries, sessionsByMachine],
-  );
+  const interactions = useStore((s) => s.interactions);
+  const sessions = useStoreRows(assistantSessionRows);
+  const taskLookup = useTaskLookup();
   const plans = useFeed((s) => s.plans);
   const cards = useFeed((s) => s.taskCards[conversation] ?? EMPTY_CARDS);
   const feedItems = useFeed((s) => s.feeds[conversation] ?? EMPTY_FEED);
@@ -653,12 +686,12 @@ export function AssistantTrayContents({ tray, id, label, count, openTodos, close
   const progress = useMemo(() => {
     if (!running) return undefined;
     const input = {
-      running: entries.running, shelved: entries.shelved, roots: entries.runningRoots, plans,
+      running: entries.running, shelved: entries.shelved, roots: entries.runningRoots, plans, lookup: taskLookup,
       todos: manager ? todos.filter((todo) => sameManager(todo.manager, manager)) : todos,
       sessions: manager ? sessions.filter((session) => sameManager(session.manager, manager)) : sessions,
     };
     return { details: partitionRunningDetails(input), steps: buildRowSteps(input) };
-  }, [running, entries.running, entries.shelved, entries.runningRoots, manager, todos, sessions, plans]);
+  }, [running, entries.running, entries.shelved, entries.runningRoots, manager, todos, sessions, taskLookup, plans]);
   const runningDetails = progress?.details;
   const runningRow = (item: RunningTask, queued?: QueuedRunningTask) => (
     <ProgressTaskRow key={item.key} card={item.card} conversation={conversation} activity={item.activity}
@@ -689,7 +722,11 @@ export function AssistantTrayContents({ tray, id, label, count, openTodos, close
     if (!rolePipelineVisibleInDock(todo)) return false;
     return rolePipelineInConversation(todo, conversation, directWaiting, handedOut);
   }) : [];
-  const pipelineNeeds = pipelines.filter(rolePipelineNeedsOwner).length;
+  // A scope-homed, live-asked or task-projected pipeline is counted on its owning tray/tree surface; the dock view
+  // adds no second count. The tray may list the task in its rest/deciding rows without an interaction.
+  const pipelineNeeds = pipelines.filter((todo) => rolePipelineDockOwnsCount(todo,
+    rolePipelineHasLiveDirectAsk(todo, interactions, directUserInteraction) ||
+    waiting.some((item) => item.kind === "task" && item.todo.id === todo.id))).length;
   const pipelineReworks = pipelines.filter((todo) => {
     const state = todo.role_pipeline?.effective_state ?? todo.role_pipeline?.state;
     return state === "rework";

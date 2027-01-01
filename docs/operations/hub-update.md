@@ -325,9 +325,10 @@ program/platform targets, and manifest checksum verification.
 
 The backup checks its settings and storage before pausing writers. Database progress shows completed dumps and the
 cumulative bytes written by `pg_dump`; the final dump size is unknown while it runs.
-Before writing `files.tar.gz`, the helper scans the included trees for regular file counts
-and sizes using the archive exclusions. The archive reports completed files and uncompressed
-file bytes read. Writer resume, program and Node package archiving, and snapshot verification
+At the same time, the file worker counts regular files and bytes under the archive exclusions
+and starts packing. The display stays on database progress until all dumps pass their checks,
+then shows the file worker's current count and uncompressed bytes read. If the archive finished
+first, the file step can already be complete. Writer resume, program and Node package archiving, and snapshot verification
 each have a step, in that order, for both writer coordination modes. Applying a saved version shows the snapshot
 checksum scan and the copy of compressed program and Node packages into staging. The byte
 totals describe each step's inputs. A percentage describes that step's bytes or completed build
@@ -441,8 +442,7 @@ can still overlap the restart. This path does not guarantee interruption-free se
 Link/connector node updates retain their own idle and commit checks; direct SSH deployment instead
 replaces the program and restarts the node, so it can interrupt work. See [node-update.md](node-update.md).
 
-The compile gate runs `npm ci` and `npm run build:development` for Web, generates runtime packages,
-then runs tagged `go build`. Package targets include the Hub's platform and the last known
+The compile gate runs `npm ci`, then runs the Web type check and Pake/Vite build with bounded parallelism, followed by the sub-app builds. It generates runtime packages while dependency installation and Web compilation run, then builds tagged `go build` targets with at most two program/platform workers; compression overlaps the next build. Every build stage and target writes an elapsed-time line to `build.log`. Package targets include the Hub's platform and the last known
 OS and architecture of registered computers and independent assistants across all owners.
 The Hub uses the last handshake for an offline assistant, even if no computer shares its platform.
 Machines on the same platform share `personad` and `persona-node` builds. The Hub builds
@@ -487,15 +487,22 @@ a recovery point in the configured backup folder (the recommended default is
   share one compressed file through a hard link. Stores without hard links receive a copy.
   Both artifact names work independently after copying.
 
-Writers remain paused across **all** database dumps and the file archive. A dump must have its
-PostgreSQL header and pass `pg_restore --list`. Once the helper saves the effective database
+The helper runs the database dumps in order alongside one file archive. Both must finish
+under the same writer pause. A dump must have its PostgreSQL header and pass `pg_restore --list`.
+If either job fails, the helper stops the other before releasing writers. The helper probes
+`pg_dump --compress=zstd:1` with an empty schema selection and the `zstd` command with
+empty input before capture. It uses level-one zstd for custom dumps and six compression
+threads for `files.tar.zst`. Each unsupported codec falls back independently to level-one
+gzip. The helper never retries a failed capture with another codec.
+
+Once the helper saves the effective database
 connections and opens the selected program files, it runs the resume hook or requests and
 waits for the Hub's built-in resume acknowledgement. The open files preserve the selected
 binaries across atomic replacements. Only after writers resume does the backup helper request
-the same nice increment as the build. It then compresses programs, hashes staged data, verifies
-the snapshot, publishes it and applies retention under the snapshot lock. Executables and the
-history archive use level-one gzip to trade some disk space for faster packing.
-Each private snapshot directory is synced, published and verified before cleanup. Credentials
+the same nice increment as the build. It then packs programs with level-one gzip. The helper
+hashes the file archive and compressed programs as it writes them and hashes the finalized
+custom dumps after writers resume. It syncs the private snapshot, fully verifies it once,
+publishes it and applies retention under the snapshot lock. Credentials
 remain inside private config/key backups (0700 directories, 0600 files), never in receipts or
 the API. `database-0.dump` is the Hub; subsequent dumps follow sorted manager config paths,
 then configured extra databases, with identical URLs deduplicated. The archived configuration
@@ -508,10 +515,12 @@ their own configured URLs. A stale URL cannot replace the named manager database
 Protect these snapshots like the original data. New snapshots record `backup_policy_version` and
 `backup_scope` in `manifest.json`. The current helper accepts earlier snapshots without those fields.
 
-Only verified directories with this helper's exact name and ownership manifest are rotated,
-oldest timestamp/name first, retaining the newest **three** by default (the **Snapshots to
-keep** setting, 1–50, replaces that count). Unknown directories, changed manifests, symlinks,
-additional user files, damaged archives and other backup systems are left alone. A
+Rotation keeps the newest **three** snapshots by default, ordered by timestamp and name
+(the **Snapshots to keep** setting accepts 1–50). It checks the directory name, manifest
+owner, ID, schema, exact inventory and nonempty regular files. It skips links, extra entries
+and files with change times later than publication. It does not read payloads. Silent corruption
+that leaves this metadata intact can only be detected by a full verification. Applying a backup
+and extracting history both require that full check. A
 failed/incomplete snapshot is not counted and removes no valid recovery point. Cleanup failure
 stops adoption; it can temporarily leave more valid snapshots than the configured count rather
 than discard recovery evidence. The API retains the last snapshot/rotation receipt; the Web selector
@@ -569,7 +578,11 @@ Serving continues on the confirmed build.
 
 1. Disable development automation. Stop every data writer and the Hub through their original
    service controls (including its socket/edge), and preserve the failed attempt's markers/logs.
-2. Verify the chosen snapshot offline:
+2. Verify the chosen snapshot offline. For `files.tar.zst` use a current helper with `zstd`
+   on the recovery computer's path. Older helpers require exactly `files.tar.gz` in the
+   manifest, so they skip zstd history snapshots during listing and rotation and refuse to
+   prepare them. The capture policy version describes file selection and stays unchanged.
+   The current helper also reads older gzip snapshots. Run
    `python3 server/internal/update/webdev.py verify /absolute/path/to/snapshot-<id>`.
    Do not continue on a failed checksum or archive check.
 3. Extract history offline with
@@ -586,8 +599,8 @@ Serving continues on the confirmed build.
    dangling links, link chains and links used as parent directories.
    `manifest.json` maps `root-0`, `root-1`, etc. to their original roots.
    Inspect the archived configs privately to identify each database. Restore the dumps with
-   `pg_restore` into fresh, empty databases, using a private `PGSERVICE`/`PGPASSFILE`; then select
-   those databases in the restored configuration. Preserve the failed databases until recovery
+   a compatible `pg_restore` (including zstd support for zstd dumps) into fresh, empty databases,
+   using a private `PGSERVICE`/`PGPASSFILE`. Then select those databases in the restored configuration. Preserve the failed databases until recovery
    is confirmed. Put the matching config, encryption keys, history and attachments back together.
 4. Decompress the snapshot's `program-*.gz` files to the recorded program paths, verifying
    their native hashes in `manifest.json`. Restore each saved Node artifact from the manifest's
@@ -832,7 +845,7 @@ run and let its sole runtime owner decide a subsequent explicit retry.
 
 A Hub-only edge switch may proceed while sessions on proven resident nodes or remote herdr, herdr-core or Orca hosts
 run: their processes belong to the terminal host (Orca's terminals to the Orca app) and survive the transport reconnect
-(`hub/selfupdate_install.go` `updateBusy`).
+(`hub/selfupdate_check.go` `updateBusy`, via `hub/updateprogram/activity.go`).
 Local and unknown/direct assistant sessions still wait for idle. Fleet upgrades
 retain the conservative wait for every working session.
 
@@ -843,7 +856,7 @@ releases retain their separate publishing workflow.
 ## Implementation progress
 
 - **Step 1 (one binary and a version manifest) done** (the "Current state" below this section describes things before work started):
-  - User skills out of the binary; built-in skills stay embedded: `internal/assistantskills/builtin` holds the five redistributable built-in skills (`persona-work`, `persona-office`, `persona-settings`, `persona-views`, `persona-machine-ops`), embedded into every release binary; node runs `Sync` every time it starts the assistant: it links the user's skills in `~/.persona/skills/`,
+  - User skills out of the binary; built-in skills stay embedded: `internal/assistantskills/builtin` holds the four redistributable built-in skills (`persona-work`, `persona-settings`, `persona-views`, `persona-machine-ops`; `persona-office` moved to the optional official `office` extension in #49307), embedded into every release binary; node runs `Sync` every time it starts the assistant: it links the user's skills in `~/.persona/skills/`,
     deletes broken links, and automatically moves skills an older version installed into the assistant directory (`TestSyncMovesTheOldCopy`); the gate command only appears when a skill that carries it exists (`TestGatedCommandOnlyWithTheSkill`);
     without it, the assistant's CLAUDE.md only covers MCP's `lark_*` (golden `assistant_claude_md.bare`); the hub asks node via `skills.list`;
     `GET /api/v1/skills` is the read-only list for the App. The copy of the Lark gateway skill was moved under the repo's `skills/` at the time (#1571 deleted that copy and its sync script; the skill is now provided by the Lark extension).
@@ -869,9 +882,9 @@ releases retain their separate publishing workflow.
   - `GET /api/v1/health` returns `{ok, version, features}`; the WebSocket `hello` carries `server_version`;
   - when a node's version differs from the hub's, the machine list marks it and offers **Redeploy** (`devices/deploy.go`, using binaries in `~/.persona/bin/nodes/` on the hub machine).
 - The full/public build difference described during the rollout no longer exists:
-  - the interim full build embedded the non-redistributable Lark gateway skill with `go:embed` (`internal/assistantskills`, copied from upstream) and installed it from `node/larkgate_env.go`;
+  - the interim full build embedded the non-redistributable Lark gateway skill with `go:embed` (`internal/assistantskills`, copied from upstream) and installed it from `node/larkgate/approval/launch.go`;
   - the public build did not include it;
-  - the embedding difference was removed when the full/public split was dropped (`files_public.go` / `files_bundled.go` merged into one embed); #1571 later deleted the interim Lark copy and its sync script, and the Lark skill is now provided by the Lark extension. One embed carries the five redistributable built-in skills in every build (`TestOneBuild`). The `public` build tag survives only as a marker for the privacy scan, not as a skill difference.
+  - the embedding difference was removed when the full/public split was dropped (`files_public.go` / `files_bundled.go` merged into one embed); #1571 later deleted the interim Lark copy and its sync script, and the Lark skill is now provided by the Lark extension. One embed carries the four redistributable built-in skills in every build (`TestOneBuild`). The `public` build tag survives only as a marker for the privacy scan, not as a skill difference.
 - Publishing: `publish.sh` builds the public build for four platforms, gzips them and, together with `SHA256SUMS` and `VERSION`, uploads them with wrangler to `dl/` under `publish.site_url` (Cloudflare Workers static assets),
   keeping only the latest version. wrangler uses an OAuth login that expires after about an hour, so it cannot run unattended.
 - `install.sh` only installs the binary (`~/.persona/bin/personad`), not a service; the resulting hub machine has no `~/.persona/bin/nodes`, so tapping **Redeploy** on the public build fails.
@@ -883,7 +896,7 @@ releases retain their separate publishing workflow.
 
 ## Principles
 
-1. **Only one binary**: user and extension skills live outside the binary; the five registered redistributable built-in skills are embedded in the one release build, and every hub (ours included) runs the same build and can update automatically.
+1. **Only one binary**: user and extension skills live outside the binary; the four registered redistributable built-in skills are embedded in the one release build, and every hub (ours included) runs the same build and can update automatically.
 2. The user's skills live in their own space, and updates never touch them.
 3. The publisher releases manually (`publish.sh`); each hub (ours included) updates itself when idle, then updates its own nodes only when `auto_update_nodes` is explicitly enabled. When a change on `main` is urgently needed, it can be deployed directly and will not be downgraded by an older public release.
 4. Check sha256 before installing and have the new binary self-test; if any step fails, the current binary is left alone.
@@ -901,7 +914,7 @@ releases retain their separate publishing workflow.
   1. For each skill under `~/.persona/skills/`, create a symlink at `<assistant dir>/.claude/skills/<name>`.
      When the user edits a skill, it takes effect the next time the assistant starts; Claude Code only reads skill files, so symlinks are fine.
   2. Delete links that point into `~/.persona/skills/` but whose target is gone; real directories the user placed directly in `.claude/skills/` are not touched.
-  3. Built-in skills shipped in the binary (the five `Redistributable` skills listed above) are still copied in by version stamp; a same-named skill in the user space wins.
+  3. Built-in skills shipped in the binary (the four `Redistributable` skills listed above) are still copied in by version stamp; a same-named skill in the user space wins.
   4. The gate command is only put on PATH when a skill that carries it is installed; the section about it in the assistant's prompt (`prompts/assistant/claude_md.md`) is also only written in when it is installed.
 - **Migration**: two ways, each done only once.
   - **Automatic**: when node starts the assistant, each real directory under `<assistant dir>/.claude/skills/` installed by an old personad (with a `.persona-skills` version stamp next to it) that has no same-named entry in `~/.persona/skills/` yet
@@ -1293,7 +1306,7 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
      before that point uses the saved preimages to recover the previous program set. Update history and bad versions live in Postgres.
 4. **Wait for idle** (check every 30 seconds; also do not restart while redeploying a machine): automatic and manual are the same: **restart only when the assistant and every Agent are idle**, with no time-of-day restriction (user, 2026-11-02).
    - Idle = no session working or waiting for the user's answer (both assistant chats and Agents in herdr count). If they never become idle, never install; keep the download ready.
-   - A chat that waits only on the assistant's `ask_user` cards asked without waiting (`wait: false`, or a question that let go of its turn) or on persistent exact owner-action batch/item proposals is idle for this: no turn waits on those cards and restart recovery restores them, so they do not hold the update (`hub/selfupdate_install.go` `updateBusy`, #7392, #30725; `docs/assistant/assistant.md`, "Asking without holding the turn"). A running turn, a blocked terminal, any other card of that chat, or a card the hub was not shown still holds it.
+   - A chat that waits only on the assistant's `ask_user` cards asked without waiting (`wait: false`, or a question that let go of its turn) or on persistent exact owner-action batch/item proposals is idle for this: no turn waits on those cards and restart recovery restores them, so they do not hold the update (`hub/selfupdate_check.go` `updateBusy`, via `hub/updateprogram/activity.go`, #7392, #30725; `docs/assistant/assistant.md`, "Asking without holding the turn"). A running turn, a blocked terminal, any other card of that chat, or a card the hub was not shown still holds it.
    - For a manual update, the App shows "what is still busy" (which chats, on which machine), and offers **Update Now** in a second confirmation:
      the confirmation states, "This interrupts anything waiting on the hub (the assistant's current turn, uploads in progress, terminal connections). Agents in herdr aren't affected and reconnect on their own."
      After confirmation, skip waiting for idle; all other steps (verification, rollback) stay the same.
@@ -1309,13 +1322,25 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
      Carry the socket passed by systemd along (`LISTEN_FDS`, `osproc.ExecKeepingListeners`; this step used to be missing, so the new process failed because the port was occupied);
      restart under the same process id, without relying on the service manager.
    - The local node is a child process of the hub and exits with it; the new hub starts it with the new binary. It runs as the `personad` beside the manager's program (or as that program when no `personad` of its build is there), and as `persona-node` only when one of the new build is beside it, which the update does not put there ([../server/server.md](../server/server.md) ("Programs")).
-7. **Confirm**: on startup the new hub sees `pending.json`; success requires all three conditions below (delete pending, write update history, broadcast "Updated to …"):
-   - HTTP is up;
-   - The database is connected;
-   - Every machine that was online before restart reconnects within 2 minutes (offline machines do not count).
+7. **Confirm an ordinary update.** Once HTTP is up, the database answers and any required built-in manager handover
+   has succeeded, the new Hub confirms immediately if all computers listed as online in `pending.json` are back.
+   Ignore removed computers. A warm start alone does not count as a reconnection.
+
+   If some are still away at **2 minutes**, the same health checks must pass and at least one computer from that
+   list must be connected for each connection type in the list. Use the manager's current report, or the configured
+   type until the first report. An empty type means SSH. A local connection proves only that local connections work.
+   A computer that was offline before the restart does not count.
+   - If every type works, the Hub logs which computers are still away and records a successful update.
+   - If a whole type is missing, even when it has just one computer, the Hub rolls back. The reason lists the
+     computers in those missing groups. The restored Hub marks the build and, for a development update, the commit
+     as bad. Database and built-in manager failures still trigger rollback independently.
+
+   The Hub claims confirmation by renaming `update/pending.json` to `update/development/adopting.json` before publishing node
+   packages or writing history. A restart before the rename repeats the checks. After the rename, the installed build resumes
+   the remaining work. If the watchdog or edge claimed the marker first, confirmation stops.
+
    After confirmation cleanup, a local slot checks every 30 seconds for idle before [refreshing the replaced edge](hub-restart.md#blue-green-switching-the-hubs-edge-internalhubedge).
-   An ordinary confirmation still deletes `pending.json` first and keeps no record of the work after it. This version already reads
-   such a record (below), so that a later one can start writing it.
+   An offline computer can delay that refresh without holding up confirmation or node updates.
    This separate handoff never uses the earlier **Update Now** override. The replacement edge advertises its own controlled cutover protocol.
 
    **Finishing record**: `update/development/adopting.json` with `install_complete: true` and either no `controlled_attempt` or one
@@ -1323,7 +1348,7 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
    its attempt is still `committed`, the same file belongs to an update that waits for *confirmation*, and only confirming may go on.
    - The build it installed takes the work up when it starts and at every update check. One goroutine does it at a time.
    - The packages can be published again without a change, and the history keeps one entry per installation (source, build, commit
-     and start time). The file goes last, and `<build>/` only after it.
+     and start time). The hub removes the record before deleting `<build>/`. A restart between those steps prunes the downloads.
    - If publishing a release's packages, saving the history or removing the file fails, the file and `<build>/` stay, and the update
      status shows the reason until a later try succeeds. A development build whose packages fail is recorded with that reason and
      finished, because the next development build brings its own.
@@ -1331,7 +1356,8 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
      finishes without them, and a newer release can be installed.
    - Until the file is gone, new updates, `hub switch`, `deploy.sh`, a Manager that follows the Hub's programs and the conversion of
      reused tools all wait, whatever the file says (`update.AdoptionUnresolved`). A file for another build is never finished or removed
-     automatically.
+     automatically. Finish on the installed build before switching back. A release predating #42718 cannot recognize an
+     ordinary finishing record, even though its presence still blocks a switch.
 8. **Rollback**, two layers:
    - **The new process itself**: if conditions are not met within 2 minutes, or startup count exceeds 3 (repeated crashes under a service manager), replace with `.prev` and `exec` it.
      If the startup count cannot be written to `pending.json` (disk full, read-only, wrong directory owner), roll back immediately too: without a stored count, repeated crashes can never reach 3 (#2613).
@@ -1347,12 +1373,17 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
      - Under systemd (with `INVOCATION_ID`) or launchd: restore `.prev`, kill the main process, and let the service manager start the old binary;
      - Without a service manager: after restoring it, start the old hub in the background with the original arguments, as the program it ran as (`run` in `pending.json`, else `target`).
      - It signals the hub only while the hub is still its parent process (SIGTERM, then SIGKILL after 10 seconds if it is still there): once the hub has exited, its pid may belong to another process.
-     - Before restoring anything it claims the marker by renaming `pending.json` to `pending.json.watch`. A confirm that removed the marker first (while the last health check was still out, or timed out) ends the watchdog with nothing undone; a confirm that finds it already claimed records nothing and leaves the update to the watchdog. If the restore fails, the marker goes back. A marker it cannot rename (an update directory that is read-only or has the wrong owner, where a confirm cannot remove it either) does not stop it: it goes back without the claim. A watchdog that dies while it holds the claim (power loss, or a stop of the hub unit: under systemd it shares the hub's cgroup) leaves `pending.json.watch`; the hub's next start renames it back to `pending.json` and handles the update as usual.
+     - Before restoring anything it claims the marker by renaming `pending.json` to `pending.json.watch`. If confirmation moved the marker while the last health check was outstanding, the watchdog exits without restoring anything. If the restore fails, the marker goes back. A read-only update directory or wrong owner can prevent both sides from renaming the marker. In that case the watchdog goes back without the claim. If the watchdog dies while holding the claim, the next hub start renames `pending.json.watch` back to `pending.json` and handles the update as usual.
    - After rollback, record this build number in the **bad-version** list: automatic updates no longer try it and wait for a newer version. The user can still install it manually; the App says, "This version failed to start last time and was rolled back."
 9. **Update nodes along with it (only with `auto_update_nodes: true`)**:
    - After the hub confirms success, run `deploy.go` for each online machine with a different version (push binary, restart the persistent node, wait for it to reconnect), one at a time;
    - Keep the failure reason for machines that fail; it does not affect the hub. If an old node does not support the update protocol, ask for one local upgrade first;
-   - SSH / tailcat keep their original deploy path; Persona Link active / passive connections and nodes forwarded by member hubs update through existing RPC, with local rollback and reconnect confirmation. Offline Link machines store their target in Postgres and resume on their next connection; old targets stop when the hub version changes. See [node-update.md](node-update.md).
+   - SSH / tailcat keep their original deploy path. Active and passive Persona Link connections and nodes forwarded by
+     member hubs use the existing RPC flow with local rollback and reconnect confirmation. The manager can queue a
+     target for an offline Link computer in Postgres. Old targets stop when the Hub version changes.
+   - When a computer returns, the manager resumes a pending update and checks for a different build even if the
+     computer missed the initial fleet check. The usual package and automatic update rules still apply.
+     See [node-update.md](node-update.md).
 10. **History**: one record per update (automatic or manual): from/to versions, start and end times, result (updated / rolled back with reason / failed with reason), automatic or manual.
     Stored in Postgres (`hub_update_history` in settings, most recent 50 records kept).
 
@@ -1478,6 +1509,16 @@ the rollback files. Use the Hub update flow for a candidate that requires a cuto
 
 ### Opt-in Hub preflight
 
+During an online database preflight, the running Hub logs a warning if filling its pools alongside the other
+open connections would leave no ordinary PostgreSQL slot for another client. For a child Manager with a named
+database on the same server, it also compares the combined pool limits with the usable slots. The two estimates
+are separate because the open connections can already include the Manager. A separate service or database URL
+contributes only through actual connections on this server.
+
+Check `max_connections`, reserved slots and pool overrides before switching. Allow room for backups and overlapping
+processes. This diagnostic uses the running build's limits. It cannot predict a candidate's new pool sizes.
+Missing statistics do not block updates, and the check never changes database settings or the upgrade verdict.
+
 Every new release declares at least `{"format": 1}` so the candidate can prove database write compatibility.
 Release contributors set the Hub protocol and client floors in `server/internal/proto/proto.go` only. The release
 command writes both floors, including zero, and `release verify` checks the manifest against the compiled contract.
@@ -1517,7 +1558,16 @@ program, missing PostgreSQL client tools, or unverified backup space or restore 
 legacy database. The installer reads the active database identities and, for a moved built-in Manager, the
 corresponding `MovedIn` and `MovedOut` records. The candidate dumps each affected database once, regardless of how many
 generations it crosses. The PostgreSQL role needs permission to create and rename the selected databases on the primary, and
-the Hub machine needs `pg_dump`, `pg_restore`, and `psql`.
+the Hub machine needs `pg_dump`, `pg_restore`, and `psql`. The controlled dump uses
+`pg_dump --compress=zstd:1`. The pre-update compatibility check runs a metadata-only dump with that
+compression against every affected database before writers stop, so a client that is missing, older
+than the server, or built without zstd is blocked before any downtime. Homebrew's `libpq` formula is
+built without zstd; on a machine where PostgreSQL runs in Docker, install a full client package such as
+`postgresql@18` instead. Take `pg_restore` from the same installation: the check covers `pg_dump` only, and the manual
+restore command has to read the zstd archive. `pg_dump` may be newer than the server but must not be older (the server
+itself is PostgreSQL 16 or newer). If a client is unusable despite the check, the dump fails with a
+compression-algorithm or server-version error before `may_commit`, no controlled migration starts, and
+the previous programs remain available for rollback.
 
 ### Stopped database backup and recovery
 

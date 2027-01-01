@@ -170,8 +170,23 @@ func cloneMCPTools(tools []MCPToolItem) []MCPToolItem {
 	return out
 }
 
+// HostMCPToolEnabled mirrors the effective manifest for a host-managed offer: a contribution switched off in the
+// extension details must remove its host offer too, even though the host declaration is not read from that manifest.
+// A stored disable key applies only while the installed full manifest still declares the item; a key left behind by an
+// upgrade that removed the item has no effect (docs/extensions/extensions.md "Turning contributions on and off").
+func (p *Extension) HostMCPToolEnabled(name string) bool {
+	if p == nil {
+		return false
+	}
+	if p.Full == nil || !slices.Contains(p.Full.Items("mcp_tools"), name) {
+		return true
+	}
+	return !slices.Contains(p.Record.DisabledContributions,
+		ContributionKey("mcp_tools", name))
+}
+
 // MCPToolPrefix is what each of an extension id's tools' names starts with: the id without '-' and then '_'
-// (example-notes -> examplenotes_). The hub's own tools never start with an installed extension's prefix.
+// (example-notes -> examplenotes_). Only a host-designated owner can share a reserved family.
 func MCPToolPrefix(id string) string { return strings.ReplaceAll(id, "-", "") + "_" }
 
 // checkMCPTools are the mcp_tools rules that read the rest of the manifest (Validate): every name starts with the
@@ -190,7 +205,7 @@ func (m *Manifest) checkMCPTools() []error {
 		switch {
 		case !ok || rest == "":
 			errs = append(errs, fmt.Errorf("contributes.mcp_tools: %s: the tool's name must start with the extension prefix %s and have at least one more character", name, prefix))
-		case compat.MCPToolIdentity(name) != name || compat.Tool(name) != name || compat.LegacyTool(name) != name:
+		case compat.MCPToolIdentity(name) != name || name == "persona_settings" || name == "ask_persona":
 			errs = append(errs, fmt.Errorf("contributes.mcp_tools: %s is the name of one of the hub's tools or an older name", name))
 		}
 	}
@@ -320,37 +335,72 @@ func MCPToolFamily(name string) string {
 	return name + "_"
 }
 
-// hostManagedTool reports whether the composition owns toolID as a host-managed
-// offer for extensionID. A nil callback denies every manifest declaration of a
-// reserved name, preserving the hub-ownership rule for ordinary packages.
-func (r *Registry) hostManagedTool(extensionID, toolID string) bool {
-	return r.HostManagedTool != nil && r.HostManagedTool(extensionID, toolID)
+// hostClaims reports whether the composition allows m to declare a reserved contribution id under point, for a
+// verified successor or a host-managed offer. A nil callback denies every reserved declaration, preserving the
+// hub-ownership rule for ordinary packages.
+func (r *Registry) hostClaims(m *Manifest, source Source, official bool, point, id string) bool {
+	return r.HostClaim != nil && r.HostClaim(m, source, official, point, id)
 }
 
-// mcpToolFamilyClashes refuses every mcp_tools id whose family is the family of a name the hub reserved under
-// mcp_tools (the hub's own prompts.ToolNames and explicit reservations): an extension id kb declaring kb_newthing when
-// the hub has kb_search, or an extension id ask declaring ask_more beside ask_user. The exact-name reservation in
-// conflictsCandidates already refuses the name itself; this catches the family. Callers hold r.mu, as the
-// surrounding reserved-id check does.
-func (r *Registry) mcpToolFamilyClashes(m *Manifest) []error {
+// Use the next UTC day after the protected-space dispatch gate as a conservative
+// rollout boundary. Raise it to the first published build with both gates if later.
+// Keep this in sync with PROTECTED_TOOLS_BUILD in scripts/extensions/hub_tools.py.
+const protectedToolsBuild = 202612310000
+
+// CheckProtectedToolEngines requires a real lower bound, even on development
+// builds. Testing one older build would also accept an upper-bound-only range.
+func CheckProtectedToolEngines(m *Manifest) error {
+	r, err := ParseRange(m.Engines.Persona)
+	var floor int64
+	for _, b := range r.bounds {
+		if b.op == ">=" {
+			floor = max(floor, b.n)
+		}
+	}
+	if err != nil || floor < protectedToolsBuild || !r.Allows(floor) {
+		return fmt.Errorf("mcp_tools: protected tools require a nonempty engines.persona range starting at >=%d or later", protectedToolsBuild)
+	}
+	return nil
+}
+
+// A validated manifest's tools all have the same id-derived prefix. Only a
+// host offer for this exact package in that family can open it to new names.
+// Check the full manifest at install and restore, before applying switches.
+func (r *Registry) mcpToolFamilyClashes(m *Manifest, source Source, official bool) []error {
+	ids := m.Items("mcp_tools")
+	if len(ids) == 0 {
+		return nil
+	}
 	reserved := r.reserved["mcp_tools"]
-	var errs []error
-	for _, id := range m.Items("mcp_tools") {
-		// The host-managed owner may declare its own reserved tool names for older
-		// managers; the offer seam deduplicates them and other extensions still
-		// cannot claim the family.
-		if r.hostManagedTool(m.ID, id) {
+	family := MCPToolFamily(ids[0])
+	clash := ""
+	owner := false
+	for name := range reserved {
+		if MCPToolFamily(name) != family {
 			continue
 		}
-		family := MCPToolFamily(id)
-		clash := ""
-		for name := range reserved {
-			if MCPToolFamily(name) == family && (clash == "" || name < clash) {
-				clash = name // deterministic message: the first reserved name in the family
-			}
+		if clash == "" || name < clash {
+			clash = name
 		}
-		if clash != "" {
+		if family == MCPToolPrefix(m.ID) && r.hostClaims(m, source, official, "mcp_tools", name) {
+			owner = true
+		}
+	}
+	if clash == "" {
+		return nil
+	}
+	// Retain the pre-gate host-only compatibility shape. A mixed manifest
+	// cannot use the exemption, even if the duplicate is switched off.
+	floorErr := CheckProtectedToolEngines(m)
+	var errs []error
+	for _, id := range ids {
+		if floorErr != nil && r.hostClaims(m, source, official, "mcp_tools", id) {
+			continue
+		}
+		if !owner || reserved[id] != "" || r.hostClaims(m, source, official, "mcp_tools", id) {
 			errs = append(errs, fmt.Errorf("mcp_tools: %q starts like the hub's own tools (%s)", id, clash))
+		} else if floorErr != nil {
+			errs = append(errs, fmt.Errorf("mcp_tools: %q starts like the hub's own tools (%s): %w", id, clash, floorErr))
 		}
 	}
 	return errs

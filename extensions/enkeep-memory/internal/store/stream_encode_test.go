@@ -129,9 +129,10 @@ func buildFullSyntheticState() *State {
 				Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/team-alpha", Day: "2026-11-28", N: 1, Speaker: "user-a", Who: entry.WhoSelf, Quote: "check < & > first"}},
 			},
 		},
-		Tombstones:  []entry.Tombstone{{Facet: entry.World, Key: "old-fact", Text: "removed fact", At: "2026-11-25T00:00:00Z"}},
-		Types:       map[entry.Facet][]entry.TypeDef{entry.Judgement: {{Name: "deploy", Origin: "seed", Seen: 5}}},
-		RulesMerged: "sig-rules-1",
+		Tombstones:    []entry.Tombstone{{Facet: entry.World, Key: "old-fact", Text: "removed fact", At: "2026-11-25T00:00:00Z"}},
+		WrongLineages: []entry.LineageTombstone{{EvidenceIDs: []string{"fixture-entry"}, TextFingerprint: "rejectedline", NearScope: "fixture-scope"}},
+		Types:         map[entry.Facet][]entry.TypeDef{entry.Judgement: {{Name: "deploy", Origin: "seed", Seen: 5}}},
+		RulesMerged:   "sig-rules-1",
 		Contacts: map[string]*entry.Contact{
 			"person:synth-1": {Person: "person:synth-1", Name: "user-a", Aliases: []string{"ua"}, Ties: map[string]int{"dm": 5}, Score: 42, First: "2026-11-01", Last: "2026-11-28"},
 		},
@@ -158,8 +159,8 @@ func buildFullSyntheticState() *State {
 		ForgetEpoch:             2,
 		ForgottenSources:        map[string]uint64{"orchard": 2},
 		AuthoritativeReadEpochs: map[string]uint64{"chats/garden-club@2026-11-28": 2},
-		SessionBackfillVersion:  1,
 		ProvenanceCacheVersion:  1,
+		DomainRelabelVersion:    1,
 	}
 }
 

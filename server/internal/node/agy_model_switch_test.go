@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -171,8 +173,8 @@ func TestAgyPaneSwitchGuardsAndRefusals(t *testing.T) {
 		seedAgents(t, n, f, a)
 		f.setScreens(agyTestPane, agySwitchIdleScreen, agySwitchIdleScreen)
 		_, err := request(t, n, "session.modes", map[string]any{"session_id": agyTestRow, "model": "gemini-4-neon-medium"})
-		if refusalCode(err) != notDelivered {
-			t.Fatalf("busy err = %v, want %s", err, notDelivered)
+		if refusalCode(err) != termflow.NotDelivered {
+			t.Fatalf("busy err = %v, want %s", err, termflow.NotDelivered)
 		}
 		if got := f.trace("agent.prompt"); len(got) != 0 {
 			t.Fatalf("typed into busy pane: %v", got)
@@ -406,8 +408,8 @@ func TestAgyCatalogForNamedLauncherRuntime(t *testing.T) {
 			},
 		},
 	})
-	waitFor(t, "agy-work runtime registered", func() bool { return n.runtimes.launcherRuntime("agy-work") != nil })
-	waitFor(t, "other-cli runtime registered", func() bool { return n.runtimes.launcherRuntime("other-cli") != nil })
+	waitFor(t, "agy-work runtime registered", func() bool { return n.runtimes.LauncherRuntime("agy-work") != nil })
+	waitFor(t, "other-cli runtime registered", func() bool { return n.runtimes.LauncherRuntime("other-cli") != nil })
 
 	// Seed shared global CLI catalog with different efforts for shared-model.
 	withAgyCatalog(t, []proto.AgentModel{
@@ -486,7 +488,7 @@ func TestAgyPaneUnsuffixedModelEffortSwitchAndRetention(t *testing.T) {
 			t.Fatalf("prompts = %v, want [/model claude-opus-4-6-thinking /effort high]", prompts)
 		}
 
-		// 2. Unsuffixed model with no DefaultEffort whose prior n.modes[id].Effort matches requested effort ("high") must still send /effort high.
+		// 2. Unsuffixed model with no DefaultEffort whose prior recorded effort matches requested effort ("high") must still send /effort high.
 		prompts = nil
 		if _, err := request(t, n, "session.modes", map[string]any{"session_id": agyTestRow, "model": "claude-sonnet-4-6", "effort": "high"}); err != nil {
 			t.Fatalf("switch unsuffixed prev-effort model: %v", err)
@@ -504,15 +506,11 @@ func TestAgyPaneUnsuffixedModelEffortSwitchAndRetention(t *testing.T) {
 		n.noteWorkAgent(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost), agyTestPane, agyTestRow, home, agyAgent, agyAgent, "gemini-4-neon-high", "high", agyStartMode(""))
 
 		// Seed a runtime-backed conversation row so agyTranscriptModel, listSessions, and agyPaneSessionInfo observe live model transitions.
-		n.runtimes = newRuntimeRegistry()
-		h := n.runtimes.add(nil)
-		h.mu.Lock()
-		h.hello = runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}
-		h.ready = true
-		h.mu.Unlock()
+		n.runtimes = newRuntimeDir()
+		h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent})
 		setTranscriptModel := func(model string) {
 			t.Helper()
-			n.runtimes.setSessions(h, normalizeRuntimeSessions(h, []proto.Session{{SessionID: agyAgent + "-" + agyTestID, Cwd: home, Model: model, Status: proto.StatusIdle}}))
+			n.runtimes.SetSessions(h, normalizeRuntimeSessions(h, []proto.Session{{SessionID: agyAgent + "-" + agyTestID, Cwd: home, Model: model, Status: proto.StatusIdle}}))
 		}
 		setTranscriptModel("gemini-4-neon-high")
 
@@ -598,7 +596,7 @@ func TestAgyPaneBypassRefusalAndStateAlignment(t *testing.T) {
 				t.Fatalf("request %v: err = %v, want %s", req, err, proto.CodeModesUnsupported)
 			}
 		}
-		if calls := f.trace("agent.prompt", "pane.send_keys", "pane.send_input"); len(calls) != 0 {
+		if calls := f.trace("agent.prompt", "pane.send_keys", "pane.send_input", "pane.send_text"); len(calls) != 0 {
 			t.Fatalf("bypassPermissions refusal still interacted with pane: %v", calls)
 		}
 		row := byID(listSessions(t, n))[agyTestRow]
@@ -639,7 +637,7 @@ func TestAgyPaneBypassRefusalAndStateAlignment(t *testing.T) {
 		screenText := agySwitchIdleScreen
 		f.setScreens(agyTestPane, screenText, screenText)
 		f.after(func(c herdrCall) {
-			if c.Method == "pane.send_keys" {
+			if c.String() == shiftTab(agyTestPane) {
 				if screenText == agySwitchIdleScreen {
 					screenText = planScreen
 				} else {

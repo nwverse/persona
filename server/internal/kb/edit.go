@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,6 +37,9 @@ func (e *Engine) ObserveChanges() {
 
 func (s *Store) notify(kind, id, what string) {
 	s.bumpMutationVersion()
+	if what == "metadata" {
+		s.reads.invalidate(kind)
+	}
 	if kind == KindProject || kind == KindChat {
 		s.invalidatePrompt()
 	}
@@ -94,6 +98,163 @@ func (s *Store) putEntityWithWhat(kind, id string, v any, t *Tagging, manual boo
 func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool, overlay func(incoming, current map[string]json.RawMessage), replay ...replayMetadataEdit) (err error) {
 	_, err = s.putEntityOverlayWithWhat(kind, id, v, t, manual, "metadata", overlay, replay...)
 	return err
+}
+
+// createProjectEntity writes a brand-new project meta.json under metaMu without replacing an
+// existing file, stamping the create operation marker into the same metadata payload. If the
+// file already carries this op_id's create marker, it recognizes the prior first write and
+// leaves the current metadata untouched.
+func (s *Store) createProjectEntity(p *Project, opID, payloadSum string) (created bool, err error) {
+	if s.readOnly {
+		return false, ErrReadOnly
+	}
+	s.metaMu.Lock()
+	defer func() {
+		s.metaMu.Unlock()
+		if err == nil && created {
+			s.notify(KindProject, p.Slug, "metadata")
+		}
+	}()
+	path := s.entityPath(KindProject, p.Slug)
+	current := map[string]json.RawMessage{}
+	exists, err := readRegularJSONStrict(path, &current)
+	if err != nil {
+		return false, err
+	}
+	if exists {
+		match, merr := matchProjectCreateMarker(current, opID, payloadSum, false)
+		if merr != nil {
+			return false, merr
+		}
+		switch match {
+		case createMarkerMatched:
+			raw, _ := json.Marshal(current)
+			restoreWrittenEntity(raw, p)
+			p.Persisted = true
+			return false, nil
+		case createMarkerPayloadConflict:
+			return false, ErrReplayPayloadConflict
+		default:
+			return false, projectExistsErrorFromFields(p.Slug, current)
+		}
+	}
+	incoming := protectedEntity(p, &p.Tagging, current, true)
+	if err := markProjectCreateOp(incoming, opID, payloadSum); err != nil {
+		return false, err
+	}
+	after, err := json.Marshal(incoming)
+	if err != nil {
+		return false, err
+	}
+	if err := writeJSONExclusive(path, incoming); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			existing := map[string]json.RawMessage{}
+			found, rerr := readRegularJSONStrict(path, &existing)
+			if rerr != nil {
+				return false, rerr
+			}
+			if found {
+				match, merr := matchProjectCreateMarker(existing, opID, payloadSum, false)
+				if merr != nil {
+					return false, merr
+				}
+				switch match {
+				case createMarkerMatched:
+					raw, _ := json.Marshal(existing)
+					restoreWrittenEntity(raw, p)
+					p.Persisted = true
+					return false, nil
+				case createMarkerPayloadConflict:
+					return false, ErrReplayPayloadConflict
+				default:
+					return false, projectExistsErrorFromFields(p.Slug, existing)
+				}
+			}
+		}
+		return false, err
+	}
+	s.bumpMutationVersion()
+	s.bumpCountsVersion()
+	restoreWrittenEntity(after, p)
+	p.Persisted = true
+	created = true
+	return true, nil
+}
+
+func writeJSONExclusive(p string, v any) error {
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileExclusive(p, append(raw, '\n'))
+}
+
+// writeFileExclusive creates p with data without replacing an existing file. It stages a synced
+// temporary file in the same directory and links it into place so a crash mid-write never leaves
+// a partial file and an existing target fails with fs.ErrExist.
+func writeFileExclusive(p string, data []byte) error {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, filepath.Base(p)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer func() { _ = os.Remove(tmp) }()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Link(tmp, p); err != nil {
+		if errors.Is(err, errors.ErrUnsupported) {
+			return writeFileCreateExcl(p, data)
+		}
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+func writeFileCreateExcl(p string, data []byte) error {
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(p)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(p)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(p)
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(p)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, manual bool, what string, overlay func(incoming, current map[string]json.RawMessage), replay ...replayMetadataEdit) (written bool, err error) {
@@ -190,11 +351,17 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 		}
 	}
 	if kind == KindProject && exists {
+		if !manual && string(current["status"]) == `"merged"` {
+			if p, ok := v.(*Project); ok && p.Live() {
+				// A stale automatic writer read this project before it was merged: never resurrect or dirty the stub.
+				return false, nil
+			}
+		}
 		// Only a digest commit or a summary write can change the field records.
 		// Other project writers may have read their copy while a digest was running.
 		keys := []string{"field_coverage", "one_line_needs_summary_review", "one_line"}
 		if !manual {
-			keys = append(keys, "summary_origin", "project_mode", "source_urls")
+			keys = append(keys, "summary_origin", "project_mode", "summary_policy", "source_urls")
 			if string(current["project_mode"]) == `"reference-only"` {
 				keys = append(keys, "goal", "my_role", "note", "keywords", "status", "kind")
 			}
@@ -230,6 +397,10 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 			}
 		}
 	}
+	if kind == KindProject && string(incoming["status"]) == `"merged"` {
+		delete(incoming, "dirty")
+		delete(incoming, "refresh_asked")
+	}
 	if overlay != nil {
 		overlay(incoming, current)
 	}
@@ -259,6 +430,7 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 	if changed {
 		err = writeJSON(path, incoming)
 		if err == nil {
+			s.reads.invalidate(kind)
 			// Count the write while metaMu is held: a reader taking the lock next must not see the new file under the
 			// old MutationVersion (notify bumps it again after the unlock).
 			s.bumpMutationVersion()
@@ -275,6 +447,11 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 			}
 		}
 		restoreWrittenEntity(after, v)
+		if !manual && (kind == KindDoc || kind == KindMeeting || kind == KindEvent) {
+			err = s.publishPrivateSummaryLocked(kind, id)
+		} else if len(t.SensitiveCategories) > 0 {
+			err = s.withdrawPrivateSummaryLocked(kind, id)
+		}
 		switch entity := v.(type) {
 		case *Chat:
 			entityHasStyle = entity.CommunicationStyle != ""
@@ -282,6 +459,9 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 			entityHasStyle = entity.CommunicationStyle != ""
 		}
 		t.Persisted = true
+		if changed && exists && len(t.SensitiveCategories) > 0 && !bytes.Equal(current["sensitive_categories"], incoming["sensitive_categories"]) {
+			err = s.withdrawSummaryLocked(kind, id, "classified")
+		}
 	}
 	return changed && err == nil, err
 }
@@ -449,6 +629,10 @@ func protectedEntity(v any, t *Tagging, current map[string]json.RawMessage, manu
 }
 
 func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string) error {
+	return s.saveSummary(kind, id, text, manual, !manual, writer...)
+}
+
+func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer ...string) error {
 	if s.readOnly {
 		return ErrReadOnly
 	}
@@ -468,17 +652,31 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 	s.metaMu.Lock()
 	var t struct {
 		Tagging
-		Status string `json:"status"`
-		Mode   string `json:"project_mode"`
+		Status        string `json:"status"`
+		Mode          string `json:"project_mode"`
+		SummaryPolicy string `json:"summary_policy"`
 	}
 	exists, err := readJSON(s.entityPath(kind, id), &t)
 	if err != nil {
 		unlock()
 		return err
 	}
+	if kind == KindProject && t.Status == "merged" {
+		unlock()
+		if !manual {
+			return nil
+		}
+		return fmt.Errorf("project %s is merged: cannot save summary: %w", id, ErrNotFound)
+	}
 	if kind == KindProject && t.Mode == referenceOnly {
 		unlock()
 		return fmt.Errorf("%w: cannot save summary", ErrReferenceOnly)
+	}
+	if !manual && kind == KindProject {
+		if err := validateSummaryPolicy(t.SummaryPolicy); err != nil || t.SummaryPolicy == summaryOff {
+			unlock()
+			return err
+		}
 	}
 	if !manual && (!exists || taggingFieldLocked(&t.Tagging, "summary") || (kind == KindPerson && t.Status == "ignored")) {
 		unlock()
@@ -486,6 +684,16 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 	}
 	path := s.path(kind, id, "summary.md")
 	next := []byte(strings.TrimSpace(text) + "\n")
+	// An explicit kb_update/API write (writer names its source) must fail with actionable guidance instead of
+	// silently truncating what the caller asked to persist. Background and derived writers carry no writer and are
+	// clipped so a model's oversized reply cannot fail every round and retry forever.
+	if len(next) > SummaryMaxBytes {
+		if len(writer) > 0 {
+			unlock()
+			return summaryTooLargeError(len(next))
+		}
+		next = clampSummaryBytes(next)
+	}
 	old, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		unlock()
@@ -503,6 +711,9 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 			s.bumpMutationVersion()
 		}
 	}
+	if err == nil && (kind == KindRecording || kind == KindTopic) {
+		err = s.publishPrivateSummaryLocked(kind, id)
+	}
 	metaChanged := false
 	if err == nil && changed && kind == KindProject {
 		if p, ok := s.Project(id); ok {
@@ -518,7 +729,7 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 			}
 			if p.OneLine != "" && (len(writer) > 0 || len(old) > 0) {
 				p.OneLineNeedsReview = true
-				if len(writer) > 0 && !taggingFieldLocked(&p.Tagging, "one_line") {
+				if p.Live() && len(writer) > 0 && !taggingFieldLocked(&p.Tagging, "one_line") {
 					p.Dirty = true
 				}
 			}
@@ -526,12 +737,19 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 			metaChanged = err == nil
 		}
 	}
+	var eventErr error
+	if err == nil && changed && retain {
+		eventErr = s.publishSummaryLocked(kind, id, next)
+	}
 	unlock()
 	if err == nil && changed {
 		s.notify(kind, id, "summary")
 	}
 	if metaChanged {
 		s.notify(kind, id, "metadata")
+	}
+	if eventErr != nil {
+		return fmt.Errorf("saved %s/%s but its durable memory event failed: %w", kind, id, eventErr)
 	}
 	return err
 }
@@ -545,7 +763,7 @@ func protectUpdate(u Update, t *Tagging, le linkEdit) {
 	for key, set := range map[string]bool{
 		"name": u.Name != "", "project_kind": u.Kind != "", "status": u.Status != "", "goal": u.Goal != "", "my_role": u.MyRole != "", "note": u.Note != "", "summary": u.Summary != "",
 		"communication_style": u.CommunicationStyle != nil,
-		"importance":          u.Importance != "", "relevance": u.Relevance != nil, "tags": u.Tags != nil, "dirs": len(u.Dirs) > 0,
+		"importance":          u.Importance != "", "relevance": u.Relevance != nil, "tags": u.Tags != nil, "dirs": len(u.Dirs)+len(u.RemoveDirs) > 0,
 		"aliases": len(u.Aliases)+len(u.RemoveAliases) > 0, "chats": len(u.Chats)+len(u.RemoveChats) > 0, "people": len(u.People)+len(u.RemovePeople) > 0, "projects": len(u.Projects)+len(u.RemoveProjects) > 0,
 	} {
 		if set {

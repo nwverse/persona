@@ -1,7 +1,9 @@
 // One tool call in a work group (cindy's AgentActionRow): [status][verb][what it worked on][+N -N][›]. A command and
 // the like open in place (what went in, what came out, in full); an edit folds its diff under it, closed at first, and
 // a button on the row opens its whole change in the changes side panel (#32362); a read opens the file in the side panel.
-import { Fragment, lazy, memo, Suspense, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, PartBoundary } from "../LazyPart";
+import { lazyPage } from "../../lib/lazy-page";
+import { Fragment, memo, Suspense, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useExpanded } from "./expanded";
 import { diffLines, type Op } from "../../lib/diff-lines";
 import { fileName, toolFile } from "../../lib/files";
@@ -9,13 +11,16 @@ import { bytes } from "../../lib/format";
 import { openPanel, useReadOnlyFile, type Panel } from "../../lib/panel";
 import { useReadableWorkRows } from "../../lib/readable-work-rows";
 import { getSession, useStore } from "../../lib/store";
-import { interactionAwaitsCall, resultIsApprovalDenied } from "../../lib/approval-wait";
+import { interactionAwaitsCall } from "../../lib/approval-wait";
+import { resultIsApprovalDenied } from "../../lib/approval-denied";
 import { AwaitingMapContext } from "../../lib/awaiting-context";
 import { readPersonaToolCall } from "../../lib/persona-tool-call";
-import { taskBadge, type TaskIndex } from "../../lib/tasks";
-import { ownEntry, personaToolVerb, SUBJECT_KEYS, toolChip, toolDisplayName, toolLabel } from "../../lib/turns";
+import type { TaskIndex } from "../../lib/tasks";
+import { taskBadge } from "../../lib/task-badge";
+import { ownEntry, toolDisplayName, toolLabel } from "../../lib/turns";
+import { personaToolVerb, SUBJECT_KEYS, toolChip } from "../../lib/tool-chips";
 import type { Item } from "../../lib/types";
-import { toolDurationLabel, toolDurationMs, type ToolStep } from "../../lib/work-groups";
+import { tsMs, workDuration, type ToolStep } from "../../lib/work-groups";
 import { Button, cx, Spinner } from "../../ui/atoms";
 import { DisclosureChevron } from "../../ui/Disclosure";
 import { DisclosureBody } from "../../ui/DisclosureSection";
@@ -29,11 +34,24 @@ import { useChatContext } from "./chat-context";
 import { useFullText } from "./FullText";
 import { hasStepDetail, showsResult } from "./step-detail-kind";
 import { parseEphemeralBorrow, readsBorrow } from "../../lib/ephemeral-borrow";
-import { lazyPage } from "../../lib/lazy-page";
 import { useReveal } from "./search-reveal";
 import { Thumb } from "./Steps";
 import { turnCapsule } from "./TurnStatusCapsule";
 import { t } from "../../i18n";
+
+/** A tool call's own elapsed time, from its call timestamp to its result's (#8163). Both are transcript timestamps
+ *  rather than provider-recorded timing; null when either is missing or unparseable, or the result predates the call. */
+export function toolDurationMs(s: ToolStep): number | null {
+  const start = tsMs(s.use.ts);
+  const end = tsMs(s.result?.ts);
+  return start !== null && end !== null && end >= start ? end - start : null;
+}
+
+/** Only reliable spans of at least 30 seconds warrant an action-row duration; unfinished calls do not guess. */
+export function toolDurationLabel(s: ToolStep): string | null {
+  const ms = toolDurationMs(s);
+  return ms !== null && ms >= 30_000 ? workDuration(ms) : null;
+}
 
 // A plan or questions are drawn only once their step is opened (step-detail-kind.ts says which steps have one), so the
 // detail's chunk loads then, or as the pointer or focus reaches such a row: not on every first screen.
@@ -42,7 +60,7 @@ const StepDetail = lazyPage(() => import("./StepDetail").then((m) => m.StepDetai
 const DiffBlocks = lazyPage(() => import("./DiffBlocks").then((m) => m.DiffBlocks));
 const AnsiOutput = lazyPage(() => import("./AnsiOutput").then((m) => m.AnsiOutput));
 // L3 per-step attribution badges load lazily only when a step with telemetry is expanded (#13054).
-const StepTelemetry = lazy(() => import("./StepTelemetry").then((m) => ({ default: m.StepTelemetry })));
+const StepTelemetry = lazy(() => import("./StepTelemetry").then((m) => m.StepTelemetry));
 
 /** The row's chrome, shared with the thought rows (ThinkingRow.tsx) so a mixed list reads as one (cindy's
  *  activityRowChrome): radius, padding, the hover lift. On a touch screen a row is a finger tall (40). */
@@ -652,7 +670,7 @@ function ActionRowView({
           {detail && (
             <div className="font-sans">
               <Suspense fallback={null}>
-                <StepDetail use={use} result={result} />
+                <PartBoundary requested><StepDetail use={use} result={result} /></PartBoundary>
               </Suspense>
             </div>
           )}
@@ -694,7 +712,7 @@ function RowDiff(props: { diffs: Op[][]; omitted?: number }) {
   return (
     <SlotBoundary id="edit-diff" fallback={plain}>
       <Suspense fallback={plain}>
-        <DiffBlocks {...props} />
+        <PartBoundary fallback={plain}><DiffBlocks {...props} /></PartBoundary>
       </Suspense>
     </SlotBoundary>
   );
@@ -711,7 +729,7 @@ function RowOutput({ text }: { text: string }) {
   return (
     <SlotBoundary id="command-output" fallback={plain}>
       <Suspense fallback={plain}>
-        <AnsiOutput text={text} />
+        <PartBoundary fallback={plain}><AnsiOutput text={text} /></PartBoundary>
       </Suspense>
     </SlotBoundary>
   );

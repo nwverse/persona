@@ -38,8 +38,10 @@ func (c *Component) finishFailure(result taskAttemptResult) (proto.Session, erro
 }
 
 func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool, transientAttempt int, dispatch *scheduledDispatchTracker) taskAttemptResult {
-	if t.owned() {
-		return c.runOwnedSlotOnce(t, due, now, manual, retried, dispatch)
+	// A retired module slot task is frozen before any mode branch: no execution,
+	// no skip record, no failure alert, and no owned-slot consumer call.
+	if t.hasModuleOwner() {
+		return taskAttemptResult{task: t, handled: true}
 	}
 	if t.scriptMode() {
 		return c.runScriptTaskOnce(t, due, now, manual, retried, dispatch)
@@ -188,7 +190,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		t.SessionID = ""
 	}
 	if !manual && t.Repeat != RepeatOnce { // a one-off is never held back: skipped it would be lost (schedule_ready.go)
-		if err := c.host.GateRun(ctx, t); err != nil { // not set up yet: skipped, nothing pushed (schedule_ready.go)
+		if err := c.gateRun(ctx, t); err != nil { // not set up yet: skipped, nothing pushed (ready_gate.go)
 			c.host.Logf("task %s: the main conversation is not ready; skipped", t.ID)
 			return taskAttemptResult{err: c.SkipRun(run, err), handled: true}
 		}
@@ -210,7 +212,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		return taskAttemptResult{handled: true}
 	}
 	if t.TodoID != "" && t.Repeat != RepeatOnce {
-		before, _ := c.host.ScheduledTodoSnapshot(ctx, t, run)
+		before, _ := c.scheduledTodoSnapshot(ctx, t, run)
 		t.TodoBefore = &before
 	}
 	draftHandedOff := false
@@ -273,7 +275,10 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		if workout.UsesOngoingChat() && !sourceOK {
 			return taskAttemptResult{task: t, run: run, err: apierr.ErrOffline}
 		}
-		m, known := c.host.Device(ctx, t.MachineID)
+		m, known, lookupErr := c.lookupDevice(ctx, t.MachineID)
+		if lookupErr != nil && !workout.UsesOngoingChat() {
+			return taskAttemptResult{task: t, run: run, err: deviceInventoryErr(lookupErr)}
+		}
 		if workout.UsesOngoingChat() && !known {
 			m.ID = t.MachineID // a logical chat can outlive the computer where it started
 		}
@@ -281,7 +286,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			// A follow-up the assistant scheduled for itself is a turn of that conversation: it keeps the
 			// conversation's launcher like a message from the phone does. On the task's category launcher (Agents
 			// then) it moved the main conversation onto another one (plain claude, not logged in there) for good (#1518).
-			params, err := c.taskSourceParams(ctx, t, c.host.DirectionTaskPrompt(ctx, t, due, now, loc, manual, kb), sourceCwd, c.host.Lang(ctx))
+			params, err := c.taskSourceParams(ctx, t, c.directionTaskPrompt(ctx, t, due, now, loc, manual, kb), sourceCwd, c.host.Lang(ctx))
 			if err == nil {
 				params["once_id"] = scheduledDispatchOnceID(dispatch, t, due, now)
 				if err := c.host.ValidateTaskSelections(ctx, t.MachineID, t.SessionID, params, t.PromptSelections); err != nil {
@@ -411,6 +416,8 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			return taskAttemptResult{sess: sess, err: err, handled: true}
 		case fresh || clean:
 			// Keep the prior session for busy detection, then start a new one below.
+		case c.replaceStalledConversation(ctx, t, run):
+			run.ToolRecovery.Replaced = true
 		default:
 			resumed := ex
 			// Older snapshots without provenance may have started with explicit choices.
@@ -422,6 +429,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			preparationFailed := err != nil // no task text has been sent while building the model parameters
 			if err == nil {
 				c.noteRunRound(m.ID, t.RunSessionID, t.ID, t.RunGrantBasis, run.ID, time.Now(), briefingSnapshot)
+				run.QuestionChecks = c.attachQuestionChecks(ctx, t, params)
 				dispatch.baseline = c.scheduledRunBaseline(ctx, t.RunMachineID, t.RunSessionID)
 				if err = c.resumeOwn(ctx, m.ID, t.RunSessionID, params, t.PromptSelections, dispatch); err != nil {
 					c.EndRound(m.ID, t.RunSessionID, t.ID)
@@ -451,6 +459,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 				return taskAttemptResult{task: t, run: run, err: err, unknown: unknown}
 			}
 			run.ConversationReason = "conversation_gone"
+			run.QuestionChecks = checkBatch{}
 			c.host.Logf("task %s into its conversation %s: %v; starting a new one", t.ID, textfmt.Short(t.RunSessionID), err)
 		}
 	}

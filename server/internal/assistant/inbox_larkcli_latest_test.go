@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -23,11 +24,11 @@ func TestLarkCLIDMTriageSeparatesLatestMessageFromResolvedHistory(t *testing.T) 
 			name, latest, answer, tier string
 		}{
 			{"image", "[Image: img_example_new_screenshot]",
-				`{"tier":"action","summary":"Check the new screenshot","reason":"A new screenshot needs review"}`, TierAction},
+				`{"tier":"action","summary":"Check the new screenshot","reason":"A new screenshot needs review"}`, record.TierAction},
 			{"resolved", "The new problem is fixed now, thanks.",
-				`{"tier":"fyi","summary":"The new problem is resolved","reason":"Current resolution confirmed"}`, TierFYI},
+				`{"tier":"fyi","summary":"The new problem is resolved","reason":"Current resolution confirmed"}`, record.TierFYI},
 			{"informational", "For your records only; no response needed. [Image: img_example_reference]",
-				`{"tier":"fyi","summary":"A reference screenshot","reason":"For reference only"}`, TierFYI},
+				`{"tier":"fyi","summary":"A reference screenshot","reason":"For reference only"}`, record.TierFYI},
 		} {
 			t.Run(locale+"/"+tc.name, func(t *testing.T) {
 				h := newInboxHub(t)
@@ -37,23 +38,23 @@ func TestLarkCLIDMTriageSeparatesLatestMessageFromResolvedHistory(t *testing.T) 
 					return connector.InboxThing{Thread: "larkcli:chat:oc_example", Kind: "dm", Title: "Example peer",
 						Sender: "Example peer", Preview: preview, Context: text, At: at, Last: last, CanReply: true}
 				}
-				h.Service.inbox.mu.Lock()
-				h.Service.inbox.applyConnector("larkcli", "Lark", []connector.InboxThing{
+				h.Service.inbox.Hold()
+				h.Service.inbox.bare().ApplyConnector("larkcli", "Lark", []connector.InboxThing{
 					thing("om_old", "Thanks, I can see it.", history, now.Add(-time.Hour)),
-				}, now)
+				}, now, true)
 				it := openItems(h)[0]
-				h.Service.inbox.mu.Unlock()
+				h.Service.inbox.Release()
 				h.in.model, _ = captureModel(t, `{"tier":"fyi","summary":"The report was received","reason":"Earlier exchange resolved"}`)
-				if !h.Service.triageOne(context.Background(), it) || it.Tier != TierFYI {
+				if !h.Service.triageOne(context.Background(), it) || it.Tier != record.TierFYI {
 					t.Fatal("setup: the earlier exchange was not triaged as FYI")
 				}
 
-				h.Service.inbox.mu.Lock()
-				h.Service.inbox.applyConnector("larkcli", "Lark", []connector.InboxThing{
+				h.Service.inbox.Hold()
+				h.Service.inbox.bare().ApplyConnector("larkcli", "Lark", []connector.InboxThing{
 					thing("om_new", tc.latest, history+"\nExample peer: "+tc.latest, now),
-				}, now)
+				}, now, true)
 				items := openItems(h)
-				h.Service.inbox.mu.Unlock()
+				h.Service.inbox.Release()
 				if len(items) != 1 || items[0] != it || it.Last != "om_new" || it.TriagedAt == it.Last {
 					t.Fatal("the new message did not update the same FYI item for triage")
 				}
@@ -124,11 +125,11 @@ func TestOnlyLarkDMTriageNamesLatestPreview(t *testing.T) {
 		{"gateway DM", "", KindDM, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			it := &InboxItem{Source: tc.source, Kind: tc.kind, Preview: "newest preview", Context: "conversation"}
+			it := &record.InboxItem{Source: tc.source, Kind: tc.kind, Preview: "newest preview", Context: "conversation"}
 			if tc.connector {
 				it.Connector = &InboxConnector{}
 			}
-			got := prompts.RenderInboxItem(h.Service.inbox.triagePromptItem(it, ""))
+			got := prompts.RenderInboxItem(h.Service.inbox.sorter.TriagePromptItem(it, ""))
 			if strings.Contains(got, "本次新消息："+it.Preview) != tc.want || !strings.HasSuffix(strings.TrimSpace(got), it.Context) {
 				t.Fatalf("triage input names the newest preview incorrectly:\n%s", got)
 			}
@@ -143,15 +144,15 @@ func TestLarkDMLatestPreviewDoesNotChangeNonTriageInputs(t *testing.T) {
 			h := newInboxHub(t)
 			h.f.hello.Locale = locale
 			ctx := context.Background()
-			it := &InboxItem{ID: "larkcli:example", Source: "larkcli", Kind: KindDM,
+			it := &record.InboxItem{ID: "larkcli:example", Source: "larkcli", Kind: KindDM,
 				Title: "Example peer", Preview: "[Image: img_example_new_screenshot]",
 				Context: "Example owner: Here is the report.\nExample peer: [Image: img_example_new_screenshot]",
 				Summary: "Check the new screenshot", Last: "om_new", UpdatedAt: time.Now(),
 				Connector: &InboxConnector{Thread: "larkcli:chat:oc_example", CanReply: true},
-				Agent:     &InboxAgent{State: AgentQueued, Task: "Check the screenshot"}}
-			h.Service.inbox.items[it.ID] = it
+				Agent:     &record.InboxAgent{State: record.AgentQueued, Task: "Check the screenshot"}}
+			h.Service.inbox.look().Items()[it.ID] = it
 			plain := prompts.InboxItem{Language: answerLanguage(locale), Source: it.Source, Kind: it.Kind, Context: it.Context,
-				Described: h.Service.inbox.kindWords(it.Source, it.Kind)}
+				Described: h.Service.inbox.sources.KindWords(it.Source, it.Kind)}
 
 			model, calls := captureModel(t, "I will check.")
 			h.in.models[purposeDraft] = model
@@ -166,7 +167,7 @@ func TestLarkDMLatestPreviewDoesNotChangeNonTriageInputs(t *testing.T) {
 			model, calls = captureModel(t, `{"task_id":"","evidence":""}`)
 			h.in.setModel(model)
 			tasks := []prompts.InboxTask{{ID: "todo_example", Title: "Investigate the screenshot"}}
-			if _, err := h.Service.judgeInboxTask(ctx, it, tasks); err != nil {
+			if _, _, _, err := h.Service.judgeInboxAssociation(ctx, h.Service.inbox.inboxRef(it), nil, tasks, false, "link_auto"); err != nil {
 				t.Fatal(err)
 			}
 			want = prompts.RenderInboxJudgeInput(prompts.InboxJudgeInput{Language: plain.Language, Summary: it.Summary, Item: plain, Tasks: tasks})
@@ -174,7 +175,7 @@ func TestLarkDMLatestPreviewDoesNotChangeNonTriageInputs(t *testing.T) {
 				t.Errorf("the judge input gained triage-only content:\n%s", got)
 			}
 
-			agent := h.Service.inbox.inboxAgentFor(it, "Example owner", nil, 1, time.UTC)
+			agent := h.Service.inbox.sorter.AgentFor(it, "Example owner", nil, 1, time.UTC, answerLanguage(string(h.Service.inbox.UserLang())))
 			agent.Item = plain
 			want = prompts.RenderInboxAgent(agent)
 			if got := h.Service.inbox.inboxAgentPrompt(it, "Example owner", nil); got != want {
@@ -194,16 +195,16 @@ func TestLarkDMTriagePreviewKeepsLatestMessageBoundary(t *testing.T) {
 		Context: "Example peer: Thanks, I can see it.\nExample peer: [Image: img_example_new_screenshot]"}
 	verdicts := h.Service.InboxTriagePreview(context.Background(), assistantwire.InboxTriagePreview{
 		Source: "larkcli", Things: []connector.InboxThing{thing}})
-	if len(verdicts) != 1 || verdicts[0].Tier != TierAction {
+	if len(verdicts) != 1 || verdicts[0].Tier != record.TierAction {
 		t.Fatalf("preview verdicts: %+v", verdicts)
 	}
 	got := onlyCall(t, calls()).User
 	if want := "本次新消息：" + thing.Preview + "\n\n会话上下文（含较早消息）：\n" + thing.Context; !strings.Contains(got, want) {
 		t.Fatalf("the preview lost triage's newest-message boundary:\n%s", got)
 	}
-	h.Service.inbox.mu.Lock()
-	n := len(h.Service.inbox.items)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	n := len(h.Service.inbox.look().Items())
+	h.Service.inbox.Release()
 	h.st.imu.Lock()
 	stored := len(h.st.rows)
 	h.st.imu.Unlock()

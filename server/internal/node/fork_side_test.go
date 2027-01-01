@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -15,17 +17,17 @@ import (
 // session with none; sideLinks reads them back.
 func TestMarkSideKeepsTheRecord(t *testing.T) {
 	n, _ := testNode(t)
-	n.state.put("fork", sessionState{Cwd: "/work", Launcher: "claude-max"})
-	n.markSide("fork", "parent")
-	n.markSide("runtime-fork", "parent")
-	n.markSide("parent", "parent") // never its own side
-	if st, _ := n.state.get("fork"); st.SideOf != "parent" || st.Cwd != "/work" || st.Launcher != "claude-max" {
+	recordtest.Put(n.state, "fork", recordtest.Row{Cwd: "/work", Launcher: "claude-max"})
+	n.markSide("fork", "parent", "")
+	n.markSide("runtime-fork", "parent", "")
+	n.markSide("parent", "parent", "") // never its own side
+	if st, _ := recordtest.Get(n.state, "fork"); st.SideOf != "parent" || st.Cwd != "/work" || st.Launcher != "claude-max" {
 		t.Fatalf("fork's record %+v", st)
 	}
-	if st, ok := n.state.get("runtime-fork"); !ok || st.SideOf != "parent" {
+	if st, ok := recordtest.Get(n.state, "runtime-fork"); !ok || st.SideOf != "parent" {
 		t.Fatalf("runtime fork's record %+v %v", st, ok)
 	}
-	links := n.state.sideLinks()
+	links := n.state.SideLinks()
 	if len(links) != 2 || links["fork"] != "parent" || links["runtime-fork"] != "parent" {
 		t.Fatalf("links %v", links)
 	}
@@ -39,15 +41,15 @@ func TestSideRefusesBeforeTouchingAnything(t *testing.T) {
 		{"what did we decide?", "side_unsupported"}, // no such session on the list
 	} {
 		_, err := n.side(context.Background(), "missing", c.text, "en", "", nil)
-		if rpcCode(err) != c.code {
+		if runtimeextras.RPCCode(err) != c.code {
 			t.Errorf("%.20q: %v, want %s", c.text, err, c.code)
 		}
 	}
 	// Image-only input passes the empty-question check and reaches session lookup.
-	if _, err := n.side(context.Background(), "missing", "  ", "en", "", []proto.Image{{Mime: "image/png", Data: "AAAA"}}); rpcCode(err) != "side_unsupported" {
+	if _, err := n.side(context.Background(), "missing", "  ", "en", "", []proto.Image{{Mime: "image/png", Data: "AAAA"}}); runtimeextras.RPCCode(err) != "side_unsupported" {
 		t.Errorf("image-only on missing session: %v, want side_unsupported", err)
 	}
-	if links := n.state.sideLinks(); len(links) != 0 {
+	if links := n.state.SideLinks(); len(links) != 0 {
 		t.Fatalf("a refused side left links %v", links)
 	}
 }
@@ -81,7 +83,7 @@ func TestSideForksAndLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.state.put(id, sessionState{Cwd: "/work", Launcher: "claude"})
+	recordtest.Put(n.state, id, recordtest.Row{Cwd: "/work", Launcher: "claude"})
 	n.forked = map[string]bool{id: true} // listed however short the fixture is (scanOffline)
 	res, err := n.side(context.Background(), id, "what did we decide about the fruit?", "en", "", nil)
 	if err != nil {
@@ -96,7 +98,7 @@ func TestSideForksAndLinks(t *testing.T) {
 	if got := readUUIDs(t, filepath.Join(dir, res.SessionID+".jsonl"), res.SessionID); len(got) < 7 || got[6] != "a4" {
 		t.Fatalf("the side's copy %v", got)
 	}
-	if st, _ := n.state.get(res.SessionID); st.SideOf != id || st.Cwd != "/work" {
+	if st, _ := recordtest.Get(n.state, res.SessionID); st.SideOf != id || st.Cwd != "/work" {
 		t.Fatalf("the side's record %+v", st)
 	}
 	var side *proto.Session
@@ -141,7 +143,7 @@ func TestSideStartPreservesHostEffortLauncherAndCwd(t *testing.T) {
 		paseo.mu.Unlock()
 
 		const parentID = "paseo-parent-1"
-		n.state.put(parentID, sessionState{
+		recordtest.Put(n.state, parentID, recordtest.Row{
 			Cwd:         cwd,
 			Launcher:    "paseo-claude",
 			Model:       "opus",
@@ -178,7 +180,7 @@ func TestSideStartPreservesHostEffortLauncherAndCwd(t *testing.T) {
 
 	t.Run("sideStartParams filters stale model effort, invalid effort, and disabled hosts", func(t *testing.T) {
 		n, _ := testNode(t)
-		n.state.put("s-stale", sessionState{Cwd: "/w/s", Launcher: "my_codex", Model: "gpt-old", ModelEffort: "ultra"})
+		recordtest.Put(n.state, "s-stale", recordtest.Row{Cwd: "/w/s", Launcher: "my_codex", Model: "gpt-old", ModelEffort: "ultra"})
 		got := n.sideStartParams(proto.Session{
 			SessionID: "s-stale",
 			Agent:     "codex",
@@ -219,7 +221,7 @@ func TestSideStartPreservesHostEffortLauncherAndCwd(t *testing.T) {
 		}
 
 		// Invalid parent permission_mode must be omitted, and invalid parent effort must not shadow valid fallback state effort.
-		n.state.put("s-fallback", sessionState{Cwd: "/w/fb", Model: "gpt-5.4", ModelEffort: "high"})
+		recordtest.Put(n.state, "s-fallback", recordtest.Row{Cwd: "/w/fb", Model: "gpt-5.4", ModelEffort: "high"})
 		gotFallback := n.sideStartParams(proto.Session{
 			SessionID:      "s-fallback",
 			Agent:          traexAgent,
@@ -235,7 +237,7 @@ func TestSideStartPreservesHostEffortLauncherAndCwd(t *testing.T) {
 		}
 
 		// Conversation-level AppEffort survives a model switch while stale ModelEffort is dropped.
-		n.state.put("s-app-effort", sessionState{Cwd: "/w/ae", Model: "gpt-old", AppEffort: "medium", ModelEffort: "ultra"})
+		recordtest.Put(n.state, "s-app-effort", recordtest.Row{Cwd: "/w/ae", Model: "gpt-old", AppEffort: "medium", ModelEffort: "ultra"})
 		gotAppEffort := n.sideStartParams(proto.Session{
 			SessionID: "s-app-effort",
 			Agent:     "codex",
@@ -246,7 +248,7 @@ func TestSideStartPreservesHostEffortLauncherAndCwd(t *testing.T) {
 		}
 
 		// Invalid AppEffort must not shadow a valid matching ModelEffort.
-		n.state.put("s-invalid-app-effort", sessionState{Cwd: "/w/iae", Model: "opus", AppEffort: "ultra", ModelEffort: "high"})
+		recordtest.Put(n.state, "s-invalid-app-effort", recordtest.Row{Cwd: "/w/iae", Model: "opus", AppEffort: "ultra", ModelEffort: "high"})
 		gotInvalidApp := n.sideStartParams(proto.Session{
 			SessionID: "s-invalid-app-effort",
 			Agent:     "claude",

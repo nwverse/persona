@@ -289,10 +289,76 @@ type UserEdit struct {
 // Verdict is one mark on the check page: right, wrong or unsure. Wrong withdraws the entry from every exit at once
 // and keeps it as a counter-example.
 type Verdict struct {
-	Mark string `json:"mark"` // right | wrong | unsure
+	Mark string `json:"mark"` // right | wrong | unsure | disposition
 	At   string `json:"at"`
-	By   string `json:"by"` // user | model
+	By   string `json:"by"` // user | model | supervisor
 	Note string `json:"note,omitempty"`
+	// Disposition is the supervisor's recorded destination. It is audit data,
+	// not a new requirement status; ordinary verdicts leave it nil.
+	Disposition *DispositionRecord `json:"disposition,omitempty"`
+}
+
+// LedgerMapSuggestion records what one daily ledger-map pass actually decided
+// about an entry. Action is attach, new, or skip; Day is the map as-of day.
+type LedgerMapSuggestion struct {
+	Action string `json:"action"`
+	RuleID string `json:"rule_id,omitempty"`
+	Scope  string `json:"scope,omitempty"`
+	Day    string `json:"day,omitempty"`
+}
+
+// DispositionRecord records where one correction was sent and the operation
+// that decided it. Landed is the supervisor's confirmation of the actual
+// destination write, never a claim that this extension wrote it.
+type DispositionRecord struct {
+	OpID        string `json:"op_id"`
+	Action      string `json:"action"`
+	Destination string `json:"destination,omitempty"`
+	Target      string `json:"target,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	Landed      string `json:"landed,omitempty"`
+	PendingDay  string `json:"pending_day,omitempty"`
+	Repeat      bool   `json:"repeat,omitempty"`
+	At          string `json:"at"`
+}
+
+// LatestDisposition returns the newest destination audit record, even when a
+// later right/wrong verdict follows it.
+func (e *Entry) LatestDisposition() *DispositionRecord {
+	if e == nil {
+		return nil
+	}
+	for i := len(e.Verdicts) - 1; i >= 0; i-- {
+		if d := e.Verdicts[i].Disposition; d != nil {
+			return d
+		}
+	}
+	return nil
+}
+
+// SupervisorRepeatDay returns the newest repeat-mark day matching day; an empty day matches any occurrence.
+func SupervisorRepeatDay(e *Entry, day string) string {
+	latest := ""
+	if e == nil {
+		return latest
+	}
+	for _, v := range e.Verdicts {
+		d := v.Disposition
+		if d != nil && d.Repeat && (day == "" || (d.PendingDay != "" && strings.HasPrefix(day, d.PendingDay))) && d.PendingDay > latest {
+			latest = d.PendingDay
+		}
+	}
+	return latest
+}
+
+// ResolvedDisposition returns the current destination only when no newer
+// occurrence of the same correction has become pending again.
+func (e *Entry) ResolvedDisposition() *DispositionRecord {
+	d := e.LatestDisposition()
+	if d != nil && FastHotDay(e) > d.PendingDay {
+		return nil
+	}
+	return d
 }
 
 // ExportText is an entry rewritten for an exit, with the hash of the body it was written from (6.4).
@@ -489,7 +555,11 @@ type Entry struct {
 	Clock           ClockKind `json:"clock,omitempty"`
 	GuardrailExempt bool      `json:"guardrail_exempt,omitempty"`
 	LedgerRef       string    `json:"ledger_ref,omitempty"`
-	TrustLevel      string    `json:"trust_level,omitempty"`
+	// MapSuggestion is a recomputable daily-map cache, not part of the lossless
+	// event/compact commitment. If absent after replay or compaction, the list
+	// reports that daily mapping has not produced a suggestion yet.
+	MapSuggestion *LedgerMapSuggestion `json:"ledger_map_suggestion,omitempty"`
+	TrustLevel    string               `json:"trust_level,omitempty"`
 
 	// v0.6 forward-compatible classification and persisted provenance sets (all omitempty; never mutates 0.5.4 MemoryClass).
 	MemoryClassV06     MemoryClass `json:"memory_class_v06,omitempty"`
@@ -510,6 +580,8 @@ type Entry struct {
 	// gen tracks the Copy-on-Write generation of this in-memory Entry pointer (never serialized).
 	// Any mutation when Store.publishedGen > 0 and e.gen <= publishedGen clones the Entry first.
 	gen uint64
+	// privacyHints caches full-text privacy scan bits captured before serve-mode slimming (never serialized).
+	privacyHints uint8
 }
 
 // Shown is the text the user sees: their own version when they wrote one.
@@ -728,4 +800,17 @@ type TypeDef struct {
 	Origin  string `json:"origin"` // seed (the first-run starter pack), model (seen ≥2 times), user
 	Seen    int    `json:"seen"`
 	Renamed string `json:"renamed,omitempty"` // the user renamed or merged it into this one
+}
+
+// RedactSecretQuotes applies redact to any inline evidence quote matching
+// isSecret on a newly constructed or hydrated Entry.
+func (e *Entry) RedactSecretQuotes(isSecret func(string) bool, redact func(string) string) {
+	if e == nil || isSecret == nil || redact == nil {
+		return
+	}
+	for i := range e.Evidence {
+		if e.Evidence[i].Quote != "" && isSecret(e.Evidence[i].Quote) {
+			e.Evidence[i].Quote = redact(e.Evidence[i].Quote)
+		}
+	}
 }

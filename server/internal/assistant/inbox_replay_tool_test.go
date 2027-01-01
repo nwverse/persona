@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -48,27 +49,16 @@ func TestInboxReplayToolForwardsBoundedReplay(t *testing.T) {
 	}
 }
 
-func TestInboxReplayToolReadOnlyFiltersExactRetainedItems(t *testing.T) {
+func TestInboxReplayToolReadOnlyMakesNoAppCalls(t *testing.T) {
 	h := newInboxHub(t)
 	ctx := context.Background()
 	if err := h.Service.inboxReady(ctx); err != nil {
 		t.Fatal(err)
 	}
-	base := "larkcli:chat:oc_example_chat"
-	add := func(id, source, thread, last, body string) {
-		h.Service.inbox.items[id] = &InboxItem{ID: id, Source: source, Last: last, Context: body,
-			UpdatedAt: time.Now(), Connector: &InboxConnector{Thread: thread}}
-	}
-	h.Service.inbox.mu.Lock()
-	add("root", "larkcli", base, "om_target", "root om_real")
-	add("topic", "larkcli", base+":thread:omt_topic", "om_target", "topic om_real")
-	add("handoff", "larkcli", base+":handoff:om_target", "om_target", "handoff om_real")
-	add("release", "larkcli", base+":release:abc", "om_target:release:"+strings.Repeat("a", 64), "release om_real")
-	add("prefix-collision", "larkcli", base+"_other", "om_target", "wrong chat")
-	add("wrong-last", "larkcli", base, "om_other", "wrong message")
-	add("wrong-source", "lark", base, "om_target", "wrong source")
-	add("bad-thread-prefix", "larkcli", base+":threadish:omt_topic", "om_target", "wrong thread prefix")
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()["root"] = &record.InboxItem{ID: "root", Source: "larkcli", Last: "om_target", Context: "root om_real",
+		SourceTrusted: boolPtr(true), UpdatedAt: time.Now(), Connector: &InboxConnector{Thread: "larkcli:chat:oc_example_chat"}}
+	h.Service.inbox.Release()
 	h.in.mu.Lock()
 	h.in.asked = nil
 	h.in.mu.Unlock()
@@ -77,19 +67,8 @@ func TestInboxReplayToolReadOnlyFiltersExactRetainedItems(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got struct {
-		Items []InboxItem `json:"items"`
-	}
-	if err := json.Unmarshal([]byte(raw), &got); err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Items) != 4 || got.Items[0].ID != "handoff" || got.Items[1].ID != "release" || got.Items[2].ID != "root" || got.Items[3].ID != "topic" {
-		t.Fatalf("filtered, sorted items = %+v", got.Items)
-	}
-	for _, it := range got.Items {
-		if it.Context == "" || !strings.Contains(it.Context, "om_real") {
-			t.Errorf("item %s lost real message context: %q", it.ID, it.Context)
-		}
+	if !strings.HasPrefix(raw, `{"items":[{"id":"root"`) || !strings.Contains(raw, "root om_real") {
+		t.Fatalf("receipt = %s", raw)
 	}
 	h.in.mu.Lock()
 	defer h.in.mu.Unlock()

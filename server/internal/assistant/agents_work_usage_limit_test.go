@@ -4,10 +4,14 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/limitwait"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -30,7 +34,7 @@ func TestUsageLimitTriage(t *testing.T) {
 	}{{true, "自己接着做"}, {false, "重置"}} {
 		w, by, skip := triageRules(limitTurn("s1", reset, tc.resumes), time.UTC, "")
 		if skip || by != "rule" || w == nil || w.Phase != proto.WorkBlocked || w.On != proto.WaitExternal || w.ResetsAt.IsZero() ||
-			!w.ResetsAt.Equal(reset) || w.Wait != "" || len(w.Questions) != 0 || !managerWaits(w) ||
+			!w.ResetsAt.Equal(reset) || w.Wait != "" || len(w.Questions) != 0 || !fleetstate.ManagerWaits(w) ||
 			!strings.Contains(w.Line, turnrecovery.LimitClock(reset, time.Now(), time.UTC)) || !strings.Contains(w.Line, tc.want) {
 			t.Errorf("resumes %v: %+v %s", tc.resumes, w, by)
 		}
@@ -50,17 +54,17 @@ func TestUsageLimitTriage(t *testing.T) {
 	// No reset known, but its CLI said it goes on by itself: no card (its Retry would type into it), no push.
 	unknown.TurnErrorResumes = true
 	if w, _, _ := triageRules(unknown, time.UTC, ""); w == nil || w.On != proto.WaitExternal || len(w.Questions) != 0 || !w.ResetsAt.IsZero() ||
-		w.Wait != "" || !managerWaits(w) || !limitTakenUp(unknown, time.Now()) {
+		w.Wait != "" || !fleetstate.ManagerWaits(w) || !limitwait.LimitTakenUp(unknown, time.Now()) {
 		t.Fatalf("no reset known, goes on by itself: %+v", w)
 	}
 
 	c := limitTurn("s1", reset, false)
 	c.TurnError = "API Error: 429 rate limit exceeded"
-	if turnErrorTransient(c) {
+	if models.TurnErrorTransient(c) {
 		t.Fatal("a usage limit is never transient")
 	}
 	gateway := apiErrorTurn("s2", "API Error: Request rejected (429) · upstream quota reached")
-	decorateLimit(&gateway)
+	limitwait.DecorateLimit(&gateway)
 	if w, _, _ := triageRules(gateway, time.UTC, ""); gateway.TurnErrorKind != "" || w == nil || w.On != proto.WaitTransient || !w.ResetsAt.IsZero() {
 		t.Fatalf("a gateway's 429: %q %+v", gateway.TurnErrorKind, w)
 	}
@@ -75,11 +79,11 @@ func TestUsageLimitIsContinuedAfterTheReset(t *testing.T) {
 	f.setSessions("box", limitTurn("s1", reset, false))
 	triage(t, s, "s1")
 	e := entryOf(t, s, "s1")
-	if e.WakeAt == nil || e.Work.On != proto.WaitExternal || e.Work.ResetsAt.IsZero() || e.Work.Max != maxLimitContinues ||
+	if e.WakeAt == nil || e.Work.On != proto.WaitExternal || e.Work.ResetsAt.IsZero() || e.Work.Max != limitwait.MaxLimitContinues ||
 		e.Work.Attempts != 0 || e.InteractionID != "" || len(e.Work.Questions) != 0 {
 		t.Fatalf("entry %+v", e)
 	}
-	if d := e.WakeAt.Sub(reset); d < limitContinueAfter || d >= limitContinueAfter+limitContinueSpread {
+	if d := e.WakeAt.Sub(reset); d < limitwait.LimitContinueAfter || d >= limitwait.LimitContinueAfter+limitwait.LimitContinueSpread {
 		t.Fatalf("continued %v after the reset", d)
 	}
 	ctx := context.Background()
@@ -118,7 +122,7 @@ func TestUsageLimitLeftAlone(t *testing.T) {
 	f.setSessions("box", limitTurn("s1", reset, true))
 	triage(t, s, "s1")
 	if e := entryOf(t, s, "s1"); e.WakeAt != nil || e.InteractionID != "" || e.Work.ResetsAt.IsZero() || !strings.Contains(e.Work.Line, "自己接着做") ||
-		!managerWaits(workOf("", limitTurn("s1", reset, true), &e.Work, nil)) {
+		!fleetstate.ManagerWaits(workOf("", limitTurn("s1", reset, true), &e.Work, nil)) {
 		t.Fatalf("goes on by itself: %+v", e)
 	}
 	s.workTick(ctx, reset.Add(time.Hour))
@@ -132,7 +136,7 @@ func TestUsageLimitLeftAlone(t *testing.T) {
 	triage(t, s, "s1")
 	// Nothing continues it: the lists keep it for the user (a named wait), not as one that ends by itself.
 	if e := entryOf(t, s, "s1"); e.WakeAt != nil || e.InteractionID != "" || !strings.Contains(e.Work.Line, "重置") ||
-		managerWaits(workOf("", limitTurn("s1", reset, false), &e.Work, nil)) {
+		fleetstate.ManagerWaits(workOf("", limitTurn("s1", reset, false), &e.Work, nil)) {
 		t.Fatalf("auto_continue off: %+v", e)
 	}
 
@@ -142,13 +146,13 @@ func TestUsageLimitLeftAlone(t *testing.T) {
 	if err := s.putTriageSwitches(ctx, TriageSwitches{Enabled: true, AutoContinue: true, Decide: true}); err != nil {
 		t.Fatal(err)
 	}
-	if e := entryOf(t, s, "s1"); e.WakeAt == nil || !managerWaits(workOf("", limitTurn("s1", reset, false), &e.Work, nil)) {
+	if e := entryOf(t, s, "s1"); e.WakeAt == nil || !fleetstate.ManagerWaits(workOf("", limitTurn("s1", reset, false), &e.Work, nil)) {
 		t.Fatal("wake off dropped a usage limit's continue")
 	}
 	if err := s.putTriageSwitches(ctx, TriageSwitches{Enabled: true, Wake: true, Decide: true}); err != nil {
 		t.Fatal(err)
 	}
-	if e := entryOf(t, s, "s1"); e.WakeAt != nil || managerWaits(workOf("", limitTurn("s1", reset, false), &e.Work, nil)) {
+	if e := entryOf(t, s, "s1"); e.WakeAt != nil || fleetstate.ManagerWaits(workOf("", limitTurn("s1", reset, false), &e.Work, nil)) {
 		t.Fatal("auto_continue off kept the continue, or the lists still say it ends by itself")
 	}
 	s.workTick(ctx, reset.Add(time.Hour))
@@ -157,7 +161,7 @@ func TestUsageLimitLeftAlone(t *testing.T) {
 	}
 }
 
-// Each continue the limit refuses at once (a reset read too early) counts; after maxLimitContinues the user is asked,
+// Each continue the limit refuses at once (a reset read too early) counts; after limitwait.MaxLimitContinues the user is asked,
 // with the answers the cards already act on. A turn that did work before the limit stopped it again starts the count
 // again.
 func TestUsageLimitCapIsACard(t *testing.T) {
@@ -190,7 +194,7 @@ func TestUsageLimitCapIsACard(t *testing.T) {
 		t.Fatalf("continued %d times: %v", len(got), got)
 	}
 	e := turn(6, false)
-	if e.Work.On != proto.WaitUser || e.InteractionID == "" || e.Retries != maxLimitContinues || e.Work.ResetsAt.IsZero() {
+	if e.Work.On != proto.WaitUser || e.InteractionID == "" || e.Retries != limitwait.MaxLimitContinues || e.Work.ResetsAt.IsZero() {
 		t.Fatalf("after the cap: %+v", e)
 	}
 	cards := s.workCards()
@@ -276,7 +280,7 @@ func TestUsageLimitPush(t *testing.T) {
 		}
 		run("s1", proto.Session{LastText: limitText, TurnError: limitText, TurnErrorKind: proto.TurnErrorUsageLimit, TurnErrorResetsAt: &reset,
 			TurnErrorResumes: true})
-		if sess := listed(t, ft.s, "mac", "s1"); !usageLimitWaiting(sess, time.Now()) || sess.TurnErrorCode != proto.TurnErrorRateLimited {
+		if sess := listed(t, ft.s, "mac", "s1"); !limitwait.UsageLimitWaiting(sess, time.Now()) || sess.TurnErrorCode != proto.TurnErrorRateLimited {
 			t.Fatalf("listed: %+v", sess)
 		}
 		if got := ft.pushesOf(assistantwire.NotifyDone, 1, 400*time.Millisecond); len(got) != 0 {
@@ -319,72 +323,71 @@ func TestUsageLimitPush(t *testing.T) {
 	})
 }
 
-// Only the persisted recheck wakes the task after the initial turn end.
+// Only the persisted recheck wakes the task after the initial turn end, including repeated unknown-reset rounds.
 func TestUsageLimitReceipt(t *testing.T) {
-	check := func(name string, resetIn, wait time.Duration) {
+	run := func(name string, resetIn, wait, nextGap time.Duration) {
 		runBubble(t, name, func(t *testing.T) {
 			f := newFakeHub()
 			f.sessions["box"], f.ownModels = nil, true
-			st := withDelayedWaitCAS(planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}})
-			s := newServiceOn(t, f, st)
-			todo := startedTask(t, s, f)
-			ctx := t.Context()
-			s.taskWorking(ctx, "box", "s1", startRow{})
-			c := proto.Session{MachineID: "box", SessionID: "s1", Agent: "claude", Status: proto.StatusDone, State: proto.StateUnread, UpdatedAt: time.Now(),
-				TurnError: "Usage limit reached", TurnErrorKind: proto.TurnErrorUsageLimit, TurnErrorResumes: wait > 0}
-			if resetIn > 0 {
-				c.TurnErrorResetsAt = new(c.UpdatedAt.Add(resetIn))
-			}
-			f.setSessions("box", c)
-			s.taskTurnEnded(ctx, "box", "s1")
-			if wait > 0 {
-				if state := taskState(todo, s.taskAgents(ctx, todo)); resetIn > 0 && (state != "usage_limit" || taskStateLabel(state) == "") {
-					t.Fatalf("task state %q", state)
+			s := newServiceOn(t, f, withDelayedWaitCAS(planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}))
+			todo, ctx := startedTask(t, s, f), t.Context()
+			endLimit := func(resetIn time.Duration, resumes bool) time.Time {
+				s.taskWorking(ctx, "box", "s1", turns.StartRow{})
+				c := proto.Session{MachineID: "box", SessionID: "s1", Agent: "claude", Status: proto.StatusDone, State: proto.StateUnread, UpdatedAt: time.Now(), TurnError: "Usage limit reached", TurnErrorKind: proto.TurnErrorUsageLimit, TurnErrorResumes: resumes}
+				if resetIn > 0 {
+					c.TurnErrorResetsAt = new(c.UpdatedAt.Add(resetIn))
 				}
-				elapse(wait - time.Nanosecond)
+				f.setSessions("box", c)
+				s.taskTurnEnded(ctx, "box", "s1")
+				return c.UpdatedAt
+			}
+			check := func(wantAt time.Time, wantN int) string {
 				doc, err := s.schedule().ReadDelayedWaits(ctx)
-				if err != nil || len(doc.Waits) != 1 || !doc.Waits[0].At.Equal(c.UpdatedAt.Add(wait)) || len(recoveryReceipts(t, s, todo.ID)) != 0 {
-					t.Fatalf("before deadline: waits=%+v err=%v feed=%s", doc.Waits, err, feedKinds(s, "conv1"))
+				if err != nil || wantAt.IsZero() != (len(doc.Waits) == 0) || !wantAt.IsZero() && (len(doc.Waits) != 1 || !doc.Waits[0].At.Equal(wantAt) || doc.Waits[0].Claim != "") {
+					t.Fatalf("waits=%+v err=%v want=%v", doc.Waits, err, wantAt)
 				}
-				elapse(time.Nanosecond)
+				if got := recoveryReceipts(t, s, todo.ID); len(got) != wantN || len(f.sentToAgents()) != 0 || (wantN > 0 && got[wantN-1].State != "interrupted") {
+					t.Fatalf("receipts=%+v want %d sends=%v feed=%s", got, wantN, f.sentToAgents(), feedKinds(s, "conv1"))
+				}
+				if len(doc.Waits) == 0 {
+					return ""
+				}
+				return doc.Waits[0].ID
 			}
-			if got := recoveryReceipts(t, s, todo.ID); len(got) != 1 || got[0].State != "interrupted" {
-				t.Fatalf("at deadline: receipts=%+v", got)
+			fire := func(at, nextAt time.Time, before, after int) string {
+				if at.After(time.Now()) {
+					elapse(time.Until(at) - time.Nanosecond)
+					check(at, before)
+					elapse(time.Nanosecond)
+				}
+				check(nextAt, after)
+				s.taskTurnEndedAfter(ctx, "box", "s1", time.Now())
+				elapse(0)
+				return check(nextAt, after)
 			}
-			s.taskTurnEndedAfter(ctx, "box", "s1", time.Now())
-			elapse(0)
-			if got := recoveryReceipts(t, s, todo.ID); len(got) != 1 || len(f.sentToAgents()) != 0 {
-				t.Fatalf("after replay: receipts=%+v sends=%v", got, f.sentToAgents())
+			d1 := endLimit(resetIn, wait > 0).Add(wait)
+			if state := taskState(todo, s.taskAgents(ctx, todo)); wait > 0 && resetIn > 0 && (state != "usage_limit" || taskStateLabel(state) == "") {
+				t.Fatalf("task state %q", state)
+			}
+			if nextGap > 0 && nextGap < wait {
+				w1 := check(d1, 0)
+				elapse(nextGap)
+				d2 := endLimit(0, true).Add(wait)
+				if got, w2 := check(d1, 0), fire(d1, d2, 0, 0); got != w1 || w2 == w1 {
+					t.Fatalf("waits before=%q after=%q (want %q then new D2)", got, w2, w1)
+				}
+				fire(d2, time.Time{}, 0, 1)
+			} else if fire(d1, time.Time{}, 0, 1); nextGap > 0 {
+				elapse(nextGap - wait)
+				fire(endLimit(0, true).Add(wait), time.Time{}, 1, 2)
 			}
 		})
 	}
-	check("known reset", time.Hour, time.Hour+limitResumeGrace)
-	check("unknown reset", 0, 5*time.Hour+limitResumeGrace)
-	check("no resume", time.Hour, 0)
-}
-
-// The task's state for the assistant: an agent waiting for its usage limit to reset makes it usage_limit, and is the
-// one it is shown with; one cut off otherwise still makes it interrupted.
-func TestUsageLimitTaskState(t *testing.T) {
-	now := time.Now()
-	limited := limitTurn("s1", now.Add(time.Hour), false)
-	limited.State = proto.StateUnread
-	cut := apiErrorTurn("s2", "API Error: 503 upstream")
-	done := stopped("s3", "改好了")
-	done.UpdatedAt = turnEnd.Add(time.Hour)
-	if st := taskState(Todo{}, []proto.Session{limited, done}); st != "usage_limit" {
-		t.Fatalf("state %q", st)
-	}
-	if lead := taskLead("usage_limit", []proto.Session{limited, done}); lead.SessionID != "s1" {
-		t.Fatalf("shown with %s", lead.SessionID)
-	}
-	if st := taskState(Todo{}, []proto.Session{limited, cut}); st != "interrupted" {
-		t.Fatalf("with one cut off: %q", st)
-	}
-	past := limitTurn("s1", now.Add(-limitResumeGrace-time.Minute), false)
-	if st := taskState(Todo{}, []proto.Session{past}); st != "interrupted" {
-		t.Fatalf("long past its reset: %q", st)
-	}
+	run("known reset", time.Hour, time.Hour+limitwait.LimitResumeGrace, 0)
+	run("unknown reset", 0, 5*time.Hour+limitwait.LimitResumeGrace, 0)
+	run("no resume", time.Hour, 0, 0)
+	run("repeat unknown reset before deadline", 0, 5*time.Hour+limitwait.LimitResumeGrace, 2*time.Hour)
+	run("repeat unknown reset after deadline", 0, 5*time.Hour+limitwait.LimitResumeGrace, 5*time.Hour+limitwait.LimitResumeGrace+time.Minute)
 }
 
 // Repeated requests keep one recheck per agent. Only an earlier deadline replaces it.

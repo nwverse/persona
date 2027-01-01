@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -142,7 +143,7 @@ func isLowRiskInternalInteraction(ix proto.Interaction) bool {
 // in a tier as well. Leaving autonomous mode is not while the overall permission tier stays as it is (keepsTier, as the setter
 // checked it): it then only takes from what goes without a card. Entering it is refused anyway.
 func ownersWithOutsideContent(key, action string, keepsTier bool) bool {
-	return !(keepsTier && strings.EqualFold(strings.TrimSpace(key), settings.OrchestrationPolicyKey)) &&
+	return !(keepsTier && strings.EqualFold(strings.TrimSpace(key), permissions.OrchestrationPolicyKey)) &&
 		settings.SettingRiskTier(strings.ToLower(key), cmp.Or(action, "set"), false, true) != Tier1InternalReversible
 }
 
@@ -190,8 +191,12 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 	if privacySpaceOutbound() {
 		return denyGate("privacy_space_outbound_protected")
 	}
-	if len(prepared) == 1 && prepared[0].OwnerOnly {
+	outwardMCPAuto := len(prepared) == 1 && prepared[0].OutwardUserConfirmable && ix.OutwardWrite && caller.userSends
+	if len(prepared) == 1 && prepared[0].OwnerOnly && !outwardMCPAuto {
 		return denyGate("owner_approval_required")
+	}
+	if len(prepared) == 1 && prepared[0].OutwardUserConfirmable && ix.OutwardWrite && ix.MessagePreview == nil {
+		return denyGate("outward_review_required")
 	}
 	// A setting changed by a tool of its own, whose card does not name it, and an extension's runtime settings.
 	narrows := len(prepared) == 1 && prepared[0].NarrowsStanding
@@ -202,8 +207,11 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 		ownersWithOutsideContent(prepared[0].SettingKey, "set", prepared[0].KeepsTier)) {
 		return denyGate(reasonOutsideContentSetting)
 	}
-	if reason := denyOutboundSender(ix); reason != "" {
+	if reason := denyOutboundSender(ix, caller.userSends); reason != "" {
 		return denyGate(reason)
+	}
+	if outwardNeedsOwnerReview(ix, outwardMCPAuto) {
+		return denyGate("outward_review_required")
 	}
 	switch strings.ToLower(canonicalInnerTool(ix.ToolName)) {
 	case "":
@@ -241,6 +249,13 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 			return denyGate("unparseable_watch_payload")
 		case runIfReason != "":
 			return denyGate("watch_run_if_owner_only")
+		}
+		targetReason, targetUnreadable := ownercard.WatchTargetSessionOwnerOnly(ix)
+		switch {
+		case targetUnreadable:
+			return denyGate("unparseable_watch_payload")
+		case targetReason != "":
+			return denyGate("watch_target_session_owner_only")
 		}
 		return allowGate(assistantwire.AutonomousActionWatchSource, extractWatchTarget(ix.ToolInput), "autonomous_watch_source")
 	case "repository_add":
@@ -287,8 +302,11 @@ func EvaluateHubCard(caller TrustDecision, ix proto.Interaction, hasAuthLink boo
 	if privacySpaceOutbound() {
 		return denyGate("privacy_space_outbound_protected")
 	}
-	if reason := denyOutboundSender(ix); reason != "" {
+	if reason := denyOutboundSender(ix, false); reason != "" {
 		return denyGate(reason)
+	}
+	if outwardNeedsOwnerReview(ix, caller.userSends && ix.OutwardWrite) {
+		return denyGate("outward_review_required")
 	}
 	inner := strings.ToLower(canonicalInnerTool(ix.ToolName))
 	if inner == "" {
@@ -420,7 +438,7 @@ func evaluatePersonaSettingsCard(ix proto.Interaction, tainted, keepsTier bool, 
 				return "", "hide_dispatched_agents_owner_approval_required"
 			}
 		}
-		if strings.EqualFold(key, settings.PermissionTierKey) {
+		if strings.EqualFold(key, permissions.PermissionTierKey) {
 			val := bytes.TrimSpace(it.Value)
 			after := strings.TrimSpace(it.After)
 			if len(val) > 0 && !bytes.Equal(val, []byte("null")) {
@@ -439,7 +457,7 @@ func evaluatePersonaSettingsCard(ix proto.Interaction, tainted, keepsTier bool, 
 				return "", "permission_tier_target_missing"
 			}
 		}
-		if strings.EqualFold(key, settings.OrchestrationPolicyKey) {
+		if strings.EqualFold(key, permissions.OrchestrationPolicyKey) {
 			val := bytes.TrimSpace(it.Value)
 			after := strings.TrimSpace(it.After)
 			if len(val) > 0 && !bytes.Equal(val, []byte("null")) {
@@ -448,13 +466,13 @@ func evaluatePersonaSettingsCard(ix proto.Interaction, tainted, keepsTier bool, 
 					return "", "unparseable_settings_payload"
 				}
 				normNext := strings.ToLower(strings.TrimSpace(next))
-				if settings.NormalizeOrchestrationPolicy(normNext) == settings.OrchestrationAutonomous {
+				if permissions.NormalizeOrchestrationPolicy(normNext) == permissions.OrchestrationAutonomous {
 					return "", "orchestration_policy_escalation_forbidden"
 				}
 			}
 			if after != "" {
 				normAfter := strings.ToLower(after)
-				if settings.NormalizeOrchestrationPolicy(normAfter) == settings.OrchestrationAutonomous {
+				if permissions.NormalizeOrchestrationPolicy(normAfter) == permissions.OrchestrationAutonomous {
 					return "", "orchestration_policy_escalation_forbidden"
 				}
 			}
@@ -524,7 +542,8 @@ func evaluatePersonaSettingsCard(ix proto.Interaction, tainted, keepsTier bool, 
 //   - Login/OAuth/SSO auth links (hasAuthLink / HasAuthLink)
 //   - DecisionInPerson (including password-manager / keychain / secure_text_field device control)
 //   - Privacy-space cross-boundary confirmation (privacyConfirmOutbound, asked as EvaluatePreparedCard asks it)
-//   - Sensitive settings keys and orchestration_policy self-escalation to autonomous
+//   - Extension writes whose action name touches credentials or opens a physical lock (credentialOrLockWrite)
+//   - Sensitive settings keys, scheduled scripts, and orchestration_policy self-escalation to autonomous
 //
 // A gated command that sends as the owner is held too, unless the owner turned settings.OutboundUserConfirmKey off and
 // the command is one message the card shows in full (isPreviewedUserMessageSend).
@@ -555,7 +574,7 @@ func EvaluateAgentCard(
 		return denyGate("privacy_space_outbound_protected")
 	}
 	if !isPreExecutionPersonaMessageSendPrompt(ix) {
-		if reason := denyOutboundSender(ix); reason != "" {
+		if reason := denyOutboundSender(ix, false); reason != "" {
 			return denyGate(reason)
 		}
 	}
@@ -573,9 +592,18 @@ func EvaluateAgentCard(
 		})
 	case "schedule_routine":
 		return evaluateScheduleRoutineCard(ix, defaultRoutineCommandRisk)
+	case "schedule_followup":
+		if hasScript, err := schedulePayloadHasScript(ix.ToolInput); err != nil {
+			return denyGate("unparseable_schedule_payload")
+		} else if hasScript {
+			return denyGate("scheduled_script_owner_only")
+		}
 	}
 	if IsPhoneWriteTool(inner) {
 		return EvaluatePhoneWrite(caller, inner, ix.ToolInput, privacyConfirmOutbound)
+	}
+	if credentialOrLockWrite(ix.ToolName) {
+		return denyGate("credential_or_lock_write_protected")
 	}
 	kind := ClassifyCardAction(ix, assistantwire.AutonomousActionAgentPermission)
 	var target string
@@ -619,10 +647,11 @@ func AutonomousCardResolutionForMode(kind, planMode string) proto.Resolution {
 // EvaluateTaskPlan decides whether task_plan may launch directly in any valid directory without a
 // directory or plan confirmation card under autonomous mode (including owner_step == "outward").
 //
-// Irreversible work, privacy-space cross-boundary confirmations and explicit RequireAcceptedAfter
-// prerequisites always wait for the owner.
+// Money, irreversible and unknown non-empty owner steps, privacy-space cross-boundary confirmations and
+// explicit RequireAcceptedAfter prerequisites always wait for the owner.
 func EvaluateTaskPlan(caller TrustDecision, confirmsOutbound bool, ownerStep string, hasRequestGate bool) GateDecision {
-	if !caller.Allowed() && !(caller.CanAudit() && ownerStep == "") {
+	step := strings.ToLower(strings.TrimSpace(ownerStep))
+	if !caller.Allowed() && !(caller.CanAudit() && step == "") {
 		return denyGate(caller.Reason())
 	}
 	if confirmsOutbound {
@@ -631,9 +660,14 @@ func EvaluateTaskPlan(caller TrustDecision, confirmsOutbound bool, ownerStep str
 	if hasRequestGate {
 		return denyGate("request_prerequisite_gate_required")
 	}
-	step := strings.TrimSpace(ownerStep)
-	if step == "irreversible" {
+	switch step {
+	case "", "outward":
+	case "money":
+		return denyGate("money_plan_owner_start_required")
+	case "irreversible":
 		return denyGate("irreversible_plan_owner_start_required")
+	default:
+		return denyGate("unknown_owner_step_owner_start_required")
 	}
 	target := "task_plan"
 	if step != "" {

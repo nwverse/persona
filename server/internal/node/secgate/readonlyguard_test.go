@@ -4,9 +4,60 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
+
+func TestEnforcedReadonlyMode(t *testing.T) {
+	withPlan := proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan, proto.ModeBypass)
+	for _, tc := range []struct {
+		agent string
+		modes proto.PermissionModeSet
+		want  string
+	}{
+		{"pi", withPlan, proto.ModePlan},
+		{"reviewbot", withPlan, proto.ModePlan},
+		{"reviewbot", proto.PermissionModeSetOf(proto.ModeDefault, proto.ModeBypass), proto.ModeDefault},
+		{"reviewbot", 0, proto.ModeDefault},
+		{"agy", withPlan, proto.ModeDefault},
+	} {
+		if got := EnforcedReadonlyMode(tc.agent, tc.modes); got != tc.want {
+			t.Errorf("enforced %s with %v: got %q, want %q", tc.agent, tc.modes.List(), got, tc.want)
+		}
+	}
+}
+
+func TestEnforcedReadonlyModeRapid(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		agent := rapid.OneOf(rapid.SampledFrom([]string{"agy", "pi"}), rapid.String()).Draw(t, "agent")
+		modes := proto.PermissionModeSet(rapid.Uint8().Draw(t, "modes"))
+		got := EnforcedReadonlyMode(agent, modes)
+		if got != proto.ModePlan && got != proto.ModeDefault {
+			t.Fatalf("unexpected enforced mode %q", got)
+		}
+		if (got == proto.ModePlan) != (agent != "agy" && modes.Has(proto.ModePlan)) {
+			t.Fatalf("agent %q modes %v selected %q", agent, modes.List(), got)
+		}
+		// Writable modes and unknown bits must never influence the selection.
+		if got != EnforcedReadonlyMode(agent, modes&proto.PermissionModeSetOf(proto.ModePlan)) {
+			t.Fatalf("unrelated mode bits changed the enforced mode for %q", agent)
+		}
+		request := rapid.OneOf(rapid.SampledFrom(proto.PermissionModes), rapid.String(), rapid.Just("")).Draw(t, "request")
+		modesCall := rapid.Bool().Draw(t, "modesCall")
+		if modelpool.ReadonlyModeAllowed(request, got, modesCall) != (request == "" || !modesCall && request == got) {
+			t.Fatalf("agent %q locked to %q, requested %q (modes=%t)", agent, got, request, modesCall)
+		}
+		reply := rapid.OneOf(rapid.SampledFrom(proto.PermissionModes), rapid.String(), rapid.Just("")).Draw(t, "reply")
+		if modelpool.ReadonlyModesReplyAllowed(request, reply, got) != (request == "" && (reply == "" || reply == got)) {
+			t.Fatalf("agent %q locked to %q, requested %q, reply %q", agent, got, request, reply)
+		}
+	})
+}
 
 func TestShouldDenyMatrix(t *testing.T) {
 	check := func(tool, command string, want bool) {
@@ -80,30 +131,7 @@ func TestCapabilityPlanThenIsANodePermissionMode(t *testing.T) {
 	}
 }
 
-func TestClaudeStartModeAndBackfill(t *testing.T) {
-	for _, in := range []string{"", "plan", "default", "acceptEdits", "auto", "bypassPermissions"} {
-		if got := ClaudeStartMode(in, true); got != "default" {
-			t.Fatalf("ClaudeStartMode(%q, true) = %q, want default", in, got)
-		}
-		if got := StoredClaudeMode(in, true); got != "plan" {
-			t.Fatalf("StoredClaudeMode(%q, true) = %q, want plan", in, got)
-		}
-	}
-	if got := ClaudeStartMode("plan", false); got != "plan" {
-		t.Fatalf("ClaudeStartMode(plan, false) = %q, want plan", got)
-	}
-	if got := BackfillClaudeMode("plan", true, true, true); got != "default" {
-		t.Fatalf("BackfillClaudeMode(plan, explicit, ro) = %q, want default", got)
-	}
-	if got := BackfillClaudeMode("", false, true, true); got != "default" {
-		t.Fatalf("BackfillClaudeMode('', !explicit, ro) = %q, want default", got)
-	}
-	if got := BackfillClaudeMode("plan", true, false, true); got != "plan" {
-		t.Fatalf("BackfillClaudeMode(plan, explicit, !ro) = %q, want plan", got)
-	}
-	if got := BackfillClaudeMode("bad", true, true, false); got != "" {
-		t.Fatalf("BackfillClaudeMode(bad, explicit, ro, invalid) = %q, want empty", got)
-	}
+func TestSourceClaudeMode(t *testing.T) {
 	if got := SourceClaudeMode(true, func() string { return "bypassPermissions" }); got != "plan" {
 		t.Fatalf("SourceClaudeMode(true) = %q, want plan", got)
 	}
@@ -323,5 +351,30 @@ func TestEvaluateReadonlyDispatchScratchWorkspace(t *testing.T) {
 	rawEcho, _ := json.Marshal(map[string]string{"command": "echo ok"})
 	if v := Evaluate("Bash", rawEcho, filepath.Join(state, "scratch"), nil, state); v.Allowed || v.Code != "deny_protected_path" {
 		t.Fatalf("Evaluate(Bash, echo ok) in scratch parent = %+v, want deny_protected_path", v)
+	}
+}
+
+func TestDispatchReadonlyGitInCheckout(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Fixture", "-c", "user.email=me@example.com", "-c", "commit.gpgSign=false", "-c", "core.hooksPath=" + os.DevNull}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %s (%v)", args[0], out, err)
+		}
+	}
+	run("init", "-q")
+	run("commit", "--allow-empty", "-qm", "fixture")
+	for _, command := range []string{"status", "log", "show", "diff", "add .", "commit -m changed", "fetch", "pull", "push", "checkout main", "switch other", "worktree add ../other"} {
+		raw, _ := json.Marshal(map[string]string{"command": "git " + command})
+		verdict, enforced := EvaluateDispatchReadonly("PreToolUse", "worker", "Bash", "", raw, dir, false, false, func() (string, bool, bool) { return dir, true, true }, nil, nil)
+		query := command == "status" || command == "log" || command == "show" || command == "diff"
+		if !enforced || verdict.Allowed != query {
+			t.Errorf("PreToolUse git %s in authorized checkout, plan/readonly: enforced=%t decision=%+v", command, enforced, verdict)
+		}
+		if query && verdict.Allowed {
+			run(command)
+		}
 	}
 }

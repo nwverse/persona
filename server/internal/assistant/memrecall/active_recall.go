@@ -73,6 +73,7 @@ type ActiveRecallInput struct {
 	maxBytes        int
 	maxItems        int
 	timeout         time.Duration
+	itemAllowed     func(context.Context, string, wire.MemoryRecallItemID) bool
 }
 
 // NewActiveRecallInput constructs an ActiveRecallInput for explicit keyword recall.
@@ -103,6 +104,14 @@ func (in ActiveRecallInput) WithMaxItems(v int) ActiveRecallInput {
 }
 func (in ActiveRecallInput) WithTimeout(v time.Duration) ActiveRecallInput {
 	in.timeout = v
+	return in
+}
+
+// WithItemAllowed attaches a server-side item admission predicate evaluated
+// with the authenticated recall provider ID and item ID before rendering,
+// item/byte budgeting, deduplication, or ledger accounting.
+func (in ActiveRecallInput) WithItemAllowed(fn func(context.Context, string, wire.MemoryRecallItemID) bool) ActiveRecallInput {
+	in.itemAllowed = fn
 	return in
 }
 
@@ -194,11 +203,12 @@ func narrowActiveRecallDomain(ownership SpaceOwnership, requestedDomain string) 
 func recallItemAllowedForSceneDomain(
 	it wire.MemoryRecallItem,
 	callerScene wire.MemoryCallerScene,
+	callerSpace string,
 	effectiveDomain string,
 	explicitDomain string,
 	authorizedTiers []string,
 ) bool {
-	if !recallItemAllowedForScene(it, callerScene, effectiveDomain, authorizedTiers) {
+	if !recallItemAllowedForScene(it, callerScene, callerSpace, effectiveDomain, authorizedTiers) {
 		return false
 	}
 	req := strings.ToLower(strings.TrimSpace(explicitDomain))
@@ -308,6 +318,22 @@ func ExecuteActiveRecall(
 		}
 	}
 
-	items := ledger.SelectAndCommitActiveRecallForScene(session, res.Items, callerScene, string(domain), in.requestedDomain, authTiers, maxItems, maxBytes, norm)
-	return ActiveRecallOutcome{items: items, extension: strings.TrimSpace(extID), called: true}
+	source := strings.TrimSpace(extID)
+	callerSpace := strings.TrimSpace(in.ownership.space)
+	candidates := res.Items
+	if in.itemAllowed != nil && len(candidates) > 0 {
+		filtered := make([]wire.MemoryRecallItem, 0, len(candidates))
+		for _, it := range candidates {
+			if !recallItemAllowedForSceneDomain(it, callerScene, callerSpace, string(domain), in.requestedDomain, authTiers) {
+				continue
+			}
+			if !in.itemAllowed(callCtx, source, it.ID) {
+				continue
+			}
+			filtered = append(filtered, it)
+		}
+		candidates = filtered
+	}
+	items := ledger.selectAndCommitActiveRecallForSceneSpace(session, candidates, callerScene, callerSpace, string(domain), in.requestedDomain, authTiers, maxItems, maxBytes, norm)
+	return ActiveRecallOutcome{items: items, extension: source, called: true}
 }

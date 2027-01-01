@@ -48,7 +48,10 @@ it("keeps the composer and its draft when the kept-message module fails", async 
   // The existing one-time reload already happened; exercise the persistent local error.
   sessionStorage.setItem("persona.chunkReload", String(Date.now()));
   captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "idle", state: "idle", assistant: true,
-    undelivered: [{ id: "kept-example", text: "Synthetic kept message", at: "2026-11-17T10:00:00Z", state: "waiting", attempts: 1 }] } as Session;
+    undelivered: [
+      { id: "kept-example", text: "Synthetic kept message", at: "2026-11-17T10:00:00Z", state: "waiting", attempts: 1 },
+      { id: "failed", text: "Footer spacing", at: "2026-11-17T10:01:00Z", state: "failed", delete_only: true },
+    ] } as Session;
   vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } })));
   vi.spyOn(console, "error").mockImplementation(() => {});
   const host = document.createElement("div"); document.body.append(host);
@@ -64,6 +67,12 @@ it("keeps the composer and its draft when the kept-message module fails", async 
     });
     await flush(); expect(editor.value).toBe("Unsubmitted chat draft");
     expect(host.textContent).toContain("Synthetic kept message");
+    const failed = [...host.querySelectorAll("[data-user-bubble]")].find(row => row.textContent?.includes("Footer spacing"))!;
+    expect(failed.querySelector(`button[aria-label="${t("chat-messageactions.copy_message")}"]`)).not.toBeNull();
+    const edit = failed.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-messageactions.edit")}"]`);
+    await act(async () => edit?.click());
+    expect(editor.value).toBe("Unsubmitted chat draft");
+    expect(edit).toBeNull();
     await act(async () => chunk.reject(new TypeError("Failed to fetch dynamically imported module: UndeliveredBubbles")));
     await vi.waitFor(async () => { await flush(); expect(host.querySelector('[role="alert"]')?.textContent).toContain(t("pageboundary.reload")); });
     expect(host.querySelector("textarea")).toBe(editor);

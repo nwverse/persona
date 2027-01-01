@@ -18,6 +18,8 @@ import (
 
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -63,7 +65,7 @@ func piExtension(t *testing.T, rh *RuntimeHost, runtime string, rows ...map[stri
 	_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": rows})
 	waitFor(t, "the extension's list", func() bool {
 		for _, r := range rows {
-			if rh.reg.ownerOf(r["session_id"].(string)) == nil {
+			if rh.reg.OwnerOf(r["session_id"].(string)) == nil {
 				return false
 			}
 		}
@@ -88,9 +90,9 @@ func onlyRow(t *testing.T, list []proto.Session, id string) proto.Session {
 
 func TestPiRuntimeProvidesModelsWithoutOwningStart(t *testing.T) {
 	withShellLaunchers(t, "pi")
-	launcherCache.Lock()
-	launcherCache.list[0].Agent = piAgent
-	launcherCache.Unlock()
+	rows := mprobe.DefaultDiscovery.List()
+	rows[0].Agent = piAgent
+	tkSetDiscoveryList(rows)
 
 	n, _ := runtimeNode(t)
 	runtime := dialRuntime(t, n, map[string]any{
@@ -115,7 +117,7 @@ func TestPiRuntimeProvidesModelsWithoutOwningStart(t *testing.T) {
 	if len(runtime.got("launchers.models")) != 1 {
 		t.Fatalf("runtime catalog calls = %d", len(runtime.got("launchers.models")))
 	}
-	if n.runtimeOf("pi") != nil || n.runtimes.launcherRuntime("pi") != nil {
+	if n.runtimeOf("pi") != nil || n.runtimes.LauncherRuntime("pi") != nil {
 		t.Fatal("a models-only runtime took ownership of the pi start")
 	}
 	if _, _, _, started := n.runtimeStart(context.Background(), runtimeStartParams{Launcher: "pi"}); started {
@@ -128,9 +130,9 @@ func TestPiRuntimeProvidesModelsWithoutOwningStart(t *testing.T) {
 
 func TestPiWebRuntimeServesPiCatalogWithoutChangingThePiStartRoute(t *testing.T) {
 	withShellLaunchers(t, "pi")
-	launcherCache.Lock()
-	launcherCache.list[0].Agent = piAgent
-	launcherCache.Unlock()
+	rows := mprobe.DefaultDiscovery.List()
+	rows[0].Agent = piAgent
+	tkSetDiscoveryList(rows)
 
 	n, _ := runtimeNode(t)
 	runtime := dialRuntime(t, n, map[string]any{
@@ -162,9 +164,9 @@ func TestPiWebRuntimeServesPiCatalogWithoutChangingThePiStartRoute(t *testing.T)
 
 func TestPiTerminalKeepsShellStartBesidePaseoProviderAndUsesLivePiCatalog(t *testing.T) {
 	withShellLaunchers(t, "pi")
-	launcherCache.Lock()
-	launcherCache.list[0].Agent = piAgent
-	launcherCache.Unlock()
+	rows := mprobe.DefaultDiscovery.List()
+	rows[0].Agent = piAgent
+	tkSetDiscoveryList(rows)
 
 	n, _ := runtimeNode(t)
 	paseo := dialRuntime(t, n, map[string]any{
@@ -318,7 +320,7 @@ func testPiFirstSend(t *testing.T, visitor, initial bool) {
 		t.Fatalf("start: %v\nherdr calls:\n%s", err, strings.Join(f.trace(), "\n"))
 	}
 	s := decodeSessions(t, []any{result["session"]})[0]
-	if s.SessionID != piSID || s.Agent != piAgent || s.Starting || n.isVisitorSession(piSID) != visitor {
+	if s.SessionID != piSID || s.Agent != piAgent || s.Starting || n.sessionFlags().Visitor(piSID) != visitor {
 		t.Fatalf("returned session %+v, want ready Pi session %s, visitor=%v", s, piSID, visitor)
 	}
 	rt := <-runtimes
@@ -442,7 +444,7 @@ func TestPiResumeWithoutAnEngineIsRefused(t *testing.T) {
 	files := dialRuntime(t, n, map[string]any{"runtime": "pi-files", "agent": "pi", "caps": map[string]any{"send": true}})
 	_ = files.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": piSID, "status": "offline",
 		"cwd": cwd, "resume_argv": []string{"pi", "--session", "/x_" + piSID + ".jsonl"}}}})
-	waitFor(t, "listed", func() bool { return n.runtimes.ownerOf(piSID) != nil })
+	waitFor(t, "listed", func() bool { return n.runtimes.OwnerOf(piSID) != nil })
 	_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": piSID, "text": "hi", "client_msg_id": "m-4"})
 	if err == nil || !strings.Contains(err.Error(), "没在运行") {
 		t.Fatalf("send: %v", err)
@@ -523,7 +525,7 @@ func TestResumeInTerminalPreLaunchFailureClosesTabAndLeavesNoBinding(t *testing.
 			if bound := boundTo(n, "w1:p2"); bound != "" {
 				t.Fatalf("pane w1:p2 is bound to %q, want none after a failed resume", bound)
 			}
-			if stored := n.state.panes()["w1:p2"]; stored != "" {
+			if stored := n.state.Panes()["w1:p2"]; stored != "" {
 				t.Fatalf("state.panes()[w1:p2] = %q, want empty after failed resume", stored)
 			}
 		})
@@ -539,11 +541,11 @@ func TestPiVisitorRuntimeStartCollision(t *testing.T) {
 			return nil, nil
 		}
 		// The owner acquired the ID after sessionsBefore, while the RPC was in flight.
-		n.state.put(piSID, sessionState{Launcher: "pi-web", Cwd: "owner"})
+		recordtest.Put(n.state, piSID, recordtest.Row{Launcher: "pi-web", Cwd: "owner"})
 		return map[string]any{"session": proto.Session{SessionID: piSID, Cwd: cwd, Status: proto.StatusIdle}}, nil
 	})
 	_, _, err, handled := n.runtimeStart(t.Context(), runtimeStartParams{Launcher: "pi-web", Cwd: cwd, Visitor: true})
-	st, ok := n.state.get(piSID)
+	st, ok := recordtest.Get(n.state, piSID)
 	if !handled || refusalCode(err) != "visitor_session_mismatch" || !ok || st.Visitor || st.Cwd != "owner" || len(rt.got("session.close")) > 0 {
 		t.Fatalf("owner collision: handled=%v err=%v exists=%v visitor=%v cwd=%q", handled, err, ok, st.Visitor, st.Cwd)
 	}

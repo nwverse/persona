@@ -27,6 +27,7 @@ checks they are the sandbox's; the write itself also carries `--expect-home <san
 (#16302). Prints one PASS / FAIL / TIMEOUT line. Needs Go and Docker (DOCKER names another client).
 """
 import argparse
+import concurrent.futures
 import hashlib
 import importlib.util
 import json
@@ -56,7 +57,8 @@ Failed, TimedOut, check = smoke.Failed, smoke.TimedOut, smoke.check
 
 def call(base, token, method, path, body=None, lang="en"):
     """(status, decoded JSON or text) of one request to the test hub."""
-    headers = {"Authorization": f"Bearer {token}", "Accept-Language": lang}
+    headers = smoke.hub_headers(token)
+    headers["Accept-Language"] = lang
     data = None
     if body is not None:
         data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
@@ -175,16 +177,50 @@ def main():
     container = "persona-core-sample-" + secrets.token_hex(4)
     hub, seen, started = None, {}, time.monotonic()
     try:
-        smoke.build("persona_core_only", bindir)
-        print(f"built the core-only programs in {time.monotonic() - started:.0f}s", flush=True)
-        database = smoke.postgres(container)
+        # Build only the 3 hub/CLI programs this gate runs (skip persona-node), start Postgres, and run the
+        # sample's own unit tests concurrently on a temp copy so the checkout gets no build output.
+        src = work / "src"
+        sample = src / SAMPLE
+        platform_holder: list[str] = []
+
+        def prepare_and_test_sample():
+            shutil.copytree(ROOT / "sdk/go", src / "sdk/go")
+            shutil.copytree(ROOT / SAMPLE, sample, ignore=shutil.ignore_patterns("bin", "dist"))
+            platform_holder.append("-".join(smoke.run(["go", "env", "GOOS", "GOARCH"], 30).stdout.split()))
+            r = smoke.run(["go", "test", "-ldflags=-w", "-count=1", "./..."], 600, cwd=sample,
+                          env=dict(os.environ, GOFLAGS="-mod=mod"))
+            check(r.returncode == 0, f"the sample's go test: {(r.stdout + r.stderr)[-1500:]}")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as prep_pool:
+            build_fut = prep_pool.submit(smoke.build, "persona_core_only", bindir,
+                                         ("personad", "persona-hub", "persona-manager"))
+            pg_fut = prep_pool.submit(smoke.postgres, container)
+            sample_fut = prep_pool.submit(prepare_and_test_sample)
+            build_fut.result()
+            print(f"built the core-only programs in {time.monotonic() - started:.0f}s", flush=True)
+            database = pg_fut.result()
+            sample_fut.result()
         port, token = smoke.free_port(), secrets.token_hex(24)
         smoke.write_hub_json(home, port, token, database)
         base = f"http://127.0.0.1:{port}"
-        hub = start_hub(bindir, home, work, log)
-        loaded = smoke.wait_ready(hub, base, log, 0)
-        check(not loaded, f"a core-only manager loaded modules: {loaded}")
         env = cli_env(home)
+        platform = platform_holder[0]
+
+        def pack_sample():
+            personad(bindir, env, sample, "extension", "test")
+            personad(bindir, env, sample, "extension", "pack", "--platforms", platform)
+            pkg = packed_package(sample)
+            check(pkg.exists(), f"pack wrote no {pkg.name}")
+            return pkg
+
+        # Overlap offline `personad extension test` + `pack` (neither calls the hub) with hub startup and readiness.
+        hub = start_hub(bindir, home, work, log)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as start_pool:
+            ready_fut = start_pool.submit(smoke.wait_ready, hub, base, log, 0)
+            pack_fut = start_pool.submit(pack_sample)
+            loaded = ready_fut.result()
+            package = pack_fut.result()
+        check(not loaded, f"a core-only manager loaded modules: {loaded}")
         resolved = json.loads((Path(env["PERSONA_HOME"]) / "hub.json").read_text())["listen"]
         check(resolved == f"127.0.0.1:{port}", f"personad would reach {resolved}, not the test hub")
         print(f"core-only hub on {resolved} (PERSONA_HOME={env['PERSONA_HOME']}), modules loaded: none", flush=True)
@@ -198,18 +234,7 @@ def main():
         seen["absent"] = {"flag": False, "entries": 0, "route": status}
         print("absent: Core answers; no flag, no entry, route 404", flush=True)
 
-        # installed: the document's steps, on a copy so the checkout gets no build output.
-        src = work / "src"
-        shutil.copytree(ROOT / "sdk/go", src / "sdk/go")
-        shutil.copytree(ROOT / SAMPLE, src / SAMPLE, ignore=shutil.ignore_patterns("bin", "dist"))
-        sample = src / SAMPLE
-        r = smoke.run(["go", "test", "-count=1", "./..."], 600, cwd=sample, env=dict(os.environ, GOFLAGS="-mod=mod"))
-        check(r.returncode == 0, f"the sample's go test: {(r.stdout + r.stderr)[-1500:]}")
-        personad(bindir, env, sample, "extension", "test")
-        platform = "-".join(smoke.run(["go", "env", "GOOS", "GOARCH"], 30).stdout.split())
-        personad(bindir, env, sample, "extension", "pack", "--platforms", platform)
-        package = packed_package(sample)
-        check(package.exists(), f"pack wrote no {package.name}")
+        # installed: the document's steps, using the package built and verified above.
         before_list = confirm_target(bindir, env, sample, resolved)
         # The guard is the write's own: a deliberately wrong home must be refused before any request or write.
         wrong_home = str(work / "not-the-sandbox" / ".persona")

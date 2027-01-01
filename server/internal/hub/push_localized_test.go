@@ -12,11 +12,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 // localizedHub is testLive's hub with its phone in Japanese, and the count of the pushes it starts.
@@ -24,27 +23,10 @@ func localizedHub(t *testing.T) (*Hub, *fakeAPNs, *atomic.Int64) {
 	t.Helper()
 	h, f := testLive(t)
 	disablePushGradingForTest(t, h.push)
-	if err := h.push.register(Device{DeviceID: "phone", Name: "phone", APNSToken: "devtok", Topic: "app.example", Locale: "ja"}); err != nil {
+	if err := register(h.push, push.Device{DeviceID: "phone", Name: "phone", APNSToken: "devtok", Topic: "app.example", Locale: "ja"}); err != nil {
 		t.Fatal(err)
 	}
 	return h, f, pushAttempts(h)
-}
-
-// pushAttempts counts the pushes the hub starts (not Live Activity ones). sendBuiltWith notes each attempt before it
-// hands the push to a goroutine, so the count is final once the call that pushes has returned: a push that must not go
-// is checked without waiting for it.
-func pushAttempts(h *Hub) *atomic.Int64 {
-	var n atomic.Int64
-	record := h.push.traffic
-	h.push.traffic = func(k trafficKey, bytes int64, elapsed time.Duration) {
-		if record != nil {
-			record(k, bytes, elapsed)
-		}
-		if k.action == "attempt" && k.source != "liveactivity" {
-			n.Add(1)
-		}
-	}
-	return &n
 }
 
 // pushLocalized calls hub.push_localized as the assistant's manager does, failing the test (not the binary) on a panic.
@@ -107,48 +89,6 @@ func TestPushLocalizedWithoutPayloadsIsRefused(t *testing.T) {
 	}
 }
 
-func TestSendFromSkipsALanguageWithoutPayload(t *testing.T) {
-	h, f, attempts := localizedHub(t)
-	// A second Japanese device: the language's payload is already known to be missing when sendBuiltWith reaches it.
-	for _, d := range []Device{
-		{DeviceID: "watch", Name: "watch", APNSToken: "tok-watch", Topic: "app.example", Locale: "ja"},
-		{DeviceID: "tablet", Name: "tablet", APNSToken: "tok-tablet", Topic: "app.example", Locale: "en"},
-	} {
-		if err := h.push.register(d); err != nil {
-			t.Fatal(err)
-		}
-	}
-	build := func(l i18n.Lang) map[string]any {
-		if l != i18n.En {
-			return nil
-		}
-		return map[string]any{"aps": map[string]any{"alert": map[string]any{"title": "only en"}}}
-	}
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				t.Fatalf("sendFrom with a nil payload panicked: %v", r)
-			}
-		}()
-		h.push.sendFrom("", build, "", nil, quietNone, nil)
-	}()
-	if got := sentPushes(t, f, attempts, 1); got[0].Token != "tok-tablet" {
-		t.Fatalf("the push went to %s, want only the English tablet", got[0].Token)
-	}
-
-	// Nothing in any language: no push at all.
-	h, f, attempts = localizedHub(t)
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				t.Fatalf("sendFrom with no payload panicked: %v", r)
-			}
-		}()
-		h.push.sendFrom("", func(i18n.Lang) map[string]any { return nil }, "", nil, quietNone, nil)
-	}()
-	sentPushes(t, f, attempts, 0)
-}
-
 // push.background without a payload reaches sendBuiltWith with nil too (sendAs): no panic, no push.
 func TestPushBackgroundWithoutPayloadSendsNothing(t *testing.T) {
 	h, f, attempts := localizedHub(t)
@@ -181,7 +121,7 @@ func TestPushLocalizedCollapseIDIsTheManagers(t *testing.T) {
 	if other := push("m-other", "upgrade"); other == mine || !strings.HasPrefix(other, "ext:") {
 		t.Fatalf("another manager's same id: %q, want an ext: id other than %q", other, mine)
 	}
-	if caller := push(assistantwire.AssistantID, notifyCollapse+"x"); !strings.HasPrefix(caller, "ext:") {
+	if caller := push(assistantwire.AssistantID, "notify:x"); !strings.HasPrefix(caller, "ext:") {
 		t.Fatalf("an id that is the notify API's: sent as %q", caller)
 	}
 	if long := push(assistantwire.AssistantID, strings.Repeat("u", 200)); len(long) > 64 {

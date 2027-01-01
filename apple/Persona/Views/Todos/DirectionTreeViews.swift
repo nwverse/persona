@@ -33,7 +33,7 @@ struct DirectionTaskStateWord: View {
 /// Regular-width sidebar direction tree display helpers (aligned with Web `SidebarTree.tsx` & `DirectionStateText`).
 enum DirectionTreeRegularPresentation {
     /// Text and tone for a direction task row in the regular-width sidebar tree:
-    /// `待验收` (caution/amber), `进行中` (working orange/amber), `等外部进展` (muted secondary), etc.
+    /// 「待验收」 (caution/amber), 「进行中」 (working orange/amber), 「等外部进展」 (muted secondary), etc.
     static func stateDisplay(for task: DirectionTree.TaskNode) -> (text: String, tone: Color) {
         if task.waitKind == "external" {
             return (String(localized: "Waiting externally [Direction Tree]", defaultValue: "Waiting externally"), StatusPalette.idle.text)
@@ -48,7 +48,7 @@ enum DirectionTreeRegularPresentation {
     }
 
     /// Summary label shown on a pinned direction row or the `Persona Chats` header at regular width
-    /// (e.g. `"待验收 4"` / `"4 to verify"`, `"2 need you"`).
+    /// (e.g. `"「待验收」 4"` / `"4 to verify"`, `"2 need you"`).
     static func countsSummary(_ counts: DirectionTree.Counts) -> String? {
         var parts: [String] = []
         if let needs = DirectionCountsText.label(needsYou: counts.needsYou) {
@@ -59,6 +59,9 @@ enum DirectionTreeRegularPresentation {
             parts.append(String(localized: "To verify \(verifyCount) [Direction Tree]"))
         } else if counts.stuck > 0 {
             parts.append(String(localized: "sidebar.taskTree.stuck", defaultValue: "\(counts.stuck) stuck"))
+        }
+        if let deferred = counts.deferredLabel {
+            parts.append(deferred)
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -73,6 +76,7 @@ enum DirectionTreeRegularPresentation {
             total.review += d.counts.review
             total.userCheck += d.counts.userCheck
             total.planned += d.counts.planned
+            total.canWait += d.counts.canWait
         }
         return countsSummary(total)
     }
@@ -81,6 +85,19 @@ enum DirectionTreeRegularPresentation {
 nonisolated extension DirectionTree.Counts {
     /// "N need you" (`DirectionCountsText`, the sidebar's lead rows' words); nil while nothing waits on you.
     var label: String? { DirectionCountsText.label(needsYou: needsYou) }
+
+    /// "N deferred" for briefing-held decisions (U8 listed-not-counted); nil when none. Never part of `label`.
+    var deferredLabel: String? {
+        guard canWait > 0 else { return nil }
+        return String(localized: "sidebar.taskTree.deferred", defaultValue: "\(canWait) deferred")
+    }
+
+    /// "N need you" and the low-emphasis deferred count together for the ordinary sidebar fallback; nil while
+    /// neither. Deferred never folds into `needsYou` or `label`.
+    var labelWithDeferred: String? {
+        let words = [label, deferredLabel].compactMap { $0 }
+        return words.isEmpty ? nil : words.joined(separator: String(localized: ", [List Separator]"))
+    }
 }
 
 /// What a direction has going in a To-dos or Agents section header, as its sidebar row shows it (#6626): the working

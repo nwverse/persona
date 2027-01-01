@@ -11,7 +11,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -50,7 +53,7 @@ printf '%s\n' "$@" > "$CLI_FAKE_DIR/external-native-args"
 	}
 }
 
-func externalMergeStart(t *testing.T, f *cliFixture, launcher, cwd string, execution modelExecution) *assistantProc {
+func externalMergeStart(t *testing.T, f *cliFixture, launcher, cwd string, execution modelExecution) *nodeassistant.Process {
 	t.Helper()
 	params := externalMergeParams(launcher, execution, "first main-chat message")
 	delete(params, "session_id")
@@ -97,7 +100,7 @@ func TestExternalMergeModelLookupPreservesBindingAndPolicy(t *testing.T) {
 			t.Fatal("an unpinned execution fingerprint lost its external revision")
 		}
 	}
-	if _, ok := f.n.external.lookup(launcher); ok {
+	if _, ok := f.n.external.Lookup(launcher); ok {
 		t.Fatal("reading manager execution metadata unexpectedly loaded an adapter inventory")
 	}
 }
@@ -124,14 +127,12 @@ func TestExternalMergeRPCPreservesProfileBindingAndPolicy(t *testing.T) {
 			t.Fatalf("%s replaced an unchanged binding/profile/policy", method)
 		}
 	}
-	p.mu.Lock()
-	model := p.model
-	p.mu.Unlock()
+	model := nowOf(p).Model
 	if model.External == nil || *model.External != *execution.External || model.ConfigDir != profile ||
 		model.SupervisionInstructions != execution.SupervisionInstructions || !model.IsMain {
 		t.Fatal("RPC dispatch lost explicit CLI execution metadata")
 	}
-	st, _ := f.n.state.get(id)
+	st, _ := recordtest.Get(f.n.state, id)
 	if st.ConfigDir != profile || st.SupervisionInstructions != execution.SupervisionInstructions || st.Launcher != launcher {
 		t.Fatal("saved conversation metadata diverged from its native process")
 	}
@@ -197,7 +198,7 @@ func TestExternalMergeRPCRejectsUnsupportedRuntimeBeforeFallback(t *testing.T) {
 				f, launcher, execution, _ := externalAssistantFixture(t, false)
 				id := execution.External.SessionID
 				// Since #22244 session.send resumes only a conversation in a directory the node owns.
-				f.n.state.put(id, sessionState{Launcher: launcher, Cwd: ownAssistantDir(t, f.n), IsMain: true})
+				recordtest.Put(f.n.state, id, recordtest.Row{Launcher: launcher, Cwd: ownAssistantDir(t, f.n), IsMain: true})
 				execution.Runtime = runtime
 				params := externalMergeParams(launcher, execution, "must not be delivered")
 				delete(params, "launcher") // infer the external launcher from the conversation before runtime normalization
@@ -229,7 +230,7 @@ func TestExternalMergeCompactRefreshesTrustedBindingAndKeepsProfile(t *testing.T
 			f, launcher, execution, _ := externalAssistantFixture(t, false)
 			externalMergeRecordNative(t, f)
 			id, profile, cwd := execution.External.SessionID, t.TempDir(), t.TempDir()
-			f.n.state.put(id, sessionState{Launcher: launcher, Cwd: cwd, Model: "old-model", ModelFingerprint: "old-fingerprint",
+			recordtest.Put(f.n.state, id, recordtest.Row{Launcher: launcher, Cwd: cwd, Model: "old-model", ModelFingerprint: "old-fingerprint",
 				IsMain: true, ConfigDir: profile, SupervisionInstructions: "Previous policy."})
 			controlTranscript(t, f, id)
 			execution.SupervisionInstructions, execution.SupervisionResolved = "Current manager-authorized policy.", true
@@ -255,9 +256,7 @@ func TestExternalMergeCompactRefreshesTrustedBindingAndKeepsProfile(t *testing.T
 			if p == nil {
 				t.Fatal("cold compaction did not start its native process")
 			}
-			p.mu.Lock()
-			model := p.model
-			p.mu.Unlock()
+			model := nowOf(p).Model
 			if model.External == nil || *model.External != *execution.External || model.Model != execution.Model ||
 				model.ConfigDir != profile || model.SupervisionInstructions != execution.SupervisionInstructions {
 				t.Fatal("compaction lost the refreshed trusted binding, saved profile or current policy")
@@ -265,7 +264,7 @@ func TestExternalMergeCompactRefreshesTrustedBindingAndKeepsProfile(t *testing.T
 			if strings.TrimSpace(f.file("external-profile")) != profile || !strings.Contains(f.file("external-argv"), "--resume "+id) {
 				t.Fatal("cold compaction did not resume inside the saved profile")
 			}
-			if st, _ := f.n.state.get(id); st.ConfigDir != profile || st.SupervisionInstructions != execution.SupervisionInstructions {
+			if st, _ := recordtest.Get(f.n.state, id); st.ConfigDir != profile || st.SupervisionInstructions != execution.SupervisionInstructions {
 				t.Fatal("compaction did not preserve the profile and persist the current role")
 			}
 			f.fh.mu.Lock()
@@ -288,22 +287,18 @@ func TestExternalMergeBusyRoleChangeRefusesWithoutDelivery(t *testing.T) {
 			binding.Revision = "sha256:" + strings.Repeat("2", 64)
 			execution.External = &binding
 			update(binding.Revision)
-			f.n.external.launchers(t.Context(), true)
-			p.mu.Lock()
-			p.busy = true
-			p.mu.Unlock()
+			_, _ = f.n.external.Launchers(t.Context(), true)
+			p.HoldTurn()
 			// Mark compaction completed so the revised policy takes effect on this frozen conversation.
-			f.n.contextCompacted(p.id)
+			f.n.contextCompacted(p.ID())
 			before := f.file("external-stdin")
 			execution.SupervisionInstructions = next
 			_, err := nodeCall(t, f.n, "session.send", externalMergeParams(launcher, execution, "must not run under the old policy"))
 			requireExternalCode(t, err, "adapter_busy")
-			if f.file("external-stdin") != before || f.proc(p.id) != p || !p.alive() {
+			if f.file("external-stdin") != before || f.proc(p.ID()) != p || !p.Alive() {
 				t.Fatal("a refused role change delivered to or interrupted the old busy process")
 			}
-			p.mu.Lock()
-			policy := p.model.SupervisionInstructions
-			p.mu.Unlock()
+			policy := nowOf(p).Model.SupervisionInstructions
 			if policy != "Original manager-authorized policy." {
 				t.Fatal("a refused role change changed the busy process's authority")
 			}
@@ -324,7 +319,7 @@ func TestExternalMergePolicyChangeUsesCurrentRevision(t *testing.T) {
 			binding.Revision = "sha256:" + strings.Repeat("2", 64)
 			execution.External, execution.SupervisionInstructions = &binding, policy
 			update(binding.Revision)
-			f.n.external.launchers(t.Context(), true)
+			_, _ = f.n.external.Launchers(t.Context(), true)
 			// Mark compaction completed so the revised policy takes effect on this frozen conversation.
 			f.n.contextCompacted(id)
 			if _, err := nodeCall(t, f.n, "session.send", externalMergeParams(launcher, execution, "continue under the current policy")); err != nil {
@@ -332,12 +327,10 @@ func TestExternalMergePolicyChangeUsesCurrentRevision(t *testing.T) {
 			}
 			f.idle(t, id)
 			p := f.proc(id)
-			if p == nil || p == old || p.cmd.Process.Pid == old.cmd.Process.Pid {
+			if p == nil || p == old || nowOf(p).Cmd.Process.Pid == nowOf(old).Cmd.Process.Pid {
 				t.Fatal("an idle role change reused the old system policy")
 			}
-			p.mu.Lock()
-			model := p.model
-			p.mu.Unlock()
+			model := nowOf(p).Model
 			if model.External == nil || *model.External != binding || model.SupervisionInstructions != policy || model.ConfigDir != execution.ConfigDir {
 				t.Fatal("the replacement process lost the current revision, resolved policy or saved profile")
 			}
@@ -349,7 +342,7 @@ func TestExternalMergePinComparesEveryEffectivePolicyField(t *testing.T) {
 	binding := proto.ExternalExecution{Scope: proto.ExternalMainChatScope, SessionID: "11111111-2222-4333-8444-555555555555", AdapterID: "example", TargetID: "example-target", Revision: "old-revision"}
 	launcher := proto.ExternalLauncherName(binding.AdapterID, binding.TargetID)
 	original := modelExecution{Model: "example-model", Fingerprint: "explicit-pick", IsMain: true, External: &binding, ConfigDir: "/example/profile", Origin: "human"}
-	p := &assistantProc{launcher: launcher, model: original, exited: make(chan struct{})}
+	p := testProcAt(agentexec.ProcessStart{Launcher: launcher}, agentexec.ProcessRun{}, original)
 	for _, test := range []struct {
 		name string
 		edit func(*modelExecution)
@@ -370,7 +363,7 @@ func TestExternalMergePinComparesEveryEffectivePolicyField(t *testing.T) {
 			current.Revision = "current-revision"
 			next.External = &current
 			test.edit(&next)
-			if got := pinExternalExecution(p, launcher, next); got.External.Revision != current.Revision {
+			if got := p.PinnedExternal(launcher, next.Execution); got.External.Revision != current.Revision {
 				t.Fatal("an effective process-policy change retained the stale catalog revision")
 			}
 		})
@@ -379,7 +372,7 @@ func TestExternalMergePinComparesEveryEffectivePolicyField(t *testing.T) {
 	current := binding
 	current.Revision = "current-revision"
 	next.External, next.Runtime, next.SupervisionResolved = &current, "cli", true
-	if got := pinExternalExecution(p, launcher, next); got.External.Revision != binding.Revision {
+	if got := p.PinnedExternal(launcher, next.Execution); got.External.Revision != binding.Revision {
 		t.Fatal("non-policy request metadata prevented a retained process from pinning its actual revision")
 	}
 }
@@ -392,11 +385,20 @@ func TestExternalMergeRequiredRestartUsesCurrentRevision(t *testing.T) {
 			id, cwd := execution.External.SessionID, t.TempDir()
 			old := externalMergeStart(t, f, launcher, cwd, execution)
 			controlTranscript(t, f, id)
+			if reason == "tools" { // it runs without the tools the next message needs
+				limited := nowOf(old).Model
+				limited.TurnResumeToolsDisabled = true
+				f.n.stopAssistantProcess(id)
+				var err error
+				if old, err = f.n.spawnClaude(id, cwd, launcher, true, false, limited); err != nil {
+					t.Fatal(err)
+				}
+			}
 			binding := *execution.External
 			binding.Revision = "sha256:" + strings.Repeat("2", 64)
 			execution.External = &binding
 			update(binding.Revision)
-			f.n.external.launchers(t.Context(), true)
+			_, _ = f.n.external.Launchers(t.Context(), true)
 			params := externalMergeParams(launcher, execution, "continue with current connection settings")
 			switch reason {
 			case "compaction_refresh":
@@ -406,22 +408,16 @@ func TestExternalMergeRequiredRestartUsesCurrentRevision(t *testing.T) {
 				f.n.contextCompacted(id)
 			case "permissions":
 				params["permission_mode"] = proto.ModeBypass
-			case "tools":
-				old.mu.Lock()
-				old.toolSet = "limited-tools"
-				old.mu.Unlock()
 			}
 			if _, err := nodeCall(t, f.n, "assistant.send", params); err != nil {
 				t.Fatalf("restart for %s retained a stale external revision: %v", reason, err)
 			}
 			f.idle(t, id)
 			p := f.proc(id)
-			if p == nil || p == old || p.cmd.Process.Pid == old.cmd.Process.Pid {
+			if p == nil || p == old || nowOf(p).Cmd.Process.Pid == nowOf(old).Cmd.Process.Pid {
 				t.Fatalf("required %s restart retained the old process", reason)
 			}
-			p.mu.Lock()
-			actual := p.model
-			p.mu.Unlock()
+			actual := nowOf(p).Model
 			if actual.External == nil || *actual.External != binding || actual.ConfigDir != execution.ConfigDir {
 				t.Fatal("new process lost the current binding or selected profile")
 			}
@@ -435,30 +431,30 @@ func TestExternalMergeCatalogRevisionKeepsActualProcess(t *testing.T) {
 	execution.SupervisionInstructions, execution.SupervisionResolved = "Keep the same authorized policy.", true
 	id, cwd := execution.External.SessionID, t.TempDir()
 	p := externalMergeStart(t, f, launcher, cwd, execution)
-	state, _ := f.n.state.get(id)
-	keeper := newAssistantKeeper()
-	f.n.keeperState = keeper
+	state, _ := recordtest.Get(f.n.state, id)
+	keeper := residentOf(f.n)
 	f.n.handOverAssistants()
 	f.n.external.Close()
-	t.Cleanup(keeper.stopAll)
+	t.Cleanup(keeper.end)
 	binding := *execution.External
 	binding.Revision = "sha256:" + strings.Repeat("2", 64)
 	execution.External = &binding
 	update(binding.Revision)
 
 	next := codexTestNode(t)
-	next.home, next.dir, next.bin, next.keeperState = f.n.home, f.n.dir, f.n.bin, keeper
-	next.state.put(id, state)
+	next.home, next.dir, next.bin = f.n.home, f.n.dir, f.n.bin
+	keeper.joins(next)
+	recordtest.Put(next.state, id, state)
 	g := &cliFixture{n: next, fh: withFakeHub(t, next), dir: f.dir}
 	externalMergeModelReply(g, launcher, execution)
 	var err error
-	next.external, err = loadExternalAdapterRegistry()
+	next.external, err = localext.LoadExternalAdapters()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(next.external.Close)
 	t.Cleanup(func() { next.stopAssistant(id) })
-	if adopted := keeper.adopt(next); len(adopted) != 1 || adopted[0] != p {
+	if adopted := next.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p {
 		t.Fatal("resident handover lost the native external process")
 	}
 	resolved, current := next.assistantModel(context.Background(), id)
@@ -466,7 +462,7 @@ func TestExternalMergeCatalogRevisionKeepsActualProcess(t *testing.T) {
 		!current.SupervisionResolved || current.SupervisionInstructions != execution.SupervisionInstructions {
 		t.Fatal("resident reconnect did not retrieve current trusted authority and role policy")
 	}
-	if _, warm := next.external.lookup(launcher); warm {
+	if _, warm := next.external.Lookup(launcher); warm {
 		t.Fatal("resident fixture prewarmed the new connection's registry")
 	}
 	if _, err := nodeCall(t, next, "session.send", externalMergeParams(resolved, current, "after resident reconnect")); err != nil {
@@ -479,12 +475,10 @@ func TestExternalMergeCatalogRevisionKeepsActualProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.idle(t, id)
-	if g.proc(id) != p || !p.alive() || p.ownerOr(f.n) != next {
+	if g.proc(id) != p || !p.Alive() || ownerOf(p, f.n) != next {
 		t.Fatal("a catalog-only change restarted the resident native process")
 	}
-	p.mu.Lock()
-	actual := p.model
-	p.mu.Unlock()
+	actual := nowOf(p).Model
 	if actual.External == nil || actual.External.Revision == binding.Revision || actual.ConfigDir != state.ConfigDir ||
 		actual.SupervisionInstructions != execution.SupervisionInstructions {
 		t.Fatal("resident send replaced the actual revision, profile or role with catalog metadata")

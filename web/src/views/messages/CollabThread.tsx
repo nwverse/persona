@@ -171,12 +171,33 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
   const endRef = useRef<HTMLDivElement>(null);
   const lastRead = useRef(0);
   const generation = useRef(0);
+  const mountedRef = useRef(true);
+  const scopeEpochRef = useRef(0);
+  const sendingRef = useRef(false);
+  const busyRef = useRef(false);
+
+  const isScopeCurrent = useCallback(
+    (epoch: number) => mountedRef.current && scopeEpochRef.current === epoch,
+    [],
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      scopeEpochRef.current += 1;
+      generation.current += 1;
+      sendingRef.current = false;
+      busyRef.current = false;
+    };
+  }, []);
 
   const load = useCallback(async () => {
+    const epoch = scopeEpochRef.current;
     const request = ++generation.current;
     try {
       const d = await collabGroup(conversationId);
-      if (request !== generation.current) return;
+      if (!isScopeCurrent(epoch) || request !== generation.current) return;
       setDetail(d);
       setError("");
       const last = d.messages?.at(-1);
@@ -185,15 +206,31 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
         void provider.markRead(conversationId, { position: String(last.position) }, account).catch(() => {});
       }
     } catch (e) {
-      if (request === generation.current) setError(errorText(e));
+      if (isScopeCurrent(epoch) && request === generation.current) setError(errorText(e));
     }
-  }, [conversationId, provider, account, readOnly]);
+  }, [conversationId, provider, account, readOnly, isScopeCurrent]);
 
   useEffect(() => {
-    setDetail(null);
+    scopeEpochRef.current += 1;
+    generation.current += 1;
+    sendingRef.current = false;
+    busyRef.current = false;
+    pendingSend.current = null;
     lastRead.current = 0;
+    setDetail(null);
+    setError("");
+    setDraft("");
+    setSending(false);
+    setBusy("");
+    setLateOpen(false);
+    setRoundtable(null);
     void load();
-    return () => { generation.current++; };
+    return () => {
+      scopeEpochRef.current += 1;
+      generation.current += 1;
+      sendingRef.current = false;
+      busyRef.current = false;
+    };
   }, [load]);
 
   useEffect(() => onHubEvent("hello", (ev) => {
@@ -224,35 +261,52 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
 
   const send = async () => {
     const text = draft.trim();
-    if (!text || sending || readOnly || !provider.send) return;
+    if (!text || sendingRef.current || readOnly || !provider.send) return;
+    const epoch = scopeEpochRef.current;
+    const targetConversationId = conversationId;
+    const targetAccount = account;
+    const sentDraft = draft;
     // If the receipt was lost, retry the same request with its original id and mentions.
     const outgoing = pendingSend.current?.text === text ? pendingSend.current
       : { client_id: newClientId(), text, mentions: mentionsIn(text, members) };
     pendingSend.current = outgoing;
+    sendingRef.current = true;
     setSending(true);
     try {
-      await provider.send(conversationId, outgoing, account);
+      await provider.send(targetConversationId, outgoing, targetAccount);
+      if (!isScopeCurrent(epoch)) return;
       pendingSend.current = null;
-      setDraft((current) => current === draft ? "" : current);
+      setDraft((current) => current === sentDraft ? "" : current);
       await load();
     } catch (e) {
+      if (!isScopeCurrent(epoch)) return;
       toast(errorText(e));
     } finally {
-      setSending(false);
+      if (scopeEpochRef.current === epoch) {
+        sendingRef.current = false;
+        if (mountedRef.current) setSending(false);
+      }
     }
   };
 
   const control = async (name: string, fn: () => Promise<unknown>) => {
-    if (readOnly || busy) return;
+    if (readOnly || busyRef.current) return;
+    const epoch = scopeEpochRef.current;
+    busyRef.current = true;
     setBusy(name);
     try {
       await fn();
+      if (!isScopeCurrent(epoch)) return;
       if (name === "roundtable") setRoundtable(null);
       await load();
     } catch (e) {
+      if (!isScopeCurrent(epoch)) return;
       toast(errorText(e));
     } finally {
-      setBusy("");
+      if (scopeEpochRef.current === epoch) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy("");
+      }
     }
   };
 
@@ -380,7 +434,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
           )}
         </div>}
         {resultLinks && (
-          <div data-testid="collab-links" className="flex w-full min-w-0 flex-wrap items-center gap-2 text-submeta text-ink-2">
+          <div data-testid="collab-links" className="flex w-full min-w-0 flex-wrap items-center gap-2 text-label text-ink-2">
             <span className="min-w-0 break-words">{t("messages.collab_links", { names: resultLinks.names.join(" · ") || t("messages.collab_links_none") })}</span>
             {canLink && table.links && (
               /* projected collaboration-result-links selector: the owner links, unlinks or accepts the chair's suggestion */
@@ -389,7 +443,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
                 value=""
                 disabled={!!busy}
                 aria-label={t("messages.collab_link_add")}
-                className="h-8 min-w-0 max-w-full rounded-control bg-field px-2 text-submeta text-ink outline-none"
+                className="min-h-7 min-w-0 max-w-full rounded-control bg-field px-2.5 py-1 text-label text-ink outline-none"
                 onChange={(e) => changeLinks(e.target.value)}
               >
                 {[{ key: "", label: t("messages.collab_link_add") }, ...resultLinks.choices].map((c) => (
@@ -415,7 +469,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
               onChange={(e) => setRoundtable(e.target.value)}
               placeholder={t("messages.collab_roundtable_topic")}
               aria-label={t("messages.collab_roundtable_topic")}
-              className="min-w-0 flex-1 rounded-control bg-field px-3 py-1.5 text-tree-row text-ink outline-none placeholder:text-ink-3"
+              className="min-h-8 min-w-0 flex-1 rounded-control bg-field px-3 py-1.5 text-sm leading-[1.57] text-ink outline-none placeholder:text-ink-3"
             />
             <Button tone="primary" type="submit" busy={busy === "roundtable"} disabled={!roundtable.trim()}>
               {t("messages.collab_roundtable_start")}
@@ -507,7 +561,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
               )}
             </div>
           )}
-          {readOnly ? <p className="text-submeta text-ink-2">{t("messages.read_only_badge")}</p> : (
+          {readOnly ? <p className="min-h-7 text-label text-ink-2">{t("messages.read_only_badge")}</p> : (
             <>
               <div className="flex items-end gap-2">
                 <textarea
@@ -522,14 +576,14 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
                   rows={1}
                   placeholder={t("messages.collab_composer")}
                   aria-label={t("messages.collab_composer")}
-                  className="min-w-0 max-h-32 min-h-[38px] flex-1 resize-none rounded-control bg-field px-3 py-2 text-tree-row text-ink outline-none placeholder:text-ink-3"
+                  className="min-w-0 max-h-32 min-h-[38px] flex-1 resize-none rounded-control bg-field px-3 py-2 text-sm leading-[1.57] text-ink outline-none placeholder:text-ink-3"
                 />
                 {/* host-protected send control in collaboration thread composer */}
                 <Button tone="primary" icon="send" busy={sending} disabled={!draft.trim() || !provider.send} onClick={() => void send()}>
                   {t("messages.send")}
                 </Button>
               </div>
-              <p className="mt-1 text-submeta text-ink-3">{t("messages.collab_mention_hint")}</p>
+              <p className="mt-1 text-label text-ink-3">{t("messages.collab_mention_hint")}</p>
             </>
           )}
         </div>
@@ -562,13 +616,50 @@ function CollabRow({ message: m, member, members, groupId, onChanged, canWrite, 
   const agentChat: Route | undefined = target && relayedTo === target ? { name: "messages", path: ["agent", target] } : undefined;
   const [note, setNote] = useState<{ kind: CollabAnnotation["kind"]; text: string } | null>(null);
   const [working, setWorking] = useState("");
+  const mountedRef = useRef(true);
+  const epochRef = useRef(0);
+  const workingRef = useRef(false);
+  const relayingRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      epochRef.current += 1;
+      workingRef.current = false;
+      relayingRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    epochRef.current += 1;
+    workingRef.current = false;
+    relayingRef.current = false;
+    setWorking("");
+    setRelaying(false);
+    setNote(null);
+    setRelay(null);
+    setRelayedTo(undefined);
+  }, [groupId, m.id]);
   const byAgent = canWrite && Boolean(member && member.kind !== "human" && member.role !== "observer") && m.kind !== "relay_draft" && !m.returned_after_takeover;
   const act = (name: string, fn: () => Promise<unknown>, after?: () => void) => {
+    if (workingRef.current) return;
+    const epoch = epochRef.current;
+    workingRef.current = true;
     setWorking(name);
     fn()
-      .then(() => { after?.(); return onChanged(); })
-      .catch((err) => toast(errorText(err)))
-      .finally(() => setWorking(""));
+      .then(() => {
+        if (!mountedRef.current || epochRef.current !== epoch) return;
+        after?.();
+        return onChanged();
+      })
+      .catch((err) => {
+        if (mountedRef.current && epochRef.current === epoch) toast(errorText(err));
+      })
+      .finally(() => {
+        if (epochRef.current === epoch) {
+          workingRef.current = false;
+          if (mountedRef.current) setWorking("");
+        }
+      });
   };
   if (m.kind === "system") {
     return <div className="py-1 text-center text-submeta text-ink-3">{m.text}</div>;
@@ -588,7 +679,7 @@ function CollabRow({ message: m, member, members, groupId, onChanged, canWrite, 
       </div>
       <div
         className={cx(
-          "max-w-full whitespace-pre-wrap break-words rounded-card px-3 py-2 text-tree-row",
+          "max-w-full whitespace-pre-wrap break-words rounded-card px-3 py-2 text-sm leading-[1.57]",
           m.sender_kind === "human" ? "bg-accent-tint text-ink" : m.kind === "relay_draft" ? "bg-inset text-ink-2" : "bg-field text-ink",
         )}
       >
@@ -635,7 +726,7 @@ function CollabRow({ message: m, member, members, groupId, onChanged, canWrite, 
             value={note.kind}
             onChange={(e) => setNote({ ...note, kind: e.target.value as CollabAnnotation["kind"] })}
             aria-label={t("messages.collab_annotate")}
-            className="rounded-control bg-field px-2 py-1.5 text-tree-row text-ink outline-none"
+            className="min-h-7 rounded-control bg-field px-2 py-1 text-label text-ink outline-none"
           >
             {NOTE_KINDS.map((k) => <option key={k} value={k}>{NOTE[k]()}</option>)}
           </select>
@@ -644,7 +735,7 @@ function CollabRow({ message: m, member, members, groupId, onChanged, canWrite, 
             onChange={(e) => setNote({ ...note, text: e.target.value })}
             placeholder={t("messages.collab_annotate_placeholder")}
             aria-label={t("messages.collab_annotate_placeholder")}
-            className="min-w-0 flex-1 rounded-control bg-field px-3 py-1.5 text-tree-row text-ink outline-none placeholder:text-ink-3"
+            className="min-h-8 min-w-0 flex-1 rounded-control bg-field px-3 py-1.5 text-sm leading-[1.57] text-ink outline-none placeholder:text-ink-3"
           />
           <Button tone="secondary" onClick={() => setNote(null)}>{t("messages.collab_cancel")}</Button>
           <Button tone="primary" type="submit" busy={working === "note"} disabled={!note.text.trim()}>{t("messages.collab_annotate_save")}</Button>
@@ -667,15 +758,29 @@ function CollabRow({ message: m, member, members, groupId, onChanged, canWrite, 
             className="flex w-full min-w-0 flex-col gap-2"
             onSubmit={(e) => {
               e.preventDefault();
-              if (relaying || !relay.trim()) return;
+              if (relayingRef.current || !relay.trim()) return;
+              const epoch = epochRef.current;
+              relayingRef.current = true;
               setRelaying(true);
               relayCollabDraft(groupId, m.id, relay.trim())
-                .then(() => { setRelayedTo(target); setRelay(null); return onChanged(); })
-                .catch((err) => toast(errorText(err)))
-                .finally(() => setRelaying(false));
+                .then(() => {
+                  if (!mountedRef.current || epochRef.current !== epoch) return;
+                  setRelayedTo(target);
+                  setRelay(null);
+                  return onChanged();
+                })
+                .catch((err) => {
+                  if (mountedRef.current && epochRef.current === epoch) toast(errorText(err));
+                })
+                .finally(() => {
+                  if (epochRef.current === epoch) {
+                    relayingRef.current = false;
+                    if (mountedRef.current) setRelaying(false);
+                  }
+                });
             }}
           >
-            <p className="break-all text-submeta text-ink-2">{t("messages.collab_relay_target", { target: relayName })}</p>
+            <p className="break-all text-label text-ink-2">{t("messages.collab_relay_target", { target: relayName })}</p>
             <textarea
               disabled={relaying}
               value={relay}
@@ -683,7 +788,7 @@ function CollabRow({ message: m, member, members, groupId, onChanged, canWrite, 
               rows={2}
               placeholder={t("messages.collab_forward_placeholder", { name: relayName })}
               aria-label={t("messages.collab_forward_placeholder", { name: relayName })}
-              className="min-w-0 resize-none rounded-control bg-field px-3 py-2 text-tree-row text-ink outline-none placeholder:text-ink-3"
+              className="min-w-0 resize-none rounded-control bg-field px-3 py-2 text-sm leading-[1.57] text-ink outline-none placeholder:text-ink-3"
             />
             <div className="flex justify-end gap-2">
               <Button tone="secondary" disabled={relaying} onClick={cancel}>{t("messages.collab_cancel")}</Button>

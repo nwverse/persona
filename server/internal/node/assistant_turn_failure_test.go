@@ -5,9 +5,14 @@ package node
 import (
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -41,11 +46,9 @@ func TestAssistantTurnFailureFromResult(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			n := assistantNode(t)
-			p := &assistantProc{id: "11111111-2222-3333-4444-555555555555", busy: true}
+			p := testProcAt(agentexec.ProcessStart{ID: "11111111-2222-3333-4444-555555555555"}, agentexec.ProcessRun{Busy: true}, modelExecution{})
 			n.readAssistant(p, strings.NewReader(`{"type":"stream_event","event":{"type":"message_start"}}`+"\n"+c.line+"\n"))
-			p.mu.Lock()
-			text, kind := p.turnError, p.turnErrorKind
-			p.mu.Unlock()
+			text, kind := p.LastState().TurnErr.Text, string(p.LastState().TurnErr.Kind)
 			if c.text == "" {
 				if text != "" {
 					t.Fatalf("turn error = %q, want none", text)
@@ -60,41 +63,40 @@ func TestAssistantTurnFailureFromResult(t *testing.T) {
 			}
 			// The next turn starts clean.
 			n.readAssistant(p, strings.NewReader(`{"type":"stream_event","event":{"type":"message_start"}}`+"\n"))
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			if p.turnError != "" {
-				t.Fatalf("a new turn kept the last one's error %q", p.turnError)
+			if p.LastState().TurnErr.Text != "" {
+				t.Fatalf("a new turn kept the last one's error %q", p.LastState().TurnErr.Text)
 			}
 		})
+	}
+}
+
+// printedError has a process print line on stderr and end.
+func printedError(line string) func(*nodeassistant.Process) {
+	return func(p *nodeassistant.Process) {
+		p.WatchedOn(nil, nil, false)
+		p.WatchStderr(func(string, ...any) {}, io.NopCloser(strings.NewReader(line+"\n")))
 	}
 }
 
 func TestAssistantUnexpectedExitErrorLifecycle(t *testing.T) {
 	t.Run("unexpected busy exit with stderr surfaces and clears on new turn or reply", func(t *testing.T) {
 		n := assistantNode(t)
-		done := make(chan struct{})
-		close(done)
-		p := &assistantProc{
-			id:         "11111111-2222-3333-4444-555555555555",
-			busy:       true,
-			stderrDone: done,
-			stderrTail: []string{"fatal error: out of memory"},
-		}
-		n.recordAssistantExitError(p.id, p, errors.New("exit status 137"))
+		p := testProcAt(agentexec.ProcessStart{ID: "11111111-2222-3333-4444-555555555555"}, agentexec.ProcessRun{Busy: true}, modelExecution{}, printedError("fatal error: out of memory"))
+		n.recordAssistantExitError(p.ID(), p, errors.New("exit status 137"))
 
-		s := proto.Session{SessionID: p.id, Status: proto.StatusIdle}
-		n.decorate(&s)
+		s := proto.Session{SessionID: p.ID(), Status: proto.StatusIdle}
+		n.decorateIn(&s, nil)
 		if !strings.Contains(s.TurnError, "fatal error: out of memory") || s.TurnErrorKind != "" {
 			t.Fatalf("unexpected exit decorate = %q (%q)", s.TurnError, s.TurnErrorKind)
 		}
 
-		working := proto.Session{SessionID: p.id, Status: proto.StatusWorking}
-		n.decorate(&working)
+		working := proto.Session{SessionID: p.ID(), Status: proto.StatusWorking}
+		n.decorateIn(&working, nil)
 		if working.TurnError != "" {
 			t.Fatalf("working session kept exit error: %q", working.TurnError)
 		}
-		after := proto.Session{SessionID: p.id, Status: proto.StatusIdle}
-		n.decorate(&after)
+		after := proto.Session{SessionID: p.ID(), Status: proto.StatusIdle}
+		n.decorateIn(&after, nil)
 		if after.TurnError != "" {
 			t.Fatalf("exit error survived working state: %q", after.TurnError)
 		}
@@ -102,14 +104,10 @@ func TestAssistantUnexpectedExitErrorLifecycle(t *testing.T) {
 
 	t.Run("auth error stderr tail sets user turn error kind", func(t *testing.T) {
 		n := assistantNode(t)
-		p := &assistantProc{
-			id:         "77777777-2222-3333-4444-555555555555",
-			busy:       true,
-			stderrTail: []string{"Invalid API key · Fix external API key"},
-		}
-		n.recordAssistantExitError(p.id, p, errors.New("exit status 1"))
-		s := proto.Session{SessionID: p.id, Status: proto.StatusIdle}
-		n.decorate(&s)
+		p := testProcAt(agentexec.ProcessStart{ID: "77777777-2222-3333-4444-555555555555"}, agentexec.ProcessRun{Busy: true}, modelExecution{}, printedError("Invalid API key · Fix external API key"))
+		n.recordAssistantExitError(p.ID(), p, errors.New("exit status 1"))
+		s := proto.Session{SessionID: p.ID(), Status: proto.StatusIdle}
+		n.decorateIn(&s, nil)
 		if !strings.Contains(s.TurnError, "Invalid API key") || s.TurnErrorKind != proto.TurnErrorUser {
 			t.Fatalf("auth stderr exit = %q (%q)", s.TurnError, s.TurnErrorKind)
 		}
@@ -117,13 +115,12 @@ func TestAssistantUnexpectedExitErrorLifecycle(t *testing.T) {
 
 	t.Run("unreadable stdout sets user turn error", func(t *testing.T) {
 		n := assistantNode(t)
-		p := &assistantProc{id: "22222222-2222-3333-4444-555555555555", busy: true}
-		p.stopped.Store(true)
-		p.unreadErr = errors.New("bufio.Scanner: token too long https://gateway.example.com/secret?token=abc")
-		n.recordAssistantExitError(p.id, p, nil)
+		p := testProcAt(agentexec.ProcessStart{ID: "22222222-2222-3333-4444-555555555555"}, agentexec.ProcessRun{Busy: true}, modelExecution{})
+		p.Read(n, iotest.ErrReader(errors.New("bufio.Scanner: token too long https://gateway.example.com/secret?token=abc")))
+		n.recordAssistantExitError(p.ID(), p, nil)
 
-		s := proto.Session{SessionID: p.id, Status: proto.StatusIdle}
-		n.decorate(&s)
+		s := proto.Session{SessionID: p.ID(), Status: proto.StatusIdle}
+		n.decorateIn(&s, nil)
 		if !strings.Contains(s.TurnError, "unreadable output") || s.TurnErrorKind != proto.TurnErrorUser {
 			t.Fatalf("unread exit = %q (%q)", s.TurnError, s.TurnErrorKind)
 		}
@@ -143,7 +140,7 @@ func TestAssistantUnexpectedExitErrorLifecycle(t *testing.T) {
 			n.exitErrors[id] = assistantExitError{text: "Assistant process exited unexpectedly", kind: proto.TurnErrorTransient, rev: initialRev, lastText: "old"}
 			n.mu.Unlock()
 			s := proto.Session{SessionID: id, Status: proto.StatusIdle, Rev: initialRev + 40, LastText: "new reply"}
-			n.decorate(&s)
+			n.decorateIn(&s, nil)
 			if s.TurnError != "" {
 				t.Fatalf("initialRev=%d: newer reply did not clear exit error: %q", initialRev, s.TurnError)
 			}
@@ -152,28 +149,28 @@ func TestAssistantUnexpectedExitErrorLifecycle(t *testing.T) {
 
 	t.Run("normal idle exit or intentional stop leaves no error", func(t *testing.T) {
 		n := assistantNode(t)
-		idle := &assistantProc{id: "44444444-2222-3333-4444-555555555555", busy: false}
-		n.recordAssistantExitError(idle.id, idle, errors.New("exit status 1"))
+		idle := testProc(agentexec.ProcessStart{ID: "44444444-2222-3333-4444-555555555555"})
+		n.recordAssistantExitError(idle.ID(), idle, errors.New("exit status 1"))
 
-		stopped := &assistantProc{id: "55555555-2222-3333-4444-555555555555", busy: true}
-		stopped.stopped.Store(true)
-		n.recordAssistantExitError(stopped.id, stopped, errors.New("signal: killed"))
+		stopped := testProcAt(agentexec.ProcessStart{ID: "55555555-2222-3333-4444-555555555555"}, agentexec.ProcessRun{Busy: true}, modelExecution{})
+		stopped.Stop()
+		n.recordAssistantExitError(stopped.ID(), stopped, errors.New("signal: killed"))
 
-		reasoned := &assistantProc{id: "66666666-2222-3333-4444-555555555555", busy: true, stopReason: "start_timeout"}
-		n.recordAssistantExitError(reasoned.id, reasoned, errors.New("signal: killed"))
+		reasoned := testProcAt(agentexec.ProcessStart{ID: "66666666-2222-3333-4444-555555555555"}, agentexec.ProcessRun{Busy: true}, modelExecution{}, func(p *nodeassistant.Process) { p.StoppedBecause("start_timeout") })
+		n.recordAssistantExitError(reasoned.ID(), reasoned, errors.New("signal: killed"))
 
-		interrupted := &assistantProc{id: "88888888-2222-3333-4444-555555555555", busy: true, turnInterrupted: true}
-		n.recordAssistantExitError(interrupted.id, interrupted, errors.New("exit status 1"))
+		interrupted := testProcAt(agentexec.ProcessStart{ID: "88888888-2222-3333-4444-555555555555"}, agentexec.ProcessRun{Busy: true, Interrupted: true}, modelExecution{})
+		n.recordAssistantExitError(interrupted.ID(), interrupted, errors.New("exit status 1"))
 
-		replaced := &assistantProc{id: "99999999-2222-3333-4444-555555555555", busy: true}
+		replaced := testProcAt(agentexec.ProcessStart{ID: "99999999-2222-3333-4444-555555555555"}, agentexec.ProcessRun{Busy: true}, modelExecution{})
 		n.mu.Lock()
-		n.processes.Register(replaced.id, "", &assistantProc{id: replaced.id})
+		n.processes.Register(replaced.ID(), "", testProc(agentexec.ProcessStart{ID: agentexec.SessionID(replaced.ID())}))
 		n.mu.Unlock()
-		n.recordAssistantExitError(replaced.id, replaced, errors.New("exit status 1"))
+		n.recordAssistantExitError(replaced.ID(), replaced, errors.New("exit status 1"))
 
-		for _, id := range []string{idle.id, stopped.id, reasoned.id, interrupted.id, replaced.id} {
+		for _, id := range []string{idle.ID(), stopped.ID(), reasoned.ID(), interrupted.ID(), replaced.ID()} {
 			s := proto.Session{SessionID: id, Status: proto.StatusIdle}
-			n.decorate(&s)
+			n.decorateIn(&s, nil)
 			if s.TurnError != "" {
 				t.Fatalf("session %s unexpectedly got exit error: %q", id, s.TurnError)
 			}
@@ -183,15 +180,11 @@ func TestAssistantUnexpectedExitErrorLifecycle(t *testing.T) {
 	t.Run("task execution offline exit classifies transient failure as user", func(t *testing.T) {
 		n := assistantNode(t)
 		id := "aaaaaaaa-2222-3333-4444-555555555555"
-		n.state.put(id, sessionState{Cwd: "/tmp/task", Launcher: "claude", TaskExecution: true})
-		p := &assistantProc{
-			id:         id,
-			busy:       true,
-			stderrTail: []string{"503 Service Unavailable"},
-		}
+		recordtest.Put(n.state, id, recordtest.Row{Cwd: "/tmp/task", Launcher: "claude", TaskExecution: true})
+		p := testProcAt(agentexec.ProcessStart{ID: agentexec.SessionID(id)}, agentexec.ProcessRun{Busy: true}, modelExecution{}, printedError("503 Service Unavailable"))
 		n.recordAssistantExitError(id, p, errors.New("exit status 1"))
 		s := proto.Session{SessionID: id, Status: proto.StatusOffline}
-		n.decorate(&s)
+		n.decorateIn(&s, nil)
 		if !strings.Contains(s.TurnError, "503 Service Unavailable") || s.TurnErrorKind != proto.TurnErrorUser {
 			t.Fatalf("task execution offline decorate = %q (%q)", s.TurnError, s.TurnErrorKind)
 		}
@@ -200,14 +193,10 @@ func TestAssistantUnexpectedExitErrorLifecycle(t *testing.T) {
 	t.Run("context overflow stderr tail sets user turn error kind", func(t *testing.T) {
 		n := assistantNode(t)
 		id := "77777777-2222-3333-4444-555555555556"
-		p := &assistantProc{
-			id:         id,
-			busy:       true,
-			stderrTail: []string{overflowFixtureText},
-		}
+		p := testProcAt(agentexec.ProcessStart{ID: agentexec.SessionID(id)}, agentexec.ProcessRun{Busy: true}, modelExecution{}, printedError(overflowFixtureText))
 		n.recordAssistantExitError(id, p, errors.New("exit status 1"))
 		s := proto.Session{SessionID: id, Status: proto.StatusIdle}
-		n.decorate(&s)
+		n.decorateIn(&s, nil)
 		if !strings.Contains(s.TurnError, "1202961") || s.TurnErrorKind != proto.TurnErrorUser {
 			t.Fatalf("context stderr exit decorate = %q (%q)", s.TurnError, s.TurnErrorKind)
 		}
@@ -216,17 +205,25 @@ func TestAssistantUnexpectedExitErrorLifecycle(t *testing.T) {
 
 // The Antigravity pane classifier mirrors the Claude node classification: context overflow is a user error, while
 // a 503 stays transient.
-func TestClassifyAgyTurnErrorKindContextTooLong(t *testing.T) {
-	if got := classifyAgyTurnErrorKind(overflowFixtureText); got != proto.TurnErrorUser {
-		t.Fatalf("agy context overflow kind = %q, want %q", got, proto.TurnErrorUser)
+
+// Two processes of a conversation crashed, one after the other. What the first says late, which is read only now, is not
+// the conversation's any more: why the second one ended stays.
+func TestALateLineOfAnEarlierCrashKeepsTheLaterExitError(t *testing.T) {
+	n := assistantNode(t)
+	first, second := testProc(agentexec.ProcessStart{ID: "conv", Agent: "claude"}), testProc(agentexec.ProcessStart{ID: "conv", Agent: "claude"})
+	for _, p := range []*nodeassistant.Process{first, second} {
+		p.WatchedOn(nil, nil, false)
+		n.publishSession(p)
+		p.WaitedFor()
+		n.AssistantExited(p, nil)
 	}
-	if got := classifyAgyTurnErrorKind("Prompt is too long"); got != proto.TurnErrorUser {
-		t.Fatalf("agy classic too-long kind = %q, want %q", got, proto.TurnErrorUser)
+	n.exitErrors = map[string]assistantExitError{"conv": {text: "why the second ended"}}
+	n.readAssistant(first, strings.NewReader(`{"type":"result","subtype":"success"}`))
+	if got := n.exitErrors["conv"].text; got != "why the second ended" {
+		t.Fatalf("the exit error became %q", got)
 	}
-	if got := classifyAgyTurnErrorKind("API Error: 503 Service Unavailable"); got != proto.TurnErrorTransient {
-		t.Fatalf("agy 503 kind = %q, want %q", got, proto.TurnErrorTransient)
-	}
-	if got := classifyAgyTurnErrorKind("command too long"); got != "" {
-		t.Fatalf("agy command too long kind = %q, want empty", got)
+	n.readAssistant(second, strings.NewReader(`{"type":"result","subtype":"success"}`))
+	if got := n.exitErrors["conv"].text; got != "" {
+		t.Fatalf("the process's own turn went on, and its exit error stays: %q", got)
 	}
 }

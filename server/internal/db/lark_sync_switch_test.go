@@ -11,6 +11,7 @@ import (
 
 	"pgregory.net/rapid"
 
+	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
 
@@ -61,7 +62,16 @@ func readKept(t *testing.T, d *DB) *kept {
 	return k
 }
 
-func commitDoc(ctx context.Context, d *DB, held larksyncwire.Tenure, key string) error {
+// savedExtension is the column as it is, whoever has the sync.
+func savedExtension(t *testing.T, d *DB) (id string) {
+	t.Helper()
+	if err := d.pool.QueryRow(t.Context(), `SELECT extension_id FROM capability_owners WHERE capability = $1`, larksyncwire.CapabilitySync).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func commitDoc(ctx context.Context, d *DB, held capabilitywire.Tenure, key string) error {
 	return d.CommitLarkSyncRun(ctx, held, "b", map[string]string{"drive": key}, []larksyncwire.IndexRecord{{Key: key, Kind: "doc", Revision: 1,
 		Sources: []larksyncwire.SourceRef{{Channel: "larksync", Binding: "b"}}}},
 		[]LarkSyncOutbox{{Kind: LarkSyncDoc, CanonicalKey: key, Payload: larksyncwire.OutboxPayload(`{"n": 1}`)}})
@@ -70,35 +80,38 @@ func commitDoc(ctx context.Context, d *DB, held larksyncwire.Tenure, key string)
 // The tables go out and come back whole with the owner, or stay as they were with the owner they had.
 func TestLarkSyncChangesHandsWithItsTables(t *testing.T) {
 	d, ctx := openSyncTables(t), t.Context()
-	first := larksyncwire.FirstTenure()
+	first := capabilitywire.FirstTenure()
 	if err := commitDoc(ctx, d, first, "one"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.TakeBackLarkSync(ctx, first, (&kept{}).replay, &kept{}); !errors.Is(err, larksyncwire.ErrNotOwner) {
+	if _, err := d.TakeBackLarkSync(ctx, first, (&kept{}).replay, &kept{}); !errors.Is(err, capabilitywire.ErrNotOwner) {
 		t.Fatalf("taken back from itself: %v", err)
 	}
 	refused := errors.New("not what was copied")
-	if _, err := d.HandOverLarkSync(ctx, first, &kept{fail: refused}); !errors.Is(err, refused) {
+	if _, err := d.HandOverLarkSync(ctx, first, "example", &kept{fail: refused}); !errors.Is(err, refused) {
 		t.Fatalf("a check that refuses: %v", err)
 	}
-	if now, err := d.LarkSyncTenure(ctx); err != nil || now != first {
+	if _, err := d.HandOverLarkSync(ctx, first, "", &kept{}); !errors.Is(err, larksyncwire.ErrNoSuccessor) {
+		t.Fatalf("handed over to nobody: %v", err)
+	}
+	if now, err := d.LarkSyncTenure(ctx); err != nil || now != first || savedExtension(t, d) != "" {
 		t.Fatalf("after it %+v, %v", now, err)
 	}
 	if err := commitDoc(ctx, d, first, "two"); err != nil {
 		t.Fatalf("the built-in does not go on: %v", err)
 	}
 	seen := &kept{}
-	theirs, err := d.HandOverLarkSync(ctx, first, seen)
-	if err != nil || theirs != (larksyncwire.Tenure{Owner: larksyncwire.OwnerExtension, Generation: 2}) {
+	theirs, err := d.HandOverLarkSync(ctx, first, "example", seen)
+	if err != nil || theirs != (capabilitywire.Tenure{Owner: capabilitywire.OwnerExtension, Generation: 2, Extension: "example"}) || savedExtension(t, d) != "example" {
 		t.Fatalf("%+v, %v", theirs, err)
 	}
 	if seen.text() != readKept(t, d).text() || len(seen.lines) != 5 {
 		t.Fatalf("the check was given\n%s", seen.text())
 	}
-	if err := commitDoc(ctx, d, first, "late"); !errors.Is(err, larksyncwire.ErrNotOwner) {
+	if err := commitDoc(ctx, d, first, "late"); !errors.Is(err, capabilitywire.ErrNotOwner) {
 		t.Fatalf("a run of the built-in after it: %v", err)
 	}
-	if _, err := d.HandOverLarkSync(ctx, first, &kept{}); !errors.Is(err, larksyncwire.ErrNotOwner) {
+	if _, err := d.HandOverLarkSync(ctx, first, "example", &kept{}); !errors.Is(err, capabilitywire.ErrNotOwner) {
 		t.Fatalf("handed over twice: %v", err)
 	}
 
@@ -124,23 +137,23 @@ func TestLarkSyncChangesHandsWithItsTables(t *testing.T) {
 		if err := try(); !errors.Is(err, refused) {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if now, err := d.LarkSyncTenure(ctx); err != nil || now != theirs || readKept(t, d).text() != frozen.text() {
+		if now, err := d.LarkSyncTenure(ctx); err != nil || now != theirs || savedExtension(t, d) != "example" || readKept(t, d).text() != frozen.text() {
 			t.Fatalf("%s: owner %+v, %v, tables\n%s", name, now, err, readKept(t, d).text())
 		}
 	}
-	for _, held := range []larksyncwire.Tenure{first, {Owner: larksyncwire.OwnerExtension, Generation: 1}, {Owner: larksyncwire.OwnerExtension, Generation: 3}} {
-		if _, err := d.TakeBackLarkSync(ctx, held, back.replay, &kept{}); !errors.Is(err, larksyncwire.ErrNotOwner) {
+	for _, held := range []capabilitywire.Tenure{first, {Owner: capabilitywire.OwnerExtension, Generation: 1}, {Owner: capabilitywire.OwnerExtension, Generation: 3}} {
+		if _, err := d.TakeBackLarkSync(ctx, held, back.replay, &kept{}); !errors.Is(err, capabilitywire.ErrNotOwner) {
 			t.Fatalf("taken back under %+v: %v", held, err)
 		}
 	}
 	ours, err := d.TakeBackLarkSync(ctx, theirs, back.replay, &kept{})
-	if err != nil || ours != (larksyncwire.Tenure{Owner: larksyncwire.OwnerBuiltin, Generation: 3}) {
+	if err != nil || ours != (capabilitywire.Tenure{Owner: capabilitywire.OwnerBuiltin, Generation: 3}) || savedExtension(t, d) != "" {
 		t.Fatalf("%+v, %v", ours, err)
 	}
 	if got := readKept(t, d); got.text() != back.text() || got.last != 900 {
 		t.Fatalf("to %d\n%s\nwant\n%s", got.last, got.text(), back.text())
 	}
-	if err := commitDoc(ctx, d, first, "late"); !errors.Is(err, larksyncwire.ErrNotOwner) {
+	if err := commitDoc(ctx, d, first, "late"); !errors.Is(err, capabilitywire.ErrNotOwner) {
 		t.Fatalf("a run from before both changes: %v", err)
 	}
 	if err := commitDoc(ctx, d, ours, "four"); err != nil {
@@ -160,14 +173,14 @@ func TestLarkSyncTakesBackASequenceOfAnyLength(t *testing.T) {
 		if _, err := d.pool.Exec(ctx, `TRUNCATE capability_owners, lark_sync_cursors, lark_sync_index, lark_sync_outbox RESTART IDENTITY`); err != nil {
 			t.Fatal(err)
 		}
-		held := larksyncwire.FirstTenure()
+		held := capabilitywire.FirstTenure()
 		for i := range ours {
 			if err := commitDoc(ctx, d, held, fmt.Sprint("ours", i)); err != nil {
 				t.Fatal(err)
 			}
 		}
 		before := &kept{}
-		held, err := d.HandOverLarkSync(ctx, held, before)
+		held, err := d.HandOverLarkSync(ctx, held, "example", before)
 		if err != nil || before.last != ours {
 			t.Fatalf("handed over at %d, want %d, %v", before.last, ours, err)
 		}

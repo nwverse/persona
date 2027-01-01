@@ -14,7 +14,10 @@ import (
 	"unicode"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/echomatch"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 )
 
 // herdr's agent.prompt acknowledges terminal input, not an agy turn. A follow-up is delivered only when agy appends
@@ -49,7 +52,7 @@ func (n *Node) watchAgySend(id, pane, text string, typedAt time.Time) *agySendWa
 	}
 	w := &agySendWatch{
 		path:  filepath.Join(n.agyRootFor(conversation), "brain", conversation, agyTranscriptPath),
-		want:  echoWords(text),
+		want:  echomatch.Words(text),
 		sent:  text,
 		after: typedAt,
 	}
@@ -126,54 +129,7 @@ func (w *agySendWatch) isPrompt(line []byte) bool {
 		hasMedia := json.Unmarshal(step.Media(), &media) == nil && len(media) != 0
 		return strings.TrimSpace(w.sent) != "" && (hasMedia || len(agyAttachedImagePaths(step.Content())) != 0)
 	}
-	return agySendTextMatches(agyNativeInputText(step.Content(), w.sent), w.want)
-}
-
-func agySendTextMatches(text string, want []rune) bool {
-	if len(want) == 0 {
-		return false
-	}
-	clean := stripEchoDecorations(text)
-	got := []rune(strings.Join(strings.Fields(clean), ""))
-	k := min(len(want), promptWords)
-	wantPrefix := string(want[:k])
-	if len(got) >= k && string(got[:k]) == wantPrefix {
-		return true
-	}
-	// Antigravity CLI merges multiple queued follow-ups into one newline-joined USER_INPUT.
-	// Check subsequent line boundaries so every merged follow-up is acknowledged (#19548).
-	lines := strings.Split(clean, "\n")
-	if len(lines) <= 1 {
-		return false
-	}
-	for i := 1; i < len(lines); i++ {
-		if len(strings.Fields(lines[i])) == 0 {
-			continue
-		}
-		var acc []rune
-		for j := i; j < len(lines); j++ {
-			acc = append(acc, []rune(strings.Join(strings.Fields(lines[j]), ""))...)
-			if len(want) >= promptWords {
-				if len(acc) >= promptWords {
-					if string(acc[:promptWords]) == wantPrefix {
-						return true
-					}
-					break
-				}
-			} else {
-				if len(acc) == len(want) {
-					if string(acc) == wantPrefix {
-						return true
-					}
-					break
-				}
-				if len(acc) > len(want) {
-					break
-				}
-			}
-		}
-	}
-	return false
+	return agy.SendTextMatches(agyNativeInputText(step.Content(), w.sent), w.want, promptWords, transcriptindex.StripEchoDecorations)
 }
 
 func agyNativeInputText(text, sent string) string {
@@ -206,7 +162,7 @@ func (n *Node) confirmAgySend(ctx context.Context, id, pane, text string, typedA
 			return false, nil
 		}
 		if watch != nil && watch.lost {
-			return false, uncertain(errors.New(agySendUnconfirmed))
+			return false, sessionexec.Uncertain(errors.New(agySendUnconfirmed))
 		}
 		// While agy is busy, it buffers follow-ups in TUI memory and shows `<preview>... (alt+m to send immediately)`
 		// instead of appending USER_INPUT to transcript.jsonl immediately (#14871).
@@ -218,9 +174,9 @@ func (n *Node) confirmAgySend(ctx context.Context, id, pane, text string, typedA
 		}
 		select {
 		case <-ctx.Done():
-			return false, uncertain(fmt.Errorf("%s: %w", agySendUnconfirmed, ctx.Err()))
+			return false, sessionexec.Uncertain(fmt.Errorf("%s: %w", agySendUnconfirmed, ctx.Err()))
 		case <-timer.C:
-			return false, uncertain(errors.New(agySendUnconfirmed))
+			return false, sessionexec.Uncertain(errors.New(agySendUnconfirmed))
 		case <-ticker.C:
 		}
 	}

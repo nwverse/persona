@@ -26,6 +26,8 @@ type admissionLines struct {
 	hubMemory, hubWorking          CardSide
 	freeDisk                       CardSide
 	runtimeBusyWait                CardSide
+	slowBackoff                    CardSide
+	adaptivePlacement              CardSide
 	machines                       map[string]assistantwire.MachineAdmission
 	external                       map[string]assistantwire.ExternalSignalConfig
 	byDirection, byProject         map[string]int
@@ -66,6 +68,8 @@ func resolveAdmissionLines(l i18n.Lang, cfg assistantwire.AdmissionSettings, hub
 		lang:        l,
 	}
 	v.runtimeBusyWait = CardCountSide(cfg.RuntimeBusyMaxWaitMinutes, builtIn(strconv.Itoa(DefaultRuntimeBusyWaitMinutes)))
+	v.slowBackoff = slowCandidateBackoffSide(l, cfg.SlowCandidateBackoff)
+	v.adaptivePlacement = adaptivePlacementSide(l, cfg.AdaptivePlacement)
 	if cfg.Enabled != nil {
 		v.gate = CardOwn(i18n.T(l, "assistant-settings_tool.on"))
 		if !*cfg.Enabled {
@@ -115,6 +119,79 @@ func (v admissionLines) machineDisk(id string) CardSide {
 		return CardOwnExact(i18n.T(v.lang, "assistant-settings_tool.admission_disk_exempt"), "0 B")
 	}
 	return CardBytesSide(v.machines[id].MinFreeDiskBytes, v.freeDisk.AsGeneral(v.lang))
+}
+
+// slowCandidateBackoffSide renders the optional slow-candidate placement backoff switch and its three parameters.
+func slowCandidateBackoffSide(l i18n.Lang, cfg *assistantwire.SlowCandidateBackoffConfig) CardSide {
+	render := func(enabled bool, probeMS, cooldownSec, maxCand int) (string, string) {
+		effProbe := probeMS
+		if effProbe == 0 {
+			effProbe = DefaultSlowCandidateProbeTimeoutMS
+		}
+		effCooldown := cooldownSec
+		if effCooldown == 0 {
+			effCooldown = DefaultSlowCandidateCooldownSeconds
+		}
+		effMax := maxCand
+		if effMax == 0 {
+			effMax = DefaultSlowCandidateMaxCandidates
+		}
+		key := "assistant-settings_tool.admission_slow_candidate_backoff_off"
+		state := "off"
+		if enabled {
+			key = "assistant-settings_tool.admission_slow_candidate_backoff_on"
+			state = "on"
+		}
+		display := i18n.T(l, key, i18n.Args{
+			"probe_ms":       effProbe,
+			"cooldown_s":     effCooldown,
+			"max_candidates": effMax,
+		})
+		exact := fmt.Sprintf("%s: %d ms / %ds / %d", state, probeMS, cooldownSec, maxCand)
+		return display, exact
+	}
+	if cfg == nil {
+		display, exact := render(false, 0, 0, 0)
+		side := CardBuiltIn(l, display)
+		side.exact = exact
+		return side
+	}
+	display, exact := render(cfg.Enabled, cfg.ProbeTimeoutMS, cfg.CooldownSeconds, cfg.MaxCandidates)
+	return CardOwnExact(display, exact)
+}
+
+// adaptivePlacementSide renders the optional adaptive workload placement switch and its optional overrides.
+func adaptivePlacementSide(l i18n.Lang, cfg *assistantwire.AdaptivePlacementConfig) CardSide {
+	render := func(enabled bool, minTotal, prefTotal, minHeadroom int64) (string, string) {
+		autoText := i18n.T(l, "assistant-settings_tool.admission_adaptive_placement_auto")
+		bytesOrAuto := func(v int64) string {
+			if v > 0 {
+				return HumanBytes(v)
+			}
+			return autoText
+		}
+		key := "assistant-settings_tool.admission_adaptive_placement_off"
+		state := "off"
+		if enabled {
+			key = "assistant-settings_tool.admission_adaptive_placement_on"
+			state = "on"
+		}
+		display := i18n.T(l, key, i18n.Args{
+			"min":       bytesOrAuto(minTotal),
+			"preferred": bytesOrAuto(prefTotal),
+			"headroom":  bytesOrAuto(minHeadroom),
+		})
+		exact := fmt.Sprintf("%s: min=%d / preferred=%d / headroom=%d", state, minTotal, prefTotal, minHeadroom)
+		return display, exact
+	}
+	if cfg == nil {
+		display, exact := render(false, 0, 0, 0)
+		side := CardBuiltIn(l, display)
+		side.exact = exact
+		return side
+	}
+	display, exact := render(cfg.Enabled, cfg.HeavyMinTotalBytes, cfg.HeavyPreferredTotalBytes, cfg.HeavyMinHeadroomBytes)
+	return CardOwnExact(display, exact)
 }
 
 // machineExternal renders the optional node-reported signal policy for one computer.
@@ -240,6 +317,8 @@ func NamedChangeCard(l i18n.Lang, before, after assistantwire.AdmissionSettings,
 	line(i18n.T(l, "assistant-settings_tool.admission_hub_working"), was.hubWorking, now.hubWorking)
 	line(i18n.T(l, "assistant-settings_tool.admission_disk"), was.freeDisk, now.freeDisk)
 	line(i18n.T(l, "assistant-settings_tool.admission_runtime_busy_wait"), was.runtimeBusyWait, now.runtimeBusyWait)
+	line(i18n.T(l, "assistant-settings_tool.admission_slow_candidate_backoff"), was.slowBackoff, now.slowBackoff)
+	line(i18n.T(l, "assistant-settings_tool.admission_adaptive_placement"), was.adaptivePlacement, now.adaptivePlacement)
 	for _, id := range both(slices.Collect(maps.Keys(was.machines)), slices.Collect(maps.Keys(now.machines))) {
 		wasMemory, wasWorking, wasLoad, wasSwap := was.machine(id)
 		nowMemory, nowWorking, nowLoad, nowSwap := now.machine(id)

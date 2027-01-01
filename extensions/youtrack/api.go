@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -85,124 +84,8 @@ func isWordByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
 }
 
-func isSecretStop(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '"' || b == '\'' || b == ')' || b == ']'
-}
-
-// redactHeaderValue scans the original error bytes for an ASCII case-insensitive
-// authorization header keyword and replaces only the secret value span. It never
-// lowercases the whole string and reuses offsets into the original bytes, which
-// keeps multi-byte runes such as U+023A (whose lowercase form changes byte length)
-// from shifting slices or leaking.
-func redactHeaderValue(text, keyword string, header bool) string {
-	var b strings.Builder
-	for i := 0; i < len(text); {
-		prevWord := i > 0 && isWordByte(text[i-1])
-		if !prevWord && asciiWordAt(text, i, keyword) {
-			j := i + len(keyword)
-			k := j
-			if header {
-				for k < len(text) && (text[k] == ' ' || text[k] == '\t') {
-					k++
-				}
-				if k < len(text) && text[k] == ':' {
-					k++
-					for k < len(text) && (text[k] == ' ' || text[k] == '\t') {
-						k++
-					}
-				}
-			} else {
-				for k < len(text) && (text[k] == ' ' || text[k] == '\t') {
-					k++
-				}
-				if k < len(text) && text[k] == ':' {
-					k++
-					for k < len(text) && (text[k] == ' ' || text[k] == '\t') {
-						k++
-					}
-				}
-			}
-			if k > j {
-				end := k
-				for end < len(text) && !isSecretStop(text[end]) {
-					end++
-				}
-				if end > k {
-					b.WriteString(text[i:k])
-					b.WriteString("[REDACTED]")
-					i = end
-					continue
-				}
-			}
-		}
-		b.WriteByte(text[i])
-		i++
-	}
-	return b.String()
-}
-
-// redactURLUserInfo replaces the userinfo span between scheme:// and the final
-// '@' before the path, so passwords containing '@' stay hidden.
-func redactURLUserInfo(text string) string {
-	var b strings.Builder
-	for i := 0; i < len(text); {
-		if asciiWordAt(text, i, "://") {
-			start := i + 3
-			sep := start
-			for sep < len(text) && text[sep] != '/' && text[sep] != '?' && text[sep] != '#' &&
-				text[sep] != ' ' && text[sep] != '\t' && text[sep] != '"' && text[sep] != '\'' {
-				// Keep scanning past every '@' so an '@' inside a password is covered.
-				sep++
-			}
-			if at := strings.LastIndex(text[start:sep], "@"); at >= 0 {
-				b.WriteString(text[i : i+3])
-				b.WriteString("[REDACTED]@")
-				i = start + at + 1
-				continue
-			}
-		}
-		b.WriteByte(text[i])
-		i++
-	}
-	return b.String()
-}
-
-func redactSecrets(text, token string) string {
-	if token != "" {
-		text = strings.ReplaceAll(text, token, "[REDACTED]")
-		if escaped := url.QueryEscape(token); escaped != token {
-			text = strings.ReplaceAll(text, escaped, "[REDACTED]")
-		}
-	}
-	for _, envKey := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
-		raw := strings.TrimSpace(os.Getenv(envKey))
-		if raw == "" {
-			continue
-		}
-		if u, err := url.Parse(raw); err == nil && u != nil && u.User != nil {
-			if pass, ok := u.User.Password(); ok && pass != "" {
-				text = strings.ReplaceAll(text, pass, "[REDACTED]")
-				if escaped := url.QueryEscape(pass); escaped != pass {
-					text = strings.ReplaceAll(text, escaped, "[REDACTED]")
-				}
-			}
-		}
-	}
-	text = redactHeaderValue(text, "x-api-key", true)
-	text = redactHeaderValue(text, "bearer", false)
-	text = redactHeaderValue(text, "basic", false)
-	text = redactURLUserInfo(text)
-	return text
-}
-
-func sanitizeTransportError(ctx context.Context, err error, token string) error {
-	if errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
-		return fmt.Errorf("%w: %w", errUnavailable, context.Canceled)
-	}
-	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
-		return fmt.Errorf("%w: %w", errUnavailable, context.DeadlineExceeded)
-	}
-	return fmt.Errorf("%w: %s", errUnavailable, redactSecrets(err.Error(), token))
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 func (c *client) do(ctx context.Context, method, path string, query url.Values, in, out any) error {
@@ -261,9 +144,14 @@ func (c *client) doRequest(ctx context.Context, method, path string, query url.V
 	httpClient := c.http
 	if httpClient == nil {
 		httpClient = ext.NewSafeHTTPClient(20 * time.Second)
+	} else {
+		httpClient = ext.CloneNoRedirectClient(httpClient)
 	}
 	res, err := httpClient.Do(req)
 	if err != nil {
+		if res != nil && res.Body != nil {
+			_ = res.Body.Close()
+		}
 		return sanitizeTransportError(ctx, err, c.token)
 	}
 	defer res.Body.Close()

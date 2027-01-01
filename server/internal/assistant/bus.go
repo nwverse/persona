@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
+	"github.com/nwverse/persona/server/internal/assistant/sessionspatch"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -131,7 +132,8 @@ type BusHub struct {
 	// events lost on it: the line does not wait for it again (eventsLost). takeEvents' own.
 	lossWaited uint64
 
-	events  *eventQueue   // the hub's events, taken in the order they came (bus_events.go)
+	events  *eventQueue // the hub's events, taken in the order they came (bus_events.go)
+	lists   sessionspatch.Publisher
 	conns   atomic.Uint64 // the connections whose hello was answered: the current one's number (busEvent.conn)
 	pending atomic.Int64  // events received and not yet taken
 	// taking, when set, sees each event as it is taken out of the line, before it is handled (tests).
@@ -165,6 +167,7 @@ func (b *BusHub) CallRing(ctx context.Context, c assistantwire.CallRing) (assist
 }
 
 type busEvent struct {
+	end    *endObservation
 	name   string
 	params json.RawMessage
 	conn   uint64 // the connection it came on (BusHub.conns as it was read)
@@ -254,6 +257,7 @@ func NewBusHub(o BusOptions) *BusHub {
 			b.sourceMu.Unlock()
 			if svc := b.service(); svc != nil {
 				svc.phoneKept.Reconnected() // the phones may have changed while the hub was away (#40169)
+				svc.invalidateDevicesList()
 			}
 			return func(event string, params json.RawMessage) {
 				// Credential revocation goes to both managers and can write to their stores.
@@ -293,7 +297,7 @@ func NewBusHub(o BusOptions) *BusHub {
 		OnWake: o.OnWake,
 	}
 	capabilities := []string{assistantwire.CapabilityConfigOwn, assistantwire.CapabilitySettingsCopy, assistantwire.CapabilityAgentSessionArchives,
-		assistantwire.CapabilityAgentSessionArchiveClose, assistantwire.CapabilityAgentSessionIdleArchive, assistantwire.CapabilityAgentNaming, assistantwire.CapabilityAgentAutoname, assistantwire.CapabilityMachinesOwn,
+		assistantwire.CapabilityAgentSessionArchiveClose, assistantwire.CapabilityAgentSessionIdleArchive, assistantwire.CapabilityAgentSessionVisibility, assistantwire.CapabilityAgentNaming, assistantwire.CapabilityAgentAutoname, assistantwire.CapabilityMachinesOwn,
 		assistantwire.CapabilityMeetingAttendance, assistantwire.CapabilityMeetingConversation, assistantwire.CapabilityMeetingPhotos, assistantwire.CapabilityMeetingLiveView,
 		assistantwire.CapabilityMeetingHighlights, assistantwire.CapabilityMeetingNotes, assistantwire.CapabilityMeetingEcho, assistantwire.CapabilityMeetingTranscription, assistantwire.CapabilityMeetingSpeakers,
 		assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityExecutionPoolReserve, assistantwire.CapabilityAgentStartPlan,
@@ -309,7 +313,7 @@ func NewBusHub(o BusOptions) *BusHub {
 	capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityFeedTail,
 		assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
 		assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityModelOverrideWrites,
-		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages)
+		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityChannelProxyPreserve, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages)
 	b.status = bus.NewManagerStatusReporter(b.client, func() ([]string, []string) {
 		svc := b.service()
 		caps := withRecording(withPools(slices.Clone(capabilities), svc), svc)
@@ -587,6 +591,7 @@ func (b *BusHub) afterHelloStageB(ctx context.Context, conn uint64, svc *Service
 	reported.seal()
 	b.status.AfterHello(ctx, liveStatus)
 	if svc != nil {
+		svc.pubMu.sender.Reset()
 		svc.workReconnected() // turns that ended while it was away are looked for at the next tick (agents_work.go)
 		go func() {
 			if b.client.Wait(ctx) == nil && conn == b.conns.Load() {
@@ -602,7 +607,7 @@ func (b *BusHub) afterHelloStageB(ctx context.Context, conn uint64, svc *Service
 		}()
 		go svc.channelsReconnected(context.WithoutCancel(ctx))
 		go svc.kernel.Helloed(context.WithoutCancel(ctx))
-		if h.SessionsPatch {
+		if h.SessionsPatch || h.ArchivedPatch {
 			svc.fleet.sentMu.Lock()
 			svc.fleet.sent.Reset()
 			svc.fleet.sentMu.Unlock()
@@ -666,13 +671,15 @@ func (b *BusHub) mergeHello(ctx context.Context, s *Service, h Hello, reconnect 
 		keep()
 		return h, changes
 	}
+	s.phoneKept.SetEventDriven(h.CacheInvalidationEvents)
+	s.devicesList.SetEventDriven(h.CacheInvalidationEvents)
 	if reconnect && b.keptConn == 0 {
 		s.prefs.profile.Invalidate(nil)
 	} else {
 		changes = s.prefs.profile.RefreshSources(ctx, oldInputs, newInputs, s.store, withProfileDigest, s.logf, func(record storedSettings) settings.SavedDefaults {
 			v := record.Value()
-			return settings.Saved(v.MachineID, v.Launcher, v.Notes, v.OutboundVoiceGate).
-				WithMain(v.Main, v.MainMachineID, v.Timezone).WithPreferences(v.MemoryDreaming, v.SupervisionBatchMinutes)
+			return settings.Saved(v.MachineID, v.Launcher, v.Notes, v.OutboundVoice).
+				WithMain(v.Main, v.MainMachineID, v.Zone.Name()).WithPreferences(v.MemoryDreaming, v.SupervisionBatchMinutes)
 		})
 	}
 	s.refreshToolVisibility(ctx, reconnect, changes.MCP(), keep)
@@ -765,7 +772,12 @@ func (b *BusHub) helloNow() Hello {
 	return h
 }
 
+func (b *BusHub) DefersNodeParams() bool {
+	return b != nil && (b.opts.Devices == nil || devicewire.DefersNodeParams(b.opts.Devices, nil))
+}
+
 func (b *BusHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+	p.Backfill = p.Backfill || devicewire.IsBackfillCall(ctx, p.Method)
 	if out, ok, err := b.localDeviceCall(ctx, p); ok { // the manager's own machines (devices.go)
 		return out, err
 	}
@@ -779,6 +791,10 @@ func (b *BusHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage,
 	method := assistantwire.DeviceMethod
 	if nodeproto.SupportsRetireCancel(p.Method) {
 		method = assistantwire.DeviceRetireMethod
+	}
+	var err error
+	if p.Params, err = devicewire.ResolveNodeParams(ctx, p.Method, p.Params); err != nil {
+		return nil, beforeNodeWrite(devicewire.SessionPolicyMethod(p.Method), err)
 	}
 	out, err := buswire.Call(ctx, b.client, method, p)
 	var re *rpc.Error
@@ -820,10 +836,7 @@ func (b *BusHub) serveCtx() context.Context {
 }
 
 func (b *BusHub) Tell(event string, params any) error {
-	if err := b.opts.SideEffectGate.TryPassOp("bus.tell:"+event, ""); err != nil {
-		return err
-	}
-	return b.client.Notify(event, params)
+	return b.lists.Tell(b.client, b.helloNow, b.opts.SideEffectGate, event, params)
 }
 
 func (b *BusHub) Broadcast(ctx context.Context, m Broadcast) {
@@ -1026,27 +1039,27 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		// The owner's message, which the hub sends and reports: its parameters may move a direction's notes block
 		// (direction_notes.go), settled by the hub's notice, or now when they are refused and nothing is sent. A
 		// message they were already given for is the hub's retry, which moves nothing: it is tied to its first attempt
-		// while that one waits for its notice (notesOwnerCarry).
+		// while that one waits for its notice (OwnerNotes).
 		msg, _ := p.Params["client_msg_id"].(string)
-		ctx, carry := s.notesOwnerCarry(ctx, p.SessionID, msg)
+		ctx, carry := s.directions().OwnerNotes(ctx, p.SessionID, msg)
 		params, err := s.SendParams(ctx, p)
 		if err != nil {
-			s.notesOwnerRefused(ctx, carry)
+			s.directions().OwnerNotesRefused(ctx, carry)
 			s.appSendRefused(p.MachineID, p.SessionID, err) // the hub sends nothing: no ConversationSent (northstar/north_star.go)
 			return nil, err
 		}
 		if target, _ := params[ownerApprovalHandledParam].(string); target != "" {
-			s.notesOwnerRefused(ctx, carry) // an approval is not a model turn or a conversation message
-			s.forgetUnusedOwnerRelayLater(ctx, p.SessionID, msg)
+			s.directions().OwnerNotesRefused(ctx, carry) // an approval is not a model turn or a conversation message
+			s.forgetUnusedCarry(ctx, p.SessionID, msg)
 			return map[string]any{"params": params}, nil
 		}
 		if _, err := s.withOwnerRelayLater(ctx, p.MachineID, p.SessionID, msg, params, true); err != nil {
-			s.notesOwnerRefused(ctx, carry)
+			s.directions().OwnerNotesRefused(ctx, carry)
 			s.reactions().Settle(ctx, ConversationSent{MachineID: p.MachineID, SessionID: p.SessionID, ClientMsgID: msg, Outcome: assistantwire.ConversationFailed})
 			s.appSendRefused(p.MachineID, p.SessionID, err)
 			return nil, err
 		}
-		s.notesOwnerSent(ctx, carry, msg)
+		s.directions().OwnerNotesSent(ctx, carry, msg)
 		if *note != "" {
 			return map[string]any{"params": params, "launcher_note": *note}, nil
 		}
@@ -1127,6 +1140,8 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			return nil, err
 		}
 		return map[string]any{}, s.FeishuMenu(ctx, p)
+	case assistantwire.MethodFleetSessionLookup:
+		return handleBusRequest(ctx, assistantwire.FleetSessionLookupMethod, decode, s.fleetSessionLookup)
 	case assistantwire.MethodFleetAsk:
 		return handleBusRequest(ctx, assistantwire.FleetAskMethod, decode, func(ctx context.Context, p assistantwire.FleetAskParams) (proto.Resolution, error) {
 			return s.askHub(ctx, p.Interaction)
@@ -1146,7 +1161,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 	case assistantwire.MethodHealthDeep:
 		return handleBusRequest(ctx, assistantwire.HealthDeepMethod, decode,
 			func(ctx context.Context, _ buswire.None) (assistantwire.HealthDeepReport, error) {
-				return dbpools.HealthDeepWithDevices(ctx, s.store(), b.opts.Extensions, s.devs, dbpools.ManagerBreakerProbe(ctx, s.modelsComponent.Load(), s.cardBurstTracker(), b.opts.Extensions, s.background.rounds.breakerSnapshots, s.softFailTracker().BreakerSnapshots, s.autonomyEngine().TaintExecPolicyBreakerSnapshots, stopLossCtrl(s).BreakerSnapshots)), nil
+				return dbpools.HealthDeepWithDevices(ctx, s.store(), b.opts.Extensions, s.devs, dbpools.ManagerBreakerProbe(ctx, s.modelsComponent.Load(), s.cardBurstTracker(), b.opts.Extensions, s.background.BreakerSnapshots, s.softFailTracker().BreakerSnapshots, s.autonomyEngine().TaintExecPolicyBreakerSnapshots, stopLossCtrl(s).BreakerSnapshots)), nil
 			})
 	case assistantwire.MethodGitHubAuthStatus:
 		return handleBusRequest(ctx, assistantwire.GitHubAuthStatusMethod, decode,
@@ -1177,7 +1192,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			if method == extwire.MethodAuthorize && err == nil {
 				if a, ok := out.(extwire.Authorized); ok && a.Extension != "" {
 					a.Owner = extwire.OwnerThirdParty
-					if s.extensionIsOwner(ctx, a.Extension) {
+					if s.infoAccess().ExtensionIsOwner(ctx, a.Extension) {
 						a.Owner = extwire.OwnerConfirmed
 					}
 					return a, nil
@@ -1197,6 +1212,9 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 	}
 	if d := b.opts.Devices; d != nil {
 		var commitEffort func()
+		projectTurnMemory := func(c context.Context, callMethod string, req, raw json.RawMessage) json.RawMessage {
+			return memoryapp.ProjectSessionReadTurnMemory(c, s.store(), func(cc context.Context) bool { return settings.BoolOn(s.settings(cc).MemoryTurnDisplay) }, s.logicalSessionRoot, callMethod, req, raw)
+		}
 		if method == devicewire.MethodCall || method == devicewire.MethodReadCall || method == devicewire.MethodRetireCall {
 			var p devicewire.NodeCall
 			if err := json.Unmarshal(params, &p); err != nil {
@@ -1211,12 +1229,8 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			// The caller's time bounds the manager's own steps before the node call too (#18578): a database that
 			// cannot answer the checks below answers CodeDeadline in time instead of holding the caller past its own
 			// timeout. The node call (d.Request) applies it again after any hold, as before.
-			pre := ctx
-			if p.TimeoutMS > 0 {
-				var cancel context.CancelFunc
-				pre, cancel = context.WithTimeout(ctx, time.Duration(p.TimeoutMS)*time.Millisecond)
-				defer cancel()
-			}
+			pre, cancel := devicewire.WithBackfillTimeout(ctx, p.Method, p.Backfill, time.Duration(p.TimeoutMS)*time.Millisecond)
+			defer cancel()
 			machine := d.Canonical(p.MachineID)
 			if method == devicewire.MethodCall && p.Method == "session.modes" {
 				release, commit, err := s.models().BeginPickEffort(pre, machine, p.Params)
@@ -1254,8 +1268,8 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				}
 				_ = json.Unmarshal(p.Params, &of)
 				if s.refused(pre, machine, of.Session) { // the owner's edited message goes in before what waited,
-					s.userSpoke(of.Session) // also when the node lists the rewound conversation before it answers
-					defer s.userSpoke(of.Session)
+					s.relays.OwnerSpoke(of.Session) // also when the node lists the rewound conversation before it answers
+					defer s.relays.OwnerSpoke(of.Session)
 				}
 				out, err := s.logicalHistory().Rewind(pre, machine, p)
 				return out, entryDeadline(pre, err)
@@ -1277,35 +1291,28 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 					}
 				}
 			}
-			if out, handled, err := s.logicalCall(withLogicalTransport(pre, method, p), machine, p.Method, p.Params); handled {
+			finishRead := func(out json.RawMessage, err error, wrap func(context.Context, error) error) (json.RawMessage, error) {
 				if err != nil && p.Method == assistantwire.DeviceSessionItem {
 					if archived, ok := s.logicalHistory().ArchivedItem(pre, machine, p.Params, err); ok {
-						return archived, nil
+						return projectTurnMemory(pre, p.Method, p.Params, archived), nil
 					}
 				}
-				if err == nil && highlightOn {
-					out = s.viewsComp().OverlayTimelineHighlights(pre, machine, highlightReq.SessionID, out)
+				if err == nil {
+					if highlightOn {
+						out = s.viewsComp().OverlayTimelineHighlights(pre, machine, highlightReq.SessionID, out)
+					}
+					if p.Method == DeviceSessionItems {
+						out = s.logicalHistory().OverlayBranches(pre, machine, p.Params, out)
+					}
+					out = projectTurnMemory(pre, p.Method, p.Params, out)
 				}
-				if err == nil && p.Method == DeviceSessionItems {
-					out = s.logicalHistory().OverlayBranches(pre, machine, p.Params, out)
-					out = memoryapp.OverlayTurnMemoryInjections(pre, s.store(), settings.DefaultOn(s.settings(pre).MemoryTurnDisplay), s.logicalSessionRoot(pre, memoryapp.SessionItemsID(p.Params)), p.Params, out)
-				}
-				return out, managerhost.DispatchError(pre, err)
+				return out, wrap(pre, err)
+			}
+			if out, handled, err := s.logicalCall(withLogicalTransport(pre, method, p), machine, p.Method, p.Params); handled {
+				return finishRead(out, err, managerhost.DispatchError)
 			}
 			if out, handled, err := s.historyCall(pre, machine, p.Method, p.Params); handled {
-				if err != nil && p.Method == assistantwire.DeviceSessionItem {
-					if archived, ok := s.logicalHistory().ArchivedItem(pre, machine, p.Params, err); ok {
-						return archived, nil
-					}
-				}
-				if err == nil && highlightOn {
-					out = s.viewsComp().OverlayTimelineHighlights(pre, machine, highlightReq.SessionID, out)
-				}
-				if err == nil && p.Method == DeviceSessionItems {
-					out = s.logicalHistory().OverlayBranches(pre, machine, p.Params, out)
-					out = memoryapp.OverlayTurnMemoryInjections(pre, s.store(), settings.DefaultOn(s.settings(pre).MemoryTurnDisplay), s.logicalSessionRoot(pre, memoryapp.SessionItemsID(p.Params)), p.Params, out)
-				}
-				return out, entryDeadline(pre, err)
+				return finishRead(out, err, entryDeadline)
 			}
 		}
 		if out, ok, err := d.Request(ctx, method, params); ok { // devices.* (devices.go)
@@ -1322,7 +1329,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				var p devicewire.NodeCall
 				if json.Unmarshal(params, &p) == nil && p.Method == assistantwire.DeviceSessionItem {
 					if archived, found := s.logicalHistory().ArchivedItem(ctx, d.Canonical(p.MachineID), p.Params, err); found {
-						return archived, nil
+						return projectTurnMemory(ctx, p.Method, p.Params, archived), nil
 					}
 				}
 			}
@@ -1337,13 +1344,15 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			}
 			if err == nil && (method == devicewire.MethodCall || method == devicewire.MethodReadCall) {
 				var p devicewire.NodeCall
-				if json.Unmarshal(params, &p) == nil && p.Method == DeviceSessionItems {
+				if json.Unmarshal(params, &p) == nil {
 					if raw, ok := out.(json.RawMessage); ok {
-						if hp, ok := views.ParseHighlightRequest(p.Params); ok {
-							raw = s.viewsComp().OverlayTimelineHighlights(ctx, d.Canonical(p.MachineID), hp.SessionID, raw)
+						if p.Method == DeviceSessionItems {
+							if hp, ok := views.ParseHighlightRequest(p.Params); ok {
+								raw = s.viewsComp().OverlayTimelineHighlights(ctx, d.Canonical(p.MachineID), hp.SessionID, raw)
+							}
+							raw = s.logicalHistory().OverlayBranches(ctx, d.Canonical(p.MachineID), p.Params, raw)
 						}
-						raw = s.logicalHistory().OverlayBranches(ctx, d.Canonical(p.MachineID), p.Params, raw)
-						out = memoryapp.OverlayTurnMemoryInjections(ctx, s.store(), settings.DefaultOn(s.settings(ctx).MemoryTurnDisplay), s.logicalSessionRoot(ctx, memoryapp.SessionItemsID(p.Params)), p.Params, raw)
+						out = projectTurnMemory(ctx, p.Method, p.Params, raw)
 					}
 				}
 				out = s.logicalHistory().PlainRewindPreview(ctx, d.Canonical(p.MachineID), p, out)
@@ -1413,6 +1422,8 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 			return err
 		}
 		if p.ID != "" {
+			s.phoneKept.Invalidate()
+			s.invalidateDevicesList()
 			s.keptMessages().CredentialRevoked(ctx, p.ID)
 			if b.opts.Devices != nil {
 				b.opts.Devices.Event(ev.name, ev.params)
@@ -1448,7 +1459,12 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if err := decode(&p); err != nil {
 			return err
 		}
-		go s.TurnEnded(ctx, p)
+		if ev.end != nil {
+			obs := *ev.end
+			obs.machine = p.MachineID
+			ctx = context.WithValue(ctx, endObservationKey{}, obs)
+		}
+		go s.TurnEnded(s.observeEnd(ctx, p.MachineID, time.Now()), p)
 	case assistantwire.EventSessionsChanged:
 		var p DeviceSessions
 		if err := decode(&p); err != nil {
@@ -1467,7 +1483,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if err := decode(&p); err != nil {
 			return err
 		}
-		s.nameAgentTabLater(p)
+		s.agentNaming().NameAgentTabLater(p)
 	case assistantwire.EventConversationSent:
 		var p ConversationSent
 		if err := decode(&p); err != nil {
@@ -1525,7 +1541,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if ev.conn == 0 || ev.conn == b.conns.Load() {
 			go s.Resync(ctx)
 		}
-	case assistantwire.EventFleetSessionsResync:
+	case assistantwire.EventFleetSessionsResync, assistantwire.EventFleetArchivedResync:
 		if ev.conn == 0 || ev.conn == b.conns.Load() {
 			s.FleetEvent(ctx, ev.name, ev.params)
 		}
@@ -1642,9 +1658,9 @@ func (s *Service) ConversationSent(ctx context.Context, r ConversationSent) {
 		s.availability().AvailOwnerFailed(r.MachineID, r.SessionID) // nothing was sent: no reply to wait for (availability/availability.go)
 	}
 	// A direction's notes block counts as given only once the node took the send (direction_notes.go).
-	s.notesOwnerOutcome(ctx, r.SessionID, r.ClientMsgID, outcome != northstar.OutcomeFailed)
-	// Quiet messages kept for this conversation leave only once the node accepted the send (relay_later.go).
-	s.relayLaterOwnerOutcome(ctx, r.SessionID, r.ClientMsgID, outcome == northstar.OutcomeOK)
+	s.directions().OwnerNotesOutcome(ctx, hubConnOf(ctx), r.SessionID, r.ClientMsgID, outcome != northstar.OutcomeFailed)
+	// Quiet messages kept for this conversation leave only once the node accepted the send (quiet_messages.go).
+	s.relays.OwnerOutcome(ctx, r.SessionID, r.ClientMsgID, outcome == northstar.OutcomeOK)
 	// An exact decision choice typed in a supervisor conversation settles only once delivered (#13041).
 	s.supervisorSettleOutcome(ctx, r)
 	s.northStar().RecordSend(ctx, r, outcome)

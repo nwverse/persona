@@ -140,6 +140,27 @@ describe("Persona sidebar context", () => {
     render();
     expect(items.some((item) => item.key === "context")).toBe(false);
   });
+
+  it("merges Copy session ID into Context without a Developer submenu when main_context_menu is enabled", () => {
+    const s = makeMainSession();
+    getState().features = [COMPACT_FEATURE, CLEAR_MAIN_FEATURE, NEW_MAIN_FEATURE];
+    getState().assistant = {
+      machine_id: "hub",
+      main: "main-1",
+      main_context_menu: true,
+      conversations: [s],
+    } as NonNullable<ReturnType<typeof getState>["assistant"]>;
+    let items: ConversationRowMenuViewProps["items"] = [];
+    act(() => root.render(
+      <ConversationRowMenu s={s} main anchor={anchor} onClose={vi.fn()}
+        deps={{ canDelete: false, renderView: (view) => { items = view.items; return null; } }} />,
+    ));
+    expect(items.map((item) => item.key)).toEqual(["open-tab", "context", "end"]);
+    const contextChildren = items.find((item) => item.key === "context")?.children;
+    if (!Array.isArray(contextChildren)) throw new Error("Missing Context submenu");
+    expect(contextChildren.map((item) => item.key)).toEqual(["compact", "clear", "newmain", "copy"]);
+    expect(contextChildren.filter((item) => item.divider).map((item) => item.key)).toEqual(["copy"]);
+  });
 });
 
 describe("ConversationRowMenu main-chat parity & ABA/scope races", () => {

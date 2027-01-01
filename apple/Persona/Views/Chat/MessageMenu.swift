@@ -108,7 +108,7 @@ final class MessageMenu {
     /// display (iPhone Duo open) the screen is much wider than the chat.
     @ObservationIgnored var areaWidth: CGFloat = 0
     /// The chat's coordinate space, set by the chat on its panes.
-    static let area = "message-menu-area"
+    nonisolated static let area = "message-menu-area"
     /// A message row's coordinate space (`messageActionBar`): the press is reported in it, where the bar is placed, not
     /// in the pressed bubble's, which sits at the right of the row for your own messages (#501).
     static let row = "message-menu-row"
@@ -527,9 +527,6 @@ private struct MessageLongPress<P: View>: ViewModifier {
                 #if DEBUG
                 .modifier(LiftLinesReader { [id] in LiftLines.shared.chat[id] = $0 })
                 #endif
-                .onGeometryChange(for: LiftPlace.Frames.self) { g in
-                    LiftPlace.Frames(global: g.frame(in: .global), row: g.frame(in: .named(MessageMenu.row)))
-                } action: { place.frames = $0 }
                 .gesture(LongPressAt(changed: menu.pressChanged) { p in
                     if let opens, opens() { return } // it opened (with its own tap of the haptics), no bar
                     Haptics.tap()
@@ -541,16 +538,25 @@ private struct MessageLongPress<P: View>: ViewModifier {
                     guard on, menu.lift?.bar.id != id else { return }
                     if menu.selectAfterLift == id {
                         guard bar?.showsShortcuts == true else { return }
-                        menu.anchor = CGPoint(x: place.frames.row.midX, y: place.frames.row.midY)
                     }
                     capturing = true
                 }
                 .background {
                     if capturing {
-                        EnvironmentCapture { env in
-                            capturing = false
-                            place.environment = env
-                            lift(menu)
+                        GeometryReader { g in
+                            let frames = LiftPlace.Frames(
+                                global: g.frame(in: .global), // perf-ok: mounted only for one frame while capturing a long-pressed message
+                                row: g.frame(in: .named(MessageMenu.row))
+                            )
+                            EnvironmentCapture { env in
+                                capturing = false
+                                place.frames = frames
+                                place.environment = env
+                                if menu.selectAfterLift == id {
+                                    menu.anchor = CGPoint(x: frames.row.midX, y: frames.row.midY)
+                                }
+                                lift(menu)
+                            }
                         }
                     }
                 }

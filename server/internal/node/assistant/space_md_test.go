@@ -16,23 +16,6 @@ const (
 	spaceStateEnd   = "<!-- persona:managed:state:end -->"
 )
 
-type testSpaceMDCodec struct{}
-
-func (testSpaceMDCodec) Read(content string) (digest, state string) {
-	r := spacedocadapt.Read(content)
-	return r.Digest, r.State
-}
-
-func (testSpaceMDCodec) ApplyHumanEdit(old, content string) (next, refused string) {
-	r := spacedocadapt.ApplyHumanEdit(old, content)
-	return r.Content, r.Refused
-}
-
-func (testSpaceMDCodec) ApplyStateUpdate(old, state string) (next, refused string) {
-	r := spacedocadapt.ApplyStateUpdate(old, state)
-	return r.Content, r.Refused
-}
-
 func digestOf(s string) string {
 	return spacedocadapt.Read(s).Digest
 }
@@ -67,10 +50,22 @@ func spaceHistory(t *testing.T, dir string) []string {
 	return names
 }
 
+var testSpaceMDCodec = NewSpaceMDCodec(
+	func(s string) (string, string) { r := spacedocadapt.Read(s); return r.Digest, r.State },
+	func(old, next string) (string, string) {
+		r := spacedocadapt.ApplyHumanEdit(old, next)
+		return r.Content, r.Refused
+	},
+	func(old, state string) (string, string) {
+		r := spacedocadapt.ApplyStateUpdate(old, state)
+		return r.Content, r.Refused
+	},
+)
+
 func spaceCall(t *testing.T, dir string, now func() time.Time, c assistantwire.SpaceMDCall) assistantwire.SpaceMD {
 	t.Helper()
 	c.Slug = "qa-plain"
-	got, err := SpaceMDCall(dir, c, testSpaceMDCodec{}, now)
+	got, err := SpaceMDCall(dir, c, testSpaceMDCodec, now)
 	if err != nil {
 		t.Fatalf("%s: %v", c.Op, err)
 	}
@@ -204,18 +199,18 @@ func TestSpaceMDHistoryAndPlace(t *testing.T) {
 		t.Errorf("newest backup: %q", b)
 	}
 
-	if _, err := SpaceMDCall(dir, assistantwire.SpaceMDCall{Op: assistantwire.SpaceMDGet, Slug: "qa-other"}, testSpaceMDCodec{}, now); err == nil {
+	if _, err := SpaceMDCall(dir, assistantwire.SpaceMDCall{Op: assistantwire.SpaceMDGet, Slug: "qa-other"}, testSpaceMDCodec, now); err == nil {
 		t.Error("another track's slug: answered")
 	}
 	assistant := filepath.Join(filepath.Dir(filepath.Dir(dir)), "assistant")
-	if _, err := SpaceMDCall(assistant, assistantwire.SpaceMDCall{Op: assistantwire.SpaceMDGet, Slug: "assistant"}, testSpaceMDCodec{}, now); err == nil {
+	if _, err := SpaceMDCall(assistant, assistantwire.SpaceMDCall{Op: assistantwire.SpaceMDGet, Slug: "assistant"}, testSpaceMDCodec, now); err == nil {
 		t.Error("the assistant's directory: answered")
 	}
-	if _, err := SpaceMDCall(dir, assistantwire.SpaceMDCall{Op: "delete", Slug: "qa-plain"}, testSpaceMDCodec{}, now); err == nil {
+	if _, err := SpaceMDCall(dir, assistantwire.SpaceMDCall{Op: "delete", Slug: "qa-plain"}, testSpaceMDCodec, now); err == nil {
 		t.Error("an unknown op: answered")
 	}
 	missing := filepath.Join(filepath.Dir(dir), "qa-missing")
-	if got, err := SpaceMDCall(missing, assistantwire.SpaceMDCall{Op: assistantwire.SpaceMDGet, Slug: "qa-missing"}, testSpaceMDCodec{}, now); err != nil || got.Refused != assistantwire.SpaceMDMissing {
+	if got, err := SpaceMDCall(missing, assistantwire.SpaceMDCall{Op: assistantwire.SpaceMDGet, Slug: "qa-missing"}, testSpaceMDCodec, now); err != nil || got.Refused != assistantwire.SpaceMDMissing {
 		t.Errorf("no directory: %+v %v", got, err)
 	}
 
@@ -230,7 +225,7 @@ func TestSpaceMDHistoryAndPlace(t *testing.T) {
 	if err := os.Symlink(elsewhere, md); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := SpaceMDCall(dir, assistantwire.SpaceMDCall{Op: assistantwire.SpaceMDGet, Slug: "qa-plain"}, testSpaceMDCodec{}, now); err == nil && got.Content == "secret" {
+	if got, err := SpaceMDCall(dir, assistantwire.SpaceMDCall{Op: assistantwire.SpaceMDGet, Slug: "qa-plain"}, testSpaceMDCodec, now); err == nil && got.Content == "secret" {
 		t.Error("a SPACE.md that is a link: read through it")
 	}
 }

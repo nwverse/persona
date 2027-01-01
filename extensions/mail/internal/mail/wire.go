@@ -7,6 +7,7 @@ package mail
 import (
 	"encoding/hex"
 
+	"github.com/nwverse/persona-extensions/extensions/mail/internal/mail/internal/wire"
 	"github.com/nwverse/persona/sdk/go/mailwire"
 )
 
@@ -28,7 +29,8 @@ type (
 	MailMessage       = mailwire.MailMessage
 	ListOptions       = mailwire.ListOptions
 	ListResult        = mailwire.ListResult
-	SetFlagsRequest   = mailwire.SetFlagsRequest
+	FlagChange        = wire.FlagChange
+	SetFlagsRequest   = wire.SetFlagsRequest
 	MoveRequest       = mailwire.MoveRequest
 	MoveResult        = mailwire.MoveResult
 	BatchMoveStatus   = mailwire.BatchMoveStatus
@@ -62,6 +64,10 @@ const (
 	BatchMovePartial = mailwire.BatchMovePartial
 	BatchMoveUnknown = mailwire.BatchMoveUnknown
 	BatchMoveSkipped = mailwire.BatchMoveSkipped
+
+	FlagUnchanged = wire.FlagUnchanged
+	FlagSet       = wire.FlagSet
+	FlagClear     = wire.FlagClear
 )
 
 // FormatAccountID encodes the six random bytes chosen when adding an account.

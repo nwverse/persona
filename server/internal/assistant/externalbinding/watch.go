@@ -123,10 +123,13 @@ func ParseWatchAckText(raw string) (out outcome.Of[WatchAckText, Fail]) {
 func (a WatchAckText) Wire() string { return a.watchAckText }
 
 const (
-	watchDelayMaxSeconds  = 3600
-	watchRunIfMaxCommand  = 4096
-	watchRunIfDefaultWait = 30
-	watchRunIfMaxTimeout  = 60
+	watchDelayMaxSeconds    = 3600
+	watchDebounceMaxSeconds = 3600
+	watchCooldownMaxSeconds = 86400
+	watchTargetMaxBytes     = 256
+	watchRunIfMaxCommand    = 4096
+	watchRunIfDefaultWait   = 30
+	watchRunIfMaxTimeout    = 60
 )
 
 // WatchDelay is how many seconds to wait after an event arrives before evaluating run_if and firing a watch.
@@ -143,6 +146,56 @@ func ParseWatchDelay(seconds int) (out outcome.Of[WatchDelay, Fail]) {
 
 // Wire is the delay in seconds. Adapters only.
 func (d WatchDelay) Wire() int { return d.watchDelay }
+
+// WatchDebounce is the optional trailing-edge coalescing window in seconds per (watch, source/account/container). The zero WatchDebounce is no debounce.
+type WatchDebounce struct{ watchDebounce int }
+
+// ParseWatchDebounce accepts a non-negative trailing debounce window up to one hour.
+func ParseWatchDebounce(seconds int) (out outcome.Of[WatchDebounce, Fail]) {
+	if seconds < 0 || seconds > watchDebounceMaxSeconds {
+		return out.Err(wrong("watch.debounce_seconds.invalid", "debounceSeconds"))
+	}
+	return out.Ok(WatchDebounce{watchDebounce: seconds})
+}
+
+// Wire is the debounce window in seconds. Adapters only.
+func (d WatchDebounce) Wire() int { return d.watchDebounce }
+
+// WatchCooldown is the minimum interval in seconds between consecutive triggers of the same watch rule.
+// The zero WatchCooldown is no cooldown.
+type WatchCooldown struct{ watchCooldown int }
+
+// ParseWatchCooldown accepts a non-negative cooldown up to 24 hours.
+func ParseWatchCooldown(seconds int) (out outcome.Of[WatchCooldown, Fail]) {
+	if seconds < 0 || seconds > watchCooldownMaxSeconds {
+		return out.Err(wrong("watch.cooldown_seconds.invalid", "cooldownSeconds"))
+	}
+	return out.Ok(WatchCooldown{watchCooldown: seconds})
+}
+
+// Wire is the cooldown in seconds. Adapters only.
+func (c WatchCooldown) Wire() int { return c.watchCooldown }
+
+// WatchTargetID is an explicit machine or session identifier targeted by a wake watch rule.
+// The zero WatchTargetID is unset.
+type WatchTargetID struct{ watchTargetID string }
+
+// ParseWatchTargetID accepts an empty string or a valid identifier without whitespace or control characters.
+func ParseWatchTargetID(raw string) (out outcome.Of[WatchTargetID, Fail]) {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return out.Ok(WatchTargetID{})
+	}
+	if len(text) > watchTargetMaxBytes || !utf8.ValidString(text) || strings.ContainsFunc(text, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) {
+		return out.Err(wrong("watch.target.invalid", "target"))
+	}
+	return out.Ok(WatchTargetID{watchTargetID: text})
+}
+
+// Wire is the target identifier as the wire carries it. Adapters only.
+func (t WatchTargetID) Wire() string { return t.watchTargetID }
 
 // WatchRunIfCommand is a shell command evaluated before a watch fires. The zero WatchRunIfCommand is empty.
 type WatchRunIfCommand struct{ watchRunIfCommand string }

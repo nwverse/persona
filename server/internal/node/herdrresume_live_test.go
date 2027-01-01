@@ -17,7 +17,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
 // Against a real herdr and real Claude Code, in a herdr session of its own (never default or the node's own), on Linux
@@ -88,7 +92,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 	type agent struct {
 		name, pane, id, profile string
 		spec                    claudeLaunch
-		start                   liveClaude // its first claude, as started
+		start                   herdrLiveClaudeProc // its first claude, as started
 	}
 	var agents []*agent
 	if len(launchers) > 0 {
@@ -115,7 +119,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 	n.panes = boundPanes(nil)
 	for _, a := range agents {
 		a.id = newUUID()
-		line := n.agentCommand(withHerdrAgent("claude", n.claudeCommandLine(a.spec, "--session-id "+a.id, shellQuote)), shellQuote, herdrPaneShell())
+		line := n.agentCommand(classic.WithHerdrAgent("claude", n.claudeCommandLine(a.spec, "--session-id "+a.id, shellQuote)), shellQuote, herdrPaneShell())
 		t.Logf("LIVE start %s in %s: %s", a.name, a.pane, line)
 		if err := c.PaneRun(ctx, a.pane, line); err != nil {
 			t.Fatal(err)
@@ -134,13 +138,11 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 			t.Fatalf("%s: no claude runs %s", a.name, a.id)
 		}
 		t.Logf("LIVE started %s: pid %d, --settings %q --model %q CLAUDE_CONFIG_DIR=%q", a.name, a.start.pid, a.start.settings, a.start.model, a.start.configDir)
-		st, _ := n.state.get(a.id) // the record control.go keeps for the start
+		st, _ := recordtest.Get(n.state, a.id) // the record control.go keeps for the start
 		st.Launcher = a.spec.Launcher
-		n.state.put(a.id, st)
+		recordtest.Put(n.state, a.id, st)
 		n.holdResume(ctx, h, a.pane, a.id, a.spec) // as control.go does after a start
-		n.mu.Lock()
-		got := n.launches[a.pane]
-		n.mu.Unlock()
+		got, _ := n.launches.Of(a.pane)
 		if got.Server == "" || got.Server != c.ServerID() {
 			t.Fatalf("%s: resume command not recorded against this server (%q, server %q)", a.name, got.Server, c.ServerID())
 		}
@@ -156,7 +158,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 		if err := attach.Start(); err != nil {
 			t.Fatal(err)
 		}
-		dropped := herdrDropsResume(c.ServerVersion(ctx)) // herdr resumes bare: what to expect, not what to accept
+		dropped := termherdr.DropsResume(c.ServerVersion(ctx)) // herdr resumes bare: what to expect, not what to accept
 		waitWithin(t, 90*time.Second, "every agent resumed on the new server", func() bool {
 			for _, a := range agents {
 				g, err := c.AgentGet(ctx, a.pane)
@@ -180,13 +182,12 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 		// claudeScanEvery.
 		n.home = home
 		offNow := func(id string) bool {
-			n.cdirs = newClaudeDirs()
 			return n.offLauncher(id)
 		}
 		for _, a := range agents {
 			r := liveClaudeRunning(a.id)
 			off := offNow(a.id)
-			seen, ok := n.sessionRun(a.id)
+			seen, ok := n.claudeDirsOwner().SessionRun(a.id)
 			t.Logf("LIVE after restart %d, %s (%s): pid %d\n  argv: %s\n  --settings %q --model %q CLAUDE_CONFIG_DIR=%q\n  scan: %+v (%v), off_launcher=%v",
 				round, a.name, a.id, r.pid, strings.Join(r.argv, " "), r.settings, r.model, r.configDir, seen, ok, off)
 			if dropped {
@@ -206,7 +207,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 			}
 			waitWithin(t, 60*time.Second, a.name+" seen by the scan", func() bool {
 				off = offNow(a.id)
-				_, ok := n.sessionRun(a.id)
+				_, ok := n.claudeDirsOwner().SessionRun(a.id)
 				return ok
 			})
 			t.Logf("LIVE   %s: seen by the scan, off_launcher=%v", a.name, off)
@@ -218,7 +219,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 		list := make([]host.Agent, len(agents))
 		n.mu.Lock()
 		for i, a := range agents {
-			n.panes.Bind(n.paneGrantsLocked(), a.pane, a.id)
+			n.panes.Bind(n.paneGrants(), a.pane, a.id)
 			list[i] = host.Agent{Agent: "claude", PaneID: a.pane}
 		}
 		n.mu.Unlock()
@@ -234,27 +235,29 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 	}
 }
 
-// liveClaude is a running claude as /proc shows it, with the flags a launcher sets.
-type liveClaude struct {
+// herdrLiveClaudeProc is a running claude as /proc shows it, with the flags a launcher sets.
+type herdrLiveClaudeProc struct {
 	pid             int
 	argv            []string
 	settings, model []string // each --settings / --model value, in order
 	configDir       string   // CLAUDE_CONFIG_DIR
 }
 
-func (r liveClaude) mcp(path string) bool { return mcpConfigsHold(claudeMCPConfigs(r.argv), path) }
+func (r herdrLiveClaudeProc) mcp(path string) bool {
+	return mcpConfigsHold(claude.MCPConfigs(r.argv), path)
+}
 
 // liveClaudeRunning is the one live claude whose command line names session id (zero when none or several do).
-func liveClaudeRunning(id string) liveClaude {
-	var out liveClaude
+func liveClaudeRunning(id string) herdrLiveClaudeProc {
+	var out herdrLiveClaudeProc
 	for pid, argv := range hostproc.ReadProcArgv("/proc", uint32(os.Getuid())) {
-		if !isClaudeCmd(argv) || !slices.Contains(argv, id) {
+		if !claude.IsClaudeCmd(argv) || !slices.Contains(argv, id) {
 			continue
 		}
 		if out.pid != 0 {
-			return liveClaude{}
+			return herdrLiveClaudeProc{}
 		}
-		out = liveClaude{pid: pid, argv: argv}
+		out = herdrLiveClaudeProc{pid: pid, argv: argv}
 	}
 	for i := 0; i+1 < len(out.argv); i++ {
 		switch out.argv[i] {
@@ -266,7 +269,7 @@ func liveClaudeRunning(id string) liveClaude {
 	}
 	if out.pid != 0 {
 		env, _ := os.ReadFile("/proc/" + strconv.Itoa(out.pid) + "/environ")
-		out.configDir = parseProcEnv(string(env)).ConfigDir
+		out.configDir = claude.ParseProcEnv(string(env)).ConfigDir
 	}
 	return out
 }

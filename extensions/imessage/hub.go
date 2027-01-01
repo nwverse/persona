@@ -42,12 +42,15 @@ func decodeSelectedMachine(raw json.RawMessage) (string, bool) {
 	return cfg.Machines[0], true
 }
 
+// isValidMachineID admits only printable, whitespace-free machine identifiers. Machine ids are echoed in status
+// and error text, so control characters, Unicode format characters (bidirectional overrides, zero-width joiners)
+// and line/paragraph separators are rejected before they can spoof that text.
 func isValidMachineID(id string) bool {
 	if id == "" || strings.TrimSpace(id) != id {
 		return false
 	}
 	for _, r := range id {
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
+		if unicode.IsSpace(r) || !unicode.IsPrint(r) {
 			return false
 		}
 	}
@@ -66,11 +69,21 @@ type machineNameResolver struct {
 	machineID string
 	allowed   bool
 	initCtx   context.Context
-	hub       *ext.Hub
+	call      func(ctx context.Context, method string, params, out any) error
 
 	mu      sync.Mutex
 	cached  string
 	loading *nameLoad
+}
+
+func newMachineNameResolver(machineID string, allowed bool, initCtx context.Context,
+	call func(ctx context.Context, method string, params, out any) error) *machineNameResolver {
+	return &machineNameResolver{
+		machineID: machineID,
+		allowed:   allowed,
+		initCtx:   initCtx,
+		call:      call,
+	}
 }
 
 func (r *machineNameResolver) Cached() string {
@@ -166,7 +179,7 @@ func (r *machineNameResolver) runLoad(load *nameLoad, loadCtx context.Context) {
 
 	var machine wire.MachinesStatusResult
 	var resolved string
-	if r.hub.Call(loadCtx, "machines.status", wire.MachinesStatusParams{MachineID: r.machineID}, &machine) == nil &&
+	if r.call(loadCtx, "machines.status", wire.MachinesStatusParams{MachineID: r.machineID}, &machine) == nil &&
 		machine.MachineID == r.machineID {
 		resolved = hubconn.SanitizeDisplayName(machine.Name)
 	}
@@ -236,12 +249,12 @@ func hubProgram() ext.Program {
 
 			// A display name is text only. Resolve runs outside the status mutex with a bounded per-call
 			// timeout, singleflight coalescing, and caller-cancellation support; Cached is non-blocking memory.
-			resolver := &machineNameResolver{
-				machineID: machineID,
-				allowed:   slices.Contains(in.Granted.Hub, "machines.read"),
-				initCtx:   ctx,
-				hub:       hub,
-			}
+			resolver := newMachineNameResolver(
+				machineID,
+				slices.Contains(in.Granted.Hub, "machines.read"),
+				ctx,
+				hub.Call,
+			)
 
 			conn = hubconn.New(hubconn.Config{
 				Machine:     machineID,

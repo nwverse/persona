@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveTargetTasksCapability } from "../features/tasks/target-capability";
 import { api, ApiError } from "./api";
 import { parse, routePath } from "./router";
-import { isPersonalTodosAddress, probeTodosTarget, readPersonalItem, todosSplitTarget } from "./todos-split";
+import { isPersonalTodosAddress } from "./todos-split";
+import { probeTodosTarget, readPersonalItem, todosSplitTarget } from "./todos-split-target";
 
 vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), api: vi.fn() }));
 const answer = vi.mocked(api);
@@ -67,14 +68,25 @@ describe("todosSplitTarget", () => {
 });
 
 describe("addressed reads", () => {
-  it.each([true, false, undefined])("checks the target profile after a refusal (tasks_kernel %s)", async (tasksKernel) => {
-    answer.mockRejectedValueOnce(refused()).mockResolvedValueOnce({ tasks_kernel: tasksKernel });
+  it("keeps a scoped refusal retryable without a roster entry and never reads the retired profile", async () => {
+    answer.mockRejectedValueOnce(refused());
     const readError = await probeTodosTarget("work", signal);
-    expect(resolveTargetTasksCapability({ linkManager: "work", readError }).status).toBe(tasksKernel ? "unknown" : "confirmed_legacy");
+    // No roster entry yet: the pre-registration window stays unknown/retryable, not a confirmed legacy target.
+    expect(resolveTargetTasksCapability({ linkManager: "work", readError }).status).toBe("unknown");
     expect(answer.mock.calls.map(([path, init]) => [path, new Headers(init?.headers).get("X-Persona-Manager")])).toEqual([
       ["/tasks/revision", "work"],
-      ["/assistant", "work"],
     ]);
+  });
+
+  it("confirms legacy once the roster knows the manager and its contract flag is omitted", async () => {
+    answer.mockRejectedValueOnce(refused());
+    const readError = await probeTodosTarget("work", signal);
+    // The real server omits the flag for older managers and the roster entry is present.
+    expect(resolveTargetTasksCapability({
+      roster: { default: "work", managers: [{ id: "work", name: "work", online: true }] },
+      linkManager: "work",
+      readError,
+    }).status).toBe("confirmed_legacy");
   });
 
   it("reports a refusal of access without trying the legacy read", async () => {

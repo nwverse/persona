@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/materialalgo"
 	matwire "github.com/nwverse/persona-extensions/extensions/recording/internal/recording/materialalgo/wire"
 	sw "github.com/nwverse/persona-extensions/extensions/recording/internal/recording/summarywriter"
 	"github.com/nwverse/persona/sdk/go/kbdoc"
@@ -193,5 +196,149 @@ func TestMinutesArtifactTotalBudgetBlanksLaterContent(t *testing.T) {
 	}
 	if !doc.MaterialsTruncated {
 		t.Fatal("materials_truncated = false, want true")
+	}
+}
+
+func toRecordingCoverage(c *materialalgo.Coverage) *matwire.RecordingCoverage {
+	if c == nil {
+		return nil
+	}
+	out := &matwire.RecordingCoverage{To: c.To, Watch: c.Watch}
+	for _, g := range c.Gaps {
+		out.Gaps = append(out.Gaps, matwire.RecordingGap{From: g.From, To: g.To, Reason: g.Reason})
+	}
+	return out
+}
+
+func TestDayRecapMendedCoveragePrecedenceAndWithdrawal(t *testing.T) {
+	ctx := context.Background()
+	st := newFakeStore()
+	model := newFakeModel()
+	// First call: WriteDayRecaps notes the finished second hour (not held by paused).
+	// Next calls: AskDayRecap notes the held first hour and merges both into the recap.
+	const hourTwoNote = `{
+  "summary": "second hour note",
+  "entries": [{"from_line":2,"to_line":2,"kind":"outside","title":"Second hour",
+    "points":[{"text":"hour two spoken line","line":2}]}],
+  "actions": [{"who":"","what":"follow up hour two","by":"","due_date":"","line":2}]
+}`
+	const hourOneNote = `{
+  "summary": "first hour note",
+  "entries": [{"from_line":1,"to_line":1,"kind":"outside","title":"First hour",
+    "points":[{"text":"hour one spoken line","line":1}]}],
+  "actions": []
+}`
+	const mergedRecap = `{
+  "summary": "day summary",
+  "timeline": [
+    {"from_line":1,"to_line":1,"kind":"outside","title":"First hour","meeting":0,
+      "points":[{"text":"hour one spoken line","line":1}]},
+    {"from_line":2,"to_line":2,"kind":"outside","title":"Second hour","meeting":0,
+      "points":[{"text":"hour two spoken line","line":2}]}
+  ],
+  "actions": [{"who":"","what":"follow up hour two","by":"","due_date":"","line":2}]
+}`
+	model.setResponse(sw.PurposeCompress, hourTwoNote)
+	model.setResponse(sw.PurposeCompress, hourOneNote)
+	model.setResponse(sw.PurposeCompress, mergedRecap)
+
+	// Same-day clock (18:30 Asia/Shanghai): active pending gaps still hold unfinished hours.
+	dayClock := time.Date(2026, 11, 11, 10, 30, 0, 0, time.UTC)
+	svc := newTestService(t, st, model, nil, sw.WithClock(func() time.Time { return dayClock }))
+
+	// A speculative pending span (08:50..10:00 relative -> [3000, 7200]) extends across
+	// a confirmed paused span covering the entire second hour ([3600, 7200]).
+	mended, err := materialalgo.MendCoverage(&materialalgo.Coverage{
+		To: 7200,
+		Gaps: []materialalgo.Gap{
+			{From: 3000, To: 7200, Reason: materialalgo.GapPending},
+			{From: 3600, To: 7200, Reason: materialalgo.GapPaused},
+		},
+	})
+	if err != nil {
+		t.Fatalf("MendCoverage: %v", err)
+	}
+	segs := []matwire.RecordingSegment{
+		{N: 1, Start: 100, End: 110, Text: "hour one spoken line"},
+		{N: 2, Start: 3610, End: 3620, Text: "hour two spoken line"},
+	}
+	seedDayParts(t, st, dayRecID, toRecordingCoverage(mended), segs)
+
+	// Background reconciliation notes finished hours only: hour 1 has a real pending tail
+	// [3000, 3600] so it stays held; hour 2's confirmed paused span must NOT be treated
+	// as pending upload backlog, so hour 2 finishes and is noted immediately.
+	if _, err := svc.WriteDayRecaps(ctx, 1); err != nil {
+		t.Fatalf("WriteDayRecaps: %v", err)
+	}
+	calls := model.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("WriteDayRecaps made %d model calls, want 1 (only finished hour 2)", len(calls))
+	}
+	if !strings.Contains(calls[0].User, "hour two spoken line") || strings.Contains(calls[0].User, "hour one spoken line") {
+		t.Fatalf("WriteDayRecaps noted wrong hour:\n%s", calls[0].User)
+	}
+
+	// Asking for a recap emits the preserved paused interval instead of reporting it as pending.
+	if _, err := svc.AskDayRecap(ctx, dayRecID, false); err != nil {
+		t.Fatalf("AskDayRecap: %v", err)
+	}
+	var doc struct {
+		Gaps     []matwire.RecordingGap `json:"gaps"`
+		Timeline []struct {
+			Title string `json:"title"`
+		} `json:"timeline"`
+		Actions []struct {
+			What string `json:"what"`
+		} `json:"actions"`
+	}
+	if err := json.Unmarshal(st.partBytes(kbdoc.DomainID(dayRecID), kbdoc.DocRecap), &doc); err != nil {
+		t.Fatalf("decode recap: %v", err)
+	}
+	wantGaps := []matwire.RecordingGap{
+		{From: 3000, To: 3600, Reason: materialalgo.GapPending},
+		{From: 3600, To: 7200, Reason: materialalgo.GapPaused},
+	}
+	if !slices.Equal(doc.Gaps, wantGaps) {
+		t.Fatalf("recap gaps = %+v, want %+v", doc.Gaps, wantGaps)
+	}
+
+	// Repair with an erased span inside a broader speculative pending span must keep
+	// the erased span exact so RepairDay withdraws the erased timeline entry and action.
+	repairCov, err := materialalgo.MendCoverage(&materialalgo.Coverage{
+		To: 7200,
+		Gaps: []materialalgo.Gap{
+			{From: 3000, To: 4000, Reason: materialalgo.GapPending},
+			{From: 3600, To: 3650, Reason: materialalgo.GapErased},
+		},
+	})
+	if err != nil {
+		t.Fatalf("MendCoverage repair: %v", err)
+	}
+	m := storedDayMeta(t, st, dayRecID)
+	m.Base++
+	m.Revision++
+	m.Coverage = toRecordingCoverage(repairCov)
+	docs, _, err := svc.RepairDay(ctx, kbdoc.DomainID(dayRecID), &m, segs)
+	if err != nil {
+		t.Fatalf("RepairDay: %v", err)
+	}
+	var repairedRaw []byte
+	for _, p := range docs {
+		if p.Kind == kbdoc.DocRecap {
+			repairedRaw = p.Content
+		}
+	}
+	if len(repairedRaw) == 0 {
+		t.Fatal("RepairDay did not produce a withdrawn recap")
+	}
+	doc.Timeline, doc.Actions, doc.Gaps = nil, nil, nil
+	if err := json.Unmarshal(repairedRaw, &doc); err != nil {
+		t.Fatalf("decode repaired recap: %v", err)
+	}
+	if len(doc.Timeline) != 1 || doc.Timeline[0].Title != "First hour" {
+		t.Fatalf("repaired timeline = %+v, want only First hour after erasing 3600..3650", doc.Timeline)
+	}
+	if len(doc.Actions) != 0 {
+		t.Fatalf("repaired actions = %+v, want empty after erasing 3600..3650", doc.Actions)
 	}
 }

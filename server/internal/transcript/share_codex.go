@@ -195,6 +195,10 @@ func projectCodexShare(ctx context.Context, data []byte, source, incarnation str
 				continue
 			}
 			if item.Type == "UserMessage" || item.Type == "user_message" {
+				if _, ok := item.saidByPersona(false); ok {
+					omit("card_or_approval")
+					continue
+				}
 				var texts []string
 				for _, part := range item.Content {
 					if strings.EqualFold(part.Type, "text") || strings.EqualFold(part.Type, "input_text") {
@@ -229,6 +233,7 @@ func projectCodexShare(ctx context.Context, data []byte, source, incarnation str
 						Identity:  identity,
 						FirstSeen: first,
 						Timestamp: l.Timestamp,
+						InputTag:  res.inputTag,
 						Message: devicewire.PublicShareMessage{
 							Role: devicewire.PublicShareRoleUser,
 							Text: res.text,

@@ -23,48 +23,87 @@ import (
 // ItemSource is defined in the contract package kbwire; the old name stays.
 type ItemSource = kbwire.ItemSource
 
-// ingestItemsResult is what one shared item ingestion batch did. It stays unexported: the exported Engine.IngestItems
-// returns it to the assistant knowledge component, which maps the counts onto its own bus result; the package's
-// shrink-only app-exported-record baseline counts exported record types.
-type ingestItemsResult struct {
-	Written int // new items stored
-	Updated int // existing items changed and rewritten
-	Skipped int // items not written: idempotent unchanged, a selection/ownership gate, a stale revision or an expired document
+// ingestItemsResult is the shared acknowledgement shape: written, updated and skipped counts plus per-entry
+// permanent source-isolation conflicts. The exported wire type lives in kbwire so every connector surface exposes
+// exactly the same fields.
+type ingestItemsResult = kbwire.ItemsWriteAck
+
+// IngestItems is the pull-lane entry point (CollectItems). Push calls IngestPushedItems so the same ingestion
+// core additionally enforces connector-bound channel and account admission before every canonical merge.
+func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
+	return e.ingestItemsLocked(ctx, source, items, false)
 }
 
-// IngestItems is the single ingestion core for every connector item. The items.list pull (CollectItems) fetches the
-// batch through the connector's ItemSource and the connector.items.put push hands the batch straight in; both call
-// this with the trusted source id, so deduplication, canonical alignment, Selection gates, ownership checks and
-// atomic writes have one implementation and cannot diverge between push and pull.
-func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
+// IngestPushedItems is the connector.items.put entry point. Unlike the pull lane it enforces source/account
+// admission on every request, including requests without a canonical key, before any canonical merge.
+func (e *Engine) IngestPushedItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
+	return e.ingestItemsLocked(ctx, source, items, true)
+}
+
+func (e *Engine) ingestItemsLocked(ctx context.Context, source string, items []kbwire.Item, pushed bool) (ingestItemsResult, error) {
+	e.ingestWrites.Lock()
+	defer e.ingestWrites.Unlock()
 	var result ingestItemsResult
 	err := memorypurge.CommitWork(ctx, func() error {
 		var err error
-		result, err = e.ingestItems(ctx, source, items)
+		result, err = e.ingestItems(ctx, source, items, pushed)
 		return err
 	})
 	return result, err
 }
 
-func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
+func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.Item, pushed bool) (ingestItemsResult, error) {
 	if e.Store.ReadOnly() {
 		return ingestItemsResult{}, ErrReadOnly
 	}
 	var res ingestItemsResult
 	now := time.Now().UTC()
 	sel, ret := e.selection(), e.Retention()
-	var aligned itemTokens // built once, on the first item with a canonical key that has no stored copy under its ID
-	for _, w := range items {
+	var aligned itemTokens // built once per kind on the first item that can name a stored record
+	for index, w := range items {
 		it := ItemFromWire(w)
 		it.Source = source
-		old, ok := e.Store.Item(it.Kind, it.ID)
-		if it.CanonicalKey != "" {
+		old, directOK := e.Store.Item(it.Kind, it.ID)
+		ok := directOK
+		aliasTarget := false
+		if !ok && it.CanonicalKey != "" {
+			// Canonical sightings also match non-canonical stubs by ID, alias or link token.
+			old, ok = aligned.find(e.Store, &it)
+		}
+		if pushed && !ok {
+			// Without kid, the request's own ID may still be an alias of a canonical record.
+			old, ok = e.canonicalTargetByNames(&it)
+			aliasTarget = ok
+		}
+		completion := ""
+		if pushed && e.beforeItemAdmission != nil {
+			// Test-only checkpoint: lets a test change the stored owner after the initial read so the admission
+			// reread and full candidate scan are exercised through the real ingestion path.
+			e.beforeItemAdmission()
+		}
+		if pushed && ok {
+			var conflict *kbwire.ItemConflict
+			old, completion, conflict = e.admitItemWrite(&aligned, old, &it, source, true)
+			if conflict != nil {
+				rejectItemWrite(&res, index, conflict)
+				continue
+			}
+			if old == nil {
+				// The target was deleted after the initial read; the validated incoming item is a new write.
+				ok, aliasTarget = false, false
+			} else if !directOK && it.CanonicalKey == "" {
+				aliasTarget = true
+			}
+		} else if pushed {
+			if conflict := admitNewItemWrite(&it, source); conflict != nil {
+				rejectItemWrite(&res, index, conflict)
+				continue
+			}
+		}
+		if it.CanonicalKey != "" || aliasTarget {
 			// The same content from several sources (the Lark user sync's bindings, the Lark gateway): one item, kept
 			// under the ID and owner it was first stored with (items_canonical.go).
-			if !ok {
-				old, ok = aligned.find(e.Store, &it)
-			}
-			if it.Kind == KindDoc && sel != nil {
+			if it.CanonicalKey != "" && it.Kind == KindDoc && sel != nil {
 				if x := sel.Item(source, ItemDoc, it.ID); x != nil && !x.Read {
 					res.Skipped++
 					continue
@@ -80,7 +119,21 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 				}
 			}
 			if ok {
-				merged, err := e.mergeCanonical(old, &it, source)
+				if pushed {
+					// Revalidate every named candidate immediately before the canonical merge and neighbor
+					// convergence; a conflict here still precedes every write.
+					fresh, _, conflict := e.admitItemWrite(&aligned, old, &it, source, true)
+					if conflict != nil {
+						rejectItemWrite(&res, index, conflict)
+						continue
+					}
+					if fresh == nil {
+						res.Skipped++
+						continue
+					}
+					old = fresh
+				}
+				merged, err := e.mergeCanonical(old, &it, source, completion)
 				if err != nil {
 					return res, err
 				}
@@ -122,14 +175,39 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 			// An ID alone cannot identify an owner: legacy or colliding items stay
 			// with their original source unless a stored chat proves ownership.
 			owner := e.itemSource(old)
-			if owner != source {
+			if pushed && owner == "" {
+				rejectItemWrite(&res, index, itemWriteConflict(&it, itemConflictSource, reasonCrossSource))
+				continue
+			}
+			if owner != source && !(pushed && larkLikeSource(source)) {
 				res.Skipped++
 				continue
 			}
-			if itemIsHollow(old) && itemIsHollow(&it) {
+			pushedSourceAdded := false
+			if pushed && ok {
+				// A direct no-kid update keeps the record's original owner. Its source refs are unioned explicitly
+				// before the legacy preservation logic, including when the incoming revision is stale.
+				it.Source = old.Source
+				mergedSources := mergeItemSources(old.Sources, it.Sources)
+				pushedSourceAdded = len(mergedSources) > len(old.Sources)
+				it.Sources = mergedSources
+				old.Sources = mergedSources
+			}
+			if completion == "" && itemIsHollow(old) && itemIsHollow(&it) {
 				// A canonical record may already list this stub's ID as an alias (the reverse arrival order).
 				// Merge into that survivor instead of updating the hollow file, then deleting it.
 				if canonical, found := aligned.findCanonical(e.Store, &it); found && canonical.ID != old.ID {
+					if pushed {
+						fresh, _, conflict := e.admitItemWrite(&aligned, canonical, &it, source, false)
+						if conflict != nil {
+							rejectItemWrite(&res, index, conflict)
+							continue
+						}
+						if fresh == nil {
+							res.Skipped++
+							continue
+						}
+					}
 					merged, removed, err := e.convergeHollowPair(it.Kind, canonical.ID, old.ID, &it)
 					if err != nil {
 						return res, err
@@ -145,7 +223,10 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 					}
 				}
 			}
-			if !it.bodyChanged(old) && old.Revision == it.Revision && old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) {
+			// A source that sends no revisions (revision 0) still delivers full snapshots: changed event end,
+			// link or calendar metadata must reach the stored item, not be skipped as unchanged.
+			if completion == "" && !pushedSourceAdded && !it.bodyChanged(old) && old.Revision == it.Revision && old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) &&
+				old.EndAt.Equal(it.EndAt) && old.URL == it.URL && old.Where == it.Where {
 				signals := kbwire.CanonicalSignals(it.Signals)
 				if !slices.Equal(kbwire.CanonicalSignals(old.Signals), signals) { // canonical: a reordering is no change
 					if taggingSignalUpgrade(signals, old.Signals) {
@@ -163,6 +244,22 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 				continue
 			}
 			if it.Revision < old.Revision {
+				if pushed && ok {
+					// A stale no-kid write may only add provenance or complete the legacy account. Never let its
+					// title, body or lower revision overwrite the stored record.
+					mergedSources := mergeItemSources(old.Sources, it.Sources)
+					changed := completion != "" || pushedSourceAdded || !slices.Equal(mergedSources, old.Sources)
+					if changed {
+						old.Sources = mergedSources
+						if err := e.Store.PutItem(old); err != nil {
+							return res, err
+						}
+						res.Updated++
+					} else {
+						res.Skipped++
+					}
+					continue
+				}
 				// An older revision arrived late: what is stored stays (a source that sends no revisions sends 0 for
 				// every item, so this never holds for it).
 				res.Skipped++
@@ -184,6 +281,17 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 			// The canonical item was stored first and already knows this alias: never create the hollow file
 			// beside it. An unsaved sighting may add only the canonical fields another source may contribute.
 			if canonical, found := aligned.findCanonical(e.Store, &it); found {
+				if pushed {
+					fresh, _, conflict := e.admitItemWrite(&aligned, canonical, &it, source, false)
+					if conflict != nil {
+						rejectItemWrite(&res, index, conflict)
+						continue
+					}
+					if fresh == nil {
+						res.Skipped++
+						continue
+					}
+				}
 				if !e.restrictedSightingChanges(canonical, &it) {
 					res.Skipped++
 					continue
@@ -202,6 +310,7 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 		if err := e.Store.PutItem(&it); err != nil {
 			return res, err
 		}
+		aligned.add(&it)
 		if ok {
 			res.Updated++
 		} else {
@@ -236,23 +345,82 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 	return nil
 }
 
-// FillCollectDocTitles is the connector-pull lane's title-completion phase: up to ten untitled documents owned by
-// source get a title from the connector's items.doc_title call per round; a title the source cannot tell falls
-// back to the URL. It also attributes a legacy document that only recovers its owner through a source chat (for
-// example a doc with an empty Source and Where=<chat id>) to the pulling source, matching the ownership contract
-// pinned by TestCollectItemsConnectorOwnership. The generic FillDocTitles helper in lark.go serves the Lark
-// import path with its own title function and does not perform this source attribution, so the pull lane keeps
-// its own loop here. Callers that drive fetch and ingestion separately for lock granularity (the assistant
-// knowledge lane) call this after the ingestion phase.
+// docTitleNeedsFill reports whether a document still lacks a readable title: either blank or previously stored with
+// its own raw URL as a fallback. A document whose title is locked is left alone.
+func docTitleNeedsFill(it *Item) bool {
+	if it == nil || slices.Contains(it.LockedFields, "title") {
+		return false
+	}
+	title := strings.TrimSpace(it.Title)
+	if title == "" {
+		return true
+	}
+	rawURL := strings.TrimSpace(it.URL)
+	return rawURL != "" && title == rawURL
+}
+
+// readableDocTitle reports whether candidate is a non-empty title distinct from the document's own URL(s).
+func readableDocTitle(candidate string, urls ...string) bool {
+	title := strings.TrimSpace(candidate)
+	if title == "" {
+		return false
+	}
+	for _, rawURL := range urls {
+		if u := strings.TrimSpace(rawURL); u != "" && title == u {
+			return false
+		}
+	}
+	return true
+}
+
+func docTitleOrderTime(it *Item) time.Time {
+	if !it.At.IsZero() {
+		return it.At
+	}
+	return it.Seen
+}
+
+func sortDocTitleCandidates(candidates []*Item) {
+	sort.SliceStable(candidates, func(i, j int) bool {
+		iEmpty := strings.TrimSpace(candidates[i].Title) == ""
+		jEmpty := strings.TrimSpace(candidates[j].Title) == ""
+		if iEmpty != jEmpty {
+			return iEmpty
+		}
+		ti, tj := docTitleOrderTime(candidates[i]), docTitleOrderTime(candidates[j])
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return candidates[i].ID < candidates[j].ID
+	})
+}
+
+// FillCollectDocTitles is the connector-pull lane's title-completion phase: up to ten documents owned by source that
+// still lack a readable title (empty or previously saved as their raw URL) ask the connector's items.doc_title call
+// per round. A failed or empty lookup leaves the stored title untouched and backs off through Retries.docTitles so
+// unreadable links neither starve readable ones nor overwrite Title with the raw URL. Newly untitled documents run
+// before legacy URL-fallback documents, newest first. It also attributes a legacy document that only recovers its
+// owner through a source chat (for example a doc with an empty Source and Where=<chat id>) to the pulling source even
+// when the title lookup fails, matching the ownership contract pinned by TestCollectItemsConnectorOwnership.
 func (e *Engine) FillCollectDocTitles(ctx context.Context, src ItemSource, source string) {
+	if e.Store.ReadOnly() {
+		return
+	}
 	sel := e.selection()
-	n := 0
 	items, err := e.Store.ItemsContext(ctx, KindDoc)
 	if err != nil {
 		return
 	}
+	now := time.Now()
+	prefix := source + "\x00"
+	due := map[string]bool{}
+	var candidates []*Item
 	for _, it := range items {
-		if it.Title != "" || n >= 10 || ctx.Err() != nil || e.itemSource(it) != source {
+		if !docTitleNeedsFill(it) || strings.TrimSpace(it.URL) == "" || e.itemSource(it) != source {
+			continue
+		}
+		if _, send := e.docTitleLookupAccount(it, source); !send {
+			// An ambiguous or self-only provenance must not produce an accountless lookup broadcast.
 			continue
 		}
 		if sel != nil {
@@ -260,14 +428,48 @@ func (e *Engine) FillCollectDocTitles(ctx context.Context, src ItemSource, sourc
 				continue
 			}
 		}
-		it.Source = source
-		n++
-		if t := src.DocTitle(ctx, it.URL); t != "" {
-			it.Title = t
-		} else {
-			it.Title = it.URL
+		key := prefix + it.ID
+		due[key] = true
+		if e.retries().docTitles.waits(key, it.URL, now) {
+			continue
 		}
-		_ = e.Store.PutItem(it)
+		candidates = append(candidates, it)
+	}
+	e.retries().docTitles.keepPrefix(prefix, due)
+	sortDocTitleCandidates(candidates)
+	n := 0
+	for _, it := range candidates {
+		if n >= 10 || ctx.Err() != nil {
+			break
+		}
+		key := prefix + it.ID
+		n++
+		account, send := e.docTitleLookupAccount(it, source)
+		if !send {
+			continue
+		}
+		t := strings.TrimSpace(kbwire.DocTitle(ctx, src, it.URL, account))
+		if ctx.Err() != nil {
+			break
+		}
+		if !readableDocTitle(t, it.URL) {
+			if it.Source == "" && source != "" {
+				it.Source = source
+				_ = e.Store.PutItem(it)
+			}
+			e.retries().docTitles.fail(key, it.URL)
+			continue
+		}
+		it.Source = source
+		it.Title = t
+		if !it.Locked && !it.TaggedAt.IsZero() {
+			it.TaggedAt = time.Time{}
+		}
+		if err := e.Store.PutItem(it); err != nil {
+			continue
+		}
+		e.retries().docTitles.clear(key)
+		e.index(it.Kind, it.ID, it.Title, it.Tagging, it.Note, it.At)
 	}
 }
 
@@ -314,6 +516,9 @@ func (e *Engine) bodylessItemsFiltered(ctx context.Context, kinds []string, excl
 				it.Kind = k
 			}
 			if strings.TrimSpace(it.URL) == "" || itemHasBody(it) || it.BodyHash != "" {
+				continue
+			}
+			if e.ArchiveHidden(k, it.ID) {
 				continue
 			}
 			owner := it.Source
@@ -551,9 +756,7 @@ func (e *Engine) SearchFiltered(query string, messages bool, limit int, skipPath
 // extraDirWalkHook, when set by a test, observes each external-directory walk entry before cancellation is checked.
 var extraDirWalkHook func(path string)
 
-// SearchFilteredContext is SearchFiltered with foreground admission and cancellation. A canceled scan returns the
-// hits gathered before the next file boundary and no error; only a context that ends while waiting for a scan slot
-// returns ctx.Err before any file was read.
+// SearchFilteredContext discards all hits if admission or scanning fails.
 func (e *Engine) SearchFilteredContext(ctx context.Context, query string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) ([]Hit, error) {
 	hits, _, _, err := e.SearchFilteredContextOutcome(ctx, query, messages, limit, skipPath, skip...)
 	return hits, err
@@ -591,6 +794,9 @@ func (e *Engine) SearchFilteredContextOutcome(ctx context.Context, query string,
 			reason, cause = classifySearchStop(ctx.Err(), stats.interrupted.Load(), len(hits), truncated)
 		}
 		e.logSlowSearch(stats, len(hits), len(hits), reason, cause)
+		if kbwire.SearchStopIsIncomplete(reason) {
+			hits, err = nil, searchFailure(ctx)
+		}
 	}()
 	s = e.newSearcherContext(ctx, query, limit, true)
 	if s == nil {
@@ -613,32 +819,7 @@ func (e *Engine) SearchFilteredContextOutcome(ctx context.Context, query string,
 		return s.hits, "", "", nil
 	}
 	s.scanAll(o.files)
-	for _, dir := range e.ExtraDirs {
-		if s.full() || s.stopped() {
-			break
-		}
-		if readable, _ := e.extraDirAnswers(dir); !readable {
-			continue
-		}
-		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-			if extraDirWalkHook != nil {
-				extraDirWalkHook(p)
-			}
-			if s.stopped() {
-				return fs.SkipAll
-			}
-			if err != nil {
-				return nil
-			}
-			if d.IsDir() && p != dir && strings.HasPrefix(d.Name(), ".") {
-				return filepath.SkipDir // .git and the like
-			}
-			if !d.IsDir() && strings.HasSuffix(p, ".md") {
-				s.scan(p)
-			}
-			return nil
-		})
-	}
+	s.scanExtraDirs()
 	if messages && !s.stopped() {
 		s.scanAll(o.days)
 	}
@@ -664,45 +845,33 @@ func (e *Engine) SearchRankedFiltered(query string, messages bool, limit int, sk
 			hits = nil
 		}
 	}()
-	release, err := e.beginSearch(context.Background())
+	stats := newSearchRunStats()
+	ctx, release, err := e.beginSearchContext(contextWithSearchStats(context.Background(), stats))
 	if err != nil {
 		return nil
 	}
 	defer release()
-	s := e.newSearcher(query, limit, true)
+	s := e.newSearcherContext(ctx, query, limit, true)
 	if s == nil {
 		return nil
 	}
 	s.skip = skip
 	s.skipPath = e.archiveSkip(skipPath)
-	o := e.searchFiles()
+	o := e.searchFilesContext(ctx)
+	if o == nil {
+		return nil
+	}
 	ordered := slices.Clone(o.files)
 	sort.SliceStable(ordered, func(i, j int) bool { return searchFileTier(ordered[i].rel) < searchFileTier(ordered[j].rel) })
 	s.scanAll(ordered)
-	for _, dir := range e.ExtraDirs {
-		if s.full() {
-			break
-		}
-		if readable, _ := e.extraDirAnswers(dir); !readable {
-			continue
-		}
-		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if d.IsDir() && p != dir && strings.HasPrefix(d.Name(), ".") {
-				return filepath.SkipDir
-			}
-			if !d.IsDir() && strings.HasSuffix(p, ".md") {
-				s.scan(p)
-			}
-			return nil
-		})
-	}
+	s.scanExtraDirs()
 	if messages {
 		s.scanAll(o.days)
 	}
 	s.scanAll(o.moments)
+	if s.stopped() {
+		return nil
+	}
 	return s.hits
 }
 
@@ -762,6 +931,9 @@ func (e *Engine) SearchKindFilteredContextOutcome(ctx context.Context, query, ki
 			reason, cause = classifySearchStop(ctx.Err(), stats.interrupted.Load(), len(hits), truncated)
 		}
 		e.logSlowSearch(stats, len(hits), len(hits), reason, cause)
+		if kbwire.SearchStopIsIncomplete(reason) {
+			hits, err = nil, searchFailure(ctx)
+		}
 	}()
 	s = e.newSearcherContext(ctx, query, limit, kind == KindRecording)
 	if s == nil {
@@ -893,7 +1065,7 @@ func (s *searcher) stopped() bool {
 		s.stats.noteInterrupted()
 		return true
 	}
-	return false
+	return s.stats != nil && s.stats.interrupted.Load()
 }
 
 // scanAll scans the files of the data dir in l, in order, until the limit; only those keep says yes to, when it is
@@ -979,6 +1151,47 @@ func (s *searcher) full() bool {
 	return len(s.hits) >= s.limit
 }
 
+// A configured folder is required unless the output page is already full.
+func (s *searcher) scanExtraDirs() {
+	for _, dir := range s.e.ExtraDirs {
+		if s.full() || s.stopped() {
+			return
+		}
+		started := time.Now()
+		readable, timeout := s.e.extraDirAnswers(s.ctx, dir)
+		s.stats.walkDone(started, 0)
+		if timeout || !readable {
+			s.stats.noteInterrupted()
+			return
+		}
+		err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if extraDirWalkHook != nil {
+				extraDirWalkHook(p)
+			}
+			if err != nil {
+				return err
+			}
+			if s.stopped() || s.full() {
+				return fs.SkipAll
+			}
+			if p == dir && !d.IsDir() {
+				return ErrSearchIncomplete
+			}
+			if d.IsDir() && p != dir && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+			if !d.IsDir() && strings.HasSuffix(p, ".md") && (s.skipPath == nil || !s.skipPath(p)) {
+				s.scan(p)
+			}
+			return nil
+		})
+		if err != nil {
+			s.stats.noteInterrupted()
+			return
+		}
+	}
+}
+
 // scan adds the lines of file p that match, until the limit.
 func (s *searcher) scan(p string) {
 	if s.full() || s.stopped() {
@@ -987,7 +1200,14 @@ func (s *searcher) scan(p string) {
 	readStart := time.Now()
 	t, _, ok := s.e.searchTextObserved(p, s.gen, s.recording, s.stats)
 	s.stats.readDone(readStart, ok)
-	if !ok || !t.matchesWords(t.raw, s.ws, false) {
+	if !ok {
+		rel, _ := filepath.Rel(s.e.Store.Dir, p)
+		if !recordingViewFile(filepath.ToSlash(rel)) {
+			s.stats.noteInterrupted()
+		}
+		return
+	}
+	if !t.matchesWords(t.raw, s.ws, false) {
 		return
 	}
 	rel, err := filepath.Rel(s.e.Store.Dir, p)
@@ -1089,7 +1309,11 @@ func (e *Engine) listForToolContext(ctx context.Context, kind, tag string, inclu
 	}
 	switch kind {
 	case KindProject:
-		return e.listProjectEntriesContext(ctx, has, provenance)
+		out, err := e.listProjectEntriesContext(ctx, has, provenance)
+		if err != nil {
+			return nil, err
+		}
+		return e.filterArchiveHiddenEntries(out), nil
 	case KindChat:
 		chats, err := e.Store.ChatsContext(ctx)
 		if err != nil {
@@ -1105,7 +1329,11 @@ func (e *Engine) listForToolContext(ctx context.Context, kind, tag string, inclu
 			}
 		}
 	case KindPerson:
-		return e.copyIndexedEntries(ctx, kind, has)
+		out, err := e.copyIndexedEntries(ctx, kind, has)
+		if err != nil {
+			return nil, err
+		}
+		return e.filterArchiveHiddenEntries(out), nil
 	case KindDoc, KindMeeting, KindEvent:
 		items, err := e.Store.ItemsContext(ctx, kind)
 		if err != nil {
@@ -1132,14 +1360,25 @@ func (e *Engine) listForToolContext(ctx context.Context, kind, tag string, inclu
 			}
 		}
 	case KindTopic:
-		return e.listTopicsContext(ctx, has)
+		out, err := e.listTopicsContext(ctx, has)
+		if err != nil {
+			return nil, err
+		}
+		return e.filterArchiveHiddenEntries(out), nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out = slices.DeleteFunc(out, func(en Entry) bool { return e.ArchiveHidden(en.Kind, en.ID) })
+	out = e.filterArchiveHiddenEntries(out)
 	Rank(out)
 	return out, nil
+}
+
+func (e *Engine) filterArchiveHiddenEntries(entries []Entry) []Entry {
+	if e == nil || e.ArchiveFence == nil || len(e.ArchiveFence()) == 0 {
+		return entries
+	}
+	return slices.DeleteFunc(entries, func(en Entry) bool { return e.ArchiveHidden(en.Kind, en.ID) })
 }
 
 func (e *Engine) listProjectEntries(has func([]string) bool, provenance bool) []Entry {
@@ -1217,7 +1456,7 @@ func itemEntryInZone(kind string, it *Item, zone *time.Location) Entry {
 		Updated:             it.At,
 		Seen:                it.Seen,
 		ModifiedAt:          it.ModifiedAt,
-		BodyState:           it.BodyState,
+		BodyState:           kbwire.BodyState(it.BodyState),
 		BodyBytes:           it.BodyBytes,
 		BodyFetchedAt:       it.BodyFetchedAt,
 		BodySourceUpdatedAt: it.sourceUpdated(),
@@ -1320,8 +1559,9 @@ func (e *Engine) PromptContext(ctx context.Context, projects, chats int) string 
 	}
 	s := e.Store
 	d := prompts.KBDigest{Language: e.knowledgeOwner().Language}
+	fenced := e.ArchiveFence != nil && len(e.ArchiveFence()) > 0
 	old := s.prompt.Load()
-	if old != nil && old.projects == projects && old.chats == chats && old.language == d.Language && time.Now().Before(old.expires) {
+	if !fenced && old != nil && old.projects == projects && old.chats == chats && old.language == d.Language && time.Now().Before(old.expires) {
 		return old.text
 	}
 	for _, kind := range []string{KindProject, KindChat} {
@@ -1342,9 +1582,17 @@ func (e *Engine) PromptContext(ctx context.Context, projects, chats int) string 
 			}
 			if kind == KindChat {
 				if c, ok := s.Chat(id); ok && !c.Ended() && c.Importance != "P3" {
+					if e.ArchiveHidden(KindChat, c.ID) {
+						fenced = true
+						continue
+					}
 					entries = append(entries, Entry{ID: c.ID, Name: c.Name, Importance: c.Importance, Relevance: c.Relevance, Updated: c.LastAt, OneLine: c.OneLine})
 				}
 			} else if p, ok := s.Project(id); ok && p.Live() && p.Status != "done" && p.Status != "ignored" {
+				if e.ArchiveHidden(KindProject, p.Slug) {
+					fenced = true
+					continue
+				}
 				entries = append(entries, Entry{ID: p.Slug, Importance: p.Importance, Relevance: p.Relevance, Updated: p.Updated})
 			}
 		}
@@ -1370,7 +1618,9 @@ func (e *Engine) PromptContext(ctx context.Context, projects, chats int) string 
 		return ""
 	}
 	text := prompts.RenderKBDigest(d)
-	s.prompt.CompareAndSwap(old, &promptSnapshot{projects, chats, d.Language, text, time.Now().Add(90 * time.Second)})
+	if !fenced && (e.ArchiveFence == nil || len(e.ArchiveFence()) == 0) {
+		s.prompt.CompareAndSwap(old, &promptSnapshot{projects, chats, d.Language, text, time.Now().Add(90 * time.Second)})
+	}
 	return text
 }
 

@@ -150,13 +150,13 @@ func (h *Hub) fetchManagerSharingInventory(ctx context.Context, managerID, admin
 
 func (h *Hub) machineNamesAndLiveSessions() (map[string]string, map[string]proto.Session) {
 	names := map[string]string{}
-	for _, m := range h.adminMachines() {
+	for _, m := range h.adminCore().Machines() {
 		if m.Name != "" {
 			names[m.ID] = m.Name
 		}
 	}
 	live := map[string]proto.Session{}
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		if (names[m.cfg.ID] == "" || names[m.cfg.ID] == m.cfg.ID) && m.cfg.Name != "" {
 			names[m.cfg.ID] = m.cfg.Name
 		}
@@ -167,7 +167,7 @@ func (h *Hub) machineNamesAndLiveSessions() (map[string]string, map[string]proto
 			live[m.cfg.ID+"\x00"+s.SessionID] = s
 		}
 	}
-	for _, m := range h.adminMachines() {
+	for _, m := range h.adminCore().Machines() {
 		if names[m.ID] == "" {
 			names[m.ID] = m.ID
 		}
@@ -185,9 +185,9 @@ func (h *Hub) adminOwnerRoutes(mux *http.ServeMux) {
 func (h *Hub) ownerSubjectDeps() httpauth.OwnerSubjectDeps {
 	return httpauth.OwnerSubjectDeps{
 		HubID:         h.hubID,
-		MemberRefuses: h.memberRefuses,
+		MemberRefuses: h.adminCore().MemberRefuses,
 		AdminIDHash: func(w http.ResponseWriter, r *http.Request) (string, bool) {
-			admin, ok := h.adminSession(w, r)
+			admin, ok := h.adminCore().Session(w, r)
 			if !ok {
 				return "", false
 			}
@@ -210,7 +210,7 @@ func (h *Hub) ownerSubjectDeps() httpauth.OwnerSubjectDeps {
 		},
 		MachineNamesAndLiveSessions: h.machineNamesAndLiveSessions,
 		SharingCapableManagers:      h.sharingCapableManagers,
-		HasLiveMachines:             func() bool { return len(h.machinesNow()) > 0 },
+		HasLiveMachines:             func() bool { return len(h.reg().MachinesNow()) > 0 },
 		FetchInventory: func(ctx context.Context, managerID, adminHash, machineID string, includeShares bool) (httpauth.OwnerInventory, bool) {
 			inv, ok := h.fetchManagerSharingInventory(ctx, managerID, adminHash, machineID, includeShares)
 			if !ok {
@@ -241,7 +241,7 @@ func (h *Hub) ownerSubjectDeps() httpauth.OwnerSubjectDeps {
 		},
 		ShareHeaders: publicshare.ShareHeaders,
 		OnOwnerWithdrawn: func(id string) {
-			h.revoked(id)
+			h.devtok.devices.RevokeCredential(id, h.revocationDeps())
 			h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView()))
 		},
 	}
@@ -300,4 +300,14 @@ func ownerInventoryToHTTP(in managerInventoryResponse) httpauth.OwnerInventory {
 		}
 	}
 	return out
+}
+
+func (h *Hub) ownerBindingsStore() httpauth.OwnerBindingStore {
+	s, _ := h.store.(httpauth.OwnerBindingStore)
+	return s
+}
+
+func (h *Hub) ownerAutoEnrollmentsStore() httpauth.OwnerAutoStore {
+	s, _ := h.store.(httpauth.OwnerAutoStore)
+	return s
 }

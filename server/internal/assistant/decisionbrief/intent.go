@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 func normalized(s string) string {
@@ -109,7 +110,7 @@ func ReviewIntent(todo, title, changed string, options []assistantwire.TodoDecis
 
 func AskIntent(ix proto.Interaction) Intent {
 	var a askUserWire
-	if ix.ToolName != "ask_user" || json.Unmarshal(ix.ToolInput, &a) != nil || !AskUserRequired(a.Scope, a.Action) {
+	if !toolcaps.ForQuestion(ix.ToolName).Ask() || json.Unmarshal(ix.ToolInput, &a) != nil || !AskUserRequired(a.Scope, a.Action) {
 		return Intent{}
 	}
 	scope := []string{"session", ix.MachineID, ix.SessionID}
@@ -141,7 +142,7 @@ func WithRound(ctx context.Context, round string) context.Context {
 type scheduledCheckKey struct{}
 
 // WithScheduledCheck marks the progress check a decision came from. raiseScheduledTodo raises its decision through
-// task_review, whose conclusion keeps the schedule's ID on the ask (acceptAsk.Check), so the owner's answer goes to
+// task_review, whose conclusion keeps the schedule's ID on the ask (acceptance.Ask.Check), so the owner's answer goes to
 // the supervisor (checkDecided).
 func WithScheduledCheck(ctx context.Context, schedule, streak string) context.Context {
 	return context.WithValue(WithRound(ctx, streak), scheduledCheckKey{}, schedule)

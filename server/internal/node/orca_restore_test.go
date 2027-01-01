@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -33,20 +36,19 @@ func TestOrcaAfterARebootAPersonaAgentIsShownAsItIs(t *testing.T) {
 	knownProbes(t, "work")
 	n.setManaged([]proto.ManagedLauncher{{Name: "work", BaseURL: "https://gateway.example.com", Model: "glm-5"}})
 	n.boot.node = time.Now()
-	n.state.put(sidA, sessionState{Pane: "orca:tab1:leaf1", Launcher: "work", Cwd: cwd,
+	recordtest.Put(n.state, sidA, recordtest.Row{Pane: "orca:tab1:leaf1", Launcher: "work", Cwd: cwd,
 		StartedAt: n.boot.node.Add(-2 * time.Hour).UTC(), RanAt: n.boot.node.Add(-time.Minute).Unix()})
 	o.SetWorktrees(orcarttest.Worktree("repo::"+cwd, cwd, "refs/heads/main"))
 
 	// The claudes the scan of running claudes sees (claudedirs.go), by pid: none yet.
 	var mu sync.Mutex
-	running := map[int]procEnv{}
+	running := map[int]claude.ProcEnv{}
 	rescan := func() {
-		n.cdirs = newClaudeDirs()
-		n.cdirs.scan = func() map[int]procEnv {
+		testSetScan(n, func() map[int]claude.ProcEnv {
 			mu.Lock()
 			defer mu.Unlock()
 			return maps.Clone(running)
-		}
+		})
 	}
 	t.Cleanup(swapProcessAlive(func(pid int, _ string) bool {
 		mu.Lock()
@@ -77,13 +79,13 @@ func TestOrcaAfterARebootAPersonaAgentIsShownAsItIs(t *testing.T) {
 	// The user opened the tab in Orca, which resumed it with its own command: no Persona --mcp-config.
 	const orcasPID, oursPID = 4242, 4343
 	mu.Lock()
-	running[orcasPID] = procEnv{Cmd: true}
+	running[orcasPID] = claude.ProcEnv{Cmd: true}
 	mu.Unlock()
 	rescan()
 	writeClaudePID(t, home, orcasPID, sidA)
 	o.SetTerminals(orcarttest.Terminal("term_1", "tab1", "leaf1", "repo::"+cwd, cwd, "refs/heads/main", "claude", "claude"))
 	o.SetWorktrees(orcarttest.Worktree("repo::"+cwd, cwd, "refs/heads/main", orcarttest.Agent("tab1:leaf1", "claude", "done")))
-	procs.set("tab1:leaf1", orcaProc{pid: orcasPID, agent: "claude"})
+	procs.set("tab1:leaf1", orca.NewProc(orcasPID, "claude", "", time.Time{}, ""))
 	o.SetScreen("term_1", orcaClaudeScreen(orcaManualFooter))
 	forget()
 	if row := byID(listSessions(t, n))[sidA]; row.PaneID != "orca:tab1:leaf1" || row.Status == proto.StatusInterrupted ||
@@ -95,7 +97,7 @@ func TestOrcaAfterARebootAPersonaAgentIsShownAsItIs(t *testing.T) {
 	if err := pick(t, n, map[string]any{"launcher": "work", "from": "work"}); err != nil {
 		t.Fatalf("moving it back to its launcher: %v", err)
 	}
-	if ps := n.pendingSwitch(sidA); ps == nil || ps.Launcher != "work" {
+	if ps := n.switching().Pending(sidA); ps == nil || ps.Launcher != "work" {
 		t.Fatalf("no switch back to its launcher waits: %+v", ps)
 	}
 	writeClaudePID(t, home, oursPID, sidA) // read only while that pid runs
@@ -120,8 +122,8 @@ func TestOrcaAfterARebootAPersonaAgentIsShownAsItIs(t *testing.T) {
 			if cmd, ok := startFileCommand(line); ok {
 				startLine = cmd
 			}
-			running[oursPID] = procEnv{Cmd: true, MCPConfig: filepath.Join(n.dir, "mcp.json")}
-			procs.set("tab1:leaf1", orcaProc{pid: oursPID, agent: "claude"})
+			running[oursPID] = claude.ProcEnv{Cmd: true, MCPConfig: filepath.Join(n.dir, "mcp.json")}
+			procs.set("tab1:leaf1", orca.NewProc(oursPID, "claude", "", time.Time{}, ""))
 			o.SetProcess("term_1", orcarttest.Running("claude", orcaShellPID))
 			o.SetScreen("term_1", orcaClaudeScreen(orcaManualFooter))
 		}

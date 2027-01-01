@@ -13,7 +13,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -147,13 +151,10 @@ func (s *Service) directionSessionInfo(ctx context.Context, machine, sid string)
 	return convpins.ParseDirectionSessionInfo(machine, sid, raw)
 }
 
-func (s *Service) openSupervisedTaskID(taskID string) bool {
-	if taskID == "" {
-		return false
-	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	return openSupervisedTask(s.todos.todos[taskID])
+func (b *todoBook) openSupervisedTaskID(taskID string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.OpenSupervisedTask(b.todos[taskID])
 }
 
 // directionState is what a write's target is: a current direction, an ended one, or none.
@@ -247,7 +248,7 @@ func (s *Service) fileDirectionSessionInput(ctx context.Context, in fileDirectio
 			}, nil
 		}
 		if *in.Target != "" {
-			rec, known, ok := s.directionSnapshot(ctx, *in.Target)
+			rec, known, ok := s.directions().Snapshot(ctx, *in.Target)
 			if !ok {
 				return directionFilingResult{}, &directionRefusal{
 					status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable,
@@ -315,7 +316,7 @@ func (s *Service) directionFilingExtensionGuard(ctx context.Context, machine, si
 		return &directionRefusal{status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable}
 	}
 	if entry, ok := s.directionEntries(records)[[2]string{machine, sid}]; ok && entry.live() && entry.Direction != "" {
-		rec, known, ok := s.directionSnapshot(ctx, entry.Direction)
+		rec, known, ok := s.directions().Snapshot(ctx, entry.Direction)
 		if !ok {
 			return &directionRefusal{status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable}
 		}
@@ -329,11 +330,11 @@ func (s *Service) directionFilingExtensionGuard(ctx context.Context, machine, si
 // directionHiddenFromExtension reports whether direction id is in a space hidden from extensions (or, for a
 // conversation-backed direction, whether its space cannot be determined). Outside directions without a hidden coding
 // Agent live in the default space and remain visible.
-func (s *Service) directionHiddenFromExtension(ctx context.Context, id string, record direction, known bool) bool {
+func (s *Service) directionHiddenFromExtension(ctx context.Context, id string, record directionowner.Direction, known bool) bool {
 	return s.directionHidden(ctx, id, record, known, func(sp string) bool { return s.trackPolicy(ctx, sp).HidesFromExtensions() })
 }
 
-func (s *Service) directionHidden(ctx context.Context, id string, record direction, known bool, blocked func(string) bool) bool {
+func (s *Service) directionHidden(ctx context.Context, id string, record directionowner.Direction, known bool, blocked func(string) bool) bool {
 	if known && record.Outside != nil {
 		if record.Outside.MachineID != "" && record.Outside.SessionID != "" {
 			if sp := s.notedSpaces(ctx, []string{record.Outside.SessionID})[record.Outside.SessionID]; sp != "" && blocked(sp) {
@@ -454,7 +455,7 @@ func (s *Service) decideDirectionFiling(ctx context.Context, ask directionAsk, r
 			return refuse(http.StatusConflict, "direction_supervised_task", errDirectionSupervised)
 		}
 	}
-	if s.openSupervisedTaskID(ask.taskID) {
+	if s.todos.openSupervisedTaskID(ask.taskID) {
 		return refuse(http.StatusConflict, "direction_supervised_task", errDirectionSupervised)
 	}
 	if target != "" {
@@ -510,20 +511,14 @@ func (s *Service) directionSpecialSessions(ctx context.Context, cfg Settings) (m
 			knownDirections[id] = true
 		}
 	}
-	b := &s.directions
-	b.mu.Lock()
-	if !s.directionsLocked(ctx) {
-		b.mu.Unlock()
+	records, loaded := s.directions().All(ctx)
+	if !loaded {
 		return nil, nil, errors.New("directions could not be read")
 	}
-	for id, d := range b.m {
-		if d == nil {
-			continue
-		}
+	for id, d := range records {
 		keys = append(keys, [2]string{cmp.Or(d.MachineID, cfg.MachineID), id})
 		knownDirections[id] = true
 	}
-	b.mu.Unlock()
 	out := make(map[[2]string]bool, len(keys))
 	for _, k := range keys { // a direction recorded on a computer id another one absorbed since is that one's
 		out[[2]string{s.canonical(k[0]), k[1]}] = true
@@ -531,59 +526,25 @@ func (s *Service) directionSpecialSessions(ctx context.Context, cfg Settings) (m
 	return out, knownDirections, nil
 }
 
-// directionSnapshot returns a copy of one direction record. A current leader without its first sync has no record yet.
-func (s *Service) directionSnapshot(ctx context.Context, id string) (direction, bool, bool) {
-	b := &s.directions
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.directionsLocked(ctx) {
-		return direction{}, false, false
-	}
-	d, ok := b.m[id]
-	if !ok || d == nil {
-		return direction{}, false, true
-	}
-	return *d, true, true
-}
-
-// openSupervisedTask: a task placement rule 1 holds an Agent to (#11391): not done or cancelled (a failed start still
-// waiting for its owner is not done) and supervised. Whatever the To-dos page files it under: a shelved task and one
-// the owner has seen hold their Agents too.
-func openSupervisedTask(t *Todo) bool {
-	return t != nil && t.CancelledAt == nil && !t.closedForGood() && t.Supervision != nil && t.Supervision.Supervisor != ""
-}
-
 // taskFollowers are the sessions placement rule 1 gives to their task: the active Agents of the open supervised tasks,
 // by canonical computer and session. The write, the single-direction read and the tree ask follows, so the three
 // never disagree on which Agents follow a task.
 type taskFollowers map[[2]string]bool
 
-func (s *Service) taskFollowers() taskFollowers {
-	var agents [][2]string
-	add := func(t *Todo) {
-		if !openSupervisedTask(t) {
-			return
-		}
-		for _, a := range t.Agents {
-			if a.active() {
-				agents = append(agents, [2]string{a.MachineID, a.SessionID})
-			}
-		}
+func (b *todoBook) taskFollowers(canonical func(string) string) taskFollowers {
+	b.mu.RLock()
+	gen := b.gen.Load()
+	var indexedIDs []string
+	if gen != 0 {
+		indexedIDs = b.indexCache.SnapshotLocked(gen, func() fleetinventory.TodoIndexSnapshot {
+			return todobook.TodoIndexSnapshot(b.todos)
+		}).OpenOrFailedIDs()
 	}
-	s.todos.mu.RLock()
-	if curGen := s.todos.gen.Load(); curGen != 0 {
-		for _, id := range s.todos.indexCache.SnapshotLocked(curGen, s.buildTodoIndexSnapshotLocked).OpenOrFailedIDs() {
-			add(s.todos.todos[id])
-		}
-	} else {
-		for _, t := range s.todos.todos {
-			add(t)
-		}
-	}
-	s.todos.mu.RUnlock()
-	out := make(taskFollowers, len(agents))
-	for _, k := range agents {
-		out[[2]string{s.canonical(k[0]), k[1]}] = true
+	links := todobook.FollowerLinks(b.todos, indexedIDs, gen != 0)
+	b.mu.RUnlock() // resolving an alias can read the store
+	out := make(taskFollowers, len(links))
+	for _, link := range links {
+		out[[2]string{canonical(link[0]), link[1]}] = true
 	}
 	return out
 }
@@ -624,20 +585,12 @@ func (s *Service) directionSessionRecords(ctx context.Context) (map[string]direc
 	return directionRecordsOf(b.m), nil
 }
 
-func (s *Service) directionOriginRecords(ctx context.Context) (map[string]convOrigin, error) {
-	b := &s.origins
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.originsLocked(ctx) {
+func (s *Service) directionOrigins(ctx context.Context) (map[string]origins.Origin, error) {
+	all, read := s.origins().All(ctx)
+	if !read {
 		return nil, errors.New("conversation origins could not be read")
 	}
-	out := make(map[string]convOrigin, len(b.m))
-	for id, origin := range b.m {
-		if origin != nil {
-			out[id] = *origin
-		}
-	}
-	return out, nil
+	return all, nil
 }
 
 // directionEntry is one of the book's entries and the key it is kept under.

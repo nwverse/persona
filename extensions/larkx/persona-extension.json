@@ -2,8 +2,8 @@
   "manifest_version": 1,
   "id": "larkx",
   "name": "飞书（LarkAgentX）",
-  "version": "0.13.0",
-  "description": "用 LarkAgentX 以你本人的身份接飞书：扫码登录即可同步现有会话和未读消息，全部历史聊天、实时消息与云文档/Wiki 可进知识库并抓事件进收件箱（支持隐私排除会话、自动表情确认、飞书已读自动结单与实时快照），支持在 Persona 内原生打开飞书文档（docx/wiki/docs）与助手读取文档正文，经手机确认后以你的身份发送、编辑或撤回；支持消息/文档搜索、上下文与完整话题回溯、已读状态查询、在任意会话里以触发前缀（默认 /agent）或 @自己交给助手、按规则授权受信任发送人触发完整助手，以及按人和群设置白名单访客的提问范围、话题和回复模式。走逆向的网页版协议，不是官方接口。",
+  "version": "0.35.1",
+  "description": "用 LarkAgentX 以你本人的身份接飞书：扫码登录即可同步现有会话和未读消息，全部历史聊天、实时消息与云文档/Wiki 可进知识库并抓事件进收件箱（支持隐私排除会话、自动表情确认、飞书已读自动结单与实时快照），支持在 Persona 内原生打开飞书文档（docx/wiki/docs）与助手读取文档正文，经手机确认后以你的身份发送、编辑、转发或撤回；支持消息/文档搜索、上下文与完整话题回溯、已读状态查询、在任意会话里以触发前缀（默认 /agent）或 @自己交给助手、按规则授权受信任发送人触发完整助手，以及按人和群设置白名单访客的提问范围、话题和回复模式。走逆向的网页版协议，不是官方接口。",
   "publisher": "nwverse",
   "homepage": "https://github.com/cv-cat/LarkAgentX",
   "icon": "assets/icon.png",
@@ -12,7 +12,7 @@
     "消息"
   ],
   "engines": {
-    "persona": ">=202611250000",
+    "persona": ">=202612311251",
     "plugin_protocol": 1
   },
   "runtime": {
@@ -22,6 +22,24 @@
   "activation_events": [
     "on_startup"
   ],
+  "exports": {
+    "extension_points": [
+      {
+        "id": "outbound_sender",
+        "version": 2,
+        "invoke_http": true,
+        "description": "当恰好有一个登记方时，把每条最终回答直接 POST 到它登记的接口，由其在飞书发送且不带 AI 后缀。",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "id": {"type": "string", "minLength": 1, "maxLength": 64},
+            "invoke_path": {"type": "string", "minLength": 1, "maxLength": 200}
+          },
+          "required": ["id", "invoke_path"]
+        }
+      }
+    ]
+  },
   "contributes": {
     "api": [
       {
@@ -37,7 +55,7 @@
         "id": "larkx",
         "name": "飞书",
         "icon": "chat",
-        "capabilities": ["send", "attachments", "reactions", "documents"],
+        "capabilities": ["send", "attachments", "attachment_replies", "reactions", "documents"],
         "links": [
           {
             "hosts": ["*.feishu.cn", "*.larkoffice.com", "*.larksuite.com"],
@@ -70,8 +88,27 @@
           "outbound_send",
           "fallback"
         ],
+        "agent_tools": [
+          "larkx_status",
+          "larkx_chats",
+          "larkx_messages",
+          "larkx_pinned",
+          "larkx_history",
+          "larkx_context",
+          "larkx_search_messages",
+          "larkx_message_emotions",
+          "larkx_members",
+          "larkx_search_docs",
+          "larkx_read_doc",
+          "larkx_thread",
+          "larkx_search"
+        ],
         "confirm_always": [
           "larkx_*"
+        ],
+        "local_file_args": [
+          "image",
+          "file"
         ],
         "poll_seconds": 60,
         "kinds": [
@@ -100,7 +137,7 @@
         "name": "飞书 /agent",
         "kind": "im",
         "connector": "larkx",
-        "description": "在任意飞书会话里以配置的触发前缀（默认 /agent，如「/agent 要做的事」）发消息，或在本人消息里 @自己，交给助手；助手以你的身份回复在那条消息下面，末尾标明 AI 代答。默认在群聊与私聊中按请求/话题各开一段助手对话（可在设置里关闭）。打开「推送也发到这里」或「同步主对话」后，这些消息只发到你和自己的飞书私聊，不进群。",
+        "description": "在任意飞书会话里以配置的触发前缀（默认 /agent，如「/agent 要做的事」）发消息、在本人消息里 @自己，或给消息贴上已显式设为回复到原会话的「表情触发规则」表情，交给助手；助手以你的身份回复在那条消息下面，末尾标明 AI 代答（若 routes.json 的 agent_defaults.suffix 或 outbound_sender 另行配置则以其为准）。默认在群聊与私聊中按请求/话题各开一段助手对话（可在设置里关闭）。打开「推送也发到这里」或「同步主对话」后，这些消息只发到你和自己的飞书私聊，不进群。",
         "capabilities": {
           "format": "markdown",
           "max_text": 4000,
@@ -108,6 +145,13 @@
           "threads": true,
           "push": true
         }
+      }
+    ],
+    "people_lookup": [
+      {
+        "id": "larkx",
+        "name": "Lark",
+        "prefixes": ["lark", "feishu", "larkx"]
       }
     ]
   },
@@ -165,6 +209,25 @@
         "items": {"type": "string"},
         "default": []
       },
+      "inbox_triage_feed_groups": {
+        "type": "array",
+        "title": "按个人消息分组分拣普通群消息",
+        "section": "inbox",
+        "description": "可选，默认关闭。填写飞书个人自定义消息分组名称（如 listen）或精确分组 ID（最多 20 个）。连接、重连与低频后台轮询时通过现有 LarkAgentX 只读协议读取分组成员群，与 inbox_triage_chats 取并集准入（排除名单始终优先），即使群已静音也会生成带结构化 feed_group 标签的普通群消息事件；异常或半页响应不会扩大范围。",
+        "items": {"type": "string", "maxLength": 100},
+        "maxItems": 20,
+        "uniqueItems": true,
+        "default": []
+      },
+      "inbox_triage_feed_groups_refresh_seconds": {
+        "type": "integer",
+        "title": "个人消息分组后台刷新间隔（秒）",
+        "section": "inbox",
+        "description": "仅在配置了 inbox_triage_feed_groups 时生效：低频后台刷新飞书个人自定义分组的间隔秒数（60–3600 秒，默认 300 秒）。不阻塞实时消息；未验证实时推送，仅按连接/重连与轮询同步。",
+        "minimum": 60,
+        "maximum": 3600,
+        "default": 300
+      },
       "inbox_exclude_chats": {
         "type": "array",
         "title": "排除的会话（不进收件箱与知识库）",
@@ -201,9 +264,16 @@
         "type": "string",
         "title": "/agent 回复末尾",
         "section": "channel",
-        "description": "你用触发前缀（默认 /agent）或 @自己发起请求时，助手在回复末尾加上这句 AI 代答标识。推送和未单独设置末尾的访客私聊回复也使用这句。去掉首尾空白后不足 4 个字符时使用默认标识。以这句结尾的消息不会再次触发助手或命令钩子。",
+        "description": "你用触发前缀（默认 /agent）、@自己或已启用原会话回复的表情触发规则发起请求时，助手在回复末尾加上这句 AI 代答标识（若 routes.json 的 agent_defaults.suffix 另行配置则以其为准）。推送和未单独设置末尾的访客私聊回复也使用这句。去掉首尾空白后不足 4 个字符时使用默认标识。以这句结尾的消息不会再次触发助手或命令钩子。",
         "maxLength": 100,
         "default": "🤖 AI 代答，仅供参考"
+      },
+      "bot_mention_wake": {
+        "type": "boolean",
+        "title": "群内 @机器人自动入群与回复",
+        "section": "channel",
+        "description": "默认关闭。开启后，你可以用飞书的 @ 功能在群里向已配对的 Persona 机器人提问。需要入群时，Persona 会用你的账号发出邀请，并遵循群审批规则。关闭后，已配置的外部提及钩子仍可使用。",
+        "default": false
       },
       "agent_mention": {
         "type": "boolean",
@@ -288,6 +358,81 @@
           }
         }
       },
+      "reaction_triggers": {
+        "type": "array",
+        "title": "表情触发规则",
+        "section": "channel",
+        "description": "默认空列表，即关闭。每条规则指定一个飞书表情：将「回答去向」显式设为「回复到原会话（与 /agent 一致）」后，你本人给任意一条消息（自己或别人发的）贴上它，就会按与 /agent 相同的 larkx 主频道、会话过滤与回复管线把这条消息和前后文交给助手，触发时在目标消息上点处理中表情，回答以你的身份回到原会话或原话题（不支持群顶层回复覆盖）。旧版 0.28–0.30 中留空、private 或 self_chat 的规则升级后自动停用，不会未经确认向原会话发送回复。只认登录账号本人在本次登录之后新贴的表情，同一条消息的同一个表情只触发一次，撤回再贴也不会重来；排除的会话不触发，Persona 自己点的表情不会自循环。按顺序取第一条符合的已启用规则，最多 20 条。",
+        "default": [],
+        "maxItems": 20,
+        "items": {
+          "type": "object",
+          "required": [
+            "emoji"
+          ],
+          "properties": {
+            "emoji": {
+              "type": "string",
+              "title": "表情 Key",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-zA-Z0-9_+-]+$",
+              "description": "飞书的 reaction key，不区分大小写，如 VRHeadset、Pin、LGTM。不知道某个表情的 key 时，先贴到一条消息上，再让助手读那条消息上你贴的表情。建议选平时不用的表情。"
+            },
+            "prompt": {
+              "type": "string",
+              "title": "要助手做什么",
+              "maxLength": 2000,
+              "description": "贴上这个表情等于对助手说的话，如「把这条消息整理成待办并跟进」。留空时走默认行为（像只发 /agent 一样，结合上下文和目标消息判断要做什么）。"
+            },
+            "scope": {
+              "type": "string",
+              "title": "生效范围",
+              "oneOf": [
+                {
+                  "const": "all",
+                  "title": "所有会话"
+                },
+                {
+                  "const": "dm",
+                  "title": "仅私聊"
+                },
+                {
+                  "const": "group",
+                  "title": "仅群聊"
+                }
+              ],
+              "description": "留空为所有会话。无法确认会话类型时不触发。"
+            },
+            "reply_target": {
+              "type": "string",
+              "title": "回答去向",
+              "oneOf": [
+                {
+                  "const": "source_chat",
+                  "title": "回复到原会话（与 /agent 一致）"
+                },
+                {
+                  "const": "private",
+                  "title": "旧版：只留在 Persona（已停用，不触发）"
+                },
+                {
+                  "const": "self_chat",
+                  "title": "旧版：发到我和自己的私聊（已停用，不触发）"
+                }
+              ],
+              "description": "显式选「回复到原会话（与 /agent 一致）」才会启用该规则并通过 larkx 主频道回复到原会话或原话题。旧版 0.28–0.30 留空、private 或 self_chat 规则升级后自动停用，不会静默向原会话发消息。"
+            },
+            "context_messages": {
+              "type": "integer",
+              "title": "前后文条数",
+              "minimum": 0,
+              "maximum": 20,
+              "description": "目标消息之前和之后各最多带多少条，0–20，留空为 6。"
+            }
+          }
+        }
+      },
       "guest_dm_enabled": {
         "type": "boolean",
         "title": "允许指定访客私聊唤起助手",
@@ -314,6 +459,13 @@
         "maxItems": 32,
         "uniqueItems": true,
         "default": []
+      },
+      "guest_dm_progress": {
+        "type": "boolean",
+        "title": "访客私聊命令的进度表情",
+        "section": "advanced",
+        "description": "助手接下访客的私聊命令后标记处理中，正式回复发出后标记完成。等待你确认时不标记完成。默认关闭。",
+        "default": false
       },
       "guest_dm_plain": {
         "section": "advanced",
@@ -703,6 +855,33 @@
         "minimum": 1,
         "maximum": 168
       },
+      "guest_reply_delay_seconds": {
+        "type": "integer",
+        "title": "访客首次代答前等待（秒）",
+        "section": "advanced",
+        "description": "0 到 7200，默认 0，即收到请求立刻代答。设为 900 就是先等 15 分钟，把时间留给本人：等待期间本人发言、点表情、编辑或撤回 AI 回复，或者读到这条消息，都不再代答，消息留给本人处理。访客在等待期间连发的几条会合成一次请求。AI 真正回复过之后，同一私聊、群聊或话题里的追问不再重新等待，空闲超过「访客会话空闲保留时间」后才重新等。话题里的已读只有在飞书给出该话题的已读进度时才能识别，其他信号不受影响。",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 7200
+      },
+      "guest_owner_takeover_cooldown_seconds": {
+        "type": "integer",
+        "title": "本人接手后的静默时间（秒）",
+        "section": "advanced",
+        "description": "0 到 86400，默认 1800，即 30 分钟。仅在「访客首次代答前等待」大于 0 时生效。发现本人在处理后，这个私聊、群聊或话题在这段时间内不再代答，本人继续发言会顺延。结束后的新请求从头等待。",
+        "default": 1800,
+        "minimum": 0,
+        "maximum": 86400
+      },
+      "guest_followup_debounce_seconds": {
+        "type": "integer",
+        "title": "访客追问合并时间（秒）",
+        "section": "advanced",
+        "description": "0 到 300，默认 0。仅在「访客首次代答前等待」大于 0 时生效。AI 已经在回复的会话里，收到追问后再等这么久，把连发的几条合成一次请求，比如填 20。",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 300
+      },
       "agent_group_topics": {
         "type": "boolean",
         "title": "群聊与私聊各开对话",
@@ -759,6 +938,19 @@
         "uniqueItems": true,
         "default": []
       },
+      "mention_hook_targets": {
+        "type": "array",
+        "title": "按机器人身份的 Mention Hook",
+        "section": "advanced",
+        "description": "每项填单行 JSON，包含 app_id 或 chatter_id 及 url。本人在群里 @对应机器人时，消息会以 trigger=mention 发到匹配的签名 Hook。地址限本机或共享 command_hook_url 的同源地址。",
+        "items": {
+          "type": "string",
+          "pattern": "^\\{[^\\r\\n]*\\}$"
+        },
+        "maxItems": 20,
+        "uniqueItems": true,
+        "default": []
+      },
       "command_hook_context": {
         "type": "integer",
         "title": "Hook 附带上文",
@@ -783,6 +975,60 @@
         "default": 30,
         "minimum": 1,
         "maximum": 365
+      },
+      "keep_recalled_messages": {
+        "type": "boolean",
+        "title": "显示已撤回消息的保留内容",
+        "section": "advanced",
+        "description": "默认关闭。开启后，消息接口会返回已撤回消息保留的原文和附件，并附带撤回标记，由客户端标注「已撤回」后显示；关闭时只返回撤回状态，不暴露保留内容，会话预览显示「消息已撤回」。不影响已撤回消息的触发、转发与编辑过滤。",
+        "default": false
+      },
+      "perspective_enabled": {
+        "type": "boolean",
+        "title": "启用本人视角（Perspective）指引",
+        "section": "advanced",
+        "description": "默认关闭（升级零变化）。开启后，在 /agent、表情触发与受信任发送人轮次的提示词中注入可选的「本人视角」指引，按「先判断动作、再调整语气」的四层结构（Persona 身份角色、Perspective 决策启发式、Relationship 关系上下文、Style 措辞节奏）辅助组织回复（不作用于隔离访客私聊 guest_dm_* 轮次）。所有安全规则、会话权限边界、反提示注入、外发确认闸门与 AI 代答末尾始终优先于本人视角指引。",
+        "default": false
+      },
+      "perspective_mode": {
+        "type": "string",
+        "title": "本人视角生效模式",
+        "section": "advanced",
+        "default": "draft_confirm",
+        "oneOf": [
+          {
+            "const": "draft_confirm",
+            "title": "草稿优先 / 保留确认（推荐）"
+          },
+          {
+            "const": "direct",
+            "title": "直接应用视角（仍遵守全部安全闸门）"
+          }
+        ],
+        "description": "仅在开启「启用本人视角（Perspective）指引」后生效，作用于 /agent、表情触发与受信任发送人轮次。默认 draft_confirm：遇到不确定、需要反驳、涉及外部承诺或敏感判断时保守起草并留待本人确认，绝不弱化手机确认与外发审核闸门；direct 直接按本人视角组织回复，仍严格受限于全部安全边界与外发确认闸门。"
+      },
+      "perspective_profile_file": {
+        "type": "string",
+        "title": "本人视角档案文件（相对路径）",
+        "section": "advanced",
+        "maxLength": 200,
+        "default": "",
+        "description": "可选，最多 200 字符。填写位于本插件私有数据目录内的相对 Markdown 文件路径（例如 perspective.md 或 profiles/owner.md）。禁止绝对路径、.. 越界、符号链接及凭据、备份或数据库文件，读取上限 8000 字符（超长自动截断）；文件缺失或不可读时安全忽略，不影响正常回复。"
+      },
+      "perspective_inline_notes": {
+        "type": "string",
+        "title": "本人视角内联要点",
+        "section": "advanced",
+        "maxLength": 4000,
+        "default": "",
+        "description": "可选，最多 4000 字。不想单独维护档案文件时，可直接在此填写四层本人视角要点（身份角色、判断决策启发式、关系边界、表达风格）。仅在开启本人视角总开关时注入 /agent、表情触发与受信任发送人轮次，优先级始终低于安全协议、会话权限边界与确认闸门。"
+      },
+      "perspective_use_memory_hints": {
+        "type": "boolean",
+        "title": "结合记忆与外发风格提示",
+        "section": "advanced",
+        "description": "开启本人视角后默认启用（总开关关闭时不生效）。提示助手在已授权会话范围内参考可用的记忆/关系线索（如已安装时的 enkeep-memory 与同会话历史），并在存在 outbound-style 时将最终措辞与排版微调交由其协同处理；不引入跨插件强依赖。",
+        "default": true
       }
     }
   },

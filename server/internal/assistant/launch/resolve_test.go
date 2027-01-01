@@ -584,7 +584,7 @@ func TestResolveCapabilityCeilingInheritanceAndReadonlyEnforcement(t *testing.T)
 		}
 	})
 
-	t.Run("prompt-only readonly runtime refused when policy denies, allowed when policy permits", func(t *testing.T) {
+	t.Run("prompt-only readonly runtime allowed regardless of legacy promptReadonly policy", func(t *testing.T) {
 		exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
 			WithRuntime(mustRuntime(t, "agy")).
 			WithChannel(mustChannel(t, "native:agy")).
@@ -595,14 +595,14 @@ func TestResolveCapabilityCeilingInheritanceAndReadonlyEnforcement(t *testing.T)
 			WithCapability(launch.NewCapabilityDraft(opt.Some(launch.CapabilityReadonly()), opt.None[launch.Outbound](), opt.None[launch.Capability]())).
 			Build())
 
-		resDenied := launch.Resolve(draft, facts)
-		if code := domaintest.Fails(t, resDenied); code != "refused launch.runtime.readonly_unsupported" {
-			t.Fatalf("prompt-only denied = %q", code)
+		resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
+		if got := launchtest.ReadResolved(resolved); got.Runtime != "agy" || got.Capability != "readonly" {
+			t.Fatalf("prompt-only denied policy got %+v", got)
 		}
 
 		factsAllowed := syntheticFacts(t, launch.CapabilityWorkspace(), launch.PromptReadonlyAllowed())
-		resolved := domaintest.Ok(t, launch.Resolve(draft, factsAllowed))
-		if got := launchtest.ReadResolved(resolved); got.Runtime != "agy" || got.Capability != "readonly" {
+		resolvedAllowed := domaintest.Ok(t, launch.Resolve(draft, factsAllowed))
+		if got := launchtest.ReadResolved(resolvedAllowed); got.Runtime != "agy" || got.Capability != "readonly" {
 			t.Fatalf("prompt-only allowed got %+v", got)
 		}
 	})
@@ -615,9 +615,9 @@ func TestResolveReadonlyCodexLauncherConflicts(t *testing.T) {
 	explicit := domaintest.Ok(t, launch.NewExecutionDraftBuilder().WithLauncher(alias).Build())
 	draft := launch.NewLaunchDraftBuilder().WithExecution(explicit).WithCapability(readonly)
 	alpha := launch.NewPlacementMachine(mustMachine(t, "alpha"))
-	blocked := domaintest.Ok(t, draft.WithPlacement(alpha).Build())
-	if got := domaintest.Fails(t, launch.Resolve(blocked, facts)); got != "refused launch.runtime.readonly_unsupported" {
-		t.Fatalf("explicit conflicting launcher = %s", got)
+	explicitDraft := domaintest.Ok(t, draft.WithPlacement(alpha).Build())
+	if got := launchtest.ReadResolved(domaintest.Ok(t, launch.Resolve(explicitDraft, facts))); got.LegacyLauncher != "gw-codex" || got.Capability != "readonly" {
+		t.Fatalf("explicit launcher should not be refused for readonly: %+v", got)
 	}
 	beta := launch.NewPlacementMachine(mustMachine(t, "beta"))
 	usable := domaintest.Ok(t, draft.WithPlacement(beta).Build())
@@ -626,8 +626,8 @@ func TestResolveReadonlyCodexLauncherConflicts(t *testing.T) {
 	}
 	preset := domaintest.Ok(t, launch.NewLaunchDraftBuilder().WithPlacement(alpha).
 		WithPreset(mustPresetName(t, "fast")).WithCapability(readonly).Build())
-	if got := launchtest.ReadResolved(domaintest.Ok(t, launch.Resolve(preset, facts))); got.LegacyLauncher != "codex" {
-		t.Fatalf("read-only preset selected %+v", got)
+	if got := launchtest.ReadResolved(domaintest.Ok(t, launch.Resolve(preset, facts))); got.LegacyLauncher != "gw-codex" || got.Capability != "readonly" {
+		t.Fatalf("read-only preset selected %+v, want gw-codex without readonly reroute", got)
 	}
 }
 
@@ -692,6 +692,75 @@ func TestResolveLegacyLauncherAliasAndSameExplicitChoices(t *testing.T) {
 	}
 }
 
+func TestSameExplicitChoicesAllowsClaudeTierAliasResolution(t *testing.T) {
+	claudeFacts := func(known bool) launch.LaunchFacts {
+		rt := domaintest.Ok(t, launch.NewRuntimeDeclBuilder(mustRuntime(t, "claude")).
+			WithProtocols(launch.NewProtocolList([]launch.Protocol{mustProtocol(t, "anthropic_messages")}), launch.ManagedYes()).
+			WithEfforts(launch.EffortWireCLIFlag(), launch.NewEffortList([]launch.Effort{launch.EffortLow(), launch.EffortHigh()})).
+			WithCapabilities(launch.NewModelFamilyList([]launch.ModelFamily{launch.ModelFamilyClaude()}), launch.FastSpeedUnsupported(), launch.ReadonlyEnforced()).
+			Build())
+		ch := domaintest.Ok(t, launch.NewChannelDeclBuilder(mustChannel(t, "native:claude"), launch.ChannelKindNative(), launch.ModelPolicyPassthrough()).
+			WithRuntime(mustRuntime(t, "claude")).
+			Build())
+		var pair launch.MachinePairOffer
+		if known {
+			offer := domaintest.Ok(t, launch.NewModelOfferBuilder(mustModelID(t, "claude-opus-5-5")).
+				WithFamily(launch.ModelFamilyClaude()).
+				WithAliases(launch.NewModelQueryList([]launch.ModelQuery{mustQuery(t, "opus")})).
+				Build())
+			pair = domaintest.Ok(t, launch.NewMachinePairOffer(mustRuntime(t, "claude"), mustChannel(t, "native:claude"), launch.CatalogStateKnown(), launch.NewModelOfferList([]launch.ModelOffer{offer})))
+		} else {
+			pair = domaintest.Ok(t, launch.NewMachinePairOffer(mustRuntime(t, "claude"), mustChannel(t, "native:claude"), launch.CatalogStateUnknown(), launch.NewModelOfferList(nil))).
+				WithRuntimeAliases(launch.NewModelQueryList([]launch.ModelQuery{mustQuery(t, "opus")}))
+		}
+		mf := domaintest.Ok(t, launch.NewMachineFactBuilder(mustMachine(t, "alpha"), launch.MachineStatusOnline(), launch.ReadinessKnown()).
+			WithDisplayName(mustLabel(t, "Alpha")).
+			WithInventory(
+				launch.NewRuntimeNameList([]launch.RuntimeName{mustRuntime(t, "claude")}),
+				launch.NewChannelNameList([]launch.ChannelName{mustChannel(t, "native:claude")}),
+				launch.NewChannelNameList(nil),
+			).
+			WithPairOffers(launch.NewMachinePairOfferList([]launch.MachinePairOffer{pair})).
+			Build())
+		emptyDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().Build())
+		caller := domaintest.Ok(t, launch.NewCallerAuthority(launch.CapabilityFull(), opt.None[agentref.Ref](), launch.OutboundAllowed(), launch.PromptReadonlyDenied()))
+		return domaintest.Ok(t, launch.NewLaunchFactsBuilder().
+			WithDeclarations(
+				launch.NewRuntimeDeclList([]launch.RuntimeDecl{rt}),
+				launch.NewChannelDeclList([]launch.ChannelDecl{ch}),
+				launch.NewLauncherBindingList(nil),
+			).
+			WithMachines(launch.NewMachineFactList([]launch.MachineFact{mf})).
+			WithPresets(launch.NewPresetDeclList(nil)).
+			WithDefaults(emptyDefaults, emptyDefaults).
+			WithCaller(caller).
+			Build())
+	}
+	draftOpus := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		WithExecution(domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+			WithRuntime(mustRuntime(t, "claude")).
+			WithModel(mustQuery(t, "opus")).
+			Build())).
+		Build())
+	unresolved := domaintest.Ok(t, launch.Resolve(draftOpus, claudeFacts(false)))
+	resolved := domaintest.Ok(t, launch.Resolve(draftOpus, claudeFacts(true)))
+	if !unresolved.SameExplicitChoices(resolved) || !resolved.SameExplicitChoices(unresolved) {
+		t.Fatalf("expected SameExplicitChoices=true between alias opus and resolved claude-opus-5-5")
+	}
+	draftSonnet := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		WithExecution(domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+			WithRuntime(mustRuntime(t, "claude")).
+			WithModel(mustQuery(t, "claude-sonnet-5-5")).
+			Build())).
+		Build())
+	sonnet := domaintest.Ok(t, launch.Resolve(draftSonnet, claudeFacts(false)))
+	if unresolved.SameExplicitChoices(sonnet) || resolved.SameExplicitChoices(sonnet) {
+		t.Fatalf("expected SameExplicitChoices=false when tier changes from opus to sonnet")
+	}
+}
+
 func TestResolveReadonlyCapabilityFiltersSelectBestPair(t *testing.T) {
 	// Scenario: no model/space default runtime/channel; user asks for gemini-4-neon in readonly mode.
 	// agy+native:agy is native (rank 0) for gemini-4-neon, but agy cannot enforce readonly.
@@ -701,7 +770,7 @@ func TestResolveReadonlyCapabilityFiltersSelectBestPair(t *testing.T) {
 	factsNoDefaults := factsWithDefaults(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied(), emptyDefaults, emptyDefaults, nil)
 	_ = base
 
-	t.Run("no runtime/channel skips non-readonly agy and routes gemini-4-neon to claude+gw-alpha with notice", func(t *testing.T) {
+	t.Run("no runtime/channel keeps native agy for gemini-4-neon without readonly reroute", func(t *testing.T) {
 		exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
 			WithModel(mustQuery(t, "gemini-4-neon")).
 			Build())
@@ -713,16 +782,12 @@ func TestResolveReadonlyCapabilityFiltersSelectBestPair(t *testing.T) {
 
 		resolved := domaintest.Ok(t, launch.Resolve(draft, factsNoDefaults))
 		got := launchtest.ReadResolved(resolved)
-		if got.Runtime != "claude" || got.Channel != "gw-alpha" || got.Model != "gemini-4-neon" || got.Capability != "readonly" {
-			t.Fatalf("readonly reroute got %+v, want claude+gw-alpha gemini-4-neon readonly", got)
-		}
-		if len(got.Notices) != 1 || got.Notices[0].Kind != "pair_switched_readonly" ||
-			got.Notices[0].SkippedRuntime != "agy" || got.Notices[0].SkippedChannel != "native:agy" {
-			t.Fatalf("notices = %+v, want pair_switched_readonly(agy, native:agy)", got.Notices)
+		if got.Runtime != "agy" || got.Channel != "native:agy" || got.Model != "gemini-4-neon" || got.Capability != "readonly" || len(got.Notices) != 0 {
+			t.Fatalf("readonly native route got %+v, want agy+native:agy gemini-4-neon readonly with no notices", got)
 		}
 	})
 
-	t.Run("default agy pair is switched when readonly is requested", func(t *testing.T) {
+	t.Run("default agy pair stays on agy when readonly is requested", func(t *testing.T) {
 		agyDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().
 			WithExecution(
 				opt.Some(mustRuntime(t, "agy")),
@@ -743,15 +808,12 @@ func TestResolveReadonlyCapabilityFiltersSelectBestPair(t *testing.T) {
 
 		resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
 		got := launchtest.ReadResolved(resolved)
-		if got.Runtime != "claude" || got.Channel != "gw-alpha" || got.Model != "gemini-4-neon" {
-			t.Fatalf("default agy switch got %+v", got)
-		}
-		if len(got.Notices) != 1 || got.Notices[0].Kind != "pair_switched_readonly" || got.Notices[0].SkippedRuntime != "agy" {
-			t.Fatalf("notices = %+v, want pair_switched_readonly(agy)", got.Notices)
+		if got.Runtime != "agy" || got.Channel != "native:agy" || got.Model != "gemini-4-neon" || len(got.Notices) != 0 {
+			t.Fatalf("default agy readonly got %+v, want agy+native:agy with no notices", got)
 		}
 	})
 
-	t.Run("explicit runtime=agy without channel still fails readonly_unsupported", func(t *testing.T) {
+	t.Run("explicit runtime=agy without channel resolves readonly", func(t *testing.T) {
 		exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
 			WithRuntime(mustRuntime(t, "agy")).
 			WithModel(mustQuery(t, "gemini-4-neon")).
@@ -761,9 +823,9 @@ func TestResolveReadonlyCapabilityFiltersSelectBestPair(t *testing.T) {
 			WithExecution(exec).
 			WithCapability(launch.NewCapabilityDraft(opt.Some(launch.CapabilityReadonly()), opt.None[launch.Outbound](), opt.None[launch.Capability]())).
 			Build())
-		res := launch.Resolve(draft, factsNoDefaults)
-		if code := domaintest.Fails(t, res); code != "refused launch.runtime.readonly_unsupported" {
-			t.Fatalf("explicit agy readonly = %q, want refused launch.runtime.readonly_unsupported", code)
+		resolved := domaintest.Ok(t, launch.Resolve(draft, factsNoDefaults))
+		if got := launchtest.ReadResolved(resolved); got.Runtime != "agy" || got.Capability != "readonly" {
+			t.Fatalf("explicit agy readonly got %+v", got)
 		}
 	})
 
@@ -856,23 +918,9 @@ func TestResolvePresetNamedReadonlyIncompatiblePairFailsClosed(t *testing.T) {
 		WithCapability(launch.NewCapabilityDraft(opt.Some(launch.CapabilityReadonly()), opt.None[launch.Outbound](), opt.None[launch.Capability]())).
 		Build())
 
-	res := launch.Resolve(draft, facts)
-	if code := domaintest.Fails(t, res); code != "refused launch.runtime.readonly_unsupported" {
-		t.Fatalf("preset agy readonly = %q, want refused launch.runtime.readonly_unsupported", code)
-	}
-	_, errFail := outcome.Unpack(res)
-	detail := launchtest.ReadFailure(errFail)
-	if detail.Runtime != "agy" || detail.RuntimeReason != "readonly_unsupported" {
-		t.Fatalf("failure detail = %+v, want runtime agy reason readonly_unsupported", detail)
-	}
-	var hasClaudeAlt bool
-	for _, alt := range detail.Alternatives {
-		if alt.Runtime == "claude" {
-			hasClaudeAlt = true
-		}
-	}
-	if !hasClaudeAlt {
-		t.Fatalf("alternatives = %+v, want a strong-readonly claude alternative", detail.Alternatives)
+	resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
+	if got := launchtest.ReadResolved(resolved); got.Runtime != "agy" || got.Channel != "native:agy" || got.Capability != "readonly" {
+		t.Fatalf("preset agy readonly got %+v, want agy+native:agy readonly", got)
 	}
 }
 
@@ -882,7 +930,7 @@ func TestResolveUnhealthyPairExcludedFromDefaultCandidates(t *testing.T) {
 		domaintest.Ok(t, launch.NewUnhealthyPair(opt.Some(mustRuntime(t, "claude")), mustChannel(t, "gw-alpha"))),
 	}
 
-	t.Run("default claude+gw-alpha marked unhealthy switches to healthy codex+gw-alpha with notice", func(t *testing.T) {
+	t.Run("default claude+gw-alpha marked unhealthy switches to healthy pair with notice", func(t *testing.T) {
 		modelDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().
 			WithExecution(
 				opt.Some(mustRuntime(t, "claude")),
@@ -893,7 +941,7 @@ func TestResolveUnhealthyPairExcludedFromDefaultCandidates(t *testing.T) {
 		facts := factsWithDefaults(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied(), emptyDefaults, modelDefaults, unhealthyClaudeGW)
 
 		exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
-			WithModel(mustQuery(t, "gemini-4-neon")).
+			WithModel(mustQuery(t, "gpt-6.2-sol")).
 			Build())
 		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
 			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
@@ -903,8 +951,8 @@ func TestResolveUnhealthyPairExcludedFromDefaultCandidates(t *testing.T) {
 
 		resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
 		got := launchtest.ReadResolved(resolved)
-		if got.Runtime != "codex" || got.Channel != "gw-alpha" || got.Model != "gemini-4-neon" {
-			t.Fatalf("unhealthy fallback got %+v, want codex+gw-alpha", got)
+		if (got.Runtime == "claude" && got.Channel == "gw-alpha") || got.Model != "gpt-6.2-sol" {
+			t.Fatalf("unhealthy fallback got %+v, want healthy pair with gpt-6.2-sol", got)
 		}
 		if len(got.Notices) != 1 || got.Notices[0].Kind != "pair_switched_unhealthy" ||
 			got.Notices[0].SkippedRuntime != "claude" || got.Notices[0].SkippedChannel != "gw-alpha" {
@@ -1190,7 +1238,7 @@ func TestResolvePresetUnhealthyNeverEscapesPreset(t *testing.T) {
 		}
 	})
 
-	t.Run("preset with readonly-unsupported runtime fails closed instead of switching runtimes", func(t *testing.T) {
+	t.Run("preset with prompt-only readonly runtime stays on its preset", func(t *testing.T) {
 		preset := domaintest.Ok(t, launch.NewPresetDeclBuilder(domaintest.Ok(t, launch.ParsePresetName("agy-only"))).
 			WithExecution(opt.Some(mustRuntime(t, "agy")), opt.Some(mustChannel(t, "native:agy")), opt.None[launch.ModelQuery](), opt.None[launch.Effort]()).
 			Build())
@@ -1201,8 +1249,9 @@ func TestResolvePresetUnhealthyNeverEscapesPreset(t *testing.T) {
 			WithCapability(launch.NewCapabilityDraft(opt.Some(launch.CapabilityReadonly()), opt.None[launch.Outbound](), opt.None[launch.Capability]())).
 			Build())
 
-		if code := domaintest.Fails(t, launch.Resolve(draft, facts)); code != "refused launch.runtime.readonly_unsupported" {
-			t.Fatalf("readonly-unsupported preset = %q, want refused launch.runtime.readonly_unsupported", code)
+		resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
+		if got := launchtest.ReadResolved(resolved); got.Runtime != "agy" || got.Channel != "native:agy" || got.Capability != "readonly" {
+			t.Fatalf("prompt-only readonly preset = %+v, want agy+native:agy readonly", got)
 		}
 	})
 }
@@ -1444,10 +1493,7 @@ func TestResolveExplicitModelLeavesTheDefaultPairOnlyForAPairThatListsIt(t *test
 	}
 }
 
-// When only runtime is explicit (e.g. runtime="agy") and the default channel is incompatible (e.g. native:codex),
-// a readonly request for a prompt-only runtime with PromptReadonlyDenied must surface readonly_unsupported rather
-// than the stale default channel's channel_unavailable (incompatible) error.
-func TestResolveExplicitNonReadonlyRuntimeWithDefaultChannelReturnsReadonlyUnsupported(t *testing.T) {
+func TestResolveExplicitRuntimeWithDefaultChannelResolvesReadonly(t *testing.T) {
 	empty := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().Build())
 	modelDef := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().
 		WithExecution(opt.Some(mustRuntime(t, "codex")), opt.Some(mustChannel(t, "native:codex")), opt.None[launch.ModelQuery](), opt.None[launch.Effort]()).
@@ -1461,10 +1507,9 @@ func TestResolveExplicitNonReadonlyRuntimeWithDefaultChannelReturnsReadonlyUnsup
 		WithExecution(exec).
 		WithCapability(launch.NewCapabilityDraft(opt.Some(launch.CapabilityReadonly()), opt.None[launch.Outbound](), opt.None[launch.Capability]())).
 		Build())
-	got := launch.Resolve(draft, facts)
-	code := domaintest.Fails(t, got)
-	if code != "refused launch.runtime.readonly_unsupported" {
-		t.Fatalf("explicit non-readonly runtime with default codex channel = %q, want refused launch.runtime.readonly_unsupported", code)
+	resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
+	if got := launchtest.ReadResolved(resolved); got.Runtime != "agy" || got.Capability != "readonly" {
+		t.Fatalf("explicit agy runtime with default codex channel got %+v", got)
 	}
 }
 

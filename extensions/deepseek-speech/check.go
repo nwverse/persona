@@ -102,23 +102,23 @@ func readStatusFile(path string) ([]byte, error) {
 	return raw, nil
 }
 
-func (b *board) load(dir, print string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	// Start from an empty generation so a failed init, a cleared key or a
-	// changed fingerprint never leaves the previous service states on screen.
-	b.asr = nil
-	b.tts = nil
-	b.last = time.Time{}
-	b.print = print
-	if dir == "" {
-		b.path = ""
-		return
+// safeStatusDir reports whether dir itself is a real directory and not a
+// symlink, so status reads and writes never follow a planted directory symlink.
+func safeStatusDir(dir string) bool {
+	fi, err := os.Lstat(dir)
+	return err == nil && fi.Mode().IsDir() && fi.Mode()&os.ModeSymlink == 0
+}
+
+// prepare reads the persisted status for one configuration generation without
+// mutating the live board.
+func (b *board) prepare(dir, print string) (path string, asr, tts *serviceState) {
+	if dir == "" || !safeStatusDir(dir) {
+		return "", nil, nil
 	}
-	b.path = filepath.Join(dir, statusFile)
-	raw, err := readStatusFile(b.path)
+	path = filepath.Join(dir, statusFile)
+	raw, err := readStatusFile(path)
 	if err != nil || len(raw) == 0 {
-		return
+		return path, nil, nil
 	}
 	var kept struct {
 		Print string        `json:"print"`
@@ -126,8 +126,30 @@ func (b *board) load(dir, print string) {
 		TTS   *serviceState `json:"tts"`
 	}
 	if json.Unmarshal(raw, &kept) == nil && kept.Print == print {
-		b.asr, b.tts = kept.ASR, kept.TTS
+		return path, kept.ASR, kept.TTS
 	}
+	return path, nil, nil
+}
+
+// install replaces the board with one generation's state.
+func (b *board) install(print, path string, asr, tts *serviceState) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.print = print
+	b.path = path
+	b.asr = asr
+	b.tts = tts
+	b.last = time.Time{}
+}
+
+// reset clears all cached status and the active generation token.
+func (b *board) reset() {
+	b.install("", "", nil, nil)
+}
+
+func (b *board) load(dir, print string) {
+	path, asr, tts := b.prepare(dir, print)
+	b.install(print, path, asr, tts)
 }
 
 func (b *board) set(service string, err error, latency time.Duration, source string) {
@@ -146,6 +168,27 @@ func (b *board) record(print, service string, err error, latency time.Duration, 
 		st.Kind = kindOf(err)
 	}
 	b.put(print, service, st)
+}
+
+// recordIfCurrent stores an outcome only while print is still the active
+// configuration generation, preventing late results from an earlier generation
+// from overwriting memory or status.json.
+func (b *board) recordIfCurrent(print, service string, err error, latency time.Duration, source string) {
+	st := &serviceState{At: time.Now().UTC(), OK: err == nil, Latency: latency.Milliseconds(), Source: source}
+	if err != nil {
+		st.Kind = kindOf(err)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.print != print {
+		return
+	}
+	if service == serviceASR {
+		b.asr = st
+	} else {
+		b.tts = st
+	}
+	b.save(print, map[string]*serviceState{serviceASR: b.asr, serviceTTS: b.tts})
 }
 
 func (b *board) put(print, service string, st *serviceState) {
@@ -167,6 +210,16 @@ func (b *board) save(print string, states map[string]*serviceState) {
 	if b.path == "" {
 		return
 	}
+	// Refuse a symlinked or missing directory so the temp file and rename
+	// cannot be redirected outside the private data directory.
+	dir := filepath.Dir(b.path)
+	if !safeStatusDir(dir) {
+		return
+	}
+	// Never replace an existing symlink with a rename: fail closed instead.
+	if fi, err := os.Lstat(b.path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return
+	}
 	var kept struct {
 		Print string        `json:"print"`
 		ASR   *serviceState `json:"asr,omitempty"`
@@ -174,6 +227,9 @@ func (b *board) save(print string, states map[string]*serviceState) {
 	}
 	if raw, err := readStatusFile(b.path); err == nil {
 		_ = json.Unmarshal(raw, &kept)
+	} else {
+		// Refuse to merge over or replace an unsafe or oversized existing file.
+		return
 	}
 	if kept.Print != print {
 		kept.ASR, kept.TTS = nil, nil
@@ -186,12 +242,6 @@ func (b *board) save(print string, states map[string]*serviceState) {
 		kept.TTS = st
 	}
 	raw, _ := json.Marshal(kept)
-	// Refuse a symlinked or missing directory so the temp file and rename
-	// cannot be redirected outside the private data directory.
-	dir := filepath.Dir(b.path)
-	if di, err := os.Lstat(dir); err != nil || di.Mode()&os.ModeSymlink != 0 || !di.Mode().IsDir() {
-		return
-	}
 	// A random O_EXCL temp file in the private data directory avoids following
 	// a planted symlink at a fixed ".tmp" path (symlink/TOCTOU hardening).
 	tmp, err := os.CreateTemp(dir, ".status-*.tmp")
@@ -245,26 +295,45 @@ func (pl *Plugin) checkSettings(ctx context.Context, f settingsForm, key string,
 	if key == "" {
 		return wire.SettingsCheckResult{Ok: true}
 	}
-	snap := pl.snapshot()
-	asr, tts := pl.board.get()
+	snap, _, tts := pl.snapshotBoard()
+	gen := snap.gen
 	sameKey := key == snap.key
 	needTTS := !(sameKey && f.voice() == snap.form.voice() && tts != nil && tts.OK)
 	print := fingerprint(key, f)
 	if !needTTS {
-		pl.board.put(print, serviceTTS, tts)
+		if ctx.Err() == nil {
+			pl.initMu.Lock()
+			if pl.snapshot().gen == gen {
+				if _, curTTS := pl.board.get(); curTTS != nil {
+					pl.board.put(print, serviceTTS, curTTS)
+				}
+			}
+			pl.initMu.Unlock()
+		}
 		return wire.SettingsCheckResult{Ok: true}
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, checkMost)
+	pctx, cancel := context.WithTimeout(ctx, checkMost)
 	defer cancel()
-	lat, err := probeTTS(ctx, client, key, f.voice())
-	if err == nil || print == pl.board.currentPrint() {
-		if err == nil && sameKey && asr != nil && print != pl.board.currentPrint() {
-			pl.board.put(print, serviceASR, asr)
+	lat, err := probeTTS(pctx, client, key, f.voice())
+	if ctx.Err() == nil {
+		pl.initMu.Lock()
+		sameGen := pl.snapshot().gen == gen
+		current := pl.board.currentPrint()
+		// A result for the active generation always applies. A successful check
+		// may stage a proposed generation on disk only while no newer
+		// configuration generation was installed during the probe.
+		if print == current || (sameGen && err == nil) {
+			if err == nil && sameGen && sameKey && print != current {
+				if curASR, _ := pl.board.get(); curASR != nil {
+					pl.board.put(print, serviceASR, curASR)
+				}
+			}
+			pl.board.record(print, serviceTTS, err, lat, sourceTest)
 		}
-		pl.board.record(print, serviceTTS, err, lat, sourceTest)
+		pl.initMu.Unlock()
 	}
-	pl.logf("settings check: synthesis %s", outcomeOf(pl.redactError(err), lat))
+	pl.logf("settings check: synthesis %s", outcomeOf(pl.redactErrorWith(err, key), lat))
 	if err != nil {
 		return wire.SettingsCheckResult{Ok: false, Error: pl.failureText(snap.lang, err)}
 	}
@@ -303,7 +372,8 @@ func whyText(l string, service string, err error) string {
 }
 
 func (pl *Plugin) renderStatus(_ context.Context, r *ext.UIRequest) (*wire.View, error) {
-	return pl.statusView(pl.uiLang(r)), nil
+	snap, asr, tts := pl.snapshotBoard()
+	return pl.statusViewWith(language(r.Locale, snap.lang), snap, asr, tts), nil
 }
 
 func (pl *Plugin) uiLang(r *ext.UIRequest) string {
@@ -311,9 +381,13 @@ func (pl *Plugin) uiLang(r *ext.UIRequest) string {
 }
 
 func (pl *Plugin) statusView(l string) *wire.View {
+	snap, asr, tts := pl.snapshotBoard()
+	return pl.statusViewWith(l, snap, asr, tts)
+}
+
+func (pl *Plugin) statusViewWith(l string, snap configSnapshot, asr, tts *serviceState) *wire.View {
 	t := func(key string, args ...arguments) string { return message(l, key, args...) }
 	v := &wire.View{}
-	snap := pl.snapshot()
 	if strings.TrimSpace(snap.key) == "" {
 		v.Sections = []wire.Section{{Items: []wire.Component{
 			{Type: "text", Key: "need_key", Text: t("need_key")},
@@ -321,7 +395,6 @@ func (pl *Plugin) statusView(l string) *wire.View {
 		}}}
 		return v
 	}
-	asr, tts := pl.board.get()
 	rows := []wire.Component{
 		pl.stateRow(l, "asr", serviceASR, asr),
 		pl.stateRow(l, "tts", serviceTTS, tts),
@@ -352,29 +425,46 @@ func (pl *Plugin) stateRow(l string, key, service string, st *serviceState) wire
 }
 
 func (pl *Plugin) statusAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult, error) {
-	l := pl.uiLang(r)
+	pl.initMu.Lock()
 	snap := pl.snapshot()
+	l := language(r.Locale, snap.lang)
+	print := fingerprint(snap.key, snap.form)
 	if r.Action != "test" || strings.TrimSpace(snap.key) == "" {
+		pl.initMu.Unlock()
 		return &wire.ActionResult{View: pl.statusView(l)}, nil
 	}
 	if err := ctx.Err(); err != nil {
+		pl.initMu.Unlock()
 		return nil, err
 	}
+	now := time.Now()
 	pl.board.mu.Lock()
-	recent := time.Since(pl.board.last) < testInterval
-	if !recent {
-		pl.board.last = time.Now()
+	recent := now.Sub(pl.board.last) < testInterval
+	prevLast := pl.board.last
+	if !recent && pl.board.print == print {
+		pl.board.last = now
 	}
 	pl.board.mu.Unlock()
+	pl.initMu.Unlock()
 	if recent {
 		return &wire.ActionResult{View: pl.statusView(l)}, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, checkMost)
+	pctx, cancel := context.WithTimeout(ctx, checkMost)
 	defer cancel()
-	lat, err := probeTTS(ctx, snap.client, snap.key, snap.form.voice())
+	lat, err := probeTTS(pctx, snap.client, snap.key, snap.form.voice())
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		pl.initMu.Lock()
+		pl.board.mu.Lock()
+		if pl.board.print == print && pl.board.last.Equal(now) {
+			pl.board.last = prevLast
+		}
+		pl.board.mu.Unlock()
+		pl.initMu.Unlock()
+		return nil, ctxErr
+	}
 	n := pl.tests.Add(1)
-	pl.board.set(serviceTTS, err, lat, sourceTest)
-	pl.logf("test %d: synthesis %s", n, outcomeOf(pl.redactError(err), lat))
+	pl.recordIfCurrent(print, serviceTTS, err, lat, sourceTest)
+	pl.logf("test %d: synthesis %s", n, outcomeOf(pl.redactErrorWith(err, snap.key), lat))
 
 	toast := message(l, "toast_ok")
 	if err != nil {

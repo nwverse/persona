@@ -30,7 +30,7 @@ func picturesBody(t *testing.T, fields map[string]any, n, size int) string {
 // are a client's target, not refused), and a new Agent's first message may be as large as any message.
 func TestMessagePicturesAreCountedNotWeighed(t *testing.T) {
 	h := newTestHub(t)
-	if !h.loadMachineTrust(context.Background()) {
+	if !h.machineTrust().Load(context.Background()) {
 		t.Fatal("machine trust could not be initialized")
 	}
 	calls := make(chan map[string]any, 16)
@@ -45,7 +45,7 @@ func TestMessagePicturesAreCountedNotWeighed(t *testing.T) {
 		}
 		return map[string]any{}, nil
 	})
-	m := h.localMachine("test-node")
+	m := h.reg().MachineByID("test-node")
 	m.mu.Lock()
 	m.sessions = []proto.Session{{SessionID: "s1", Status: proto.StatusIdle}}
 	m.mu.Unlock()

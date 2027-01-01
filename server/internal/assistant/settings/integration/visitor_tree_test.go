@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -320,6 +321,17 @@ func (s *toggled) PutSetting(ctx context.Context, key string, v any) error {
 	return s.DB.PutSetting(ctx, key, v)
 }
 
+func (s *toggled) PutSettings(ctx context.Context, values map[string]any) error {
+	if s.unsaved.Load() {
+		for key := range values {
+			if slices.Contains(s.keys, key) {
+				return fmt.Errorf("the database cannot write %s", key)
+			}
+		}
+	}
+	return s.DB.PutSettings(ctx, values)
+}
+
 // outage is a toggled database whose custody records cannot be written either.
 type outage struct{ *toggled }
 
@@ -333,7 +345,7 @@ func TestVisitorStartsNoteTheirOriginOrDoNotStart(t *testing.T) {
 	w := newVisitorWorld(t)
 	flaky := &toggled{DB: w.db, keys: []string{"assistant.origins"}}
 	w.restart(flaky)
-	p := assistant.StartParams{Text: "How is the project?", MachineID: "server", NewSessionID: "visit-again", Origin: assistant.OriginChannel, OriginRef: "larkx"}
+	p := assistant.StartParams{Text: "How is the project?", MachineID: "server", NewSessionID: "visit-again", Origin: conversationhistory.OriginChannel, OriginRef: "larkx"}
 	p.Visitor, p.DMVisitor = true, "visit-again"
 	flaky.unsaved.Store(true)
 	if _, err := w.s.Start(t.Context(), p); err == nil || w.hub.listed("server", "visit-again") {
@@ -467,8 +479,8 @@ func TestVisitorAllowListClosesEveryOtherTool(t *testing.T) {
 	var cfg assistant.Settings
 	_, err := w.db.Setting(t.Context(), settings.ProfileKey, &cfg)
 	must(t, err)
-	off := false
-	cfg.ToolFolding, cfg.ToolFoldingSensitive = &off, "fold"
+	cfg.Tools.Fold(false)
+	cfg.Tools.TreatSensitive("fold")
 	must(t, w.db.PutSetting(t.Context(), settings.ProfileKey, cfg))
 	w.restart(w.db)
 	closed := []string{"mail_list", "mail_search", "mail_send", "mail_save_attachment", "lark_chats", "lark_messages", "larkcli_messages",

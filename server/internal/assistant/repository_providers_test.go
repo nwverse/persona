@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -98,7 +99,7 @@ func TestRepositoryCatalogThroughAProvider(t *testing.T) {
 	if w := placeDo(s, "", "POST", repoBase, `{"url":"https://code.acme.test/team/new"}`); w.Code != 409 || !strings.Contains(w.Body.String(), `"repository_provider_off"`) || !strings.Contains(w.Body.String(), "Acme Code") {
 		t.Fatalf("new reference, provider off: %d %s", w.Code, w.Body)
 	}
-	if _, err := s.toolRepositoryAdd(t.Context(), "server", "c1", json.RawMessage(`{"url":"https://code.acme.test/team/new"}`)); err == nil ||
+	if _, err := s.runTool(t.Context(), "server", "c1", "repository_add", json.RawMessage(`{"url":"https://code.acme.test/team/new"}`)); err == nil ||
 		!strings.HasPrefix(err.Error(), "repository_provider_off: ") || !strings.Contains(err.Error(), "Acme Code") {
 		t.Fatal("tool, provider off:", err)
 	}
@@ -312,7 +313,7 @@ func TestTodoRepositoryLegacyImportNeverAsksAProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.PutSetting(t.Context(), reportStagesKey, map[string]todoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/30",
+	if err := database.PutSetting(t.Context(), stages.Key, map[string]stages.TodoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/30",
 		PRs: []string{"https://github.com/example/web/pull/7"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +408,7 @@ func TestTodoRepositoryCatalogHostWithoutItsProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.PutSetting(t.Context(), reportStagesKey, map[string]todoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/5"}}); err != nil {
+	if err := database.PutSetting(t.Context(), stages.Key, map[string]stages.TodoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/5"}}); err != nil {
 		t.Fatal(err)
 	}
 	s, f, _ = acmeService(t, database)
@@ -436,7 +437,7 @@ func TestTodoRepositoryLinksWaitForTheProviders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.PutSetting(t.Context(), reportStagesKey, map[string]todoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/30",
+	if err := database.PutSetting(t.Context(), stages.Key, map[string]stages.TodoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/30",
 		PRs: []string{"https://github.com/example/web/pull/7"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -647,7 +648,7 @@ func TestRepositoriesSavedBeforeAnExtensionRename(t *testing.T) {
 	if got := f.asked(); !slices.Equal(got, []string{"parse"}) {
 		t.Fatal("checked again", got)
 	}
-	if _, err := s.toolRepositoryAdd(t.Context(), "server", "c1", json.RawMessage(`{"url":"https://code.acme.test/team/app/reviews/3"}`)); err == nil ||
+	if _, err := s.runTool(t.Context(), "server", "c1", "repository_add", json.RawMessage(`{"url":"https://code.acme.test/team/app/reviews/3"}`)); err == nil ||
 		!strings.HasPrefix(err.Error(), "repository_duplicate: ") || len(s.pendingQuestions()) != 0 {
 		t.Fatal("tool:", err)
 	}
@@ -859,7 +860,7 @@ func TestRepositoryCatalogWaitsForTheProviders(t *testing.T) {
 			t.Errorf("%s %s: %d %s", req.method, req.body, w.Code, w.Body)
 		}
 	}
-	if _, err := s.toolRepositoryAdd(t.Context(), "server", "c1", json.RawMessage(`{"url":"https://code.acme.test/team/new"}`)); err == nil ||
+	if _, err := s.runTool(t.Context(), "server", "c1", "repository_add", json.RawMessage(`{"url":"https://code.acme.test/team/new"}`)); err == nil ||
 		!strings.HasPrefix(err.Error(), "repository_providers_starting: ") {
 		t.Fatal("tool:", err)
 	}

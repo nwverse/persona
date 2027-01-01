@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -118,11 +119,8 @@ type replyDue struct {
 
 // replyTick reminds of the questions that waited after since the user looked.
 func (s *Service) replyTick(now time.Time, after time.Duration) {
-	s.loadSeen(context.Background()) // read once, tried again while it fails
-	s.fleet.mu.Lock()
-	seenLoaded := s.fleet.seenLoaded
-	s.fleet.mu.Unlock()
-	if !seenLoaded {
+	s.fleet.list.LoadSeen(context.Background(), activityHost{s}) // read once, tried again while it fails
+	if !s.fleet.list.SeenReady() {
 		return // when each was looked at is not read back yet: every wait would look as old as its question
 	}
 	triage := s.workOn(context.Background())
@@ -133,7 +131,7 @@ func (s *Service) replyTick(now time.Time, after time.Duration) {
 	}
 	var looks []look
 	b := &s.reply
-	for _, m := range s.strictFleetMachines() {
+	for _, m := range s.listFleetMachines(false) {
 		asks := false // whether one may ask, read in place: the list is not copied
 		if _, listed := s.nodeSessionsWhere(m.ID, func(c *proto.Session) bool {
 			asks = asks || fleetstate.MayAsk(c, triage)
@@ -194,7 +192,7 @@ func (s *Service) replyTick(now time.Time, after time.Duration) {
 // replyWaits: sess is an agent the user looked at that still waits on their answer, and one to remind of: not muted,
 // not one whose news goes elsewhere (an inbox draft, a Feishu thread, a quiet task's conversation), not too old.
 func (s *Service) replyWaits(machine string, sess proto.Session, now time.Time) bool {
-	if sess.HiddenByDirectory() || !sess.AwaitsReply || sess.State != proto.StateIdle || now.Sub(sess.UpdatedAt) > replyOldest ||
+	if sess.IsHidden() || !sess.AwaitsReply || sess.State != proto.StateIdle || now.Sub(sess.UpdatedAt) > replyOldest ||
 		spaceOf(sess) != "" { // a space's questions are not for the lock screen (doneAlert); no ctx here, so any space
 		return false
 	}
@@ -205,7 +203,7 @@ func (s *Service) replyWaits(machine string, sess proto.Session, now time.Time) 
 // replySince is when sess's question started waiting on the user: when they looked at it in an app, or (seen on the
 // computer, herdr idle) when it was asked.
 func (s *Service) replySince(machine string, sess proto.Session) time.Time {
-	if seen := s.seenAt(machine, sess.SessionID); seen.After(sess.UpdatedAt) {
+	if seen := s.fleet.list.SeenAt(machine, sess.SessionID); seen.After(sess.UpdatedAt) {
 		return seen
 	}
 	return sess.UpdatedAt
@@ -223,7 +221,7 @@ func (s *Service) remindReply(machine string, sess proto.Session) error {
 	defer cancel()
 	if to, _ := s.nonOwnerCardTarget(ctx, machine, sess.SessionID); to != "" {
 		text := fmt.Sprintf("Agent waiting for a reply (machine=%s session_id=%s): %s\n%s", machine, sess.SessionID, head, body)
-		if _, kept := s.keepRelayLater(to, relayMsg{
+		if _, kept := s.keepRelayLater(to, relay.Message{
 			From:      cardAgentReply,
 			FromTitle: head,
 			Tool:      cardAgentReply,

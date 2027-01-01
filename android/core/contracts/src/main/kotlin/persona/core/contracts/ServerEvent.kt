@@ -86,6 +86,12 @@ data class Hello(
         (imageLimits ?: ImageLimitsTable.Standard).forAgent(agent)
 }
 
+/** The event, and the client feature that asks for it, that replaces a hello's features on the same socket. */
+const val FeaturesChangedFeature = "features_changed"
+
+/** The features and public layout owner a hello to this socket would carry now, replacing the ones it had. */
+data class FeaturesChangedEvent(val features: List<String>, val uiPlacementsOwner: UIPlacementOwnerRef?) : ServerEvent
+
 @KeepGeneratedSerializer
 @Serializable(with = HubMeshSerializer::class)
 data class HubMesh(val hubs: List<MeshHub> = emptyList())
@@ -120,6 +126,8 @@ data class ItemsEvent(
     val fallback: Boolean = false,
     /** Stable persisted watermark when a live synthetic projection inflated [toSeq] past durable history. */
     @SerialName("committed_to_seq") val committedToSeq: Int? = null,
+    /** Exclusive transcript lower bound after a direction clear; null when no clear floor is active. */
+    @SerialName("clear_floor_seq") val clearFloorSeq: Int? = null,
 ) : ServerEvent
 
 @KeepGeneratedSerializer
@@ -282,6 +290,8 @@ data class NotifyEvent(
     @SerialName("delivery_id") val deliveryId: String? = null,
     /** An optional hub-validated app path this push opens (e.g. `/reviews/2026-W49`, #19485); absent on older hubs. */
     val link: String? = null,
+    /** The to-do whose decision this notice asks for; absent for every other notice and on older hubs. */
+    @SerialName("todo_id") val todoId: String? = null,
 ) : ServerEvent
 
 /**
@@ -379,10 +389,10 @@ data class ExtensionAuthEvent(val extension: String, val auth: persona.core.cont
 data object DirectionsEvent : ServerEvent
 
 /**
- * The personal Agents and bots changed (`agents`): some rows of `GET /api/v1/agents/sessions`, or the list itself. No row
- * travels with it, so a page that shows them reads the list again.
+ * The personal Agents and bots changed (`agents`): some [rows] of `GET /api/v1/agents/sessions`, named by their ids, or the list
+ * itself. No row travels with it, so a page that shows them reads the list again. The list need not have every row it names.
  */
-data object AgentsChangedEvent : ServerEvent
+data class AgentsChangedEvent(val rows: Set<String> = emptySet()) : ServerEvent
 
 /**
  * The assistant's Dashboards places changed (#15017, `assistant_pages`, payload `{}`): a page was kept, pinned,
@@ -412,6 +422,9 @@ data class AssistantNotificationsEvent(val manager: String? = null) : ServerEven
 
 /** Broadcast when the hub's push grading switch or held pushes change (`push_grading`). */
 data object PushGradingEvent : ServerEvent
+
+/** Broadcast when the hub's enabled `people_lookup` providers change (`people_lookup_changed`). */
+data object PeopleLookupChangedEvent : ServerEvent
 
 @Serializable
 data class ModelProfileChangedEvent(val manager: String? = null) : ServerEvent
@@ -526,6 +539,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
         val type = (obj["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content
         return when (type) {
             "hello" -> input.json.decodeFromJsonElement<Hello>(obj)
+            FeaturesChangedFeature -> input.json.decodeFromJsonElement<Hello>(obj).let { FeaturesChangedEvent(it.features, it.uiPlacementsOwner) }
             "ui_placements_changed" -> UIPlacementsChangedEvent(input.json.decodeFromJsonElement(obj))
             "items" -> input.json.decodeFromJsonElement<ItemsEvent>(obj)
             "sessions" -> input.json.decodeFromJsonElement<SessionsEvent>(obj).let { event ->
@@ -615,7 +629,9 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
                 require(it.conversation.isNotBlank()) { "A conversation_topics event names its conversation" }
             }
             "directions" -> DirectionsEvent
-            "agents" -> AgentsChangedEvent
+            // A pin orders the bots, so its change is read as the list's.
+            "agents", "agents.prefs" -> AgentsChangedEvent((obj["session_ids"] as? JsonArray).orEmpty()
+                .mapNotNullTo(LinkedHashSet()) { (it as? JsonPrimitive)?.takeIf { id -> id.isString && id.content.isNotBlank() }?.content })
             "assistant_pages" -> AssistantPagesEvent
             "assistant_settings" -> decodeAssistantSettingsEvent(obj)
             "assistant_watches" -> AssistantWatchesEvent(
@@ -625,6 +641,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
                 manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
             )
             "push_grading" -> PushGradingEvent
+            "people_lookup_changed" -> PeopleLookupChangedEvent
             "model_profile" -> input.json.decodeFromJsonElement<ModelProfileChangedEvent>(obj)
             "persona_session_filter" -> PersonaSessionFilterEvent(
                 machineId = (obj["machine_id"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
@@ -662,6 +679,8 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
         val output = encoder as? JsonEncoder ?: throw SerializationException("Events require JSON")
         val (type, payload) = when (value) {
             is Hello -> "hello" to output.json.encodeToJsonElement(value)
+            is FeaturesChangedEvent -> FeaturesChangedFeature to
+                output.json.encodeToJsonElement(Hello(features = value.features, uiPlacementsOwner = value.uiPlacementsOwner))
             is UIPlacementsChangedEvent -> "ui_placements_changed" to output.json.encodeToJsonElement(value.invalidation)
             is ItemsEvent -> "items" to output.json.encodeToJsonElement(value)
             is SessionRowEvent -> "session" to output.json.encodeToJsonElement(value)
@@ -716,7 +735,9 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is WorkspaceBoardEvent -> "workspace_board" to output.json.encodeToJsonElement(value)
             is WorkspaceBoardSettingsEvent -> "workspace_board_settings" to output.json.encodeToJsonElement(value)
             DirectionsEvent -> "directions" to JsonObject(emptyMap())
-            AgentsChangedEvent -> "agents" to JsonObject(emptyMap())
+            is AgentsChangedEvent -> "agents" to buildJsonObject {
+                if (value.rows.isNotEmpty()) put("session_ids", JsonArray(value.rows.map(::JsonPrimitive)))
+            }
             AssistantPagesEvent -> "assistant_pages" to JsonObject(emptyMap())
             is AssistantSettingsChangedEvent -> "assistant_settings" to buildJsonObject {
                 value.manager?.let { put("manager", it) }
@@ -733,6 +754,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
                 value.manager?.takeIf(String::isNotBlank)?.let { put("manager", it) }
             }
             PushGradingEvent -> "push_grading" to JsonObject(emptyMap())
+            PeopleLookupChangedEvent -> "people_lookup_changed" to JsonObject(emptyMap())
             is ModelProfileChangedEvent -> "model_profile" to output.json.encodeToJsonElement(value)
             is PersonaSessionFilterEvent -> "persona_session_filter" to buildJsonObject {
                 value.machineId?.takeIf(String::isNotBlank)?.let { put("machine_id", it) }

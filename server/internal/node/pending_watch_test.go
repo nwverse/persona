@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
 // startingNoTranscript is a node with session s1 just started: known, but claude has not written its transcript.
@@ -12,7 +14,7 @@ import (
 func startingNoTranscript(t *testing.T) (n *Node, write func()) {
 	t.Helper()
 	n, home := testNode(t)
-	n.state.Sessions["s1"] = sessionState{}
+	recordtest.Set(n.state, "s1", recordtest.Row{})
 	tp := filepath.Join(home, ".claude", "projects", "-src-app", "s1.jsonl")
 	return n, func() {
 		if err := os.MkdirAll(filepath.Dir(tp), 0o700); err != nil {
@@ -22,7 +24,7 @@ func startingNoTranscript(t *testing.T) (n *Node, write func()) {
 			t.Fatal(err)
 		}
 		n.mu.Lock()
-		n.paths["s1"] = tp
+		n.localTranscripts.Paths().SetNow("s1", tp)
 		n.mu.Unlock()
 	}
 }
@@ -30,7 +32,7 @@ func startingNoTranscript(t *testing.T) (n *Node, write func()) {
 func watched(n *Node, id string) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	_, ok := n.watches[id]
+	_, ok := n.watchBook.Active(id)
 	return ok
 }
 
@@ -67,7 +69,7 @@ func TestUnwatchBeforeTheTranscriptEndsTheWait(t *testing.T) {
 		t.Fatal("the session is watched after the hub unwatched it")
 	}
 	n.mu.Lock()
-	left := len(n.waiting)
+	left := n.watchBook.WaitingLen()
 	n.mu.Unlock()
 	if left != 0 {
 		t.Fatalf("%d waits left", left)

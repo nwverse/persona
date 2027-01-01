@@ -58,6 +58,17 @@ func (s *legacyFindingsStore) EditTodo(ctx context.Context, id string, e db.Todo
 	return row, nil
 }
 
+func (s *legacyFindingsStore) DeleteTodo(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.todos[id]; !ok {
+		return db.ErrTodoNotFound
+	}
+	delete(s.todos, id)
+	delete(s.sups, id)
+	return nil
+}
+
 type legacyFindingsDevices struct {
 	*devices.Devices
 	hub *readonlyFollowupHub
@@ -149,6 +160,15 @@ func patchTodoDone(t *testing.T, s *assistant.Service, id string) (int, string) 
 	t.Helper()
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPatch, "/api/v1/todos/"+id, strings.NewReader(`{"done":true}`))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(assistant.RoleHeader, "full")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	return w.Code, w.Body.String()
+}
+
+func deleteTodoStatus(t *testing.T, s *assistant.Service, id string) (int, string) {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/api/v1/todos/"+id, nil)
 	req.Header.Set(assistant.RoleHeader, "full")
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, req)
@@ -277,6 +297,12 @@ func TestLegacyZeroInvestigationFindingsCloseAndRead(t *testing.T) {
 		if err != nil || patched.DoneAt == nil {
 			t.Fatalf("PATCH done=true did not persist DoneAt: row=%+v err=%v", patched, err)
 		}
+		if status, body := deleteTodoStatus(t, fx.s, "todo_patch_legacy"); status != http.StatusOK {
+			t.Fatalf("DELETE legacy zero todo status=%d want=200 body=%s", status, body)
+		}
+		if _, err := store.GetTodo(t.Context(), "todo_patch_legacy"); err == nil {
+			t.Fatalf("expected legacy zero todo to be removed by DELETE")
+		}
 	})
 
 	t.Run("real_and_partial_reports_stay_fail_closed", func(t *testing.T) {
@@ -295,6 +321,7 @@ func TestLegacyZeroInvestigationFindingsCloseAndRead(t *testing.T) {
 			{"v0_with_reported_at", `{"version":0,"round":0,"reported_at":"` + reportedAt + `","items":null}`, true, "Review the current investigation"},
 			{"v0_with_worker", `{"version":0,"round":0,"worker":{"machine_id":"box","session_id":"w1"},"items":null}`, true, "Review the current investigation"},
 			{"v0_with_items", `{"version":0,"round":0,"items":` + itemJSON + `}`, true, "Review the current investigation"},
+			{"v0_with_items_empty_initialized", `{"version":0,"round":0,"items":[]}`, true, "Review the current investigation"},
 			{"v0_with_stale", `{"version":0,"round":0,"stale":true,"items":null}`, true, "Review the current investigation"},
 			{"v0_with_round", `{"version":0,"round":1,"items":null}`, true, "Review the current investigation"},
 			{"v0_with_confirmed", `{"version":0,"confirmed":1,"round":0,"items":null}`, true, "Review the current investigation"},
@@ -440,8 +467,8 @@ func TestLegacyZeroInvestigationFindingsCloseAndRead(t *testing.T) {
 					break
 				}
 			}
-			if !strings.Contains(saved, `"version":0`) || !strings.Contains(saved, `"required":true`) {
-				t.Fatalf("new multi_issue_report supervision row missing version:0 / required:true: %s", saved)
+			if !strings.Contains(saved, `"version":0`) || !strings.Contains(saved, `"required":true`) || !strings.Contains(saved, `"items":[]`) {
+				t.Fatalf("new multi_issue_report supervision row missing version:0 / required:true / items:[]: %s", saved)
 			}
 
 			accept := fx.tool("conv1", "task_review", map[string]any{
@@ -580,6 +607,170 @@ func TestLegacyZeroInvestigationFindingsCloseAndRead(t *testing.T) {
 			}
 		})
 
+		checkRollback := func(t *testing.T, readonly bool) {
+			ctx := t.Context()
+			fx, store := newLegacyFindingsFixture(t)
+			// A writable plan waits for approval when the originating turn is unknown.
+			fx.hub.setConvItems("conv1", proto.Item{Role: "user", Kind: proto.KindText, Text: "Audit rollback safety."})
+			planRes := fx.tool("conv1", "task_plan", map[string]any{"tasks": []map[string]any{{
+				"title":              "Audit rollback safety",
+				"goal":               "Classify all rollback hazards",
+				"role":               "worker",
+				"machine":            "box",
+				"cwd":                "/code/app",
+				"workspace":          "none",
+				"why":                "box has the repo",
+				"prompt":             "Audit rollback paths and report every issue.",
+				"done_when":          []string{"Rollback audit reported"},
+				"readonly":           readonly,
+				"multi_issue_report": true,
+			}}})
+			if planRes.IsError {
+				t.Fatalf("task_plan multi_issue_report failed: %+v", planRes)
+			}
+
+			var todoID, sessionID string
+			waitWorkspaceCond(t, "rollback multi_issue_report todo and linked agent", func() bool {
+				todos, err := store.ListTodos(ctx)
+				if err != nil {
+					return false
+				}
+				for _, td := range todos {
+					if td.Title != "Audit rollback safety" {
+						continue
+					}
+					agents, err := store.ListAllTodoAgents(ctx)
+					if err != nil {
+						return false
+					}
+					for _, a := range agents {
+						if a.TodoID == td.ID && a.ReleasedAt == nil && a.DismissedAt == nil {
+							todoID = td.ID
+							sessionID = a.SessionID
+							return true
+						}
+					}
+				}
+				return false
+			})
+
+			var stages map[string]struct {
+				Readonly bool `json:"readonly"`
+			}
+			if _, err := store.Setting(ctx, db.TodoStagesKey, &stages); err != nil || stages[todoID].Readonly != readonly {
+				t.Fatalf("stored readonly = %v, want %v (err=%v)", stages[todoID].Readonly, readonly, err)
+			}
+
+			// Simulate a pre-#35997 hub that does not know the "required" JSON field:
+			// decoding and re-marshaling drops "required" while keeping non-nil "items": [].
+			type pre35997Investigation struct {
+				Version    uint64            `json:"version"`
+				Confirmed  uint64            `json:"confirmed,omitempty"`
+				Round      int               `json:"round"`
+				Stale      bool              `json:"stale,omitempty"`
+				ReportedAt time.Time         `json:"reported_at,omitzero"`
+				Items      []json.RawMessage `json:"items"`
+				Rejections json.RawMessage   `json:"closeout_rejections,omitempty"`
+			}
+			storedSupervision := func() db.TodoSupervisionRow {
+				t.Helper()
+				reads := dispositionReviewTxReads{store.dispositionTestStore}
+				row, ok, err := reads.TodoSupervisionForReview(ctx, todoID)
+				if err != nil || !ok {
+					t.Fatalf("missing supervision for %s: %v", todoID, err)
+				}
+				return row
+			}
+			sup := storedSupervision()
+			if !strings.Contains(string(sup.InvestigationFindings), `"required":true`) {
+				t.Fatalf("missing opt-in before rollback: %s", sup.InvestigationFindings)
+			}
+			var oldHub pre35997Investigation
+			if err := json.Unmarshal(sup.InvestigationFindings, &oldHub); err != nil {
+				t.Fatalf("pre-#35997 unmarshal failed: %v (raw=%s)", err, sup.InvestigationFindings)
+			}
+			if oldHub.Version != 0 || oldHub.Confirmed != 0 || oldHub.Round != 0 || oldHub.Stale ||
+				!oldHub.ReportedAt.IsZero() || oldHub.Items == nil || len(oldHub.Items) != 0 {
+				t.Fatalf("expected only empty items to mark the opt-in after rollback, raw=%s", sup.InvestigationFindings)
+			}
+			rewritten, err := json.Marshal(oldHub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(rewritten), `"required"`) || !strings.Contains(string(rewritten), `"items":[]`) {
+				t.Fatalf("simulated rollback payload unexpected: %s", rewritten)
+			}
+			sup.InvestigationFindings = rewritten
+			if err := store.PutTodoSupervision(ctx, sup); err != nil {
+				t.Fatal(err)
+			}
+
+			// Upgrade/reload a fresh service from the store carrying the rolled-back row.
+			fx.s = newServiceWithStore(t, fx, store)
+			fx.hub.setSessions("box", proto.Session{SessionID: sessionID, MachineID: "box", Status: proto.StatusWorking, Agent: "claude"})
+
+			if got := fx.tool("conv1", "todo_get", map[string]any{"id": todoID}); got.IsError || !strings.Contains(got.Content[0].Text, "investigation_findings:") {
+				t.Fatalf("todo_get hid rollback-preserved investigation_findings: %+v", got)
+			}
+			if accept := fx.tool("conv1", "task_review", map[string]any{
+				"todo_id": todoID,
+				"verdict": "accepted",
+				"note":    "Attempt close after rollback round-trip.",
+				"checks":  []map[string]any{{"criterion": "Rollback audit reported", "met": true, "evidence": "none"}},
+			}); !accept.IsError || !strings.Contains(accept.Content[0].Text, "Review the current investigation") {
+				t.Fatalf("accepted after rollback round-trip expected refusal, got: %+v", accept)
+			}
+			if status, body := patchTodoDone(t, fx.s, todoID); status != http.StatusConflict {
+				t.Fatalf("PATCH done=true after rollback round-trip status=%d want=409 body=%s", status, body)
+			}
+			if cancel := fx.tool("conv1", "task_review", map[string]any{
+				"todo_id": todoID,
+				"verdict": "cancelled",
+				"note":    "Attempt live-worker cancel after rollback round-trip.",
+			}); !cancel.IsError || !strings.Contains(cancel.Content[0].Text, "Review the current investigation") {
+				t.Fatalf("cancelled with live worker after rollback round-trip expected refusal, got: %+v", cancel)
+			}
+			fx.hub.setSessions("box", proto.Session{SessionID: sessionID, MachineID: "box", Archived: true, Agent: "claude"})
+			if park := fx.tool("conv1", "task_review", legacyParkArgs(todoID)); !park.IsError || !strings.Contains(park.Content[0].Text, "Review the current investigation") {
+				t.Fatalf("parked after rollback round-trip expected refusal, got: %+v", park)
+			}
+			if complete := fx.tool("conv1", "todo_complete", map[string]any{"id": todoID}); !complete.IsError || !strings.Contains(complete.Content[0].Text, "Review the current investigation") {
+				t.Fatalf("todo_complete after rollback round-trip expected refusal, got: %+v", complete)
+			}
+			if row, err := store.GetTodo(ctx, todoID); err != nil || row.DoneAt != nil {
+				t.Fatalf("expected open todo after refused closeout, got row=%+v err=%v", row, err)
+			}
+
+			// Submitting a clean v1 report recovers and allows acceptance.
+			rep := callAgentTool(t, fx.s, "box", sessionID, "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"Rollback audit clean","findings":[]}`))
+			if rep.IsError {
+				t.Fatalf("worker report_to_supervisor(empty) failed: %+v", rep)
+			}
+			var recovered pre35997Investigation
+			raw := storedSupervision().InvestigationFindings
+			if err := json.Unmarshal(raw, &recovered); err != nil || recovered.Version != 1 || recovered.Confirmed != 1 || recovered.Stale {
+				t.Fatalf("expected a confirmed v1 report, got %s (err=%v)", raw, err)
+			}
+			acceptAfter := fx.tool("conv1", "task_review", map[string]any{
+				"todo_id": todoID,
+				"verdict": "accepted",
+				"note":    "Close after clean v1 report.",
+				"checks":  []map[string]any{{"criterion": "Rollback audit reported", "met": true, "evidence": "Rollback audit clean"}},
+			})
+			if acceptAfter.IsError {
+				t.Fatalf("accepted after clean report failed: %+v", acceptAfter)
+			}
+			if row, err := store.GetTodo(ctx, todoID); err != nil || row.DoneAt == nil {
+				t.Fatalf("expected closed todo after clean report, got row=%+v err=%v", row, err)
+			}
+		}
+		t.Run("multi_issue_report_survives_pre_35997_rollback_round_trip", func(t *testing.T) {
+			checkRollback(t, true)
+		})
+		t.Run("multi_issue_report_without_readonly_survives_pre_35997_rollback_round_trip", func(t *testing.T) {
+			checkRollback(t, false)
+		})
+
 		t.Run("readonly_task_with_legacy_rejections_still_requires_findings", func(t *testing.T) {
 			fx, store := newLegacyFindingsFixture(t)
 			id := "todo_readonly_legacy_rejections"
@@ -696,6 +887,14 @@ func TestLegacyZeroInvestigationFindingsCloseAndRead(t *testing.T) {
 					if !park.IsError || !strings.Contains(park.Content[0].Text, "Review the current investigation") {
 						t.Fatalf("task_review parked expected refusal, got: %+v", park)
 					}
+
+					delStatus, delBody := deleteTodoStatus(t, fx.s, patchID)
+					if delStatus != http.StatusConflict || !strings.Contains(delBody, "Review the current investigation") {
+						t.Fatalf("DELETE corrupt todo status=%d want=409 body=%s", delStatus, delBody)
+					}
+					if _, err := store.GetTodo(ctx, patchID); err != nil {
+						t.Fatalf("corrupt todo was deleted despite guard: err=%v", err)
+					}
 				})
 			}
 		})
@@ -796,6 +995,10 @@ func TestLegacyZeroInvestigationFindingsCloseAndRead(t *testing.T) {
 			if status != http.StatusConflict {
 				t.Fatalf("post-reload PATCH done=true status=%d want=409 body=%s", status, body)
 			}
+			delStatus, delBody := deleteTodoStatus(t, fx.s, id)
+			if delStatus != http.StatusConflict {
+				t.Fatalf("post-reload DELETE status=%d want=409 body=%s", delStatus, delBody)
+			}
 			if row, err := store.GetTodo(ctx, id); err != nil || row.DoneAt != nil {
 				t.Fatalf("reloaded corrupt todo should stay open, got row=%+v err=%v", row, err)
 			}
@@ -879,6 +1082,12 @@ func TestLegacyZeroInvestigationFindingsCloseAndRead(t *testing.T) {
 				if _, err := store.LinkTodoAgentWithSource(ctx, id, "box", worker, "Worker", "/code/app", "claude", "", "", "", now); err != nil {
 					t.Fatal(err)
 				}
+				if got := fx.tool("conv1", "todo_get", map[string]any{"id": id}); got.IsError {
+					t.Fatalf("todo_get before recovery failed: %+v", got)
+				}
+				if delStatus, delBody := deleteTodoStatus(t, fx.s, id); delStatus != http.StatusConflict {
+					t.Fatalf("DELETE before recovery status=%d want=409 body=%s", delStatus, delBody)
+				}
 
 				res := callAgentTool(t, fx.s, "box", worker, "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"No issues found","findings":[]}`))
 				if res.IsError {
@@ -909,6 +1118,12 @@ func TestLegacyZeroInvestigationFindingsCloseAndRead(t *testing.T) {
 				}
 				if row, err := store.GetTodo(ctx, id); err != nil || row.DoneAt == nil {
 					t.Fatalf("expected recovered empty todo to close, got row=%+v err=%v", row, err)
+				}
+				if delStatus, delBody := deleteTodoStatus(t, fx.s, id); delStatus != http.StatusOK {
+					t.Fatalf("DELETE after clean v1 recovery status=%d want=200 body=%s", delStatus, delBody)
+				}
+				if _, err := store.GetTodo(ctx, id); err == nil {
+					t.Fatalf("expected recovered todo to be removed after DELETE")
 				}
 			})
 		})

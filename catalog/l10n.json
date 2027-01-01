@@ -2,7 +2,7 @@
   "feishu-oncall": {
     "en": {
       "name": "Feishu On-Call",
-      "description": "Route Feishu incidents to Persona, review evidence and deliver follow-up cards.",
+      "description": "Triage alerts and requests that mention the bot in Feishu groups. Track each incident and share findings and key evidence in a card in the original chat.",
       "tags": [
         "Feishu",
         "On-call",
@@ -11,7 +11,7 @@
     },
     "ja": {
       "name": "Feishu オンコール",
-      "description": "Feishu のアラートを Persona に送り、調査結果を確認してカードで返信します。",
+      "description": "Feishu グループのアラートやボット宛てのメンションを受け取り、問題ごとに調査の進捗を追跡します。調査結果と主な根拠は元のグループにカードで共有できます。",
       "tags": [
         "Feishu",
         "オンコール",
@@ -21,16 +21,16 @@
   },
   "rsi-collect": {
     "en": {
-      "name": "RSI Collect",
-      "description": "Archive troubleshooting logs from selected group chats after redacting credentials.",
+      "name": "Trace Collector",
+      "description": "Collect troubleshooting traces from selected group chats, including messages and tool calls. Redact detected credentials and archive traces on demand or on a schedule for later review.",
       "tags": [
         "Troubleshooting",
         "Archives"
       ]
     },
     "ja": {
-      "name": "RSI Collect",
-      "description": "選択したグループチャットの調査ログから認証情報を除いてアーカイブします。",
+      "name": "トレース収集ツール",
+      "description": "指定したグループの会話やツール呼び出しなど、調査の記録を収集します。検出した認証情報をマスクし、振り返りのために手動または定期的に保存できます。",
       "tags": [
         "トラブルシューティング",
         "アーカイブ"
@@ -422,6 +422,28 @@
         "記事",
         "英語",
         "テック"
+      ]
+    }
+  },
+  "artifacts": {
+    "en": {
+      "name": "Artifacts",
+      "description": "A panel beside a conversation with the files that conversation made (documents, spreadsheets, images, PDFs, web pages, archives), without source edits and build logs. Each conversation lists only its own: what a dispatched Agent made is in that Agent's session. Search, pinning, time-based folding, and safe inline preview for local Markdown, text, tables, and images. Original files are never modified or deleted.",
+      "tags": [
+        "Artifacts",
+        "Files",
+        "Preview",
+        "Sessions"
+      ]
+    },
+    "ja": {
+      "name": "成果物",
+      "description": "会話の横に、その会話で作られた成果物（ドキュメント、表計算、画像、PDF、Web ページ、アーカイブなど）を一覧表示し、ソースコードの変更や作業ログを除外します。各会話には自分の成果物だけが並び、委任した Agent が作ったものはその Agent の会話にあります。検索、ピン留め、時期ごとの折りたたみ、hub ローカルの Markdown・テキスト・表・画像の安全なプレビューに対応します。元のファイルは一切変更・削除しません。",
+      "tags": [
+        "成果物",
+        "ファイル",
+        "プレビュー",
+        "会話"
       ]
     }
   },
@@ -1301,6 +1323,26 @@
       ]
     }
   },
+  "meeting-times": {
+    "en": {
+      "name": "Meeting Times",
+      "description": "Find shared time across cities, check a proposed start and prepare a private calendar file. Uses only the schedules you provide.",
+      "tags": [
+        "Meetings",
+        "Time zones",
+        "Planning"
+      ]
+    },
+    "ja": {
+      "name": "時差を考慮した日程調整",
+      "description": "指定した予定から都市間で共通の空き時間を探し、候補を確認して非公開のカレンダーファイルを作成します。",
+      "tags": [
+        "会議",
+        "タイムゾーン",
+        "日程調整"
+      ]
+    }
+  },
   "memos": {
     "en": {
       "name": "Memos Notes",
@@ -1830,14 +1872,14 @@
   "custom-looks": {
     "en": {
       "name": "Custom Looks",
-      "description": "Six custom assistant looks to make Persona your own. After installing, pick one in Settings › Looks.",
+      "description": "Seven custom assistant looks to make Persona your own, including Milk Frog with NWVERSE tiers and Apple Watch pet. After installing, pick one in Settings › Looks.",
       "tags": [
         "Looks"
       ]
     },
     "ja": {
       "name": "カスタムルック",
-      "description": "Persona を自分好みにする6種類のオリジナルアシスタントルックです。インストール後、設定 › ルックから選べます。",
+      "description": "Persona を自分好みにする7種類のオリジナルアシスタントルックです（NWVERSE ランクと Apple Watch ペット対応のミルクカエルを含む）。インストール後、設定 › ルックから選べます。",
       "tags": [
         "ルック"
       ]
@@ -3069,6 +3111,26 @@
       ]
     }
   },
+  "direction-workspace": {
+    "en": {
+      "name": "Direction workspace",
+      "description": "Keep a brief, decisions and selected files for each direction. Review suggestions and choose what to share.",
+      "tags": [
+        "Planning",
+        "Decisions",
+        "Handoffs"
+      ]
+    },
+    "ja": {
+      "name": "方針ワークスペース",
+      "description": "方針ごとに概要、決定事項、選んだファイルを整理します。提案を確認し、共有する内容を選べます。",
+      "tags": [
+        "計画",
+        "決定事項",
+        "引き継ぎ"
+      ]
+    }
+  },
   "model-vitals": {
     "en": {
       "name": "Model Vitals",
@@ -3090,6 +3152,116 @@
         "推論",
         "ツール",
         "モデル"
+      ]
+    }
+  },
+  "hub-backup": {
+    "en": {
+      "name": "Hub Backup",
+      "description": "Run scheduled and on-demand Persona Hub backups directly inside the extension (verified PostgreSQL dumps, hardlinked ~/.persona snapshots, optional off-site SSH rsync, retention pruning) with live status, redacted logs, and Inbox alerts; also supports external mode for persona_backup.py and systemd units.",
+      "tags": [
+        "Backup",
+        "Operations",
+        "Alerts"
+      ]
+    },
+    "ja": {
+      "name": "Hub バックアップ",
+      "description": "拡張機能内で Persona Hub の定期・手動バックアップ（PostgreSQL 検証付きダンプ、~/.persona ハードリンクスナップショット、任意の SSH オフサイト同期、世代管理）を直接実行し、マスク済みログや異常時の受信トレイ通知を提供します。persona_backup.py や systemd と連携する外部モードにも対応します。",
+      "tags": [
+        "バックアップ",
+        "運用",
+        "アラート"
+      ]
+    }
+  },
+  "project-hub": {
+    "en": {
+      "name": "Project Hub",
+      "description": "Coordinate multi-session projects on a causal evolution topology board with a sandbox-safe leader drawer, two-tier causal/inferred edges, time-budgeted Feishu/Lark minutes sync, and controlled KB write-back.",
+      "tags": [
+        "Project Management",
+        "Topology",
+        "Workspace",
+        "Automation"
+      ]
+    },
+    "ja": {
+      "name": "プロジェクトワークベンチ",
+      "description": "サンドボックス安全なリーダー会話ドロワー、全体の因果トポロジー可視化、因果/推論の二層エッジ、Feishu/Lark 議事録の時間予算付き同期、制御された KB 書き戻しを備えたプロジェクト推進ワークベンチです。",
+      "tags": [
+        "プロジェクト管理",
+        "因果トポロジー",
+        "ワークスペース",
+        "自動化"
+      ]
+    }
+  },
+  "doubao-asr": {
+    "en": {
+      "name": "Doubao ASR",
+      "description": "Transcribe meetings, dictation and audio files through the non-official private speech endpoint used by the Doubao IME Android client. Audio is sent to Doubao servers; the built-in fixed client identifier is not an account or device secret. No official stability is promised; for personal learning and local use only.",
+      "tags": [
+        "Speech",
+        "Transcription",
+        "Doubao"
+      ]
+    },
+    "ja": {
+      "name": "Doubao ASR",
+      "description": "Doubao IME Android クライアントが使う非公式のプライベート音声エンドポイントで、会議・音声入力・音声ファイルを文字起こしします。音声は Doubao サーバーへ送信されます。内蔵の固定クライアント ID はアカウントや端末の秘密情報ではありません。公式の安定性保証はなく、個人の学習・ローカル利用のみを目的とします。",
+      "tags": [
+        "音声",
+        "文字起こし",
+        "Doubao"
+      ]
+    }
+  },
+  "catbus": {
+    "en": {
+      "name": "catbus: Drive Any Platform",
+      "description": "Drive any platform from Persona or your agents with one CLI and unified JSON. Search, read, download, publish, comment, react, message, watch live chats, check tickets, and more across RedNote, Douyin, TikTok, Bilibili, Kuaishou, Weibo, Xianyu, Taobao, JD, X, YouTube, 12306, Maoyan, Jimeng, M-Team, Discord, and more as new platforms land. Install catbus-cli (https://github.com/cv-cat/catbus) and sign in locally (~/.catbus/ is never read); destructive CLI commands emit CONFIRM_REQUIRED unless -y is passed; most platforms use unofficial web protocols.",
+      "tags": [
+        "CLI",
+        "Every Platform",
+        "RedNote",
+        "Bilibili",
+        "Douyin",
+        "Search",
+        "Publish"
+      ]
+    },
+    "ja": {
+      "name": "catbus：あらゆるプラットフォームを操作",
+      "description": "1 つの CLI と統一 JSON であらゆるプラットフォームを操作。小紅書・Douyin・TikTok・Bilibili・快手・Weibo・閑魚・淘宝・京東・X・YouTube・12306・猫眼・即夢・M-Team・Discord などで、検索・閲覧・ダウンロード・投稿・コメント・いいね・DM・ライブ監視・チケット照会などを一貫して実行できます（対応プラットフォームは随時拡大）。端末に catbus-cli（https://github.com/cv-cat/catbus）を導入しローカル端末でログインして利用します（~/.catbus/ は読みません）。破壊的操作は CLI が CONFIRM_REQUIRED を返します。",
+      "tags": [
+        "CLI",
+        "全プラットフォーム",
+        "小紅書",
+        "Bilibili",
+        "Douyin",
+        "検索",
+        "投稿"
+      ]
+    }
+  },
+  "demo-recorder": {
+    "en": {
+      "name": "Demo Recorder",
+      "description": "Record web page walkthroughs, at desktop or phone width, as short captioned videos. Write the steps and record them in the background with one command: no window opens and your signed-in browser is never used. Afterwards it lists text that may be private and makes a contact sheet to check. Needs Chromium or Chrome on the computer, and can download one.",
+      "tags": [
+        "Development",
+        "Video",
+        "Demo"
+      ]
+    },
+    "ja": {
+      "name": "デモ録画",
+      "description": "Web ページの操作を、デスクトップ幅でもスマートフォン幅でも、字幕付きの短い動画に録画します。手順を書けば、コマンド一つでバックグラウンド録画できます。ウィンドウは開かず、ログイン済みのブラウザーも使いません。録画後は機密の可能性がある文字を一覧にし、確認用の一覧画像を作ります。Chromium または Chrome が必要で、なければダウンロードできます。",
+      "tags": [
+        "開発",
+        "動画",
+        "デモ"
       ]
     }
   }

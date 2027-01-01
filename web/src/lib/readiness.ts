@@ -6,10 +6,11 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { api, ApiError, credentialOwner, errorText, invalidateInFlightGets, isAbort, onCredentialChange, pastHub, subscribeCredentialOwner } from "./api";
-import { isMainFirstScreenPending, whenFirstMessages } from "./first-screen-gate";
+import { isMainFirstScreenPending, whenStartupSidebar } from "./first-screen-gate";
 import { onManagerChoice, shownManager } from "./manager-choice";
 import { navigate } from "./router";
 import { getState, hubHas, useStore } from "./store";
+import type * as Help from "./turn-error-help";
 
 export const READINESS_FEATURE = "assistant_readiness";
 export const READINESS_PATH = "/assistant/readiness";
@@ -166,13 +167,21 @@ export const PROVIDERS_PATH = "/settings?tab=models#settings-providers";
 /** Settings › Models › By use, at the model configuration (the main chat's use is its first row). */
 export const MODEL_CONFIG_PATH = "/settings?tab=models#settings-model-config";
 
+/** Whether `launcher` names a custom/configured provider rather than the built-in default `claude` CLI. */
+function customProviderLauncher(launcher?: string): string | undefined {
+  const trimmed = launcher?.trim();
+  return trimmed && trimmed.toLowerCase() !== "claude" ? trimmed : undefined;
+}
+
 /**
  * What a button does: a help topic to open in place (add_computer too: the page that owns `onHelp` opens the add flow
- * instead where the hub has it), or done here (a page opened, a check run). `launcher` is the step's, for "Change the key";
+ * instead where the hub has it), or done here (a page opened, a check run). `launcher` is the step's, for "Change the key"
+ * or fixing an existing custom provider; `code` drops the launcher when the step itself says it is missing (`claude_missing`,
+ * `launcher_missing`) so "Connect a model" opens the Add Provider wizard instead of a 404 detail dialog.
  * `onConfirm` opens the confirm screen of a computer waiting to be confirmed (without it: the machines page);
  * `onPickModel` opens the chat's own model panel for `pick_model`, false when it has none.
  */
-export function runAction(id: string, o: { launcher?: string; onHelp: (topic: HelpTopic) => void; onConfirm?: () => void; onPickModel?: () => boolean }): void {
+export function runAction(id: string, o: { launcher?: string; code?: string; onHelp: (topic: HelpTopic) => void; onConfirm?: () => void; onPickModel?: () => boolean }): void {
   switch (id) {
     case "add_computer":
     case "wake_computer":
@@ -181,10 +190,14 @@ export function runAction(id: string, o: { launcher?: string; onHelp: (topic: He
       return o.onHelp(id);
     case "confirm_computer":
       return o.onConfirm ? o.onConfirm() : navigate("/machines");
-    case "connect_model":
-      return navigate(providersPath(o.launcher?.trim() || undefined));
+    case "connect_model": {
+      // Built-in `claude` has no editable API key (and returns 404 when uninstalled), and missing-launcher steps
+      // explicitly mean the launcher is absent; both open the Add Provider wizard (`?add=1`).
+      const target = o.code === "claude_missing" || o.code === "launcher_missing" ? undefined : customProviderLauncher(o.launcher);
+      return navigate(providersPath(target));
+    }
     case "edit_provider":
-      return navigate(o.launcher ? providersPath(o.launcher) : PROVIDERS_PATH);
+      return navigate(o.launcher?.trim() ? providersPath(o.launcher.trim()) : PROVIDERS_PATH);
     case "main_chat_model": // the Main chat purpose of the model configuration: pick one of the machine's launchers
       return navigate(MODEL_CONFIG_PATH);
     case "pick_model": // a model the chat can't run (turnErrorFix): another one in its own panel, never a new provider
@@ -261,40 +274,33 @@ export interface TurnFix {
   restore?: { label: string; run: () => void };
 }
 
-/** A turn that ended on a model error the user must fix: the card's title and its button (4.4 "Model error"). A model
+/** The codes with a fix. Until its words are in, a card with one of them offers no Retry, so that its button never changes
+ *  under the pointer. */
+export const TURN_FIX_CODES: ReadonlySet<string> = new Set(["not_logged_in", "auth_failed", "model_route", "tool_search_unsupported", "safeguards", "upstream_invalid_argument"]);
+
+/** A turn that ended on a model error the user must fix: the card's words and its button (4.4 "Model error"). A model
  *  the chat can't run is fixed by picking another one for it (`pick_model`), not by adding a provider; a gateway that
- *  refused on-demand tool loading gets a retry, in words that promise nothing more: a current node sends that gateway
- *  every tool from then on, an older one does not, and the card can't tell which runs the chat. */
-export function turnErrorFix(code: string | undefined, launcher?: string): TurnFix | null {
+ *  refused on-demand tool loading gets a retry. `help` has the words (lib/turn-error-help.ts), which come after the first
+ *  screen (views/after-paint.tsx turnErrorHelp): no fix without them. */
+export function turnErrorFix(code: string | undefined, launcher: string | undefined, help: typeof Help | undefined): TurnFix | null {
   const name = launcher?.trim() || undefined;
-  const title = (key: string) => name ? `${name} · ${t(key)}` : t(key);
+  const words = help?.turnErrorWords(code, name);
+  if (!words) return null;
   switch (code) {
     case "not_logged_in":
-      // The built-in Claude launcher has its own sign-in path. Another launcher gets guidance naming it, and without
-      // launcher metadata the card must not assume Claude Code (#10918; keeps #9366's words for `claude`).
-      if (name && name.toLowerCase() !== "claude") {
-        return { title: title("lib-readiness.turn_not_logged_in_other"), detail: t("lib-readiness.turn_not_logged_in_other_detail", { launcher: name }), action: "connect_model", launcher: name };
-      }
-      if (!name) {
-        return { title: t("lib-readiness.turn_not_logged_in_other"), detail: t("lib-readiness.turn_not_logged_in_generic_detail"), action: "connect_model" };
-      }
-      return { title: title("lib-readiness.turn_not_logged_in"), detail: t("lib-readiness.turn_not_logged_in_detail"), action: "connect_model", launcher: name };
+      return { ...words, action: "connect_model", launcher: name };
     case "auth_failed":
-      return { title: title("lib-readiness.turn_auth_failed"), detail: t("lib-readiness.turn_auth_failed_detail"), action: "edit_provider", launcher: name };
+      return { ...words, action: "edit_provider", launcher: name };
     case "model_route":
-      return { title: title("lib-readiness.turn_model_route"), detail: t("lib-readiness.turn_model_route_detail"), action: "pick_model", launcher: name };
+      return { ...words, action: "pick_model", launcher: name };
     case "tool_search_unsupported":
-      return { title: t("lib-readiness.turn_tool_search_unsupported"), detail: t("lib-readiness.turn_tool_search_unsupported_detail"), action: "retry" };
+      return { ...words, action: "retry" };
     case "safeguards":
-    case "upstream_invalid_argument": {
+    case "upstream_invalid_argument":
       // The model service refused one request with its bare generic 400: nothing to set up, and no tier continues it by
       // itself. Another model for this chat (its own panel), or simply another try; never model_route's card.
-      // A safeguards refusal (#38992) is the same choice, but its other try sends the message again. No model is named.
-      const resend = code === "safeguards";
-      return { title: title(resend ? "lib-api-errors.safeguards" : "lib-readiness.turn_upstream_invalid_argument"),
-        detail: t(resend ? "lib-readiness.turn_safeguards_detail" : "lib-readiness.turn_upstream_invalid_argument_detail"),
-        action: "pick_model", launcher: name, label: t("lib-readiness.turn_upstream_invalid_argument_switch"), retry: true, resend };
-    }
+      // A safeguards refusal (#38992) is the same choice, but its other try sends the message again.
+      return { ...words, action: "pick_model", launcher: name, retry: true, resend: code === "safeguards" };
   }
   return null;
 }
@@ -557,7 +563,7 @@ export function useReadiness(enabled = true): { readiness: Readiness | null; pro
     const scopeOnly = prev.current.mounted && prev.current.scope !== scope && prev.current.machines === machines;
     prev.current = { scope, machines, mounted: true };
     if (!supported) return;
-    return whenFirstMessages(() => { void refreshReadiness(scopeOnly ? {} : { force: true }); });
+    return whenStartupSidebar(() => { void refreshReadiness(scopeOnly ? {} : { force: true }); });
   }, [supported, machines, scope]);
   useEffect(() => {
     if (!supported) return;

@@ -11,12 +11,12 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 )
 
-// A track whose template is space has a directory of its own (#13472): tracks/<slug> on the assistant's machine,
-// prepared with its first SPACE.md and the space baseline, only on a node that keeps track directories; the health
-// space and the assistant's own are prepared as before.
+// A track whose template is space has its own directory (#13472): tracks/<slug> with its first SPACE.md and baseline,
+// only on a node keeping track directories; the health space and the assistant's own are prepared as before.
 func TestSpaceTrackPrepare(t *testing.T) {
 	ctx := context.Background()
 	s, f := spaceTrackService(t)
+	newClaimedHealthExt(s) // #38749: the Health directory is prepared only while Health is on
 	if got := s.spaceTracks(ctx); len(got) != 1 || got[0] != "qa-plain" {
 		t.Fatalf("space tracks = %v, want qa-plain only", got)
 	}
@@ -109,19 +109,19 @@ func TestSpaceClaudeMDRules(t *testing.T) {
 	}
 }
 
-func TestSpaceClaudeMDRequiresValidGeneralProfile(t *testing.T) {
+func TestSpaceClaudeMDExcludesPrivateNotesAcrossProfiles(t *testing.T) {
 	f := healthHub()
 	f.hello.OwnerNotes = "private notes sentinel"
 	s := newTestService(t, f)
 	e := trackEntry{Slug: "team", DirName: "tracks/team"}
 	for _, tc := range []struct {
 		domain, mode string
-		want         bool
 	}{
-		{"", "", false}, {"work", "", false}, {"invalid", "", false}, {"general", "broken", false}, {"general", "", true},
+		{"", ""}, {"work", ""}, {"invalid", ""}, {"general", "broken"}, {"general", ""},
 	} {
 		e.Config.Domain, e.Config.Context = tc.domain, tc.mode
-		if strings.Contains(s.spaceClaudeMD(t.Context(), "server", e, false), f.hello.OwnerNotes) != tc.want {
+		full, guide := s.spaceClaudeMD(t.Context(), "server", e, false), s.spaceClaudeMD(t.Context(), "server", e, true)
+		if strings.Contains(full, f.hello.OwnerNotes) || strings.Contains(guide, f.hello.OwnerNotes) {
 			t.Fatalf("unexpected notes visibility for %+v", tc)
 		}
 	}

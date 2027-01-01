@@ -7,6 +7,7 @@ import { isExecutionProviderId } from "./execution-id";
 import { isAgyAccount } from "./agy-account-group";
 import type { LauncherQuotaAnswer, QuotaPoolSummary } from "./quota";
 import { useStore } from "./store";
+import { antigravityPoolFamily } from "./usage-pools";
 import { canonicalUsageProvider, liveAccounts, remainingPercent, tightestRemaining, useUsageWindows, type UsageAccount, type UsageWindow } from "./usage-windows";
 
 export interface QuotaLauncher {
@@ -49,20 +50,7 @@ export function localLauncherProvider(id: string, launcher?: QuotaLauncher): str
 
 const WEEKLY_LABEL_RE = /^(?:7d|1w)$|week|周|週/i;
 
-type AntigravityPoolFamily = "gemini" | "claude_gpt";
-
-/** Maps an Antigravity model ID or per-model pool label to its quota pool family. */
-export function antigravityPoolFamily(value: string | undefined): AntigravityPoolFamily | undefined {
-  const s = value?.trim().toLowerCase() ?? "";
-  if (!s) return undefined;
-  if (s.includes("gemini")) return "gemini";
-  if (/(?:claude|opus|sonnet|haiku|fable|gpt|chatgpt|openai|anthropic|third[\s_-]*party)/i.test(s) || /(?:^|[\s/_-])o[134](?:$|[\s/_-]|-mini|-pro)/i.test(s)) {
-    return "claude_gpt";
-  }
-  return undefined;
-}
-
-function canonicalLocalProvider(provider: string): string {
+export function canonicalLocalProvider(provider: string): string {
   const canonical = canonicalUsageProvider(provider);
   return canonical === "antigravity-desktop" ? "antigravity" : canonical;
 }

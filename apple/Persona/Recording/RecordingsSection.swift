@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 #if os(iOS)
 import AVFoundation
@@ -117,7 +118,7 @@ struct RecordingsSection: View {
             var name: String?
             if !ref.isEmpty {
                 let listed = (try? await api.currentAssistantSettings().plugins()) ?? []
-                name = MeetingTranscriptionSettings.service(ref, choices: MeetingTranscriptionSettings.choices(listed))
+                name = MeetingTranscriptionSettings.service(ref, choices: MeetingTranscriptionSettings.choices(listed, selected: ref))
             }
             transcriptionService = name
             // The meeting page's Talk line names it too.
@@ -885,6 +886,7 @@ struct RecordingsPage: View {
 
     var body: some View {
         page
+            .devScreen("recording")
             .themedPage()
             #if os(iOS)
             .navigationTitle(MeetingWords.place)

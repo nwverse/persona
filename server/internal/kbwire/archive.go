@@ -28,7 +28,7 @@ type SourceChat struct {
 	Collapsed bool `json:"collapsed,omitempty"`
 	// Done: the owner marked it done.
 	Done      bool      `json:"done,omitempty"`
-	UpdatedAt time.Time `json:"updated_at,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
 	// State is where the conversation stands at the source, as the source records it: ChatOpen, ChatMerged (a pull
 	// request merged) or ChatClosed; "" when the source has no such state or does not report it. It is a fact, not
 	// the owner's Done flag, and the selection does not read it. StateAt is when it got there (zero: unknown).
@@ -49,7 +49,13 @@ func ChatEnded(state string) bool { return state == ChatMerged || state == ChatC
 
 type SourceMessage = history.SourceMessage
 type SourceSenderType = history.SourceSenderType
+type SourceAuthorType = history.SourceAuthorType
 
 const SourceSenderUser = history.SourceSenderUser
 const SourceSenderBot = history.SourceSenderBot
 const SourceSenderAgent = history.SourceSenderAgent
+
+const SourceAuthorHuman = history.SourceAuthorHuman
+const SourceAuthorBot = history.SourceAuthorBot
+const SourceAuthorApp = history.SourceAuthorApp
+const SourceAuthorAgentOnBehalf = history.SourceAuthorAgentOnBehalf

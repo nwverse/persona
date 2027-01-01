@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/url"
 	"slices"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 )
 
 func TestExternalSourceRoutesRequireFullCredentials(t *testing.T) {
@@ -30,8 +32,8 @@ func TestExternalSourceRoutesRequireFullCredentials(t *testing.T) {
 			t.Errorf("%s grants extension scope %q", pattern, scope)
 		}
 		method, path, _ := strings.Cut(pattern, " ")
-		for _, role := range []string{roleAnswer, roleLink, rolePeer, roleLinkPair, rolePeerPair} {
-			if allowed(principal{Role: role}, method, strings.ReplaceAll(path, "{id}", "fixture")) {
+		for _, role := range []string{roleAnswer, roleLink, federation.RolePeer, roleLinkPair, federation.RolePeerPair} {
+			if httpauth.Allowed(role, method, strings.ReplaceAll(path, "{id}", "fixture")) {
 				t.Errorf("%s can call %s", role, pattern)
 			}
 		}
@@ -102,8 +104,8 @@ func TestExternalWatchesRoutesRequireFullCredentialsAndRelayToSelectedManager(t 
 			t.Errorf("%s grants extension scope %q", pattern, scope)
 		}
 		method, path, _ := strings.Cut(pattern, " ")
-		for _, role := range []string{roleAnswer, roleLink, rolePeer, roleLinkPair, rolePeerPair} {
-			if allowed(principal{Role: role}, method, strings.ReplaceAll(path, "{id}", "watch_1")) {
+		for _, role := range []string{roleAnswer, roleLink, federation.RolePeer, roleLinkPair, federation.RolePeerPair} {
+			if httpauth.Allowed(role, method, strings.ReplaceAll(path, "{id}", "watch_1")) {
 				t.Errorf("%s can call %s", role, pattern)
 			}
 		}

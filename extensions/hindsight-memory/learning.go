@@ -14,6 +14,8 @@ import (
 )
 
 type retainRequest struct {
+	Epoch         string   `json:"epoch,omitempty"`
+	EpochSegments []string `json:"epoch_segments,omitempty"`
 	fromRPC       bool
 	legacyProject string
 	Project       string `json:"project,omitempty"`
@@ -35,6 +37,12 @@ var categoryPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
 func (p retainRequest) validate() error {
 	if (p.Project != "" && !validCoordinate(p.Project)) || (p.Topic != "" && !validCoordinate(p.Topic)) || !p.Source.valid() || !p.Scope.valid() || !validVisibility(p.Visibility) || len(p.Categories) > 8 || strings.TrimSpace(p.Content) == "" || len(p.Content) > 1<<20 || len(p.Context) > 4096 {
 		return invalid("Retain requires a versioned source, explicit scope, visibility, categories, and bounded content.")
+	}
+	if p.Epoch != "" && (!validCoordinate(p.Epoch) || p.Source.Segment == "") {
+		return invalid("Invalid source epoch.")
+	}
+	if len(p.EpochSegments) > 0 && (p.Epoch == "" || slices.ContainsFunc(p.EpochSegments, func(segment string) bool { return !validCoordinate(segment) })) {
+		return invalid("Invalid source epoch or snapshot.")
 	}
 	// A nil category list means the caller did not classify the source.
 	if p.Categories == nil {
@@ -180,32 +188,37 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 	p.OperationID = ""
 	async := p.Async
 	p.Async = false
-	if p.fromRPC {
-		p = b.normalizeRetain(p, key, id)
-	}
-	fingerprint := digest(p)
-	if saved, ok := b.state.Receipts[key]; ok && saved.Result.Status == "failed" {
-		if saved.Fingerprint != fingerprint || saved.Scope != p.Scope || saved.Visibility != p.Visibility {
-			return receipt{}, errConflict
+	normalize := func() (retainRequest, string) {
+		req := p
+		if req.fromRPC {
+			// An older host omitted snapshot fields. Preserve its in-flight
+			// fingerprint when the same operation is retried after an upgrade.
+			if req.Epoch != "" {
+				legacy := req
+				legacy.Epoch, legacy.EpochSegments = "", nil
+				legacy = b.normalizeRetain(legacy, key, id)
+				fp := digest(legacy)
+				if b.state.Receipts[key].Fingerprint == fp || b.state.Intent != nil && b.state.Intent.ID == key && b.state.Intent.Fingerprint == fp {
+					req = legacy
+				}
+			}
+			req = b.normalizeRetain(req, key, id)
 		}
-		delete(b.state.Receipts, key)
+		return req, digest(req)
 	}
+	norm, fingerprint := normalize()
 	if saved, ok := b.state.Receipts[key]; ok && saved.Result.Status == "submitted" {
-		if saved.Fingerprint != fingerprint || saved.Scope != p.Scope || saved.Visibility != p.Visibility {
+		if saved.Fingerprint != fingerprint || saved.Scope != norm.Scope || saved.Visibility != norm.Visibility {
 			return receipt{}, errConflict
 		}
 		return b.pollSubmission(ctx, saved)
-	}
-	for _, other := range b.state.Receipts {
-		if other.Result.Status == "submitted" && other.Result.DocumentID == id {
-			return receipt{}, errBusy
-		}
 	}
 	if in := b.state.Intent; in != nil {
 		if in.Kind != "retain" {
 			return receipt{}, errBusy
 		}
 		retry := in.ID == key && in.Fingerprint == fingerprint
+		inCopy := *in
 		b.release()
 		retryable, err := b.reconcileRetainUnlocked(ctx, retry)
 		if err != nil {
@@ -217,7 +230,7 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 					return receipt{}, err
 				}
 			} else if retry {
-				return b.pending("retain_operation"), nil
+				return b.pendingFor(&inCopy, "retain_operation"), nil
 			} else {
 				return receipt{}, errBusy
 			}
@@ -227,8 +240,29 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 				return receipt{}, err
 			}
 		}
+		// Recompute against the freshly locked ledger after releasing the lock
+		// for reconciliation so concurrent submissions or failed retries cannot
+		// bypass guards or resurrect a stale failed receipt.
+		norm, fingerprint = normalize()
+		if cur := b.state.Intent; cur != nil && (cur.Kind != "retain" || cur.ID != key || cur.Fingerprint != fingerprint) {
+			return receipt{}, errBusy
+		}
+		if saved, ok := b.state.Receipts[key]; ok && saved.Result.Status == "submitted" {
+			if saved.Fingerprint != fingerprint || saved.Scope != norm.Scope || saved.Visibility != norm.Visibility {
+				return receipt{}, errConflict
+			}
+			return b.pollSubmission(ctx, saved)
+		}
 	}
-	d := documentRecord{Project: p.Project, Topic: p.Topic, Source: p.Source, Scope: p.Scope, Visibility: p.Visibility, Categories: p.Categories, Digest: fingerprint, ContentHash: fmt.Sprintf("%x", sha256.Sum256([]byte(p.Content)))}
+	p = norm
+	clearFailed := false
+	if saved, ok := b.state.Receipts[key]; ok && saved.Result.Status == "failed" {
+		if saved.Fingerprint != fingerprint || saved.Scope != p.Scope || saved.Visibility != p.Visibility {
+			return receipt{}, errConflict
+		}
+		clearFailed = true
+	}
+	d := documentRecord{DocumentOnly: b.client.documentOnly, SourceScoped: true, Epoch: p.Epoch, Project: p.Project, Topic: p.Topic, Source: p.Source, Scope: p.Scope, Visibility: p.Visibility, Categories: p.Categories, Digest: fingerprint, ContentHash: fmt.Sprintf("%x", sha256.Sum256([]byte(p.Content)))}
 	old, exists := b.state.Documents[id]
 	if exists && p.fromRPC && old.Digest != fingerprint && old.equivalentRevision(d) {
 		// Use the original identity even for a new operation key. A key bound
@@ -244,11 +278,31 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 		old.Source.Revision == p.Source.Revision && old.Digest != fingerprint) {
 		return receipt{}, errConflict
 	}
+	if clearFailed {
+		delete(b.state.Receipts, key)
+	}
 	if r, replay, err := b.previous(key, fingerprint, p.Scope, p.Visibility); replay || err != nil {
 		return r, err
 	}
+	// A superseded document cannot be resurrected at the same revision via a
+	// fresh operation ID; only a strictly newer revision may replace a non-epoch
+	// summary, while retired epochs remain permanently fenced.
+	if exists && old.Superseded && d.Source.Revision <= old.Source.Revision {
+		return receipt{}, errConflict
+	}
+	// A segment belongs to one generation. A retry may return its old
+	// receipt above, but a new operation cannot erase its retirement fence.
+	if (old.Epoch != "" && (old.Superseded || old.Epoch != d.Epoch)) || b.state.retiredEpoch(d) {
+		return receipt{}, errConflict
+	}
+	for _, other := range b.state.Receipts {
+		if other.Result.Status == "submitted" && other.Result.DocumentID == id {
+			return receipt{}, errBusy
+		}
+	}
 	if b.state.Intent == nil {
 		d.Operations = old.Operations
+		b.state.noteSnapshot(d, p.EpochSegments)
 		if err := b.begin(&intent{Kind: "retain", ID: key, Fingerprint: fingerprint, Scope: p.Scope, Visibility: p.Visibility, DocumentID: id, Document: &d, ProviderID: operationUUID(rand.Text())}); err != nil {
 			return receipt{}, err
 		}
@@ -257,29 +311,47 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 		// Replay with a different host operation ID still consumes no new work.
 		return b.finish(receipt{DocumentID: id, Revision: d.Source.Revision, Verified: []string{"revision_already_applied"}})
 	}
+	expected := *b.state.Intent
 	b.release()
 	if err := b.ensureCreated(ctx); err != nil {
-		return b.pending("bank_create"), nil
+		if b.state.Rebuild {
+			return b.pendingFor(&expected, "bank_create"), nil
+		}
+		if b.state.Intent == nil || b.state.Intent.ID != expected.ID || b.state.Intent.Fingerprint != expected.Fingerprint {
+			return receipt{}, errBusy
+		}
+		return b.pendingFor(&expected, "bank_create"), nil
+	}
+	// Revalidate the persisted intent under the ledger lock and keep the lock
+	// across the submission. A concurrent purge or reconcile must not abandon
+	// the intent while the provider write is in flight and then let the late
+	// request recreate a deleted document.
+	if err := b.acquire(ctx); err != nil {
+		return receipt{}, err
+	}
+	if r, replay, err := b.previous(key, fingerprint, p.Scope, p.Visibility); replay || err != nil {
+		b.release()
+		return r, err
 	}
 	in := b.state.Intent
-	if in == nil || in.Document == nil || in.DocumentID != id {
+	if in == nil || in.Kind != "retain" {
+		b.release()
+		return receipt{}, errBusy
+	}
+	if in.Document == nil || in.DocumentID != id || in.ProviderID == "" {
+		b.release()
 		return receipt{}, stateError()
 	}
 	if !in.Submitting {
-		if err := b.update(ctx, func() error {
-			in := b.state.Intent
-			if in == nil || in.Kind != "retain" || in.ID != key || in.Fingerprint != fingerprint {
-				return errBusy
-			}
-			in.Submitting = true
-			return b.save()
-		}); err != nil {
+		in.Submitting = true
+		if err := b.save(); err != nil {
+			b.release()
 			return receipt{}, err
 		}
-		in = b.state.Intent
 	}
+	expected = *in
 	d = *in.Document
-	item := map[string]any{"content": p.Content, "document_id": id, "update_mode": "replace", "metadata": d.metadata(), "tags": d.tags(), "observation_scopes": "combined"}
+	item := map[string]any{"content": p.Content, "document_id": id, "update_mode": "replace", "metadata": d.metadata(), "tags": d.tags(), "observation_scopes": [][]string{d.observationTags()}}
 	if p.Context != "" {
 		item["context"] = p.Context
 	}
@@ -297,15 +369,16 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 	// Persist one UUID per attempt so a lost acknowledgement can be retried
 	// idempotently and a confirmed failure can be submitted as new work.
 	err = b.client.request(ctx, http.MethodPost, b.path+"/memories", map[string]any{"items": []any{item}, "async": true, "operation_id": in.ProviderID}, &submitted)
+	b.release()
 	if err != nil || !submitted.Success || submitted.BankID != b.id || submitted.OperationID != in.ProviderID || len(submitted.OperationIDs) > 1 {
-		return b.pending("retain_submission"), nil
+		return b.pendingFor(&expected, "retain_submission"), nil
 	}
 	if async {
-		return b.saveSubmission(ctx, in)
+		return b.saveSubmission(ctx, &expected)
 	}
-	op, err := b.client.waitOperation(ctx, b.path, in.ProviderID)
+	op, err := b.client.waitOperation(ctx, b.path, expected.ProviderID)
 	if err != nil {
-		return b.pending("retain_operation"), nil
+		return b.pendingFor(&expected, "retain_operation"), nil
 	}
 	return b.finishRetain(ctx, op)
 }
@@ -399,12 +472,12 @@ func (b *bank) abandonRetain(op providerOperation) error {
 
 func (b *bank) finishRetain(ctx context.Context, op providerOperation) (receipt, error) {
 	in := b.state.Intent
-	if in.Document == nil || in.DocumentID != in.Document.Source.documentID() {
+	if in == nil || in.Document == nil || in.DocumentID != in.Document.Source.documentID() {
 		return receipt{}, stateError()
 	}
 	d := *in.Document
 	if _, err := b.readDocument(ctx, d); err != nil {
-		return b.pending("document_readback"), nil
+		return b.pendingFor(in, "document_readback"), nil
 	}
 	var result receipt
 	err := b.update(ctx, func() error {
@@ -443,18 +516,6 @@ func appendOperations(previous []string, op providerOperation) []string {
 	return ids
 }
 
-type reflectRequest struct {
-	partition
-	OperationID string `json:"operation_id"`
-	ModelID     string `json:"model_id"`
-	Scope       scope  `json:"scope"`
-	Visibility  string `json:"visibility"`
-	Revision    uint64 `json:"revision"`
-	Expected    uint64 `json:"expected_revision"`
-	Name        string `json:"name"`
-	Query       string `json:"query"`
-}
-
 type providerModel struct {
 	ID        string   `json:"id"`
 	BankID    string   `json:"bank_id"`
@@ -468,105 +529,4 @@ type providerModel struct {
 
 func (m modelRecord) tags() []string {
 	return []string{managedTag, m.Scope.tag(), visibilityTag(m.Visibility)}
-}
-
-func (b *bank) readModel(ctx context.Context, m modelRecord) (providerModel, error) {
-	var model providerModel
-	err := b.client.request(ctx, http.MethodGet, b.path+"/mental-models/"+m.ID, nil, &model)
-	if err == nil && (model.ID != m.ID || model.BankID != b.id || !hasTags(model.Tags, m.tags()) || model.Refreshed == "") {
-		err = errConflict
-	}
-	return model, err
-}
-
-func (e *engine) reflect(ctx context.Context, p reflectRequest) (receipt, error) {
-	if !validCoordinate(p.ModelID) || !p.Scope.valid() || !validVisibility(p.Visibility) || p.Revision == 0 || p.Revision <= p.Expected || strings.TrimSpace(p.Query) == "" || len(p.Query) > 4096 || strings.TrimSpace(p.Name) == "" || len(p.Name) > 256 {
-		return receipt{}, invalid("Reflect requires a model, query, scope, visibility, and expected revision.")
-	}
-	ctx, cancel := e.deadline(ctx)
-	defer cancel()
-	b, err := e.openBank(ctx, p.partition, true)
-	if err != nil {
-		return receipt{}, err
-	}
-	defer b.close()
-	id := "model-" + digest(p.ModelID)
-	key := p.OperationID
-	p.OperationID = ""
-	fingerprint := digest(p)
-	if r, replay, err := b.previous(key, fingerprint, p.Scope, p.Visibility); replay || err != nil {
-		return r, err
-	}
-	old, exists := b.state.Models[id]
-	definition := digest([]string{p.Name, p.Query})
-	if old.Revision != p.Expected || (exists && (old.Scope != p.Scope || old.Visibility != p.Visibility || old.Digest != definition)) {
-		return receipt{}, errConflict
-	}
-	hasSource := false
-	for _, doc := range b.state.Documents {
-		if doc.committed() && doc.Scope == p.Scope && doc.Visibility == p.Visibility {
-			hasSource = true
-			break
-		}
-	}
-	if !hasSource || !b.state.Created {
-		return receipt{}, errDenied
-	}
-	m := modelRecord{ID: id, Scope: p.Scope, Visibility: p.Visibility, Revision: p.Revision, Digest: definition, Generation: b.state.Generation, Operations: old.Operations}
-	if b.state.Intent == nil {
-		if err := b.begin(&intent{Kind: "reflect", ID: key, Fingerprint: fingerprint, Scope: p.Scope, Visibility: p.Visibility, Model: &m}); err != nil {
-			return receipt{}, err
-		}
-	}
-	in := b.state.Intent
-	if !in.Submitting {
-		// Let prior extraction and consolidation finish before the model
-		// captures its source watermark.
-		if err := b.drain(ctx); err != nil {
-			return b.pending("drain_operations"), nil
-		}
-		in.Submitting = true
-		if err := b.save(); err != nil {
-			return receipt{}, err
-		}
-		var response struct {
-			OperationID string `json:"operation_id"`
-		}
-		if exists {
-			err = b.client.request(ctx, http.MethodPost, b.path+"/mental-models/"+id+"/refresh", map[string]string{"mode": "full"}, &response)
-		} else {
-			err = b.client.request(ctx, http.MethodPost, b.path+"/mental-models", map[string]any{"id": id, "name": p.Name, "source_query": p.Query, "tags": m.tags(), "max_tokens": 512, "trigger": map[string]any{"tags_match": "all_strict", "mode": "full", "budget": "low", "fact_types": []string{"world", "experience"}, "exclude_mental_models": true, "refresh_after_consolidation": false}}, &response)
-		}
-		if err != nil || !providerIDPattern.MatchString(response.OperationID) {
-			// Create/refresh has no client operation ID. Do not repeat an
-			// ambiguous submission, which could race a later edit or purge.
-			b.state.Rebuild = true
-			if err := b.save(); err != nil {
-				return receipt{}, err
-			}
-			return b.pending("unconfirmed_model_submission"), nil
-		}
-		b.state.Intent.ProviderID = response.OperationID
-		if err := b.save(); err != nil {
-			return receipt{}, err
-		}
-	}
-	if in.ProviderID == "" {
-		b.state.Rebuild = true
-		if err := b.save(); err != nil {
-			return receipt{}, err
-		}
-		return b.pending("unconfirmed_model_submission"), nil
-	}
-	op, err := b.client.waitOperation(ctx, b.path, in.ProviderID)
-	if err != nil {
-		return b.pending("model_operation"), nil
-	}
-	model, err := b.readModel(ctx, m)
-	if err != nil || model.Name != p.Name || model.Query != p.Query {
-		return b.pending("model_readback"), nil
-	}
-	m.Operations = appendOperations(old.Operations, op)
-	b.state.Models[id] = m
-	return b.finish(receipt{ModelID: id, Revision: m.Revision, ProviderOperation: in.ProviderID, Verified: []string{"operation_completed", "model_readback"}})
 }

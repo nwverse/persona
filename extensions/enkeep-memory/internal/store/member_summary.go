@@ -867,10 +867,10 @@ func buildOverviewMemberSummary(st *State, hot map[string]bool, root *entry.Entr
 				}
 			}
 			isCorrViol := (x.Facet == entry.Interaction || x.Facet == entry.Tools) &&
-				(strings.EqualFold(x.Type, "correction") || entry.FastHotDay(x) != "")
+				st.EntryIsCorrectionForCount(x)
 			if isCorrViol {
 				for _, ev := range xEvs {
-					if ev.Day == "" || entry.IsExcludedOwnerQuoteAllowSeed(ev, st.QuoteHint(ev.Ref), entry.ProfileDefault) {
+					if ev.Day == "" || entry.IsExcludedOwnerQuoteAllowSeed(ev, st.QuoteHint(ev.Ref), entry.ProfileDefault) || !st.EntryCorrectionForEvidence(x, ev) {
 						continue
 					}
 					corrRefs[ev.Ref+"@"+ev.Day] = true
@@ -965,7 +965,7 @@ func buildLedgerMemberSummary(st *State, hot map[string]bool, root *entry.Entry,
 				continue
 			}
 			isCorr := (m.Facet == entry.Interaction || m.Facet == entry.Tools) &&
-				(strings.EqualFold(m.Type, "correction") || entry.FastHotDay(m) != "")
+				st.EntryIsCorrectionForCount(m)
 			seenLeafKey := map[string]bool{}
 			for _, ev := range st.EntryEvidence(m) {
 				if !entry.IsOwnerQuote(ev, st.QuoteHint(ev.Ref), entry.ProfileDefault) {
@@ -991,7 +991,7 @@ func buildLedgerMemberSummary(st *State, hot map[string]bool, root *entry.Entry,
 					Workspace: strings.TrimSpace(ev.Workspace),
 					QuoteRef:  ev.QuoteRef,
 					QuoteHash: qh,
-					IsCorr:    isCorr,
+					IsCorr:    isCorr && st.EntryCorrectionForEvidence(m, ev),
 				})
 			}
 		}
@@ -1061,16 +1061,8 @@ func buildAbstractHydrateSummary(st *State, hot map[string]bool, root *entry.Ent
 		if dp := summaryDayPrefix(m.Last); dp != "" {
 			days[dp] = true
 		}
-		for _, w := range m.ObservedUserWeeks {
-			if w != "" {
-				weeks[w] = true
-			}
-		}
-		for _, sc := range m.ObservedSceneTypes {
-			if sc != "" {
-				scenes[sc] = true
-			}
-		}
+		// Recompute cold-member weeks and scenes strictly from evidence under current QuoteHints
+		// rather than copying potentially stale cold ObservedUserWeeks/ObservedSceneTypes.
 		recordedDomainEv := false
 		for _, ev := range st.EntryEvidence(m) {
 			if dp := summaryDayPrefix(ev.Day); dp != "" {

@@ -14,7 +14,6 @@ import (
 
 // Accounting thresholds.
 const (
-	PromoteActiveMinDays     = 2  // extracted rules auto-promote proposed -> active at >= 2 distinct days
 	RecentViolationDays      = 14 // rolling window (inclusive) for RecentViol14d
 	PromoteHardRecentViol    = 2  // RecentViol14d >= 2 triggers rule_promote_hard / rule_sharpen
 	PromoteHardTotalViol     = 3  // ViolationCount >= 3 across >= 2 days also triggers rule_promote_hard
@@ -58,6 +57,12 @@ type ObservationEvent struct {
 
 	// v0.6 provenance and safety metadata (all optional; zero values preserve legacy caller compatibility).
 	Source             string                 // S1..S13 evidence source code
+	EvidenceRef        string                 // exact backing evidence Ref (may differ from normalized Scene)
+	EvidenceDay        string                 // exact backing evidence Day (YYYY-MM-DD, when from a backing row)
+	EvidenceUnmatched  bool                   // true when no backing row matched the current sighting scope
+	Speaker            string                 // per-message speaker label on the backing evidence row
+	Era                string                 // evidence era on the backing evidence row (e.g. "history")
+	Ch                 entry.Channel          // evidence channel on the backing evidence row (e.g. ChannelASR)
 	SessionClass       entry.SessionClass     // direct_human | coding_agent | dispatched_task | meta_dev | scheduled
 	Authority          entry.SpeakerAuthority // direct_self_statement | direct_self_correction | ...
 	Role               string                 // user | assistant | ...
@@ -179,6 +184,31 @@ func (s *State) isPromoteHardBlocked(r *LedgerRule, st *store.State, evMemClass 
 	return false, ""
 }
 
+// mergeStricterSessionHint merges caller-provided and store-resolved session
+// hints fail-closed: any untrusted session class, legacy revocation, persona
+// dispatch, relay/origin taint, or weak task/todo Cwd on either side wins.
+func mergeStricterSessionHint(caller, stHint entry.SessionQuoteHint) entry.SessionQuoteHint {
+	out := caller
+	switch {
+	case stHint.SessionClass.IsUntrusted():
+		out.SessionClass = stHint.SessionClass
+	case !out.SessionClass.IsUntrusted() && stHint.StickyBy == entry.ReasonRevokedUnverifiedLegacy:
+		out.SessionClass = ""
+	case !out.SessionClass.Valid() && stHint.SessionClass.Valid():
+		out.SessionClass = stHint.SessionClass
+	}
+	out.ByPersona = out.ByPersona || stHint.ByPersona
+	out.FirstMsgOrigin = entry.StrongerFirstMsgOrigin(out.FirstMsgOrigin, stHint.FirstMsgOrigin)
+	out.FirstMsgRelay = entry.StrongerFirstMsgRelay(out.FirstMsgRelay, stHint.FirstMsgRelay)
+	if stHint.StickyBy == entry.ReasonRevokedUnverifiedLegacy || out.StickyBy == "" {
+		out.StickyBy = stHint.StickyBy
+	}
+	if entry.HasWeakTaskTodoPath(stHint.Cwd) || out.Cwd == "" {
+		out.Cwd = stHint.Cwd
+	}
+	return out
+}
+
 func resolveExplicitHardCueProposal(st *store.State, hydrateEntry *entry.Entry, ev ObservationEvent) (string, bool) {
 	if hydrateEntry != nil && !isRootEntryInStore(st, hydrateEntry) {
 		return "", false
@@ -197,16 +227,21 @@ func resolveExplicitHardCueProposal(st *store.State, hydrateEntry *entry.Entry, 
 		if ev.explicitHardCueVerified {
 			return q, true
 		}
+		evRef := strings.TrimSpace(ev.EvidenceRef)
+		if evRef == "" {
+			evRef = strings.TrimSpace(ev.Scene)
+		}
 		hint := ev.SessionHint
-		if st != nil && strings.TrimSpace(ev.Scene) != "" {
-			if stHint := st.QuoteHint(ev.Scene); stHint != (entry.SessionQuoteHint{}) {
-				hint = stHint
-			}
+		if st != nil && evRef != "" {
+			hint = mergeStricterSessionHint(hint, st.QuoteHint(evRef))
 		}
 		eRow := entry.Evidence{
 			Source:       ev.Source,
-			Ref:          ev.Scene,
+			Ref:          evRef,
 			Day:          ev.Day,
+			Speaker:      ev.Speaker,
+			Era:          ev.Era,
+			Ch:           ev.Ch,
 			Who:          ev.Who,
 			Role:         ev.Role,
 			Reported:     ev.Reported,
@@ -230,16 +265,21 @@ func resolveExplicitHardCueProposal(st *store.State, hydrateEntry *entry.Entry, 
 	if q == "" {
 		return "", false
 	}
+	evRef := strings.TrimSpace(ev.EvidenceRef)
+	if evRef == "" {
+		evRef = strings.TrimSpace(ev.Scene)
+	}
 	hint := ev.SessionHint
-	if st != nil && strings.TrimSpace(ev.Scene) != "" {
-		if stHint := st.QuoteHint(ev.Scene); stHint != (entry.SessionQuoteHint{}) {
-			hint = stHint
-		}
+	if st != nil && evRef != "" {
+		hint = mergeStricterSessionHint(hint, st.QuoteHint(evRef))
 	}
 	eRow := entry.Evidence{
 		Source:       ev.Source,
-		Ref:          ev.Scene,
+		Ref:          evRef,
 		Day:          ev.Day,
+		Speaker:      ev.Speaker,
+		Era:          ev.Era,
+		Ch:           ev.Ch,
 		Who:          ev.Who,
 		Role:         ev.Role,
 		Reported:     ev.Reported,
@@ -292,6 +332,11 @@ func resolveObservationPermissionPolarity(existing, text, hint string) string {
 func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.Entry, ev ObservationEvent, asOfDay string, pol Policy) AccountResult {
 	var res AccountResult
 	if s == nil {
+		return res
+	}
+	// Daily, weekly and replay callers share this boundary. A summary or dispatch
+	// can be context, but cannot register a new occurrence of a personal rule.
+	if ev.Authority == entry.AuthAutomatedDispatch || ev.Source == entry.SrcMemory || strings.HasPrefix(ev.EvidenceRef, "memory/") {
 		return res
 	}
 	s.init()
@@ -365,6 +410,7 @@ func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.
 		}
 		if existing != nil {
 			existing.Status = StatusRetired
+			existing.PendingPortraitRestore = nil
 			res.RuleID = existing.ID
 		} else {
 			res.RuleID = candRuleID
@@ -378,6 +424,7 @@ func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.
 	if r != nil {
 		if s.IsRuleTombstoned(r) {
 			r.Status = StatusRetired
+			r.PendingPortraitRestore = nil
 			res.RuleID = r.ID
 			res.Tombstoned = true
 			return res
@@ -436,7 +483,7 @@ func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.
 		if !r.UserEdited && r.Exception == "" && strings.TrimSpace(ev.Exception) != "" {
 			r.Exception = strings.TrimSpace(ev.Exception)
 		}
-		if !r.UserEdited && r.CompactText == "" && strings.TrimSpace(ev.CompactText) != "" {
+		if !r.UserEdited && !isSupervisorOwned(r) && r.CompactText == "" && strings.TrimSpace(ev.CompactText) != "" {
 			r.CompactText = strings.TrimSpace(ev.CompactText)
 		}
 		if !r.UserEdited && strings.TrimSpace(r.Situation) == "" && strings.TrimSpace(ev.Situation) != "" {
@@ -452,15 +499,18 @@ func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.
 		}
 		// A user-confirmed seed or direct user confirmation upgrades a matched proposed/active rule.
 		if origin == OriginSeedConfirmed || origin == OriginUserAuthored || ev.UserConfirmed {
-			if r.Status == StatusProposed || r.Status == StatusDemoted {
+			supervisorOwned := isSupervisorOwned(r)
+			if !supervisorOwned && (r.Status == StatusProposed || r.Status == StatusDemoted) {
 				r.Status = StatusActive
 				res.Promoted = true
 			}
-			if ev.Hard && r.Status != StatusHard {
+			if !supervisorOwned && ev.Hard && r.Status != StatusHard {
 				r.Status = StatusHard
 				res.Promoted = true
 			}
-			applyAuthorityMetadata(r, origin, ev.Hard, ev.UserConfirmed, day)
+			if !supervisorOwned {
+				applyAuthorityMetadata(r, origin, ev.Hard, ev.UserConfirmed, day)
+			}
 		}
 		if ev.GuardrailExempt && r.Kind == KindGuardrail {
 			applyGuardrailAndSensitivity(r, true, ev.Categories, ev.OriginSpace)
@@ -497,12 +547,62 @@ func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.
 		}
 		r.CounterEvents = appendSighting(r.CounterEvents, SightingEvent{ID: cid, Day: day, Quote: clipRunes(ev.Quote, 140)})
 	case RelViolation:
+		// Compute verified direct provenance and canonical sighting day FIRST so
+		// CanonicalSightingID, resolveLegacySightingID, violationKeyOwner,
+		// ViolationDays, LastViolationAt, and ViolationEvents stay aligned on
+		// the exact backing row's date and redacted-safe quote.
+		resolvedQuote := ev.Quote
+		if st != nil && resolvedQuote != "" {
+			resolvedQuote = st.QuoteOf(entry.Evidence{Quote: resolvedQuote})
+		}
+		verifiedDirect := false
+		if !ev.EvidenceUnmatched && origin != OriginCorroboratedClue &&
+			ev.Who == entry.WhoSelf && strings.EqualFold(strings.TrimSpace(ev.Role), "user") {
+			evRef := strings.TrimSpace(ev.EvidenceRef)
+			if evRef == "" {
+				evRef = scene
+			}
+			evDay := dayPrefix(ev.EvidenceDay)
+			if evDay == "" {
+				evDay = day
+			}
+			hint := ev.SessionHint
+			if st != nil && evRef != "" {
+				hint = mergeStricterSessionHint(hint, st.QuoteHint(evRef))
+			}
+			row := entry.Evidence{
+				Source:       ev.Source,
+				Ref:          evRef,
+				Day:          evDay,
+				Speaker:      ev.Speaker,
+				Era:          ev.Era,
+				Ch:           ev.Ch,
+				Who:          ev.Who,
+				Role:         ev.Role,
+				Reported:     ev.Reported,
+				SessionClass: ev.SessionClass,
+				Authority:    ev.Authority,
+				Quote:        resolvedQuote,
+			}
+			verifiedDirect = entry.IsDirectUserCorrectionEvidenceResolved(row, hint, resolvedQuote, true)
+		}
+		sightingDay := day
+		if verifiedDirect {
+			if evDay := dayPrefix(ev.EvidenceDay); evDay != "" && evDay < sightingDay {
+				sightingDay = evDay
+			}
+		}
+		violEvID := CanonicalSightingID(ev.EntryID, sightingDay, scene)
+		if violEvID == "" {
+			violEvID = syntheticSightingID(r.ID, rel, sightingDay, scene, resolvedQuote, ev.Text)
+		}
+		clippedQuote := clipRunes(resolvedQuote, 140)
 		// A violation is both an evidence sighting showing the rule still applies and a recorded violation.
-		eid := resolveLegacySightingID(r.EvidenceIDs, r.DistinctDays, r.DistinctScenes, baseEntryID, day, scene, evID)
-		vid := resolveLegacySightingID(r.ViolationIDs, r.ViolationDays, r.DistinctScenes, baseEntryID, day, scene, evID)
+		eid := resolveLegacySightingID(r.EvidenceIDs, r.DistinctDays, r.DistinctScenes, baseEntryID, sightingDay, scene, violEvID)
+		vid := resolveLegacySightingID(r.ViolationIDs, r.ViolationDays, r.DistinctScenes, baseEntryID, sightingDay, scene, violEvID)
 		// One correction split into several L0 entries (e.g. a work and a life copy of the same message) carries the
 		// same (day, quote): it is one violation and one evidence sighting, so reuse the stored event's ID for both.
-		if owner := violationKeyOwner(r.ViolationEvents, SightingEvent{ID: vid, Day: day, Quote: clipRunes(ev.Quote, 140)}); owner != "" {
+		if owner := violationKeyOwner(r.ViolationEvents, SightingEvent{ID: vid, Day: sightingDay, Quote: clippedQuote}); owner != "" {
 			vid = owner
 			eid = owner
 		}
@@ -510,24 +610,29 @@ func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.
 		r.EvidenceCount = max(r.EvidenceCount, len(r.EvidenceIDs))
 		r.ViolationIDs = addUnique(r.ViolationIDs, vid)
 		r.ViolationCount = max(r.ViolationCount, len(r.ViolationIDs))
-		if day != "" {
-			r.DistinctDays = addSortedUnique(r.DistinctDays, day)
-			r.ViolationDays = addSortedUnique(r.ViolationDays, day)
-			if r.FirstSeen == "" || day < r.FirstSeen {
-				r.FirstSeen = day
+		if sightingDay != "" {
+			r.DistinctDays = addSortedUnique(r.DistinctDays, sightingDay)
+			r.ViolationDays = addSortedUnique(r.ViolationDays, sightingDay)
+			if r.FirstSeen == "" || sightingDay < r.FirstSeen {
+				r.FirstSeen = sightingDay
 			}
-			if day > r.LastEvidenceAt {
-				r.LastEvidenceAt = day
+			if sightingDay > r.LastEvidenceAt {
+				r.LastEvidenceAt = sightingDay
 			}
-			if day > r.LastViolationAt {
-				r.LastViolationAt = day
+			if sightingDay > r.LastViolationAt {
+				r.LastViolationAt = sightingDay
 			}
 		}
 		if scene != "" {
 			r.DistinctScenes = addSortedUnique(r.DistinctScenes, scene)
 		}
-		r.ViolationEvents = appendSighting(r.ViolationEvents, SightingEvent{ID: vid, Day: day, Quote: clipRunes(ev.Quote, 140)})
-		accumulateEventHydration(r, st.QuoteHintLookup(), ev, day, scene)
+		r.ViolationEvents = appendSighting(r.ViolationEvents, SightingEvent{
+			ID:             vid,
+			Day:            sightingDay,
+			Quote:          clippedQuote,
+			VerifiedDirect: verifiedDirect,
+		})
+		accumulateEventHydration(r, st.QuoteHintLookup(), ev, sightingDay, scene)
 	default: // RelReinforce
 		eid := resolveLegacySightingID(r.EvidenceIDs, r.DistinctDays, r.DistinctScenes, baseEntryID, day, scene, evID)
 		r.EvidenceIDs = addUnique(r.EvidenceIDs, eid)
@@ -667,10 +772,24 @@ func accumulateEventHydration(r *LedgerRule, hints entry.SessionHintLookup, ev O
 	if day != "" {
 		r.HydratedDays = addSortedUnique(r.HydratedDays, day)
 	}
+	if ev.EvidenceUnmatched {
+		return
+	}
+	evRef := strings.TrimSpace(ev.EvidenceRef)
+	if evRef == "" {
+		evRef = scene
+	}
+	evDay := dayPrefix(ev.EvidenceDay)
+	if evDay == "" {
+		evDay = day
+	}
 	obsEv := entry.Evidence{
 		Source:       ev.Source,
-		Ref:          scene,
-		Day:          day,
+		Ref:          evRef,
+		Day:          evDay,
+		Speaker:      ev.Speaker,
+		Era:          ev.Era,
+		Ch:           ev.Ch,
 		Role:         ev.Role,
 		Who:          ev.Who,
 		Reported:     ev.Reported,
@@ -678,15 +797,12 @@ func accumulateEventHydration(r *LedgerRule, hints entry.SessionHintLookup, ev O
 		SessionClass: ev.SessionClass,
 		Workspace:    ev.Workspace,
 	}
-	hint := ev.SessionHint
-	if hint == (entry.SessionQuoteHint{}) {
-		hint = entry.LookupSessionHint(hints, scene)
-	}
+	hint := mergeStricterSessionHint(ev.SessionHint, entry.LookupSessionHint(hints, evRef))
 	if sc := entry.SceneTypeOfEvidenceWithHint(obsEv, hint); sc != "" {
 		r.HydratedSceneTypes = addSortedUnique(r.HydratedSceneTypes, sc)
 	}
 	if entry.IsOwnerQuote(obsEv, hint, entry.ProfileDefault) {
-		if w := entry.ISOWeekOfDay(day); w != "" {
+		if w := entry.ISOWeekOfDay(evDay); w != "" {
 			r.HydratedWeeks = addSortedUnique(r.HydratedWeeks, w)
 		}
 	}
@@ -795,16 +911,55 @@ func syntheticSightingID(ruleID, rel, day, scene, quote, text string) string {
 	return fmt.Sprintf("syn:%s:%s:%s:%s", rel, day, RuleID(KindRule, scene, quote+"|"+text), ruleID)
 }
 
-func appendSighting(events []SightingEvent, ev SightingEvent) []SightingEvent {
+// mergeSightingFields merges incoming ev into dst monotonically without ever
+// downgrading VerifiedDirect or splicing an unverified quote/day onto a verified
+// sighting.
+func mergeSightingFields(dst *SightingEvent, ev SightingEvent) {
+	if dst == nil {
+		return
+	}
+	if dst.VerifiedDirect {
+		if !ev.VerifiedDirect {
+			return
+		}
+		if dst.Day == "" && ev.Day != "" {
+			dst.Day = ev.Day
+		}
+		if ev.Quote != "" && (dst.Quote == "" || (!entry.HasDirectCorrectionCue(dst.Quote) && entry.HasDirectCorrectionCue(ev.Quote))) {
+			dst.Quote = ev.Quote
+		}
+		return
+	}
+	if ev.VerifiedDirect {
+		dst.VerifiedDirect = true
+		if ev.Quote != "" {
+			dst.Quote = ev.Quote
+		}
+		if ev.Day != "" {
+			dst.Day = ev.Day
+		}
+		return
+	}
+	if dst.Quote == "" && ev.Quote != "" {
+		dst.Quote = ev.Quote
+	}
+	if dst.Day == "" && ev.Day != "" {
+		dst.Day = ev.Day
+	}
+}
+
+func appendSightingUnbounded(events []SightingEvent, ev SightingEvent) []SightingEvent {
 	for i := range events {
 		if events[i].ID == ev.ID {
-			if events[i].Quote == "" && ev.Quote != "" {
-				events[i].Quote = ev.Quote
-			}
+			mergeSightingFields(&events[i], ev)
 			return events
 		}
 	}
-	events = append(events, ev)
+	return append(events, ev)
+}
+
+func appendSighting(events []SightingEvent, ev SightingEvent) []SightingEvent {
+	events = appendSightingUnbounded(events, ev)
 	if len(events) > MaxStoredSightings {
 		events = slices.Clone(events[len(events)-MaxStoredSightings:])
 	}
@@ -873,17 +1028,18 @@ func NormalizeViolations(r *LedgerRule) int {
 		return 0
 	}
 	eff := EffectiveViolationCount(r)
-	seen := make(map[string]bool, len(r.ViolationEvents))
+	seenIdx := make(map[string]int, len(r.ViolationEvents))
 	kept := r.ViolationEvents[:0:0]
 	keptIDs := map[string]bool{}
 	var dropped []string
 	for _, ev := range r.ViolationEvents {
 		k := violationEventKey(ev)
-		if seen[k] {
+		if idx, dup := seenIdx[k]; dup {
+			mergeSightingFields(&kept[idx], ev)
 			dropped = append(dropped, ev.ID)
 			continue
 		}
-		seen[k] = true
+		seenIdx[k] = len(kept)
 		kept = append(kept, ev)
 		keptIDs[ev.ID] = true
 	}
@@ -1016,12 +1172,16 @@ func EvaluateCounters(r *LedgerRule, activeDays []string, asOfDay string) (demot
 	if total == 0 || float64(recentCounters) < CounterDemoteMinShare*float64(total) {
 		return false, nil
 	}
-	if r.Status == StatusHard {
+	if r.Status == StatusHard || isSupervisorOwned(r) {
+		title := "主管定过的规矩出现多条反例，是否调整：" + clipRunes(r.EffectiveText(), 42)
+		if r.Status == StatusHard {
+			title = "硬红线规则出现多条反例，是否降级：" + clipRunes(r.EffectiveText(), 42)
+		}
 		return false, &RuleProposal{
 			Kind:   PropRuleReconcile,
 			RuleID: r.ID,
-			Title:  "硬红线规则出现多条反例，是否降级：" + clipRunes(r.EffectiveText(), 42),
-			Detail: fmt.Sprintf("近 %d 活跃日内出现 %d 条反例（占比 %.0f%%），硬规则不会自动退场；过期默认维持生效。",
+			Title:  title,
+			Detail: fmt.Sprintf("近 %d 活跃日内出现 %d 条反例（占比 %.0f%%），硬规则和主管决定的规矩不会自动降级；过期默认维持生效。",
 				CounterDemoteWindowDays, recentCounters, float64(recentCounters)*100/float64(total)),
 			Day: asOfDay,
 		}
@@ -1115,7 +1275,27 @@ func AccountFromEntryWithPolicy(s *State, st *store.State, e *entry.Entry, rel, 
 	return accountFromEntryWithPolicyOpts(s, st, e, rel, asOfDay, pol, true)
 }
 
-func accountFromEntryWithPolicyOpts(s *State, st *store.State, e *entry.Entry, rel, asOfDay string, pol Policy, deriveScenarioTags bool) AccountResult {
+type entryObservationOverride struct {
+	evidence *entry.Evidence
+	quote    string
+	ruleID   string
+	day      string
+}
+
+// AccountEntryToRuleWithPolicy accounts an entry through the normal builder but
+// forces an explicit target instead of text/provenance matching.
+func AccountEntryToRuleWithPolicy(s *State, st *store.State, e *entry.Entry, rel, asOfDay string, pol Policy, ruleID string) AccountResult {
+	return accountFromEntryWithPolicyOpts(s, st, e, rel, asOfDay, pol, true, entryObservationOverride{ruleID: ruleID})
+}
+
+// AccountEvidenceToRuleWithPolicy replays one exact backing evidence row through
+// the same observation builder and forces its ledger target.
+func AccountEvidenceToRuleWithPolicy(s *State, st *store.State, e *entry.Entry, ev entry.Evidence, quote, rel, asOfDay, ruleID string) AccountResult {
+	return accountFromEntryWithPolicyOpts(s, st, e, rel, asOfDay, DefaultPolicy(), true,
+		entryObservationOverride{evidence: &ev, quote: quote, ruleID: ruleID, day: dayPrefix(ev.Day)})
+}
+
+func accountFromEntryWithPolicyOpts(s *State, st *store.State, e *entry.Entry, rel, asOfDay string, pol Policy, deriveScenarioTags bool, overrides ...entryObservationOverride) AccountResult {
 	if s == nil || e == nil || !e.Live() {
 		return AccountResult{}
 	}
@@ -1140,47 +1320,52 @@ func accountFromEntryWithPolicyOpts(s *State, st *store.State, e *entry.Entry, r
 		userConfirmed = false
 	}
 
-	day := dayPrefix(e.Last)
-	scene := ""
-	quote := ""
+	isViolation := (e.Facet == entry.Interaction || e.Facet == entry.Judgement || e.Facet == entry.Workflow || e.Facet == entry.Tools) &&
+		strings.EqualFold(e.Type, "correction")
+	effectiveRel := NormalizeRel(rel)
+	if effectiveRel == "" && isViolation {
+		effectiveRel = RelViolation
+	}
 	var latestEv entry.Evidence
-	foundLatestEv := false
-	evs := st.EntryEvidence(e)
-	for i := len(evs) - 1; i >= 0; i-- {
-		ev := evs[i]
-		if !foundLatestEv && entry.IsOwnerQuote(ev, st.QuoteHint(ev.Ref), entry.ProfileDefault) {
-			latestEv = ev
-			foundLatestEv = true
-		}
-		if day == "" && ev.Day != "" {
-			day = dayPrefix(ev.Day)
-		}
-		if quote == "" {
-			if q := st.QuoteOf(ev); strings.TrimSpace(q) != "" {
-				quote = q
-			}
-		}
-		if scene == "" && ev.Ref != "" {
-			scene = ev.Ref
+	var quote string
+	var override entryObservationOverride
+	if len(overrides) > 0 {
+		override = overrides[0]
+	}
+	if override.evidence != nil {
+		latestEv, quote = *override.evidence, override.quote
+	} else if effectiveRel == RelViolation {
+		latestEv, quote, _ = SelectObservationEvidence(st, e, "", "")
+	} else {
+		var matched bool
+		latestEv, quote, matched = SelectObservationEvidence(st, e, "", dayPrefix(e.Last))
+		if !matched {
+			latestEv, quote, _ = SelectObservationEvidence(st, e, "", "")
 		}
 	}
-	if !foundLatestEv && len(evs) > 0 {
-		latestEv = evs[len(evs)-1]
+	day := dayPrefix(e.Last)
+	if override.day != "" {
+		day = override.day
+	} else if day == "" {
+		day = dayPrefix(latestEv.Day)
 	}
+	datelessMultiRow := st.EntryEvidenceCount(e) > 1 && dayPrefix(latestEv.Day) == "" && dayPrefix(e.Last) != ""
+	scene := strings.TrimSpace(latestEv.Ref)
 	if scope != "global" && scene == "" {
 		scene = scope
 	}
-	isViolation := (e.Facet == entry.Interaction || e.Facet == entry.Judgement || e.Facet == entry.Workflow || e.Facet == entry.Tools) &&
-		strings.EqualFold(e.Type, "correction")
 	hard := (e.Seed != nil && e.Seed.Hard && origin == OriginSeedConfirmed) || e.Pinned
 
 	var scenarioTags []string
 	if deriveScenarioTags {
 		scenarioTags = entry.DeriveEntryScenarioTags(e)
 	}
+	if len(overrides) == 0 {
+		override.ruleID = e.LedgerRef
+	}
 	obs := ObservationEvent{
 		EntryID:            e.ID,
-		LedgerRef:          e.LedgerRef,
+		LedgerRef:          override.ruleID,
 		Rel:                rel,
 		Kind:               kind,
 		Scope:              scope,
@@ -1199,6 +1384,12 @@ func accountFromEntryWithPolicyOpts(s *State, st *store.State, e *entry.Entry, r
 		IsViolation:        isViolation,
 		UserConfirmed:      userConfirmed,
 		Source:             latestEv.Source,
+		EvidenceRef:        latestEv.Ref,
+		EvidenceDay:        dayPrefix(latestEv.Day),
+		EvidenceUnmatched:  datelessMultiRow,
+		Speaker:            latestEv.Speaker,
+		Era:                latestEv.Era,
+		Ch:                 latestEv.Ch,
 		SessionClass:       latestEv.SessionClass,
 		Authority:          latestEv.Authority,
 		Role:               latestEv.Role,
@@ -1213,6 +1404,102 @@ func accountFromEntryWithPolicyOpts(s *State, st *store.State, e *entry.Entry, r
 	}
 	PopulateExplicitHardCue(st, e, &obs)
 	return recordObservationWithPolicy(s, st, e, obs, asOfDay, pol)
+}
+
+// SelectObservationEvidence selects a single self-contained backing evidence row
+// and that exact row's resolved quote from e so provenance fields and Quote are
+// never combined across different rows. When ref or day is non-empty it scopes
+// selection to rows matching (ref, day) and sets matchedScope=true only when at
+// least one row matches that scope.
+func SelectObservationEvidence(st *store.State, e *entry.Entry, ref, day string) (ev entry.Evidence, quote string, matchedScope bool) {
+	if e == nil {
+		return entry.Evidence{}, "", false
+	}
+	evs := st.EntryEvidence(e)
+	if len(evs) == 0 {
+		return entry.Evidence{}, "", false
+	}
+	quoteOf := func(row entry.Evidence) string {
+		if st != nil {
+			return strings.TrimSpace(st.QuoteOf(row))
+		}
+		return strings.TrimSpace(row.Quote)
+	}
+	hintOf := func(rowRef string) entry.SessionQuoteHint {
+		if st != nil {
+			return st.QuoteHint(rowRef)
+		}
+		return entry.SessionQuoteHint{}
+	}
+	pickBest := func(rows []entry.Evidence) (entry.Evidence, string) {
+		// 1. Prefer the row whose own provenance and resolved quote verify as
+		// direct user correction evidence, breaking ties by greatest non-empty
+		// day and then latest index so a backfilled or dateless row never hides
+		// a newer dated verified correction.
+		bestIdx := -1
+		bestDay := ""
+		bestQuote := ""
+		for i := len(rows) - 1; i >= 0; i-- {
+			r := rows[i]
+			q := quoteOf(r)
+			if !entry.IsDirectUserCorrectionEvidenceResolved(r, hintOf(r.Ref), q, true) {
+				continue
+			}
+			rd := dayPrefix(r.Day)
+			if bestIdx == -1 || (rd != "" && (bestDay == "" || rd > bestDay)) {
+				bestIdx = i
+				bestDay = rd
+				bestQuote = q
+			}
+		}
+		if bestIdx >= 0 {
+			return rows[bestIdx], bestQuote
+		}
+		// 2. Otherwise prefer the latest owner quote row that has its own non-empty quote.
+		for i := len(rows) - 1; i >= 0; i-- {
+			r := rows[i]
+			if q := quoteOf(r); q != "" && entry.IsOwnerQuote(r, hintOf(r.Ref), entry.ProfileDefault) {
+				return r, q
+			}
+		}
+		// 3. Otherwise prefer the latest owner quote row with its own (empty) quote,
+		// never borrowing a quote from a different non-owner or untrusted row.
+		for i := len(rows) - 1; i >= 0; i-- {
+			r := rows[i]
+			if entry.IsOwnerQuote(r, hintOf(r.Ref), entry.ProfileDefault) {
+				return r, ""
+			}
+		}
+		// 4. Otherwise fall back to the latest row with a non-empty quote.
+		for i := len(rows) - 1; i >= 0; i-- {
+			r := rows[i]
+			if q := quoteOf(r); q != "" {
+				return r, q
+			}
+		}
+		// 5. Finally return the latest row with empty quote.
+		return rows[len(rows)-1], ""
+	}
+
+	wantRef := strings.TrimSpace(ref)
+	wantDay := dayPrefix(day)
+	if wantRef != "" || wantDay != "" {
+		var scoped []entry.Evidence
+		for _, r := range evs {
+			if (wantRef == "" || strings.TrimSpace(r.Ref) == wantRef) &&
+				(wantDay == "" || dayPrefix(r.Day) == wantDay) {
+				scoped = append(scoped, r)
+			}
+		}
+		if len(scoped) > 0 {
+			chosen, q := pickBest(scoped)
+			return chosen, q, true
+		}
+		chosen, q := pickBest(evs)
+		return chosen, q, false
+	}
+	chosen, q := pickBest(evs)
+	return chosen, q, true
 }
 
 // AbsorbSeed absorbs a seed rule or guardrail into the ledger under the v0.5 two-tier seed protocol:
@@ -1296,6 +1583,9 @@ func entryScopeString(e *entry.Entry) string {
 
 // ConfirmRule promotes a proposed or demoted rule to active (or hard when hard==true).
 func (s *State) ConfirmRule(id, by, at string, hard bool) bool {
+	if by == ConfirmedBySupervisor {
+		return s.ConfirmSupervisorRule(id, hard, at)
+	}
 	r := s.Resolve(id)
 	if r == nil || r.Status == StatusRetired {
 		return false
@@ -1311,10 +1601,12 @@ func (s *State) ConfirmRule(id, by, at string, hard bool) bool {
 	if by != "" {
 		r.ConfirmedBy = by
 	}
+	r.SupervisorDecidedAt = ""
 	if at != "" {
 		r.ConfirmedAt = at
 		s.UpdatedAt = at
 	}
+	r.Revision++
 	return true
 }
 
@@ -1325,6 +1617,7 @@ func (s *State) PromoteHard(id, reason, at string) bool {
 		return false
 	}
 	r.Status = StatusHard
+	r.SupervisorDecidedAt = ""
 	if reason != "" {
 		r.HardReason = reason
 	}
@@ -1332,6 +1625,7 @@ func (s *State) PromoteHard(id, reason, at string) bool {
 		r.ConfirmedAt = at
 		s.UpdatedAt = at
 	}
+	r.Revision++
 	return true
 }
 
@@ -1342,9 +1636,11 @@ func (s *State) DemoteRule(id, at string) bool {
 		return false
 	}
 	r.Status = StatusDemoted
+	r.SupervisorDecidedAt = ""
 	if at != "" {
 		s.UpdatedAt = at
 	}
+	r.Revision++
 	return true
 }
 
@@ -1353,40 +1649,230 @@ func (s *State) RetireRule(id, at string) bool {
 	return s.RetireRuleWithTombstone(id, "ledger_retire", at, "retired")
 }
 
-// EditRuleText locks the rule wording as user-edited (T0); curation compression will not overwrite it.
-func (s *State) EditRuleText(id, newText, at string) bool {
+// EditRuleText locks user wording by default. Supervisor edits use the shared
+// authority transition below instead of claiming a personal user edit.
+func (s *State) EditRuleText(id, newText, at string, actor ...string) bool {
 	r := s.Resolve(id)
 	newText = strings.TrimSpace(newText)
 	if r == nil || newText == "" {
 		return false
 	}
-	r.Text = newText
-	r.CompactText = newText
-	r.UserEdited = true
+	by := "user"
+	if len(actor) > 0 && strings.TrimSpace(actor[0]) != "" {
+		by = strings.TrimSpace(actor[0])
+	}
+	oldText, oldUser := r.Text, supervisorPriorUser(r)
+	oldStatus := r.Status
+	r.Text, r.CompactText, r.UserEdited = newText, newText, by == "user"
+	if by != ConfirmedBySupervisor {
+		r.SupervisorDecidedAt = ""
+	}
+	if by == ConfirmedBySupervisor {
+		applySupervisorConfirmation(r, oldText, oldUser, oldStatus, at)
+	}
 	if at != "" {
 		s.UpdatedAt = at
 	}
+	r.Revision++
 	return true
+}
+
+// ConfirmSupervisorRule changes status and records authority in one place.
+func (s *State) ConfirmSupervisorRule(id string, hard bool, at string) bool {
+	r := s.Resolve(id)
+	if r == nil || r.Status == StatusRetired {
+		return false
+	}
+	oldText, oldUser := r.Text, supervisorPriorUser(r)
+	oldStatus := r.Status
+	if hard {
+		r.Status = StatusHard
+	} else {
+		r.Status = StatusActive
+	}
+	applySupervisorConfirmation(r, oldText, oldUser, oldStatus, at)
+	if at != "" {
+		s.UpdatedAt = at
+	}
+	r.Revision++
+	return true
+}
+
+// RouteRule records an external destination and demotes the rule through the
+// same authority transition as other supervisor decisions.
+func (s *State) RouteRule(id, scope, at string) bool {
+	r := s.Resolve(id)
+	if r == nil || r.Status == StatusRetired {
+		return false
+	}
+	oldText, oldUser := r.Text, supervisorPriorUser(r)
+	oldStatus := r.Status
+	r.Scope = scope
+	if !s.DemoteRule(id, at) {
+		return false
+	}
+	applySupervisorConfirmation(r, oldText, oldUser, oldStatus, at)
+	return true
+}
+
+// IsSupervisorOwned reports whether a supervisor decision still owns automatic
+// edits to this rule. Confirmation labels are display/authority metadata only.
+func IsSupervisorOwned(r *LedgerRule) bool {
+	return r != nil && r.SupervisorDecidedAt != ""
+}
+
+func isSupervisorOwned(r *LedgerRule) bool {
+	return IsSupervisorOwned(r)
+}
+
+func supervisorPriorUser(r *LedgerRule) bool {
+	if r.ConfirmedBy == ConfirmedBySupervisor || r.HardReason == HardSupervisorConfirmed {
+		return false
+	}
+	return r.ConfirmedBy == "user" || r.ConfirmedBy == "seed" ||
+		r.HardReason == HardUserConfirmed || r.HardReason == HardSeedHard ||
+		r.Origin == OriginUserAuthored || r.Origin == OriginSeedConfirmed
+}
+
+// applySupervisorConfirmation is the single authority transition for supervisor
+// harden/catalog/rewrite/merge decisions. Unchanged wording and level preserve
+// an earlier user/seed confirmation.
+func applySupervisorConfirmation(r *LedgerRule, oldText string, oldUser bool, oldStatus RuleStatus, at string) {
+	wordingChanged := oldText != r.Text
+	statusChanged := oldStatus != r.Status && r.Status != StatusRetired
+	if oldUser && (wordingChanged || statusChanged) && r.UserConfirmedText == "" {
+		r.UserConfirmedText = oldText
+	}
+	if oldUser && !wordingChanged && !statusChanged {
+		if r.Status == StatusHard && r.HardReason == "" {
+			if r.ConfirmedBy == "seed" {
+				r.HardReason = HardSeedHard
+			} else {
+				r.HardReason = HardUserConfirmed
+			}
+		}
+		return
+	}
+	r.ConfirmedBy = ConfirmedBySupervisor
+	if r.Status == StatusHard {
+		r.HardReason = HardSupervisorConfirmed
+	} else {
+		r.HardReason = ""
+	}
+	if at != "" {
+		r.ConfirmedAt = at
+	}
+}
+
+func sameExecutorAllowlist(a, b []string) bool {
+	setA := make(map[string]struct{}, len(a))
+	setB := make(map[string]struct{}, len(b))
+	for _, role := range a {
+		setA[role] = struct{}{}
+	}
+	for _, role := range b {
+		setB[role] = struct{}{}
+	}
+	if len(setA) != len(setB) {
+		return false
+	}
+	for role := range setA {
+		if _, ok := setB[role]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveMergeDrops(s *State, keep *LedgerRule, dropIDs []string, automatic, namedHard bool) ([]*LedgerRule, string) {
+	seen := map[string]bool{}
+	var out []*LedgerRule
+	var merged, skipped []string
+	for _, did := range dropIDs {
+		d := s.Resolve(did)
+		reason := ""
+		switch {
+		case d == nil:
+			reason = "未找到"
+		case d.ID == keep.ID:
+			reason = "与保留规矩相同"
+		case d.Status == StatusHard && !namedHard:
+			reason = "是硬规矩"
+		case d.Status == StatusRetired:
+			reason = "已退役"
+		case d.UserEdited:
+			reason = "是你改过的"
+		case automatic && isSupervisorOwned(d):
+			reason = "主管已定过"
+		case seen[d.ID]:
+			reason = "重复来源"
+		}
+		if reason != "" {
+			label := ""
+			if d != nil {
+				label = "「" + clipRunes(strings.ReplaceAll(strings.TrimSpace(d.Text), "\n", " "), 20) + "」"
+			}
+			skipped = append(skipped, label+reason+"（"+did+"）")
+			if reason == "是硬规矩" {
+				logHardPolicyEvent(d, "hard_merge_blocked", "status_hard")
+			}
+			continue
+		}
+		seen[d.ID] = true
+		merged = append(merged, "「"+clipRunes(strings.ReplaceAll(strings.TrimSpace(d.Text), "\n", " "), 20)+"」（"+d.ID+"）")
+		out = append(out, d)
+	}
+	report := strings.Join(skipped, "；")
+	if len(merged) > 0 {
+		report = "已合并：" + strings.Join(merged, "；")
+		if len(skipped) > 0 {
+			report += "；未合并：" + strings.Join(skipped, "；")
+		}
+	}
+	return out, report
 }
 
 // MergeRules folds dropIDs into keepID, preserving the union of evidence, days, scenes, violations,
 // and counters without overwriting a T0 UserEdited or hard rule's wording, and without merging away
 // UserEdited or hard rules.
-func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactText, exception string, poles []Pole, asOfDay string) error {
+// MergeOptions lets the explicit supervisor path name hard rules. Automatic
+// callers keep the original protection by leaving NamedHard false.
+type MergeOptions struct {
+	Actor     string
+	NamedHard bool
+	Report    *string
+}
+
+func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactText, exception string, poles []Pole, asOfDay string, opts ...MergeOptions) error {
 	keep := s.Resolve(keepID)
 	if keep == nil || keep.Status == StatusRetired {
-		return fmt.Errorf("ledger merge: keep rule %q not found", keepID)
+		return fmt.Errorf("保留规矩 %q 不存在或已退役", keepID)
+	}
+	var opt MergeOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	supervisor := opt.Actor == ConfirmedBySupervisor
+	automatic := opt.Actor == ""
+	keepOldText, keepOldUser := keep.Text, supervisorPriorUser(keep)
+	keepOldStatus := keep.Status
+	if automatic && isSupervisorOwned(keep) {
+		return nil
+	}
+	drops, report := resolveMergeDrops(s, keep, dropIDs, automatic, opt.NamedHard)
+	for _, d := range drops {
+		if !sameExecutorAllowlist(keep.Executors, d.Executors) {
+			return fmt.Errorf("合并失败：%s 与 %s 的执行范围不同，请先统一 who 设置", keep.ID, d.ID)
+		}
 	}
 	mergedCount := 0
-	for _, did := range dropIDs {
-		d := s.Resolve(did)
-		if d != nil && d.ID != keep.ID && d.Status == StatusHard {
-			logHardPolicyEvent(d, "hard_merge_blocked", "status_hard")
-			continue
-		}
-		if d == nil || d.ID == keep.ID || d.Status == StatusRetired || d.UserEdited {
-			continue
-		}
+	droppedSet := map[string]bool{}
+	var inheritedSuperseded []string
+	for _, d := range drops {
+		droppedSet[d.ID] = true
+		dropOldText, dropOldUser := d.Text, supervisorPriorUser(d)
+		dropOldStatus := d.Status
+		inheritedSuperseded = append(inheritedSuperseded, d.AllSupersededRuleIDs()...)
 		keep.EvidenceIDs = addUnique(keep.EvidenceIDs, d.EvidenceIDs...)
 		keep.DistinctDays = addSortedUnique(keep.DistinctDays, d.DistinctDays...)
 		keep.DistinctScenes = addSortedUnique(keep.DistinctScenes, d.DistinctScenes...)
@@ -1405,9 +1891,10 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 		keep.ViolationIDs = addUnique(keep.ViolationIDs, d.ViolationIDs...)
 		keep.ViolationDays = addSortedUnique(keep.ViolationDays, d.ViolationDays...)
 		for _, ve := range d.ViolationEvents {
-			keep.ViolationEvents = appendSighting(keep.ViolationEvents, ve)
+			keep.ViolationEvents = appendSightingUnbounded(keep.ViolationEvents, ve)
 		}
-		// Duplicates of one (day, quote) across keep and d are dropped below by NormalizeViolations.
+		// Duplicates of one (day, quote) across keep and d are dropped below by NormalizeViolations
+		// before enforcing MaxStoredSightings so VerifiedDirect is never truncated away pre-dedup.
 		keep.CounterIDs = addUnique(keep.CounterIDs, d.CounterIDs...)
 		keep.CounterDays = addSortedUnique(keep.CounterDays, d.CounterDays...)
 		for _, ce := range d.CounterEvents {
@@ -1445,23 +1932,61 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 		}
 		d.Status = StatusRetired
 		d.MergedInto = keep.ID
+		if supervisor {
+			applySupervisorConfirmation(d, dropOldText, dropOldUser, dropOldStatus, asOfDay)
+		}
+		d.PendingPortraitRestore = nil
+		d.Revision++
 		mergedCount++
 	}
 	if mergedCount == 0 {
+		if !automatic && len(dropIDs) > 0 {
+			return fmt.Errorf("一条都没合并：%s", report)
+		}
 		return nil
 	}
+	if opt.Report != nil && len(dropIDs) > len(drops) {
+		*opt.Report = report
+	}
+	if opt.Actor == "user" {
+		keep.SupervisorDecidedAt = ""
+	}
+	if len(inheritedSuperseded) > 0 || len(keep.AllSupersededRuleIDs()) > 0 {
+		combined := make([]string, 0, len(keep.AllSupersededRuleIDs())+len(inheritedSuperseded))
+		for _, tid := range keep.AllSupersededRuleIDs() {
+			if tid == keep.ID || droppedSet[tid] {
+				continue
+			}
+			combined = append(combined, tid)
+		}
+		for _, tid := range inheritedSuperseded {
+			if tid == keep.ID || droppedSet[tid] {
+				continue
+			}
+			combined = append(combined, tid)
+		}
+		keep.SetSupersededRuleIDs(combined)
+	}
+	keep.Revision++
 	keep.EvidenceCount = max(keep.EvidenceCount, len(keep.EvidenceIDs))
 	keep.ViolationCount = max(keep.ViolationCount, len(keep.ViolationIDs))
 	NormalizeViolations(keep)
+	if len(keep.ViolationEvents) > MaxStoredSightings {
+		keep.ViolationEvents = slices.Clone(keep.ViolationEvents[len(keep.ViolationEvents)-MaxStoredSightings:])
+	}
 	keep.CounterCount = max(keep.CounterCount, len(keep.CounterIDs))
 	keep.RecentViol14d = CountRecentViolations(keep, asOfDay, RecentViolationDays)
-	if !keep.UserEdited && keep.Status != StatusHard {
-		if t := strings.TrimSpace(mergedText); t != "" {
+	if !keep.UserEdited && (keep.Status != StatusHard || supervisor) {
+		if t := strings.TrimSpace(mergedText); t != "" && t != keep.Text {
 			keep.Text = t
+			keep.CompactText = t
 		}
 		if ct := strings.TrimSpace(compactText); ct != "" {
 			keep.CompactText = ct
 		}
+	}
+	if supervisor {
+		applySupervisorConfirmation(keep, keepOldText, keepOldUser, keepOldStatus, asOfDay)
 	}
 	if ex := strings.TrimSpace(exception); ex != "" && keep.Exception == "" && !keep.UserEdited {
 		keep.Exception = ex

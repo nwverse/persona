@@ -5,6 +5,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.*
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.*
@@ -352,16 +353,68 @@ class TaskLaunchReconciliationTest {
     }
 
     @Test fun aLookupFailureKeepsTheOriginalOpenTargetWithoutPretendingItIsStillWorking() = runTest {
-        val api = Api().apply { agent = running }
+        val api = Api().apply { agent = running; features.value += "sessions_lookup" }
         val connection = Connection()
         val store = TasksStore(api, connection, backgroundScope)
         store.watchAgents(setOf(key)); runCurrent()
         api.lookup = { throw IllegalStateException("offline") }
         connection.events.emit(SessionsListEvent("r2")); runCurrent()
-        assertEquals(TaskState.Followup, store.stateOf(linked, emptyList()))
+        assertEquals("nor that it stopped", TaskState.Unknown, store.stateOf(linked, emptyList()))
         assertEquals(key, store.lead(linked, emptyList())?.key)
         assertEquals("offline", store.agentLookupFailures.value[key]?.message)
         assertEquals(0, api.retries)
+    }
+
+    /** An answer without a row says no more of a bound agent than a failed one (#51926). Its archived row says that it is over. */
+    @Test fun aBoundAgentIsCalledStoppedOnlyByARow() = runTest {
+        val api = Api().apply { features.value += "sessions_lookup" }
+        val connection = Connection()
+        val store = TasksStore(api, connection, backgroundScope)
+        store.watchAgents(setOf(key))
+        assertEquals("before the first answer", TaskState.Unknown, store.stateOf(linked, emptyList()))
+        api.agent = running; runCurrent()
+        assertEquals(TaskState.Working, store.stateOf(linked, emptyList()))
+        api.agent = null
+        connection.events.emit(SessionsListEvent("r2")); runCurrent()
+        assertEquals(TaskState.Unknown, store.stateOf(linked, emptyList()))
+        assertEquals("unknown", store.lead(linked, emptyList())?.state)
+        assertEquals("the list has it", TaskState.Followup, store.stateOf(linked, listOf(running.copy(state = "idle"))))
+        api.agent = running
+        connection.events.emit(SessionsListEvent("r3")); runCurrent()
+        assertEquals(TaskState.Working, store.stateOf(linked, emptyList()))
+        api.agent = running.copy(state = "idle", archived = true)
+        connection.events.emit(SessionsListEvent("r4")); runCurrent()
+        assertEquals(TaskState.Followup, store.stateOf(linked, emptyList()))
+        assertEquals("put away: no row of the conversation, as before", emptyMap<SessionKey, Session>() to setOf(key), store.agentSessions.value to store.archivedAgents.value)
+        assertEquals(0, api.retries)
+        assertTrue(api.launcherRetries.isEmpty() && api.answers.isEmpty())
+    }
+
+    /** A hub that has no exact reads lists every session itself: one that is not there is as before. */
+    @Test fun aHubWithoutExactReadsLeavesAMissingAgentStopped() = runTest {
+        val store = TasksStore(Api(), Connection(), backgroundScope)
+        store.watchAgents(setOf(key)); runCurrent()
+        assertEquals(TaskState.Followup, store.stateOf(linked, emptyList()))
+    }
+
+    @Test fun followedSessionsAreReadOnlyWhileCollectedAndAgainOnAHint() = runTest {
+        // only an exact read gives a session an Agent-folder rule hides
+        val hidden = running.copy(hiddenByDirectory = true)
+        var reads = 0
+        val api = Api().apply { lookup = { reads++; hidden } }
+        val connection = Connection()
+        val store = TasksStore(api, connection, backgroundScope)
+        val got = mutableListOf<Map<SessionKey, Session>>()
+        val following = backgroundScope.launch { store.follow(setOf(key)).collect(got::add) }; runCurrent()
+        assertEquals(listOf(mapOf(key to hidden)), got)
+        api.lookup = { reads++; running }
+        connection.events.emit(SessionsListEvent("r2")); runCurrent()
+        assertEquals(listOf(mapOf(key to hidden), mapOf(key to running)), got)
+        assertTrue("the visible conversation's bound agents are their own", store.agentSessions.value.isEmpty())
+        following.cancel(); runCurrent()
+        val before = reads
+        connection.events.emit(SessionsListEvent("r3")); runCurrent()
+        assertEquals(before, reads)
     }
 
     @Test fun lookupInvalidationsRefreshWithoutChangingBoundIdentityAndRejectLateUnwatchedRows() = runTest {

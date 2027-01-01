@@ -56,7 +56,7 @@ export function Group({
   const revealModified = useContext(SettingsAdvancedReveal);
   const revealedHash = useRef("");
   const hasTocTitle = title != null || Boolean(tocTitle?.trim());
-  const { mode, autoGroupToc } = useTocItem(
+  const { mode, autoGroupToc, activeAnchor } = useTocItem(
     anchor ? `group-${anchor}-${fallbackId}` : `group-${fallbackId}`,
     sectionRef,
     titleRef,
@@ -73,7 +73,7 @@ export function Group({
   // Remember the revealed target so closing a group by hand does not immediately reopen it.
   useLayoutEffect(() => {
     if (!collapsible || typeof window === "undefined") return;
-    const target = window.location.hash.slice(1);
+    const target = activeAnchor || window.location.hash.slice(1);
     if (!target) {
       revealedHash.current = "";
       return;
@@ -144,7 +144,7 @@ export function Group({
       {(title || right) && (
         <div className="mb-1.5 flex items-end gap-2 px-1">
           {collapsible ? (
-            <h2 ref={titleRef} data-group-title="" className="flex-1 text-[12px] font-medium text-ink-3">
+            <h2 ref={titleRef} data-group-title="" className="flex-1 text-label font-medium text-ink-3">
               <DisclosureHeader
                 open={open}
                 onToggle={toggleExpanded}
@@ -156,7 +156,7 @@ export function Group({
               </DisclosureHeader>
             </h2>
           ) : (
-            <h2 ref={titleRef} data-group-title="" className="flex-1 text-[12px] font-medium text-ink-3">{title}</h2>
+            <h2 ref={titleRef} data-group-title="" className="flex-1 text-label font-medium text-ink-3">{title}</h2>
           )}
           {right}
         </div>
@@ -332,11 +332,21 @@ export function Row({
 }
 
 /** A group's content that could not be read: what went wrong, and a button to read it again. */
-export function RowFailed({ text, retry, onRetry }: { text: React.ReactNode; retry: string; onRetry: () => void }) {
+export function RowFailed({
+  text,
+  retry,
+  onRetry,
+  busy = false,
+}: {
+  text: React.ReactNode;
+  retry: string;
+  onRetry: () => void;
+  busy?: boolean;
+}) {
   return (
     <div role="alert" className="flex items-center gap-3 px-4 py-3">
       <p className="min-w-0 flex-1 text-[12.5px] text-red">{text}</p>
-      <Button tone="secondary" icon="retry" onClick={onRetry}>
+      <Button tone="secondary" icon="retry" busy={busy} onClick={onRetry}>
         {retry}
       </Button>
     </div>

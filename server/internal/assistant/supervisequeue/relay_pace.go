@@ -49,6 +49,9 @@ const CodeExpired = "undelivered_24h"
 
 const (
 	never = time.Duration(math.MaxInt64)
+	// PausedWait is the retry wait of a setup hold that arms no background timer:
+	// it waits until the conversation's setup changes or the owner explicitly retries.
+	PausedWait = never
 	// waitBackoffMax caps the gap between two tries of what passes by itself.
 	waitBackoffMax = 10 * time.Minute
 	// briefAfter is how long one of briefCodes, or a computer being offline, lasts before the sender hears of it, and anything
@@ -92,6 +95,8 @@ func PaceOf(code string) Pace {
 		return Pace{waitsFor: waitsOffline, together: true, gap: OfflineBackoffMax, sender: briefAfter, owner: never, end: never}
 	case code == proto.TurnErrorUsageLimit: // its owner hears of the limit itself
 		return Pace{waitsFor: code, together: true, gap: SetupBackoffMax, owner: never, end: never}
+	case PausedSetupCode(code):
+		return Pace{waitsFor: code, together: true, gap: PausedWait, end: never}
 	case slices.Contains(RelaySetupCodes, code), isAuthSetupCode(code), code == assistantwire.CodeSupervisionModelIncompatible, code == codeSwitchRequired:
 		return Pace{waitsFor: code, together: true, gap: SetupBackoffMax, end: never}
 	case ToolSetupCode(code):
@@ -127,6 +132,9 @@ func HeldCode(err error) string {
 	if raw == assistantwire.CodeBadRequest && refusalReason(err) == codeSwitchRequired {
 		return codeSwitchRequired
 	}
+	if isCodexHomeMismatchReason(err, raw) {
+		return assistantwire.CodeCodexHomeMismatch
+	}
 	return cmp.Or(SetupErrorCode(err), "internal")
 }
 
@@ -136,7 +144,17 @@ type Sender struct {
 	from, tool string
 	mayBeThere bool
 	queued     time.Time
+	lookAfter  time.Time
 }
+
+// WithLookAfter records a future wait deadline on an untried queued message (e.g. a model quota reset).
+func (s Sender) WithLookAfter(at time.Time) Sender {
+	s.lookAfter = at
+	return s
+}
+
+// Deferred reports whether the message waits for a time of its own and nothing of it can have arrived.
+func (s Sender) Deferred() bool { return !s.lookAfter.IsZero() && !s.mayBeThere }
 
 // SentBy is the Sender of message id, which conversation from sent with tool. mayBeThere: an earlier try may have arrived.
 func SentBy(id, from, tool string, mayBeThere bool, queued time.Time) Sender {
@@ -145,9 +163,9 @@ func SentBy(id, from, tool string, mayBeThere bool, queued time.Time) Sender {
 
 // SenderOf is the Sender of queued message m. An earlier try of it may have arrived when any mark of a try is left on it: a
 // refusal that says that nothing was taken leaves none. doubted has those that are not on the message.
-func SenderOf[Q, R any](id string, m *db.RelayMessage[Q, R], doubted map[string]time.Time) Sender {
-	mayBeThere := m.DeliveryQueued || !m.TriedAt.IsZero() || !m.DoubtedAt.IsZero() || !doubted[id].IsZero()
-	return SentBy(id, m.From, m.Tool, mayBeThere, QueuedSince(m.QueuedAt, m.At))
+func SenderOf[Q, R any](id string, m *db.RelayMessage[Q, R], inDoubt bool) Sender {
+	mayBeThere := m.DeliveryQueued || !m.TriedAt.IsZero() || !m.DoubtedAt.IsZero() || inDoubt
+	return SentBy(id, m.From, m.Tool, mayBeThere, QueuedSince(m.QueuedAt, m.At)).WithLookAfter(m.LookAfter)
 }
 
 // hears reports whether there is somebody to tell of the message's fate at conversation conv: Persona's notices, which these
@@ -161,7 +179,7 @@ func (s Sender) hears(conv string) bool {
 type HeldQueues struct {
 	setup    *SetupTracker
 	offline  *OfflineTracker
-	notified *map[string][]string // relayBook's SetupNotified; a new map after each change
+	notified *map[string][]string // the relay state's SetupNotified; a new map after each change
 }
 
 const (
@@ -183,13 +201,20 @@ func NoticeState(about prompts.RelayRefused) string {
 
 // Holding reports whether what conversation from was told still stands: that its messages wait at conversation at, where queue
 // is what waits. A notice of it that waits itself is not news once they went in there, ended or were taken back.
-func Holding[M any](notified map[string][]string, at, from string, queue []M, sentBy func(M) Sender) bool {
-	return slices.ContainsFunc(notified[at], func(mark string) bool { sender, isTold := toldSender(mark); return isTold && sender == from }) &&
+func Holding[M any](h *HeldQueues, at, from string, queue []M, sentBy func(M) Sender) bool {
+	return slices.ContainsFunc((*h.notified)[at], func(mark string) bool { sender, isTold := toldSender(mark); return isTold && sender == from }) &&
 		slices.ContainsFunc(queue, func(msg M) bool { by := sentBy(msg); return by.from == from && by.hears(at) })
 }
 
 func NewHeldQueues(setup *SetupTracker, offline *OfflineTracker, notified *map[string][]string) *HeldQueues {
 	return &HeldQueues{setup: setup, offline: offline, notified: notified}
+}
+
+// Listed takes in a list of the conversations: over (safetyrefusal.Gate.Over) ends what those of it were told that rest after
+// a turn that ended normally. quiet are the ones at rest for long with a message that may not have gone in, once each (#38479).
+func (h *HeldQueues) Listed(over func([]proto.Session, map[string][]string) (map[string][]string, bool), list []proto.Session, now time.Time) (changed bool, quiet []proto.Session) {
+	*h.notified, changed = over(list, *h.notified)
+	return changed, h.setup.UnconfirmedRestDue(list, now, UnconfirmedRestAfter)
 }
 
 // Failed is what a failed try comes to: the wait before the next one, and who is told now.
@@ -235,16 +260,16 @@ func (f Failed[M]) Tell(answered []string, owner func(code, on string), sender f
 // Next is what follows for message id, queued at queued for conv, after a refusal with err that did not end it: delay is its
 // own wait (previous is the last one, gap the first), or end the code it ends with now. permanent counts the refusals in a
 // row that a few tries end (PermanentRPCError), which are at most tries. What can't leave the queue goes on with delay.
-func (h *HeldQueues) Next(permanent *map[string]int, conv, id string, err error, failure, tries int, queued time.Time, gap, previous time.Duration, now time.Time) (end string, delay time.Duration) {
+func (h *HeldQueues) Next(finals int, mended bool, conv string, err error, failure, tries int, queued time.Time, gap, previous time.Duration, now time.Time) (end string, delay time.Duration) {
 	code, permanently := PermanentRPCError(err)
-	delay, fails := RelayRetryDelay(permanent, id, failure, permanently, gap, previous)
+	delay = RelayRetryDelay(finals, permanently, mended, failure, gap, previous)
 	if pace := PaceOf(HeldCode(err)); !permanently && Paced(failure) && !pace.together && pace.gap > gap && gap > 0 {
 		delay = min(max(gap, 2*previous), pace.gap)
 	}
 	if h.ended(conv, err, failure, queued, now) {
 		return CodeExpired, delay
 	}
-	if permanently && fails >= tries {
+	if permanently && finals >= tries {
 		return code, delay
 	}
 	return "", delay
@@ -497,7 +522,7 @@ func Took[M any](h *HeldQueues, conv, id string, queue []M, sentBy func(M) Sende
 func (h *HeldQueues) Behind(conv, from string, now time.Time, save func()) string {
 	clock, held := h.setup.clocks[conv]
 	pace := PaceOf(clock.code)
-	if !held || !pace.together || now.Sub(clock.last) > unbroken {
+	if !held || !pace.together || (!h.setup.Paused(conv) && now.Sub(clock.last) > unbroken) {
 		return ""
 	}
 	if h.mark(conv, toldMark+from+":"+pace.told()) {
@@ -531,7 +556,7 @@ func (h *HeldQueues) Resume(named, machine string, same func(a, b string) bool) 
 // message's own wait is the caller's.
 func (h *HeldQueues) RetryNow(conv string) {
 	if e, ok := h.setup.entries[conv]; ok {
-		e.until, e.fails = time.Time{}, 0
+		e.until, e.fails, e.paused = time.Time{}, 0, false
 		h.setup.entries[conv] = e
 	}
 	if e, ok := h.offline.entries[conv]; ok {
@@ -544,7 +569,52 @@ func (h *HeldQueues) RetryNow(conv string) {
 // itself, and none of it may have arrived: the queue then does not keep the conversation from being switched, which may be
 // the one thing that lets it in.
 func OnlyChangeHelps[M any](h *HeldQueues, conv string, queue []M, sentBy func(M) Sender, now time.Time) bool {
+	if AnyMayBeThere(queue, sentBy) {
+		return false
+	}
 	clock, held := h.setup.clocks[conv]
-	return held && clock.waitsFor != waitsPassing && now.Sub(clock.last) <= unbroken &&
-		!slices.ContainsFunc(queue, func(msg M) bool { return sentBy(msg).mayBeThere })
+	if held && clock.waitsFor != waitsPassing && (h.setup.Paused(conv) || now.Sub(clock.last) <= unbroken) {
+		return true
+	}
+	// Untried messages deferred into the future via LookAfter are waiting on the
+	// conversation's current model/quota pick (models.RelayWaitUntil); switching
+	// away is what lets them go in.
+	return len(queue) > 0 && !slices.ContainsFunc(queue, func(msg M) bool {
+		return !sentBy(msg).lookAfter.After(now)
+	})
+}
+
+// AnyMayBeThere reports whether any queued message may already have been delivered.
+func AnyMayBeThere[M any](queue []M, sentBy func(M) Sender) bool {
+	return slices.ContainsFunc(queue, func(msg M) bool { return sentBy(msg).mayBeThere })
+}
+
+// QueueYieldsToSwitch reports whether conv's queued relays may yield so a model/launcher
+// switch can proceed first: either OnlyChangeHelps holds, or an explicit switch batch is
+// already queued for conv and none of the queued relays has an earlier in-doubt attempt.
+func QueueYieldsToSwitch[M any](h *HeldQueues, conv string, queue []M, sentBy func(M) Sender, now time.Time, switchQueued bool) bool {
+	if AnyMayBeThere(queue, sentBy) {
+		return false
+	}
+	if switchQueued && len(queue) > 0 {
+		return true
+	}
+	return OnlyChangeHelps(h, conv, queue, sentBy, now)
+}
+
+// SwitchYieldWait reports whether a relay drain should defer instead of launching a new
+// turn on the old segment: when an in-turn A2A send is busy, or when an explicit switch
+// batch is pending for the conversation and no queued message is in doubt. onYield, if
+// non-nil, is invoked only when deferring for a pending switch.
+func SwitchYieldWait[M any](inTurnBusy, switchQueued bool, queue []M, sentBy func(M) Sender, retryGap time.Duration, onYield func()) (time.Duration, bool) {
+	if inTurnBusy {
+		return time.Second, false
+	}
+	if switchQueued && !AnyMayBeThere(queue, sentBy) {
+		if onYield != nil {
+			onYield()
+		}
+		return retryGap, false
+	}
+	return 0, true
 }

@@ -1,6 +1,8 @@
 package knowledge
 
 import (
+	"github.com/nwverse/persona/server/internal/knowledgeuihost"
+
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,9 +21,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/defect"
+	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
@@ -61,6 +63,9 @@ type fakeHub struct {
 	sentMarks bool
 	// topicsOn is what TopicsNow answers (the topics are off unless a test turns them on).
 	topicsOn bool
+	// taskLessonsOn is what TaskLessonsEnabled answers; taskLessonTitles feeds TodoTitle.
+	taskLessonsOn    bool
+	taskLessonTitles map[string]string
 	// ownerLang is what OwnerLanguage answers once a test sets it (setOwnerLanguage); until then the hub's default.
 	ownerLang    i18n.Lang
 	ownerLangSet bool
@@ -296,23 +301,56 @@ func (f *fakeHub) DaySent(ctx context.Context, e *kb.Engine, p assistantwire.KBD
 	}
 	return daySent(p)
 }
-func (f *fakeHub) EveningClock() (int, int)                                             { return 21, 0 }
-func (f *fakeHub) FinalPasses(context.Context)                                          {}
-func (f *fakeHub) HubSweep(*kb.Engine)                                                  {}
-func (f *fakeHub) MeetingRoomsSweep(context.Context, *kb.Engine)                        {}
-func (f *fakeHub) MinutesDaysNow() int                                                  { return 0 }
-func (f *fakeHub) RecordingAudioDaysNow() int                                           { return 0 }
-func (f *fakeHub) RecordingHook(*kb.Engine)                                             {}
-func (f *fakeHub) RecordingOn() bool                                                    { return false }
-func (f *fakeHub) RecordingRoutes(func(http.ResponseWriter, *http.Request) *kb.Engine)  {}
-func (f *fakeHub) RecordingTextDaysNow() int                                            { return 0 }
-func (f *fakeHub) RecordingWait(time.Duration)                                          {}
-func (f *fakeHub) TranscriptionReadyCached() bool                                       { return false }
-func (f *fakeHub) TaskLessonRoutes(func(http.ResponseWriter, *http.Request) *kb.Engine) {}
+func (f *fakeHub) EveningClock() (int, int)                      { return 21, 0 }
+func (f *fakeHub) FinalPasses(context.Context)                   {}
+func (f *fakeHub) HubSweep(*kb.Engine)                           {}
+func (f *fakeHub) MeetingRoomsSweep(context.Context, *kb.Engine) {}
+func (f *fakeHub) MinutesDaysNow() int                           { return 0 }
+func (f *fakeHub) RecordingAudioDaysNow() int                    { return 0 }
+func (f *fakeHub) RecordingHook(*kb.Engine)                      {}
+func (f *fakeHub) RecordingOn() bool                             { return false }
+func (f *fakeHub) RecordingModuleOn() bool                       { return false }
+func (f *fakeHub) RecordingTextDaysNow() int                     { return 0 }
+func (f *fakeHub) RecordingWait(time.Duration)                   {}
+func (f *fakeHub) TranscriptionReadyCached() bool                { return false }
+
+// TaskLessonSources answers the owner switch and source titles from test fields.
+func (f *fakeHub) TaskLessonSources(_ context.Context, ids []string) (bool, map[string]string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	titles := make(map[string]string, len(ids))
+	for _, id := range ids {
+		if title, ok := f.taskLessonTitles[id]; ok {
+			titles[id] = title
+		}
+	}
+	return f.taskLessonsOn, titles
+}
+
+func (f *fakeHub) setTaskLessons(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.taskLessonsOn = on
+}
+
+func (f *fakeHub) setTodoTitle(id, title string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.taskLessonTitles == nil {
+		f.taskLessonTitles = map[string]string{}
+	}
+	f.taskLessonTitles[id] = title
+}
 
 // HistoryNotice pushes the notice through the fake base (Pushes), as the root pushes it with the import's card.
 func (f *fakeHub) HistoryNotice(ctx context.Context, title, body string) {
-	f.Push(ctx, assistantwire.Notification{Subtitle: "Persona", Title: title, Body: body})
+	id, _ := ctx.Value(knowledgeuihost.NoticeKey{}).(string)
+	for _, n := range f.Pushes() {
+		if id != "" && n.ID == id {
+			return
+		}
+	}
+	f.Push(ctx, assistantwire.Notification{ID: id, Subtitle: "Persona", Title: title, Body: body})
 }
 
 func (f *fakeHub) OutageNotice(ctx context.Context, id, title, body string) error {
@@ -349,9 +387,9 @@ func (g docGrant) Hides(sensitive bool, category string) bool {
 	return DocSensitive(sensitive, category) && !g.owner && (category == "" || !slices.Contains(g.categories, category))
 }
 
-// stubUI is the knowledge-history module's layer present, answering nothing: the handlers that only ask whether the
-// module is there.
-type stubUI struct{ knowledgeuihost.Layer }
+func activeHistory(ctx context.Context) (context.Context, context.CancelFunc, knowledgeuihost.Installation, error) {
+	return ctx, func() {}, extmgr.Installation{}, nil
+}
 
 // runRound does what a round of the loop starts, every lane once, one after another on this goroutine (the loop runs
 // each in its own).

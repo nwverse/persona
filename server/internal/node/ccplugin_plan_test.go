@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,7 +25,7 @@ func TestCCPluginDesktopExitPlanMode(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, _ := testNode(t)
-			n.state.put(sidA, sessionState{PlanThen: tc.then})
+			recordtest.Put(n.state, sidA, recordtest.Row{PlanThen: tc.then})
 			h := withFakeHub(t, n)
 			h.mu.Lock()
 			h.answer = func(ix proto.Interaction) proto.Resolution {
@@ -35,10 +37,11 @@ func TestCCPluginDesktopExitPlanMode(t *testing.T) {
 			h.mu.Unlock()
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			decision, retry := n.askCCPluginPermission(ctx, claudeProc{Entrypoint: tc.entrypoint},
-				hookInput{SessionID: sidA, ToolName: "ExitPlanMode", ToolInput: hookwire.Payload(`{"plan":"Step 1"}`)},
-				proto.Interaction{ID: "ix_plan_test", SessionID: sidA, Agent: "claude",
-					CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(3 * time.Second)})
+			in := hookInput{SessionID: sidA, ToolName: "ExitPlanMode", ToolInput: hookwire.Payload(`{"plan":"Step 1"}`)}
+			answer := ccplugin.NewReview(n.toolGate.Authorizer(), n.ask, n, n).Decide(ctx, in, proto.Interaction{ID: "ix_plan_test", SessionID: sidA, Agent: "claude",
+				CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(3 * time.Second)})
+			decision := n.encodePluginDecision(in, claudeProc{Entrypoint: tc.entrypoint}, answer)
+			retry := answer.Kind() == ccplugin.Retry
 			if retry || decision["behavior"] != "allow" {
 				t.Fatalf("plan decision: %v, retry=%v", decision, retry)
 			}

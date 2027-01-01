@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveSidebarConversationMenuPlacements } from "../sidebar-conversation-menu-placements";
 import { groupAssistantMenu } from "../agent-menu-layout";
 import { ChatHeaderContribution } from "../shell/chat/ChatHeaderActions";
+import { setEscapeMode } from "../../lib/shortcuts-edit";
 import { openAgentMore } from "../../test/agent-menu";
 import { AGENT_ARCHIVES_FEATURE } from "../../lib/agent-archives";
 import { COMPACT_FEATURE, NEW_MAIN_FEATURE } from "../../lib/compaction";
@@ -398,6 +399,7 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     const shareRow = menuRows().find((r) => r.textContent?.includes(t("chat-chatview.share")));
     expect(shareRow).toBeTruthy();
     act(() => shareRow!.click());
+    await act(() => vi.dynamicImportSettled());
     await vi.waitFor(() => {
       expect(fetched.some((u) => u.includes("/api/v1/agent-shares?machine=mac&session_id=s1"))).toBe(true);
     });
@@ -672,7 +674,16 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
 
     const stopRow = menuRows().find((r) => r.textContent?.includes(t("chat-chatview.interrupt")));
     expect(stopRow).toBeTruthy();
-    act(() => stopRow!.click());
+    expect(stopRow!.textContent).toContain("Esc");
+    try {
+      act(() => setEscapeMode("double"));
+      expect(stopRow!.textContent).toContain("Esc ×2");
+      act(() => setEscapeMode("off"));
+      expect(stopRow!.textContent).not.toContain("Esc");
+      act(() => stopRow!.click());
+    } finally {
+      act(() => setEscapeMode("single"));
+    }
     expect(onInterrupt).toHaveBeenCalledOnce();
   });
 
@@ -989,10 +1000,14 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
 
     await openMoreMenu();
     const menuLabels = allMenuLabels();
-    expect(menuLabels).not.toContain(t("assistant-assistantchat.context_menu"));
-    expect(menuLabels).not.toContain(t("assistant-assistantchat.compact"));
-    expect(menuLabels).not.toContain(t("assistant-assistantchat.clear"));
-    expect(menuLabels).not.toContain(t("assistant-assistantchat.new_main_ellipsis"));
+    // Session details and copy actions remain accessible under Context even when compact/clear/new-main leave More (#51431).
+    expect(menuLabels).toContain(t("assistant-assistantchat.context_menu"));
+    act(() => menuRows().find((row) => row.textContent === t("assistant-assistantchat.context_menu"))!.click());
+    const contextLabels = allMenuLabels();
+    expect(contextLabels).toContain(t("chat-chatview.session_info"));
+    expect(contextLabels).not.toContain(t("assistant-assistantchat.compact"));
+    expect(contextLabels).not.toContain(t("assistant-assistantchat.clear"));
+    expect(contextLabels).not.toContain(t("assistant-assistantchat.new_main_ellipsis"));
   });
 
   it("lists an Assistant conversation's background tasks from the top bar only while it has some", async () => {
@@ -1341,5 +1356,99 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     expect(more640).not.toContain(t("chat-chatview.mute"));
     expect(more640).not.toContain(t("chat-chatview.copy_session_id"));
     expect(more640).not.toContain(t("chat-chatview.delete_chat"));
+  });
+
+  it("offers Direction details in the header overflow menu for direction/leader chats and navigates to /todos?direction=...", async () => {
+    const directionSession: Session = {
+      ...assistantSession,
+      session_id: "dir-leader-1",
+      title: "Release Rollout",
+      manager: "assistant",
+    };
+    const ordinarySession: Session = {
+      ...assistantSession,
+      session_id: "ordinary-1",
+      title: "Ordinary Chat",
+    };
+    const mainSession: Session = {
+      ...assistantSession,
+      session_id: "main-1",
+      title: "Persona",
+    };
+    applyCompleteSessions([directionSession, ordinarySession, mainSession], [], {
+      assistant: {
+        machine_id: "hub",
+        main: "main-1",
+        leaders: ["dir-leader-1"],
+        conversations: [mainSession, directionSession, ordinarySession],
+      },
+    });
+    history.replaceState(null, "", "/persona/dir-leader-1");
+    managed.value = makeSnapshot();
+
+    // Direction conversation exposes "Direction details" inside the header overflow (···) menu by default.
+    act(() => {
+      root.render(
+        <Header
+          session={directionSession}
+          title="Release Rollout"
+          machineName="Hub"
+          siblings={[]}
+          assistant
+          direction
+          onInterrupt={() => {}}
+        />,
+      );
+    });
+    await flush();
+
+    expect(toolbarButtonByLabel(t("external-sources.direction_details"))).toBeUndefined();
+    await openMoreMenu();
+    expect(allMenuLabels(true)).toContain(t("external-sources.direction_details"));
+    const detailsItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find((el) => el.textContent?.trim() === t("external-sources.direction_details"));
+    expect(detailsItem).toBeDefined();
+    act(() => detailsItem!.click());
+    await flush();
+    expect(location.pathname + location.search).toBe("/todos?direction=dir-leader-1&manager=assistant");
+
+    // Ordinary non-direction assistant conversation does not expose "Direction details".
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      root.render(
+        <Header
+          session={ordinarySession}
+          title="Ordinary Chat"
+          machineName="Hub"
+          siblings={[]}
+          assistant
+          direction={false}
+          onInterrupt={() => {}}
+        />,
+      );
+    });
+    await flush();
+    await openMoreMenu();
+    expect(allMenuLabels(true)).not.toContain(t("external-sources.direction_details"));
+
+    // Main assistant conversation does not expose "Direction details".
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      root.render(
+        <Header
+          session={mainSession}
+          title="Persona"
+          machineName="Hub"
+          siblings={[]}
+          assistant
+          main
+          direction={false}
+          onInterrupt={() => {}}
+        />,
+      );
+    });
+    await flush();
+    await openMoreMenu();
+    expect(allMenuLabels(true)).not.toContain(t("external-sources.direction_details"));
   });
 });

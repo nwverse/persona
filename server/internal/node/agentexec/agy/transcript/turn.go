@@ -69,6 +69,9 @@ type AgyTurnEvidence struct {
 
 // ClassifyTurnErrorKind classifies a turn error into a product error category.
 func ClassifyTurnErrorKind(text string) string {
+	if modelretry.AccountRestricted(text) {
+		return proto.TurnErrorUser
+	}
 	if assistantwire.UsageLimitText(text) {
 		return proto.TurnErrorUsageLimit
 	}
@@ -149,7 +152,7 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 			}
 		case "PLANNER_RESPONSE":
 			final, turnErrStep, turnErrAfterWork, cancelledSeq = nil, nil, false, 0
-			if failure := promptnotice.PlannerFailure(step.status, step.error, step.content); failure.Kind() != "" {
+			if failure := promptnotice.PlannerStepFailure(step.status, step.error, step.content, len(step.toolCalls) > 0); failure.Kind() != "" {
 				clearActivity()
 				suppress := silentFinish.suppressFailure(failure.Kind(), failure.Text())
 				silentFinish.clearPending()

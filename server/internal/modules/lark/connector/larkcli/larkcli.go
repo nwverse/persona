@@ -4,16 +4,16 @@ package larkcli
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/connectorwire"
-
+	"github.com/nwverse/persona/server/extensions/lark/formats"
+	"github.com/nwverse/persona/server/extensions/lark/inboxread"
 	"github.com/nwverse/persona/server/internal/cliwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	adapter "github.com/nwverse/persona/server/internal/modules/lark/larkcli"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -28,52 +28,11 @@ const (
 // Connector is enabled only when manager.json configures lark.cli. It owns no
 // credentials; the adapter delegates all authentication to lark-cli.
 type Connector struct {
+	*inboxread.Collector // the Inbox: what it collects, its options and its visibility controls
+
 	runner  *adapter.Runner
-	docs    *documentInbox
 	now     func() time.Time
 	profile string
-	// ownBotAppID reads the app id of the bot Persona's channel config sends as (cliwire.Config.OwnBotAppID); nil in
-	// embedders that have none.
-	ownBotAppID func(context.Context) string
-
-	inboxMu            sync.Mutex
-	inboxThings        map[string]connectorwire.InboxThing
-	inboxVisibleThings map[string]connectorwire.InboxThing // previous view while a round has unsaved thread changes
-	inboxSeen          map[string]struct{}
-	inboxSeenOrder     []string // oldest first, with the same keys as inboxSeen
-	inboxTopics        map[string]struct{}
-	inboxAllChats      map[string]struct{}
-	ownerPromiseGroups map[string]struct{}
-	ownerPromiseModel  bool
-	// Private-chat visibility controls are opt-in and apply to collection, model tools and retained source things.
-	inboxExcludeChats       map[string]struct{}
-	inboxExcludeDirectChats bool
-	// The manager's central boundary is kept separate from the connector's own options so an options.set cannot clear it.
-	managedInboxExcludeChats       map[string]struct{}
-	managedInboxExcludeDirectChats bool
-	managedInboxVisibilityInvalid  bool
-	// triageRules are the user's triage rules for lark-cli's Inbox items, in their words (options.triage_rules): the
-	// Inbox's triage reads them instead of the global inbox.rules.
-	releaseCardRules []ReleaseCardRule
-	triageRules      string
-	// Explicit trusted oncall bot senders (app_id/open_bot_id) and optional chat IDs; empty means no card triggers oncall.
-	oncallTrustedSenders map[string]struct{}
-	oncallTrustedChats   map[string]struct{}
-	inboxState           persistedInboxState
-	inboxStateLoaded     bool
-	inboxCollecting      bool
-	inboxPendingMove     bool
-	inboxSavedThings     [sha256.Size]byte
-	inboxSavedState      [sha256.Size]byte
-	inboxLegacyState     *persistedInboxState // fallback until the first separate progress write
-	inboxStore           StateStore
-	inboxPrefer          string
-	gatewayAvailable     func(context.Context) bool
-	inboxPoll            time.Duration
-	inboxPageLimit       int
-	inboxDirectOffset    int
-	inboxBotAppID        string
-	inboxBotOpenID       string
 
 	// chatRecords are the chats' own records a conversation page read (threads.go conversationChat), by chat id.
 	recordsMu   sync.Mutex
@@ -81,30 +40,24 @@ type Connector struct {
 
 	mu      sync.Mutex
 	pending *adapter.LoginProcess
+
+	owner succession // who collects (inbox_owner.go)
 }
 
 // New creates the built-in connector from the configured CLI runner.
 func New(cfg adapter.Config) *Connector {
-	c := &Connector{runner: adapter.New(cfg), docs: newDocumentInbox(), profile: cfg.Profile, ownBotAppID: cfg.OwnBotAppID, inboxPoll: cfg.InboxPoll, inboxPageLimit: cfg.InboxPageLimit}
-	if c.inboxPoll <= 0 {
-		c.inboxPoll = inboxPollDefault
-	}
-	if c.inboxPoll < inboxPollMinimum {
-		c.inboxPoll = inboxPollMinimum
-	}
-	if c.inboxPageLimit <= 0 {
-		c.inboxPageLimit = inboxPageLimit
-	}
-	if c.inboxPageLimit > inboxPageLimitMax {
-		c.inboxPageLimit = inboxPageLimitMax
-	}
-	return c
+	return newConnector(adapter.New(cfg), nil, cfg)
 }
 
-// NewWithRunner is useful for unit tests and embedders that already constructed a
-// runner. The runner still executes the real configured subprocess.
-func NewWithRunner(r *adapter.Runner) *Connector {
-	return &Connector{runner: r, docs: newDocumentInbox(), profile: r.Profile(), inboxPoll: inboxPollDefault, inboxPageLimit: inboxPageLimit}
+func newConnector(runner *adapter.Runner, now func() time.Time, cfg adapter.Config) *Connector {
+	c := &Connector{runner: runner, now: now, profile: cfg.Profile, owner: succession{asked: make(chan struct{}, 1),
+		bin: cfg.Bin, poll: cfg.InboxPoll, pages: cfg.InboxPageLimit, ownApp: cfg.OwnBotAppID}}
+	c.Collector = inboxread.New(runner, now)
+	c.Serve(func(ctx context.Context) string { return string(c.lang(ctx)) }, cfg.OwnBotAppID)
+	c.SetGuard(prompts.ContextBody)
+	c.SetPollInterval(cfg.InboxPoll)
+	c.SetPageLimit(cfg.InboxPageLimit)
+	return c
 }
 
 func (c *Connector) ID() string   { return ID }
@@ -128,6 +81,61 @@ func (c *Connector) Profile() string {
 	}
 	return ""
 }
+
+// TrustedInbox declares that this built-in connector's verified cards and hand-offs carry the privileged Inbox fields.
+// Extensions cannot declare this in a manifest; the host stamps only a connector implementing it.
+func (c *Connector) TrustedInbox() {}
+
+// InboxConversationKey supplies the request-thread encoding the hub uses to prove owner-promise coverage.
+func (c *Connector) InboxConversationKey(chatID, topicID string) string {
+	return formats.ConversationKey(chatID, topicID)
+}
+
+// InboxMessageTarget parses the chat id from a conversation, topic, hand-off or release thread. A malformed id or an
+// unknown suffix names no chat to reply to.
+func (c *Connector) InboxMessageTarget(thread string) (string, bool) {
+	chat, ok := formats.ChatIDFromThread(thread)
+	if !ok || !formats.ValidChatID(chat) {
+		return "", false
+	}
+	return chat, true
+}
+
+// InboxHandoffText renders the bot-mention hand-off body with the Lark prompt template.
+func (c *Connector) InboxHandoffText(context string) string {
+	return prompts.RenderLarkBotHandoff(context)
+}
+
+// InboxRequiresChosenSender keeps lark-cli items out of automatic watch acknowledgements: a sender identity must be
+// chosen explicitly.
+func (c *Connector) InboxRequiresChosenSender() bool { return true }
+
+// InboxToolVisibilityArgs keeps the hub's chat/thread argument boundary for the lark-cli read tools.
+func (c *Connector) InboxToolVisibilityArgs() bool { return true }
+
+// InboxTriageRules declares the connector's own triage_rules option.
+func (c *Connector) InboxTriageRules() bool { return true }
+
+// InboxLatestText keeps the DM bare-preview boundary; other Lark kinds render the item's flat fields.
+func (c *Connector) InboxLatestText(kind, preview, _, _ string) string {
+	if kind == "dm" {
+		return preview
+	}
+	return ""
+}
+
+// InboxCurrentMessages extracts the item's newest messages from a bundled conversation context.
+func (c *Connector) InboxCurrentMessages(context string, at time.Time) []string {
+	return formats.CurrentMessages(context, at)
+}
+
+// InboxCurrentContext leaves out the background history of a bundled conversation context.
+func (c *Connector) InboxCurrentContext(context string) string {
+	return formats.CurrentContext(context)
+}
+
+var _ connectorwire.TrustedInboxSource = (*Connector)(nil)
+var _ connectorwire.InboxSourceRules = (*Connector)(nil)
 
 func (c *Connector) Manifest() connectorwire.Manifest {
 	return connectorwire.Manifest{
@@ -173,9 +181,8 @@ func (c *Connector) Status(ctx context.Context) connectorwire.Status {
 	}
 	missing := append([]string(nil), auth.MissingScopes...)
 	missing = append(missing, missingRequiredScopes(auth.GrantedScopes)...)
-	if c.docs != nil {
-		missing = append(missing, c.docs.scopesMissing()...)
-	}
+	lacks, warning := c.collectionStatus(ctx)
+	missing = append(missing, lacks...)
 	if missing = uniqueScopes(missing); len(missing) > 0 {
 		return c.statusMissingScopes(ctx, st, missing, auth.AppID, auth.Brand)
 	}
@@ -187,13 +194,11 @@ func (c *Connector) Status(ctx context.Context) connectorwire.Status {
 			"command": c.loginCommand(),
 		})
 	}
-	if c.docs != nil {
-		if warning := c.docs.warning(c.lang(ctx)); warning != "" {
-			if st.Error != "" {
-				st.Error += " · " + warning
-			} else {
-				st.Error = warning
-			}
+	if warning != "" {
+		if st.Error != "" {
+			st.Error += " · " + warning
+		} else {
+			st.Error = warning
 		}
 	}
 	return st
@@ -262,7 +267,7 @@ func (c *Connector) messages(ctx context.Context, args json.RawMessage) (string,
 	if a.ChatID == "" && a.Thread == "" {
 		return "", fmt.Errorf("chat_id is required")
 	}
-	if a.Thread != "" && (c.replyVisibilityEnabled() || connectorwire.GroupRead(ctx)) {
+	if a.Thread != "" && (c.Visibility().Enabled() || connectorwire.GroupRead(ctx)) {
 		// The CLI reads a thread instead of chat_id whenever both are present. A chat_id therefore cannot authorize
 		// a mixed request, and the thread's own chat cannot be verified before its bodies are returned.
 		return "", errReplyVisibilityDenied
@@ -395,13 +400,17 @@ func permissionURL(appID, brand string) string {
 	return "https://open." + domain + "/app/" + appID + "/auth"
 }
 
+// LoginValueExtraScopes is the optional LoginStep start value carrying
+// comma-separated allowlisted incremental scopes (such as im:message.send_as_user).
+const LoginValueExtraScopes = "extra_scopes"
+
 // LoginStep starts and polls lark-cli's blocking device login. The process is
 // kept independently of the HTTP request so the app can poll after the start
 // response has returned.
-func (c *Connector) LoginStep(ctx context.Context, step string, _ map[string]string) (connectorwire.Prompt, error) {
+func (c *Connector) LoginStep(ctx context.Context, step string, values map[string]string) (connectorwire.Prompt, error) {
 	switch step {
 	case "":
-		return c.startLogin(ctx)
+		return c.startLogin(ctx, values)
 	case "device":
 		return c.pollLogin(ctx)
 	default:
@@ -409,12 +418,16 @@ func (c *Connector) LoginStep(ctx context.Context, step string, _ map[string]str
 	}
 }
 
-func (c *Connector) startLogin(ctx context.Context) (connectorwire.Prompt, error) {
+func (c *Connector) startLogin(ctx context.Context, values map[string]string) (connectorwire.Prompt, error) {
+	extraScopes, err := adapter.ParseLoginScopesInput(values[LoginValueExtraScopes])
+	if err != nil {
+		return connectorwire.Prompt{}, err
+	}
 	if c == nil || c.runner == nil {
 		return connectorwire.Prompt{}, &adapter.Error{Kind: adapter.KindNotInstalled}
 	}
 	c.cancelPending()
-	p, err := c.runner.StartLogin(ctx)
+	p, err := c.runner.StartLoginWithScopes(ctx, extraScopes)
 	if err != nil {
 		return connectorwire.Prompt{}, err
 	}
@@ -443,14 +456,22 @@ func (c *Connector) pollLogin(ctx context.Context) (connectorwire.Prompt, error)
 	if err != nil {
 		return c.loginPrompt(p.Info(), c.loginError(ctx, err)), nil
 	}
-	// The blocking CLI is the source of truth for completion. Read status once
-	// here so connector status and the app's completed prompt change together.
-	auth, statusErr := c.runner.AuthStatus(ctx)
+	// The blocking CLI is the source of truth for completion. Run a live status
+	// probe so any cached pre-login scopes are replaced immediately before
+	// reporting completion to the app or evaluating outbound sender options.
+	auth, statusErr := c.runner.FreshAuthStatus(ctx)
 	if statusErr != nil {
 		return c.loginPrompt(p.Info(), c.loginError(ctx, statusErr)), nil
 	}
-	if !auth.LoggedIn {
+	if !auth.LoggedIn || auth.Expired {
 		return c.loginPrompt(p.Info(), i18n.T(c.lang(ctx), "hub-connectors.login_not_complete")), nil
+	}
+	if missing := missingScopes(auth.GrantedScopes, adapter.RequiredScopesForIncremental(p.ExtraScopes())); len(missing) > 0 {
+		prompt := c.loginPrompt(p.Info(), i18n.T(c.lang(ctx), "hub-connectors.missing_permission", i18n.Args{
+			"scope": strings.Join(missing, ", "),
+		}))
+		prompt.Link = permissionURL(auth.AppID, auth.Brand)
+		return prompt, nil
 	}
 	account := auth.UserName
 	if account == "" {
@@ -494,7 +515,11 @@ func (c *Connector) Logout(ctx context.Context) error {
 		return &adapter.Error{Kind: adapter.KindNotInstalled}
 	}
 	c.cancelPending()
-	return c.runner.AuthLogout(ctx)
+	if err := c.runner.AuthLogout(ctx); err != nil {
+		return err
+	}
+	c.SignedOut()
+	return nil
 }
 
 func (c *Connector) loginCommand() string {
@@ -526,12 +551,19 @@ func commandArg(value string) string {
 }
 
 func missingRequiredScopes(granted []string) []string {
+	return missingScopes(granted, adapter.ReadAsMeScopes)
+}
+
+func missingScopes(granted, required []string) []string {
+	if len(required) == 0 {
+		return nil
+	}
 	have := make(map[string]struct{}, len(granted))
 	for _, scope := range granted {
 		have[strings.TrimSpace(scope)] = struct{}{}
 	}
 	var missing []string
-	for _, scope := range adapter.ReadAsMeScopes {
+	for _, scope := range required {
 		if _, ok := have[scope]; !ok {
 			missing = append(missing, scope)
 		}

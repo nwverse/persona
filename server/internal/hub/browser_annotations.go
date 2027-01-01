@@ -8,7 +8,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
 type annotationSendKey struct{}
@@ -22,7 +24,7 @@ func (h *Hub) browserAnnotationMessages() http.HandlerFunc {
 	// Authenticate even on replay, but replay a completed receipt before checking current session state.
 	write := h.withoutTerminalControls(h.withClientOp("message", func(w http.ResponseWriter, r *http.Request) {
 		mid, sid := r.PathValue("mid"), r.PathValue("sid")
-		m := h.localMachine(mid)
+		m := h.reg().MachineByID(mid)
 		if m == nil || m.cfg.ID != mid || !h.annotationTarget(m, sid) {
 			refuseAnnotationTarget(w)
 			return
@@ -45,25 +47,25 @@ func (h *Hub) browserAnnotationMessages() http.HandlerFunc {
 // annotationTarget checks the exact, currently visible row. It is not a lease on
 // the manager or runtime: the normal send can still fail after local admission.
 func (h *Hub) annotationTarget(m *Machine, sid string) bool {
-	if !m.isOnline() || h.machineUntrusted(m.cfg.ID) || m.conversationDeleted(sid) {
+	if !m.isOnline() || h.trust.Untrusted(m.cfg.ID) || m.conversationDeleted(sid) {
 		return false
 	}
 	row, ok := m.session(sid)
 	if !ok || row.SessionID != sid || row.Archived || row.Starting || row.AwaitingFirstMessage || row.LogicalPlaceholder ||
-		row.HiddenByDirectory() || spaceSession(&row) || row.ReadOnlyReason != "" ||
+		row.HiddenByDirectory() || sessionlist.SpaceSession(&row) || row.ReadOnlyReason != "" ||
 		row.Capabilities != nil && !row.Capabilities.Send {
 		return false
 	}
 	switch row.Status {
 	case proto.StatusIdle, proto.StatusWorking, proto.StatusBlocked, proto.StatusDone:
-		return len(h.shown(m.cfg.ID, []proto.Session{row})) != 0
+		return len(h.deletions().Shown(m.cfg.ID, []proto.Session{row})) != 0
 	default:
 		return false
 	}
 }
 
 func refuseAnnotationTarget(w http.ResponseWriter) {
-	writeErrCode(w, http.StatusNotFound, "annotation_target_unavailable", errDeleteUnknown)
+	writeErrCode(w, http.StatusNotFound, "annotation_target_unavailable", sessioncache.ErrDeleteUnknown)
 }
 
 // Only a successful dispatch with no deferred-delivery flags earns a positive annotation receipt.

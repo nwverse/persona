@@ -15,11 +15,11 @@ import { SUPERVISE_PURPOSE } from "../../lib/background-supervisor";
 import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { applyAssistantDictationConfig, type DictationMode } from "../../lib/dictation-config";
 import type { HubExtension } from "../../lib/extensions";
-import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
+import { MANAGER_HEADER, sameManager, shownManager, useKnownDefault } from "../../lib/manager-choice";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
 import { WORKSPACE_NAMING_VERSION } from "../../lib/workspace-naming";
 import { mainRuntimeDetails, type MainExecution } from "../../lib/main-runtime";
-import { permissionModes } from "../../lib/session-actions";
+import { BYPASS_MODE, permissionModes } from "../../lib/session-actions";
 import { ASSISTANT_PAGES_FEATURE } from "../../lib/extension-ui";
 import { ConfigurationManager } from "./ConfigurationManager";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "./AgentAutoNaming";
@@ -32,7 +32,8 @@ import { aboutMeSaves } from "./about-me-saves";
 import { memoryEntries, type MemoryEntry, type MemoryFile } from "../../lib/memory";
 import { navigate } from "../../lib/router";
 import { momentLabel, upcoming, type Task } from "../../lib/routines";
-import { refreshAssistant, useStore } from "../../lib/store";
+import { patchAssistant, refreshAssistant, useStore } from "../../lib/store";
+import { useManagerTaskContracts } from "../../lib/todos-split";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Disclosure, Group, Pill, Row, settingsFieldClass, settingsInputClass, Switch, SettingMetaBadge } from "./SettingsParts";
@@ -50,7 +51,8 @@ import { TaskAttentionSettingsCard } from "./TaskAttentionSettingsCard";
 import { DirectionNotes, directionNotesDeps } from "./DirectionNotes";
 import { PageBoundary } from "../PageBoundary";
 import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "./OrchestrationPolicyControl";
-import { hasPromptSlim, PromptSlimRows, promptSlimOf, type PromptSlimField, type PromptSlimInfo } from "./PromptSlimSwitches";
+import { DefaultPermissionConfirmDialog } from "./DefaultPermissionConfirmDialog";
+import { hasPromptSlim, isPromptSlimLocked, PromptSlimRows, promptSlimOf, type PromptSlimField, type PromptSlimInfo } from "./PromptSlimSwitches";
 import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow, type WorkspaceCleanupPolicyPatch } from "./WorkspaceCleanupRetention";
 import { ParkWatchAutoApprove } from "./ParkWatchAutoApprove";
 import { WatchStallSettings } from "./WatchStallSettings";
@@ -68,7 +70,6 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   dictation_transcription_ready?: boolean;
   manager?: string;
   default_permission_mode?: string;
-  readonly_mode?: "sandbox" | "prompt";
   machine_id?: string;
   /** The main chat and the node it is routed through (not where it runs: `MainExecution`'s location). */
   main?: string;
@@ -158,8 +159,6 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
    *  default; unset from a hub before it. */
   inbox_todo_forward?: boolean;
   /** Unified Integrations & Extensions Labs trial (#14802): off by default; unset from a hub before it. */
-  /** Modular Task Kernel Labs trial (#19908): off by default; unset from a hub before it. */
-  tasks_kernel?: boolean;
   /** "The main chat supervises its own tasks" (#4927, #5082, docs/assistant/unified-entry.md "Background supervisor"):
    *  off by default, which means the built-in background supervisor follows up the tasks no leader supervises; unset
    *  from a hub before it. */
@@ -181,6 +180,8 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   stale_todo_after_minutes?: number;
   stale_todo_brief_after_minutes?: number;
   stale_todo_owner_after_minutes?: number;
+  /** Priority and acceptance decisions are never taken by default (#49379), off by default; absent from a hub before it. */
+  direction_decisions_wait?: boolean;
   /** Three-tier PR/Issue delivery closeout gate (#12034): "off", "merged" (default), or "live"; unset from a hub before it. */
   delivery_gate?: string;
   /** Optional Hub GitHub authentication status for PR delivery checks (read-only; omitted on older hubs). */
@@ -261,6 +262,7 @@ const ADVANCED_AUTOMATION_ANCHORS = new Set([
   "supervision-digest", "supervision-batch-minutes", "supervision-todo-interval-minutes", "supervision-dedup-window-minutes",
   "delivery-gate", "orchestration-policy", "claude-interactive", "cache-keepalive", "work-guide",
   "stale-todo-enabled", "stale-todo-after-minutes", "stale-todo-brief-after-minutes", "stale-todo-owner-after-minutes",
+  "direction-decisions-wait",
 ]);
 const CACHE_KEEPALIVE_DEFAULTS = { cache_keepalive: false, cache_keepalive_minutes: 55, cache_keepalive_max: 24 } as const;
 const ROTATION_LIMITS = [
@@ -320,7 +322,8 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const loadGeneration = useRef(0);
   const timezone = useAssistantTimezone(manager, scopedApi, setInfo);
   const githubAuthStatus = useDeliveryGateAuthStatus(manager, info, scopedApi);
-  const workspaceSettingsInModule = info?.tasks_kernel === true && moduleOn("task-workspace", undefined, manager);
+  const taskContracts = useManagerTaskContracts(manager);
+  const workspaceSettingsInModule = taskContracts && moduleOn("task-workspace", undefined, manager);
   const taskWorkspaceHref = integrationHref({ kind: "builtin_module", id: "task-workspace" }, manager);
   const [dictationBusy, setDictationBusy] = useState(false);
   const [speechServices, setSpeechServices] = useState<HubExtension[]>([]);
@@ -399,7 +402,8 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   }, [revealAnchor, info, manager]);
   const [startBusy, setStartBusy] = useState(false);
   const [permissionBusy, setPermissionBusy] = useState(false);
-  const [readonlyBusy, setReadonlyBusy] = useState(false);
+  const [permissionConfirmOpen, setPermissionConfirmOpen] = useState(false);
+  const pendingPermissionMode = useRef<string>(BYPASS_MODE);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [replyWakeBusy, setReplyWakeBusy] = useState(false);
   const setReplyWakeDefault = async (value: "immediate" | "deferred" | "none") => {
@@ -468,26 +472,30 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
       if (mountedRef.current) setWorkspaceRetentionBusy(false);
     }
   };
-  const setPermission = async (mode: string) => {
+  const savePermissionMode = async (mode: string, confirmFullAccess: boolean) => {
     setPermissionBusy(true);
     try {
-      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { default_permission_mode: mode } });
+      const payload = confirmFullAccess
+        ? { default_permission_mode: mode, confirm_autonomous: true }
+        : { default_permission_mode: mode };
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: payload });
       if (r.manager !== manager || r.default_permission_mode !== mode) throw new Error(t("settings-assistantsettings.default_permissions_unconfirmed"));
       setInfo((i) => i ? { ...i, default_permission_mode: r.default_permission_mode } : i);
+      setPermissionConfirmOpen(false);
     } catch (e) {
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setPermissionBusy(false); }
   };
-  const setReadonlyMode = async (mode: "sandbox" | "prompt") => {
-    setReadonlyBusy(true);
-    try {
-      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { readonly_mode: mode } });
-      if (r.manager !== manager || r.readonly_mode !== mode) throw new Error(t("settings-assistantsettings.readonly_mode_unconfirmed"));
-      setInfo((i) => i ? { ...i, readonly_mode: r.readonly_mode } : i);
-    } catch (e) {
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
-    } finally { setReadonlyBusy(false); }
+  const setPermission = (mode: string) => {
+    if (permissionBusy || info?.manager !== manager) return;
+    if (mode === BYPASS_MODE) {
+      pendingPermissionMode.current = mode;
+      setPermissionConfirmOpen(true);
+      return;
+    }
+    void savePermissionMode(mode, false);
   };
+  const confirmPermission = () => void savePermissionMode(pendingPermissionMode.current, true);
   const [deliveryBusy, setDeliveryBusy] = useState(false);
   const setDeliveryGate = async (gate: string) => {
     setDeliveryBusy(true);
@@ -545,9 +553,9 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
       }
     }
   };
-  // A prompt-slimming switch saves only its own field; a row Autonomous turned on is read-only and never calls this.
+  // Each switch saves only its own field; schedule switches locked under Autonomous are read-only and never call this.
   const setPromptSlim = async (field: PromptSlimField, on: boolean) => {
-    if (promptSlimBusy || info?.manager !== manager || (info.orchestration_policy === "autonomous" && info[field] === true)) return;
+    if (promptSlimBusy || info?.manager !== manager || isPromptSlimLocked(info, field)) return;
     setPromptSlimBusy(field);
     try {
       const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { [field]: on } });
@@ -986,6 +994,23 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     }
   };
 
+  const [decisionsWaitBusy, setDecisionsWaitBusy] = useState(false);
+  // The switch goes back unless the hub says it saved this value: a page that says "waits" must not hide a default.
+  const setDecisionsWait = async (on: boolean) => {
+    const before = info?.direction_decisions_wait;
+    setDecisionsWaitBusy(true);
+    setInfo((i) => (i ? { ...i, direction_decisions_wait: on } : i));
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { direction_decisions_wait: on } });
+      if (r.manager !== manager || r.direction_decisions_wait !== on) throw new Error(t("settings-assistantsettings.supervision_triage_unconfirmed"));
+    } catch (e) {
+      setInfo((i) => (i ? { ...i, direction_decisions_wait: before } : i));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setDecisionsWaitBusy(false);
+    }
+  };
+
   const [dreamingBusy, setDreamingBusy] = useState(false);
   const setMemoryDreaming = async (on: boolean) => {
     const before = info?.memory_dreaming;
@@ -1012,6 +1037,8 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
       const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { memory_turn_display: on } });
       if (r.manager !== manager || r.memory_turn_display !== on) throw new Error(t("settings-assistantsettings.memory_turn_display_unconfirmed"));
       setInfo((i) => (i ? { ...i, memory_turn_display: r.memory_turn_display } : i));
+      if (sameManager(manager, shownManager())) patchAssistant({ memory_turn_display: r.memory_turn_display });
+      void Promise.resolve(refreshAssistant()).catch(() => {});
     } catch (e) {
       setInfo((i) => (i && typeof before === "boolean" ? { ...i, memory_turn_display: before } : i));
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
@@ -1127,6 +1154,11 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const routed = info?.main_machine_id && execution?.machine_id && execution.machine_id !== info.main_machine_id;
   const runtime = routed ? {} : mainRuntimeDetails(info?.main, execution ?? undefined);
   const entries = useMemo(() => memoryEntries(files ?? []), [files]);
+  const openEntry = useMemo(
+    () => (open ? (entries.find((e) => e.file.name === open.file.name) ?? open) : null),
+    [entries, open],
+  );
+  const readOnly = Boolean(info?.manager && info.manager !== manager);
   const on = tasks?.filter((task) => task.enabled).length ?? 0;
   const next = tasks ? upcoming(tasks, 1)[0] : undefined;
   const inboxForwardSourcesHref = `${integrationHref({ kind: "data-flow", tab: "rules" }, manager)}#inbox-todo-forward`;
@@ -1142,11 +1174,11 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     (typeof info?.cache_keepalive_max === "number" && info.cache_keepalive_max !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max);
   const workGuideCustomized = info?.work_guide === false;
   const hasAdvancedAutomation = typeof info?.main_supervises_own_tasks === "boolean" || supervisionMode !== undefined ||
-    typeof info?.supervision_triage === "boolean" || supportsSupervisionDigest(info) || typeof info?.stale_todo_enabled === "boolean" || typeof info?.delivery_gate === "string" ||
+    typeof info?.supervision_triage === "boolean" || supportsSupervisionDigest(info) || typeof info?.stale_todo_enabled === "boolean" || typeof info?.direction_decisions_wait === "boolean" || typeof info?.delivery_gate === "string" ||
     typeof info?.orchestration_policy === "string" || hasPromptSlim(info) || typeof info?.claude_interactive === "boolean" ||
     cacheKeepaliveCustomized || workGuideCustomized;
   const advancedAutomationCustomized = info?.main_supervises_own_tasks === true ||
-    (supervisionMode !== undefined && supervisionMode !== "all") || info?.supervision_triage === true || info?.supervision_digest_enabled === true ||
+    (supervisionMode !== undefined && supervisionMode !== "all") || info?.supervision_triage === true || info?.supervision_digest_enabled === true || info?.direction_decisions_wait === true ||
     (typeof info?.delivery_gate === "string" && info.delivery_gate !== "merged") ||
     (typeof info?.orchestration_policy === "string" && info.orchestration_policy !== "guided") || info?.claude_interactive === true ||
     cacheKeepaliveCustomized || workGuideCustomized;
@@ -1530,6 +1562,11 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
                   </Row>
                 );
               })}
+              {typeof info.direction_decisions_wait === "boolean" && (
+                <Row anchor="direction-decisions-wait" label={t("settings-assistantsettings.direction_decisions_wait")} hint={t("settings-assistantsettings.direction_decisions_wait_hint")} wrapHint wrapLabel stackOnNarrow>
+                  <Switch on={info.direction_decisions_wait} disabled={info.manager !== manager || decisionsWaitBusy} onChange={(on) => void setDecisionsWait(on)} label={t("settings-assistantsettings.direction_decisions_wait")} />
+                </Row>
+              )}
               {typeof info.delivery_gate === "string" && (
                 <>
                   <Row label={t("settings-assistantsettings.delivery_gate")} hint={t("settings-assistantsettings.delivery_gate_hint")} wrapHint stackOnNarrow anchor="delivery-gate">
@@ -1635,15 +1672,6 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
             onChange={(e) => void setPermission(e.target.value)}>
             <option value="" disabled>{t("settings-assistantsettings.default_permissions_unset")}</option>
             {permissionModes().map((mode) => <option key={mode.id} value={mode.id}>{mode.title}</option>)}
-          </select>
-        </Row>
-        <Row label={t("settings-assistantsettings.readonly_mode")} hint={t("settings-assistantsettings.readonly_mode_hint")} wrapHint stackOnNarrow anchor="readonly-mode">
-          <select aria-label={t("settings-assistantsettings.readonly_mode")} value={info?.readonly_mode ?? "sandbox"}
-            disabled={!info || info.manager !== manager || readonlyBusy}
-            className={settingsFieldClass}
-            onChange={(e) => void setReadonlyMode(e.target.value as "sandbox" | "prompt")}>
-            <option value="sandbox">{t("settings-assistantsettings.readonly_mode_sandbox")}</option>
-            <option value="prompt">{t("settings-assistantsettings.readonly_mode_prompt")}</option>
           </select>
         </Row>
       </Group>
@@ -1786,7 +1814,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
 
       <SettingsChapter id="memory-repos" title={t("settings-toc.assistant_memory_repos")}>
       <Group anchor="knows" title={t("settings-assistantsettings.knows_title")} footer={t("settings-assistantsettings.knows_footer")}>
-        {info && <AboutMe notesSaves={notesSaves} info={info} onSaved={(notes) => setInfo((i) => (i ? { ...i, notes, notes_effective: notes.trim() } : i))} />}
+        {info && <AboutMe notesSaves={notesSaves} info={info} readOnly={readOnly} onSaved={(notes) => setInfo((i) => (i ? { ...i, notes, notes_effective: notes.trim() } : i))} />}
         <div className="flex items-center gap-2 px-4 pt-3 pb-1.5">
           <span className="flex-1 text-[13px] font-medium text-ink">{t("settings-assistantsettings.memory")}</span>
           {files && entries.length > 0 && <span className="text-[11.5px] text-ink-3 tabular-nums">{t("settings-assistantsettings.memory_count", { count: entries.length })}</span>}
@@ -1846,7 +1874,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
       )}
 
       {!workspaceSettingsInModule && (
-        <DirectionNotes deps={directionNotes} onOpenPermissions={() => {
+        <DirectionNotes deps={directionNotes} readOnly={readOnly} onOpenPermissions={() => {
           const select = document.querySelector<HTMLSelectElement>('[data-settings-row="default-permissions"] select');
           select?.scrollIntoView?.({ block: "center" });
           select?.focus({ preventScroll: true });
@@ -1877,7 +1905,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
           />
         </Suspense>
       </PageBoundary>
-      {!workspaceSettingsInModule && typeof info?.tasks_kernel === "boolean" && (
+      {!workspaceSettingsInModule && taskContracts && (
         <Group anchor="task-workspace-enable">
           <a
             data-task-workspace-enable-cta=""
@@ -1939,11 +1967,12 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
 
       </SettingsChapter>
 
-      {open && (
+      {openEntry && (
         <MemoryDialog
           scopedApi={scopedApi}
-          key={open.file.name}
-          entry={open}
+          key={openEntry.file.name}
+          entry={openEntry}
+          readOnly={readOnly}
           onClose={() => setOpen(null)}
           onChanged={() => void loadMemory()}
         />
@@ -1953,6 +1982,12 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         busy={orchestrationBusy}
         onCancel={() => setAutonomousConfirmOpen(false)}
         onConfirm={() => void confirmAutonomousPolicy()}
+      />
+      <DefaultPermissionConfirmDialog
+        open={permissionConfirmOpen}
+        busy={permissionBusy}
+        onCancel={() => setPermissionConfirmOpen(false)}
+        onConfirm={confirmPermission}
       />
     </>
   );
@@ -2017,50 +2052,111 @@ function IntegerSettingField({ value, min = 0, max = MAX_ARCHIVE_DAYS, disabled,
 
 /** "About me": what Persona is told about you. Until saved here it shows hub.json's text; saving (even empty) makes this the
  *  one. Saved with "Save", and when leaving the page with changes. */
-function AboutMe({ notesSaves, info, onSaved }: { notesSaves: ReturnType<typeof aboutMeSaves>; info: AssistantState; onSaved: (notes: string) => void }) {
+function AboutMe({
+  notesSaves,
+  info,
+  readOnly = false,
+  onSaved,
+}: {
+  notesSaves: ReturnType<typeof aboutMeSaves>;
+  info: AssistantState;
+  readOnly?: boolean;
+  onSaved: (notes: string) => void;
+}) {
   const original = info.notes ?? info.notes_effective ?? "";
-  const [text, setText] = useState(() => notesSaves.pending?.value ?? notesSaves.saved ?? original);
-  const [base, setBase] = useState(() => notesSaves.saved ?? original);
+  const [text, setText] = useState(() => (readOnly ? original : notesSaves.pending?.value ?? notesSaves.saved ?? original));
+  const [base, setBase] = useState(() => (readOnly ? original : notesSaves.saved ?? original));
   const [busy, setBusy] = useState(false);
   const changed = text !== base;
   const latest = useRef({ text, changed });
   latest.current = { text, changed };
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
+  const wasReadOnlyRef = useRef(readOnly);
   const editor = useRef({ generation: 0, mounted: false });
+  const onSavedRef = useRef(onSaved);
+  onSavedRef.current = onSaved;
 
-  const acknowledge = async (value: string, promise: Promise<boolean>, quiet: boolean, notify = true) => {
-    const generation = editor.current.generation;
-    if (editor.current.mounted) setBusy(true);
-    const current = () => notesSaves.current(generation) && (quiet || editor.current.mounted);
-    try {
-      if (!await promise || !current()) return;
-      if (editor.current.mounted) {
-        // Acknowledging A advances the baseline only; a newer edited B stays dirty.
-        setBase(value);
-        onSaved(value);
-        void refreshAssistant().catch(() => {});
-      }
-      if (notify) toast(t(quiet ? "settings-assistantsettings.about_saved" : "settings-assistantsettings.saved_new_chats"), "ok");
-    } catch (e) {
-      if (current() && (notify || latest.current.text === value)) toast(t("settings-assistantsettings.about_save_failed", { error: errorText(e) }), "error");
-    } finally {
-      if (current() && editor.current.mounted) setBusy(false);
+  useEffect(() => {
+    if (readOnly) {
+      setText(original);
+      setBase(original);
+      latest.current = { text: original, changed: false };
+    } else if (wasReadOnlyRef.current) {
+      const nextBase = notesSaves.saved ?? original;
+      const nextText = notesSaves.pending?.value ?? nextBase;
+      setBase(nextBase);
+      setText(nextText);
+      latest.current = { text: nextText, changed: nextText !== nextBase };
     }
-  };
-  const save = (value = text, quiet = false) => acknowledge(value, notesSaves.save(value), quiet);
+    wasReadOnlyRef.current = readOnly;
+  }, [readOnly, original, notesSaves]);
+
+  const acknowledge = useCallback(
+    async (value: string, promise: Promise<boolean>, quiet: boolean, notify = true) => {
+      if (readOnlyRef.current) return;
+      const generation = editor.current.generation;
+      if (editor.current.mounted) setBusy(true);
+      const current = () => notesSaves.current(generation) && (quiet || editor.current.mounted);
+      try {
+        const ok = await promise;
+        if (!current() || readOnlyRef.current) return;
+        if (!ok) {
+          if (notify || latest.current.text === value) {
+            toast(
+              t("settings-assistantsettings.about_save_failed", {
+                error: t("settings-assistantsettings.memory_read_only"),
+              }),
+              "error",
+            );
+          }
+          return;
+        }
+        if (editor.current.mounted) {
+          // Acknowledging A advances the baseline only; a newer edited B stays dirty.
+          setBase(value);
+          onSavedRef.current(value);
+          void refreshAssistant().catch(() => {});
+        }
+        if (notify) toast(t(quiet ? "settings-assistantsettings.about_saved" : "settings-assistantsettings.saved_new_chats"), "ok");
+      } catch (e) {
+        if (current() && !readOnlyRef.current && (notify || latest.current.text === value)) {
+          toast(t("settings-assistantsettings.about_save_failed", { error: errorText(e) }), "error");
+        }
+      } finally {
+        if (current() && editor.current.mounted) setBusy(false);
+      }
+    },
+    [notesSaves],
+  );
+  const save = useCallback(
+    (value = text, quiet = false) => {
+      if (readOnlyRef.current) return Promise.resolve();
+      return acknowledge(value, notesSaves.save(value), quiet);
+    },
+    [acknowledge, notesSaves, text],
+  );
 
   useEffect(() => {
     editor.current = { generation: notesSaves.attach(), mounted: true };
     // A remount may have read the hub before its predecessor's queued write committed.
-    const pending = notesSaves.pending;
-    if (pending) void acknowledge(pending.value, pending.promise, true, false);
-    else if (notesSaves.saved !== undefined) { setBase(notesSaves.saved); onSaved(notesSaves.saved); }
+    if (!readOnlyRef.current) {
+      const pending = notesSaves.pending;
+      if (pending) void acknowledge(pending.value, pending.promise, true, false);
+      else if (notesSaves.saved !== undefined) {
+        setBase(notesSaves.saved);
+        onSavedRef.current(notesSaves.saved);
+      }
+    }
     return () => {
       editor.current.mounted = false;
       const { text: value, changed: dirty } = latest.current;
-      if (dirty || (notesSaves.pending && notesSaves.pending.value !== value)) void save(value, true);
+      if (!readOnlyRef.current && (dirty || (notesSaves.pending && notesSaves.pending.value !== value))) {
+        void acknowledge(value, notesSaves.save(value), true);
+      }
       notesSaves.detach();
     };
-  }, [notesSaves]);
+  }, [acknowledge, notesSaves]);
 
   return (
     <div className="px-4 py-3">
@@ -2072,17 +2168,32 @@ function AboutMe({ notesSaves, info, onSaved }: { notesSaves: ReturnType<typeof 
         className={cx(textareaClass, "min-h-[132px]")}
         rows={6}
         value={text}
+        disabled={readOnly}
         aria-label={t("settings-assistantsettings.about_me")}
         placeholder={t("settings-assistantsettings.about_placeholder")}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => {
+          if (!readOnlyRef.current) setText(e.target.value);
+        }}
       />
       <div className="mt-2 flex items-start gap-3">
         <p className="min-w-0 flex-1 text-[11.5px] leading-relaxed text-ink-3">
           {t("settings-assistantsettings.about_note")}
           {info.notes === undefined && original ? t("settings-assistantsettings.about_note_hub") : ""}
         </p>
-        {changed && <Button tone="quiet" disabled={busy} onClick={() => setText(base)}>{t("settings-assistantsettings.revert")}</Button>}
-        <Button tone="primary" busy={busy} disabled={!changed} onClick={() => void save()}>{t("common.save")}</Button>
+        {changed && (
+          <Button
+            tone="quiet"
+            disabled={busy || readOnly}
+            onClick={() => {
+              if (!readOnlyRef.current) setText(base);
+            }}
+          >
+            {t("settings-assistantsettings.revert")}
+          </Button>
+        )}
+        <Button tone="primary" busy={busy} disabled={readOnly || !changed} onClick={() => void save()}>
+          {t("common.save")}
+        </Button>
       </div>
     </div>
   );

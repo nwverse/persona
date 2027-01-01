@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -59,8 +60,8 @@ func TestAuditPersistenceFilteringAndBounds(t *testing.T) {
 		return assistantwire.AutonomousAuditID("aut_" + string(rune('a'+seq%26)) + "_" + time.Unix(int64(seq), 0).UTC().Format("150405"))
 	})
 
-	mainCaller := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
-	leadCaller := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "lead-1").WithRoles(false, true, false, false))
+	mainCaller := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	leadCaller := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "lead-1").WithRoles(false, true, false, false))
 
 	spec, bs, as, err := NewSettingsRollbackSpec([]byte(`{"task_lessons":false}`), []byte(`{"task_lessons":true}`), nil, nil)
 	if err != nil || spec == nil {
@@ -105,7 +106,7 @@ func TestSettingsRollbackDirtyWriteIdempotencyAndNoReEscalation(t *testing.T) {
 	ctx := context.Background()
 	st := newMemSettingStore()
 	eng := NewEngine()
-	mainCaller := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	mainCaller := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
 
 	// 1. Live settings with unset bool + int field mutated autonomously.
 	var liveMu sync.Mutex
@@ -117,7 +118,10 @@ func TestSettingsRollbackDirtyWriteIdempotencyAndNoReEscalation(t *testing.T) {
 		t.Fatalf("spec=%v err=%v", spec, err)
 	}
 	liveSettings = append([]byte(nil), afterSettings...)
-	liveTrust := map[string]bool{"srv|/a|edit": true, "srv|/b|edit": true}
+	if err := st.PutSetting(ctx, "tasks.trust", []string{"srv|/a|edit", "srv|/b|edit"}); err != nil {
+		t.Fatal(err)
+	}
+	trustWriter := settings.NewTrustWriter(func() settings.TrustStore { return st }, t.Logf)
 
 	entry, err := eng.Record(ctx, st, NewAuditInput(mainCaller, assistantwire.AutonomousActionPersonaSettingsBatch, "persona_settings", "batch", "update settings & trust").
 		WithBeforeAfter(bs, as).WithRollback(spec))
@@ -138,15 +142,15 @@ func TestSettingsRollbackDirtyWriteIdempotencyAndNoReEscalation(t *testing.T) {
 			liveSettings = next
 			return nil
 		},
-		func(_ context.Context, expectedAfter []string) error {
-			liveMu.Lock()
-			defer liveMu.Unlock()
-			return CheckTrustAfter(liveTrust, expectedAfter)
+		func(ctx context.Context, expectedAfter []string) error {
+			have, err := trustWriter.Read(ctx)
+			if err != nil {
+				return err
+			}
+			return settings.CheckTrustAfter(have, expectedAfter, ErrRollbackConflict)
 		},
-		func(_ context.Context, expectedAfter, restoreBefore []string) error {
-			liveMu.Lock()
-			defer liveMu.Unlock()
-			return RestoreTrustSet(liveTrust, expectedAfter, restoreBefore)
+		func(ctx context.Context, expectedAfter, restoreBefore []string) error {
+			return trustWriter.Restore(ctx, expectedAfter, restoreBefore, ErrRollbackConflict)
 		},
 		nil, nil, nil, nil,
 	)
@@ -184,8 +188,12 @@ func TestSettingsRollbackDirtyWriteIdempotencyAndNoReEscalation(t *testing.T) {
 	if decoded["max_rework_rounds"] != float64(2) {
 		t.Fatalf("expected max_rework_rounds=2 after rollback, got %v", decoded["max_rework_rounds"])
 	}
-	if len(liveTrust) != 1 || !liveTrust["srv|/a|edit"] {
-		t.Fatalf("expected trust restored to {/a}, got %+v", liveTrust)
+	restoredTrust, err := trustWriter.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restoredTrust) != 1 || !restoredTrust["srv|/a|edit"] {
+		t.Fatalf("expected trust restored to {/a}, got %+v", restoredTrust)
 	}
 
 	// 3. Duplicate rollback MUST be idempotently refused with ErrAlreadyRolledBack and zero extra writes.
@@ -220,7 +228,7 @@ func TestConcurrentRollbackRaceSafety(t *testing.T) {
 	ctx := context.Background()
 	st := newMemSettingStore()
 	eng := NewEngine()
-	mainCaller := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	mainCaller := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
 
 	before := []byte(`{"kb_topics":true}`)
 	after := []byte(`{"kb_topics":false}`)
@@ -382,7 +390,7 @@ func TestAutonomyAuditHTTPRoutes(t *testing.T) {
 	ctx := context.Background()
 	st := newMemSettingStore()
 	eng := NewEngine()
-	mainCaller := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	mainCaller := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
 
 	cur := []byte(`{"task_lessons":true}`)
 	spec, bs, as, _ := NewSettingsRollbackSpec([]byte(`{"task_lessons":false}`), cur, nil, nil)

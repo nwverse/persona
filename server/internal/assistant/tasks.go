@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"io"
 	"maps"
 	"net/http"
@@ -15,18 +16,31 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/feed"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
+	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/reports"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -64,6 +78,8 @@ type PlanReroute struct {
 type PlanTask struct {
 	dispatchActionKey   string
 	dispatchTarget      *assistantwire.DispatchReceipt
+	ReviewScope         string `json:"review_scope,omitempty"`
+	manualReview        bool
 	TaskType            string                             `json:"task_type,omitempty"`
 	readSelector        json.RawMessage                    // consumed before the plan can be saved
 	DelegatedReadScopes *assistantwire.DelegatedReadScopes `json:"delegated_read_scopes,omitempty"`
@@ -156,7 +172,9 @@ type PlanTask struct {
 	// planning prompt the card and brief keep.
 	rolePrompt string
 	// roleInitial: this start launched Stage 0 itself, so its linked session must not receive the prompt twice.
-	roleInitial bool
+	roleInitial    bool
+	roleStage      *assistantwire.RolePipelineStage
+	pipelineReview bool // Stage 0 is a review that may run on its Agent's instructions alone; never serialized
 	// Host: where the task's Agent starts, as task_plan named it: agy (the computer's Antigravity companion, which has
 	// no terminal) or one of the computer's engine hosts. "" lets the hub choose: the companion for an agy launcher it
 	// runs, else the computer's default host (start_host.go, #13447).
@@ -246,16 +264,17 @@ type PlanTask struct {
 	Goal                        string                     `json:"goal,omitempty"`
 	OutOfBounds                 []string                   `json:"out_of_bounds,omitempty"`
 	BoundaryConstraints         *proto.BoundaryConstraints `json:"boundary_constraints,omitempty"`
+	ToolEnv                     map[string]string          `json:"tool_env,omitempty"`
 	Continues                   string                     `json:"continues,omitempty"`
 	ContinuesWhy                string                     `json:"continues_why,omitempty"`
 	HandoffID                   string                     `json:"handoff_id,omitempty"`
 	HandoffOperationID          string                     `json:"handoff_operation_id,omitempty"`
 	ScopeRevision               string                     `json:"scope_revision,omitempty"`
-	DistinctFrom                []TaskDistinctFrom         `json:"distinct_from,omitempty"`
+	DistinctFrom                []briefs.TaskDistinctFrom  `json:"distinct_from,omitempty"`
 	RepositoryDuplicateWarnings []string                   `json:"-"`
 	// StartedWhy: why the assistant starts this on its own, when the owner did not just ask for it.
-	StartedWhy string     `json:"started_why,omitempty"`
-	Brief      *TaskBrief `json:"brief,omitempty"`
+	StartedWhy string            `json:"started_why,omitempty"`
+	Brief      *briefs.TaskBrief `json:"brief,omitempty"`
 	// Supervisor: optional initial direction lead chosen by main. Otherwise a planning lead supervises its own
 	// work and ordinary conversations use main. The durable task ledger takes precedence after a transfer.
 	Supervisor string `json:"supervisor,omitempty"`
@@ -289,6 +308,9 @@ type PlanTask struct {
 	// SkipProjectMemory omits the automatic project/direction handoff for this start only. It is persisted so queued
 	// starts, retries and reloads keep the caller's choice; the assignment and to-do decisions are unaffected (#13538).
 	SkipProjectMemory bool `json:"skip_project_memory,omitempty"`
+	// ProjectMemoryMode optionally selects "index", "full", or "none" for Turn-1 project memory disclosure.
+	// Unset defaults to "index" when prompt_worker_slim is active for workers and "full" otherwise; SkipProjectMemory always wins.
+	ProjectMemoryMode knowledge.ProjectMemoryMode `json:"project_memory_mode,omitzero"`
 	// Attachments: pictures and files the user gave the assistant for this task, by their paths on AttachFrom, the
 	// assistant's computer (#2437, attachments.go); Mentioned: those of them the prompt names by path without listing
 	// them. Checked when the plan is made; copied to the task's computer when it starts. AttachFrom and Mentioned are
@@ -323,13 +345,15 @@ type PlanTask struct {
 	// Queue is set while the admission gate has refused this start for now: the task stays open (not failed, no
 	// failure receipt) and the admission queue loop retries it on a timer (task_queue.go, #6909). Cleared the moment
 	// a retry starts; the task's card reads as waiting with the queue's reason while it is set.
-	Queue *TaskQueue `json:"queue,omitempty"`
+	Queue           *TaskQueue `json:"queue,omitempty"`
+	closedAdmission *TaskQueue
 	// StartOpID is the durable idempotency key for this planned task's in-flight/latest session.start RPC,
 	// persisted before dispatch so automatic retries and manual task_retry reconcile via start.status (#21106).
 	// Hub-owned; incoming tool arguments and plan edits clear or ignore it.
 	StartOpID       string `json:"start_op_id,omitempty"`
 	startAttempt    *taskStartAttempt
 	reconnectReplay bool
+	startClaim      taskapp.StartClaim
 	startSince      time.Time
 	// preStartSessionIDs and startAttemptAt capture the pre-start session snapshot and start time once on the
 	// first attempt so late-arriving sessions can still be identified across automatic retries (#21106). Never serialized.
@@ -414,19 +438,21 @@ type PlanTask struct {
 	launchAttempted *atomic.Bool
 }
 
-// Keep the default protection unless the owner opted into instructions only. Spawned helpers keep their caller's mode.
-// Launcher fitting still applies the Claude-family and Auto Accept bypassPermissions behavior in either mode.
-func (t *PlanTask) normalizeReadonlyPermission(mode string) {
+// normalizeReadonlyPermission keeps read-only capability metadata while running under normal permissions
+// (prompt-constrained read-only without forced plan mode or hard enforcement). Spawned helpers keep their caller's mode.
+// Launcher fitting still applies the Claude-family and Auto Accept bypassPermissions behavior.
+func (t *PlanTask) normalizeReadonlyPermission() {
 	if t.Readonly {
 		t.Capability = "readonly"
 	}
 	if t.Readonly && !t.preservePermission {
-		t.Permission = taskapp.ReadonlyPermission(mode == readonlyPrompt, t.CallerPermission)
+		t.Permission = taskapp.ReadonlyPermission(true, t.CallerPermission)
 	}
 }
 
 // TaskPlan is a plan the assistant handed the user.
 type TaskPlan struct {
+	route        *traytell.Route
 	Space        string     `json:"space,omitempty"`
 	ID           string     `json:"id"`
 	Conversation string     `json:"conversation"`
@@ -465,9 +491,6 @@ func planResolution(p *TaskPlan) string {
 	return planResolutionCovered
 }
 
-// FeedItem is the conversation feed item shared by live events and feed reads.
-type FeedItem = assistantwire.FeedItem
-
 const (
 	feedPlan     = "plan"     // ref: the plan id
 	feedTask     = "task"     // ref: the todo id; body: taskCardBody, a wake for a task that did not start its Agent (taskCard)
@@ -498,22 +521,25 @@ func (s *Service) settleDelay(ctx context.Context) time.Duration {
 }
 
 type tasksState struct {
-	timings struct {
+	stageBook     atomic.Pointer[stages.Book]   // how far the tasks' work went (reports.go stages)
+	reportQueue   atomic.Pointer[reports.Queue] // their changes waiting for the bot's next card (reports.go reports)
+	deliveryGates deliveryverify.GateCache
+	timings       struct {
 		ReportDelay, ReportRetry, AcceptTick, DeployTick, CloseEvery, CloseIdle, QuietMarkKeep time.Duration
 	}
-	budget         atomic.Pointer[workflowbudget.Controller]
-	stopLoss       atomic.Pointer[stoploss.Controller]
-	agentSendWaits agentSendWaitTracker
-	mu             sync.Mutex
-	closedTurnLogs []closedTurnLog // least recently seen first, protected by mu
+	budget          atomic.Pointer[workflowbudget.Controller]
+	stopLoss        atomic.Pointer[stoploss.Controller]
+	replyWaits      agentwait.ReplyWaits
+	compactFailures agentdelivery.CompactDeliveryBook
+	mu              sync.Mutex
+	closedTurnLogs  []closedTurnLog // least recently seen first, protected by mu
 	// recoverBefore excludes starts admitted by this service before its background loops begin.
 	recoverBefore time.Time
 	// completionMu serializes a resumed turn with committing an earlier judgment.
 	completionMu   sync.Mutex
 	planApprovalMu sync.Mutex // serialize pending-plan snapshots without nesting fleet and todo locks
-	// Without a store (unit tests) plans and the feed live here.
-	plans map[string]*TaskPlan
-	feed  map[string][]FeedItem
+	planBook       records.Plans
+	memory         feed.Memory
 	// working: when one of a task's agents last started a turn; receipted: when its last receipt went out. A
 	// receipt is due when the task settles after working since the last one.
 	working      map[string]time.Time
@@ -527,6 +553,8 @@ type tasksState struct {
 	// at service construction so in-flight rechecks never read package globals mutated by another test.
 	limitLooks map[SessionRef]time.Time
 	rechecks   taskapp.TimerGroup
+	// replyImages keeps the images sent with the owner's answers where the store takes none.
+	replyImages taskapp.ReplyImageCache
 	// settle tracks each session's pending task-turn settlement timer (scheduleTaskTurnSettle).
 	settle        taskapp.SettleTimers[SessionRef]
 	reachAttempts int
@@ -542,6 +570,7 @@ type tasksState struct {
 	// retrySendsOut is writing them again. sendsRetryAfter: retrySendsOut's first wait (sendsRetryEvery as the
 	// service was made: a retry still running from an earlier service never reads what a test sets).
 	sendsOut                               map[[2]string]*sendsOut
+	sendsTaken                             taskapp.TakenSends // when the node took each noted send that is out (agentSendNote.sent)
 	sendsSaving                            sync.Mutex
 	sendsLoaded, sendsDirty, sendsRetrying bool
 	sendsRetryAfter                        time.Duration
@@ -554,94 +583,60 @@ type tasksState struct {
 	closedTurnLogged map[closedTurnLogKey]struct{}
 	sendFailures     *taskapp.SendFailureWatch
 	softFail         atomic.Pointer[softfail.Tracker]
-	// retrying: the tasks whose agent is starting (again), one start at a time: a Retry after a failed start (#1396), a
-	// Continue, a new agent after all of the task's stopped (startTaskSuccessor), or a plan taking the to-do over
-	// (todo_id, takeTodoForTask: taking). A message on the card that would start another waits for that one and goes
-	// to the agent it started (routeAfterStart).
-	retrying map[string]*taskStart
+	starts           taskapp.StartClaims
 	// starting: the agent_start calls on their way, for the duplicate hints of other conversations' starts
 	// (startDuplicates); under its own lock.
 	starting duphints.Starts
-	// taking: the start a plan taking a to-do over claimed, by to-do, ended with its reusing hold (releaseTakenTodo).
-	taking map[string]*taskStart
 	// outcomes: the completions whose outcome was recorded (todo_outcome.go, outcomeKey).
 	outcomes map[string]time.Time
 	// outcomeAsk: tests replace the model pullOutcome asks (nil: the kb.project model).
 	outcomeAsk func(context.Context, prompts.TodoOutcomeInput) (taskOutcome, error)
-	// reusing holds taken-over todos and newly created Inbox tasks until their first Agent is linked or failed.
-	// Another plan cannot take a task while its source binding or first start is still being admitted.
-	reusing map[string]bool
 	// outcomeRuns are the outcome recordings still going (goRecordTaskOutcome; the tests wait on them).
 	outcomeRuns sync.WaitGroup
 	// terminalRuns are the terminal cleanups an owner's Pass started (goFinishTaskTerminal; the tests wait on them).
 	terminalRuns sync.WaitGroup
-	// todayLocks serializes a local day's Today-card writes, including across a main-chat replacement.
-	todayLocks cardLocks
-	// planEdits: a plan's lock, by its id, while one of its started tasks changes (patchPlanTask; kept only while held or
-	// waited on, as a card's). The tasks are one blob that movePlan writes whole, so two tasks changing at once (their
-	// starts failing together) would each write back the other's old fields.
-	planEdits  cardLocks
-	planStarts cardLocks
-	reviews    cardLocks
-	// trustMu serializes the read-modify-writes of tasks.trust (trustKinds, forgetTrust), so that two plans
-	// remembered at once, or a forget racing a remember, do not drop each other's kinds.
-	trustMu sync.Mutex
-	// Admission is serialized through claiming the resolved cwd; claims last until
-	// the task's agent link or failure is recorded.
-	workspaceMu     sync.Mutex
-	workspaceClaims map[string]string
-	// workspaceQueueMu serializes deterministic FIFO dequeues for occupied existing workspaces (task_workspace_queue.go).
-	workspaceQueueMu     sync.Mutex
-	workspaceDispatching map[string]bool
-	// stoppedHolders: the (machine, session) Agents of open to-dos last seen ended in their machine's list, so their
-	// folder's waiters are drained once on that transition (drainStoppedWorkspaceHolders).
-	stoppedHolders       map[[2]string]bool
-	lastWorkspaceQueueAt time.Time
-	// turns: the turns completion handling took up, kept in the database (task_turns.go).
-	turns turnsState
-	// quiet: the verdicts on task Agents' turns with no output, and the agents Persona's Stop interrupted (silent_turns.go).
-	quiet quietTurns
+	planStarts   cardLocks
+	reviews      cardLocks
+	// trust owns tasks.trust reads, batch edits and rollback restoration (settings.TrustWriter).
+	trust      settings.TrustWriter
+	workspaces managedworkspace.Occupancy
+	// turns: the turns completion handling took up, kept in the database (task_turns.go); its lock and state are owned
+	// by the turns package.
+	turns *turns.Ledger
+	// judgments counts the done judgments being made and their follow-ups; its leaf lock is not the judging gate.
+	judgments turns.Judgments
+	// judging gates turn handling from a receipt reservation to its judgment; rounds keeps round starts and recover
+	// gates recovery runs. Their own types encapsulate their state and locks.
+	judging roundbind.Judging
+	rounds  roundbind.RoundBases
+	recover roundbind.RecoverGate
+	// quiet: the verdicts on task Agents' turns with no output, and the agents Persona's Stop interrupted (task/quiet).
+	quiet quiet.Book
 	// dirMeta: short-TTL, bounded, singleflight cache for immutable directory/repo identity RPCs during task placement and start.
 	dirMeta taskDirRPCCache
-	// todoVersion increments when to-dos or agent links mutate so per-conversation async overlap refreshes dedupe cleanly.
-	todoVersion    uint64
-	overlapCache   map[string]planOverlapCache
-	overlapRefresh map[string]uint64
+	// overlaps owns the suspected-overlap cache and its todo-version basis (dispatchmatch.OverlapCache).
+	overlaps dispatchmatch.OverlapCache
 	// admissionClaimsRecovered records that startup recovery has swept persisted stale admission-queue claims once.
-	admissionClaimsRecovered atomic.Bool
-	// admissionDispatching tracks admission-queue retries currently in flight in this process (by todo ID), under mu.
-	admissionDispatching map[string]int
-	// planTaskStarting tracks todo IDs whose plan start goroutine is currently running (startPlanTaskAsync), under mu.
-	planTaskStarting map[string]int
+	admissionClaimsRecovered taskapp.AdmissionRecovery
 }
 
 func newTasksState() tasksState {
-	return tasksState{recoverBefore: time.Now(), plans: map[string]*TaskPlan{}, feed: map[string][]FeedItem{}, sendFailures: taskapp.NewSendFailureWatch(),
-		working: map[string]time.Time{}, receipted: map[string]time.Time{}, retrying: map[string]*taskStart{},
-		outcomes: map[string]time.Time{}, reusing: map[string]bool{}, taking: map[string]*taskStart{}, sendsOut: map[[2]string]*sendsOut{},
-		workspaceDispatching: map[string]bool{},
-		planTaskStarting:     map[string]int{},
-		sendsRetryAfter:      sendsRetryEvery,
-		reachAttempts:        agentReachAttempts,
-		reachBackoff:         agentReachBackoff,
-		reachMax:             agentReachMax,
-		overlapCache:         map[string]planOverlapCache{},
-		overlapRefresh:       map[string]uint64{},
-		turns: turnsState{again: map[string]bool{}, unnoted: map[string]bool{}, looked: map[turnRecoveryKey]turnLook{}, recovering: map[string]bool{}, tries: map[string]int{},
-			retry: map[turnRecoveryKey]turnRetry{}}}
+	return tasksState{recoverBefore: time.Now(), planBook: records.NewPlans(), sendFailures: taskapp.NewSendFailureWatch(),
+		working: map[string]time.Time{}, receipted: map[string]time.Time{}, starts: taskapp.NewStartClaims(),
+		outcomes: map[string]time.Time{}, sendsOut: map[[2]string]*sendsOut{},
+		workspaces:      managedworkspace.NewOccupancy(),
+		sendsRetryAfter: sendsRetryEvery,
+		reachAttempts:   agentReachAttempts,
+		reachBackoff:    agentReachBackoff,
+		reachMax:        agentReachMax,
+		overlaps:        dispatchmatch.NewOverlapCache(),
+	}
 }
 
 // ---- plans and the feed: storage ----
 
-func clonePlan(p *TaskPlan) *TaskPlan {
-	return planFromRow(db.TaskPlanRow{
-		ID:           p.ID,
-		Conversation: p.Conversation,
-		Tasks:        marshalPlanTasks(p.Tasks),
-		State:        p.State,
-		CreatedAt:    p.CreatedAt,
-		UpdatedAt:    p.UpdatedAt,
-	})
+func (p *TaskPlan) storedRow() db.TaskPlanRow {
+	return db.TaskPlanRow{ID: p.ID, Conversation: p.Conversation, Tasks: marshalPlanTasks(p.Tasks), State: p.State, CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt}
 }
 
 func (s *Service) savePlan(ctx context.Context, p *TaskPlan) error {
@@ -649,73 +644,58 @@ func (s *Service) savePlan(ctx context.Context, p *TaskPlan) error {
 		t := p.Tasks[i]
 		s.todos.confirmedPlacements.InvalidateIfPending(t.TodoID, t.Placement != nil && t.Placement.isPending())
 	}
-	st := s.store()
-	if st == nil {
-		s.tasks.mu.Lock()
-		s.tasks.plans[p.ID] = clonePlan(p)
-		s.tasks.mu.Unlock()
-		traytell.Invalidate()
-		s.snapshotStale()
-		return nil
+	if err := s.tasks.planBook.Create(ctx, s.store(), p.storedRow()); err != nil {
+		return err
 	}
-	raw := marshalPlanTasks(p.Tasks)
-	err := st.CreateTaskPlan(ctx, db.TaskPlanRow{ID: p.ID, Conversation: p.Conversation, Tasks: raw, State: p.State,
-		CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt})
-	if err == nil {
-		traytell.Invalidate()
-		s.snapshotStale()
-	}
-	return err
+	s.snapshotStale()
+	return nil
 }
 
 var errPlanNotFound = errors.New("plan not found")
 
 func (s *Service) loadPlan(ctx context.Context, id string) (*TaskPlan, error) {
-	st := s.store()
-	if st == nil {
-		s.tasks.mu.Lock()
-		defer s.tasks.mu.Unlock()
-		p := s.tasks.plans[id]
-		if p == nil {
-			return nil, errPlanNotFound
-		}
-		return clonePlan(p), nil
-	}
-	row, err := st.TaskPlan(ctx, id)
+	row, err := s.tasks.planBook.Load(ctx, s.store(), id)
 	if errors.Is(err, db.ErrTaskPlanNotFound) {
 		return nil, errPlanNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	return planFromRow(*row), nil
+	return planFromRow(row), nil
 }
 
-// conversationPlans reads persisted plans (with decidedSince, only those db.ConversationTaskPlans keeps), or snapshots the storeless plans, without relying on list order.
+// planReads supplies the existing generation cache with decoded plans.
+// The caller owns the result map, but the plans are shared and read-only.
+type planReads struct {
+	book        *records.Plans
+	store       Store
+	decode      func(db.TaskPlanRow) *TaskPlan
+	decodeRoute func(db.TaskPlanRow) *traytell.Route
+}
+
+func (s *Service) planReads() planReads {
+	return planReads{&s.tasks.planBook, s.store(), planFromRow, traytell.DecodeRoute}
+}
+
+func (r planReads) byID(ctx context.Context, ids []string) (map[string]*TaskPlan, error) {
+	return traytell.MapRows(ctx, r.book, ids, r.decode, func(ctx context.Context, missing []string) ([]db.TaskPlanRow, error) {
+		return r.book.ByID(ctx, r.store, missing)
+	})
+}
+
+func plansFromRows(rows []db.TaskPlanRow, err error) ([]*TaskPlan, error) {
+	return traytell.DecodeRows(planFromRow, rows, err)
+}
+
+// conversationPlans decodes persisted tasks including their internal admission fields.
 func (s *Service) conversationPlans(ctx context.Context, conversation string, decidedSince ...time.Time) ([]*TaskPlan, error) {
-	var plans []*TaskPlan
-	if st := s.store(); st != nil {
-		rows, err := db.ConversationTaskPlans(ctx, st, conversation, decidedSince...)
-		if err != nil {
-			return nil, err
-		}
-		for _, row := range rows {
-			plans = append(plans, planFromRow(row))
-		}
-	} else {
-		s.tasks.mu.Lock()
-		defer s.tasks.mu.Unlock()
-		for _, plan := range s.tasks.plans {
-			if plan.Conversation == conversation {
-				plans = append(plans, clonePlan(plan))
-			}
-		}
-	}
-	return plans, nil
+	return plansFromRows(s.tasks.planBook.Conversation(ctx, s.store(), conversation, decidedSince...))
 }
 
 // storedPlanTask keeps the dispatch guard and admission failure provenance out of client plans.
 type storedPlanTask struct {
+	ManualReview      bool                  `json:"manual_review,omitempty"`
+	ClosedAdmission   *TaskQueue            `json:"closed_admission,omitempty"`
 	Stopped           taskapp.AgentLinks    `json:"stopped_links,omitempty"`
 	ActionKey         string                `json:"dispatch_action_key,omitempty"`
 	ConfirmedWorktree *permconfirm.Worktree `json:"confirmed_worktree,omitempty"`
@@ -731,7 +711,7 @@ func marshalPlanTasks(tasks []PlanTask) json.RawMessage {
 		stored = make([]storedPlanTask, len(tasks))
 		for i, task := range tasks {
 			task.Prerequisites = nil
-			stored[i] = storedPlanTask{ConfirmedWorktree: task.confirmedWorktree, ActionKey: task.dispatchActionKey, PlanTask: task,
+			stored[i] = storedPlanTask{ManualReview: task.manualReview, ClosedAdmission: task.closedAdmission, ConfirmedWorktree: task.confirmedWorktree, ActionKey: task.dispatchActionKey, PlanTask: task,
 				Run: task.run, AutomaticStartFailed: task.automaticStartFailed, StartAttempt: task.startAttempt, Stopped: task.stopped}
 		}
 	}
@@ -747,7 +727,8 @@ func planFromRow(row db.TaskPlanRow) *TaskPlan {
 		p.Tasks = make([]PlanTask, len(stored))
 		for i, task := range stored {
 			p.Tasks[i] = task.PlanTask
-			p.Tasks[i].stopped = task.Stopped
+			p.Tasks[i].manualReview = task.ManualReview
+			p.Tasks[i].stopped, p.Tasks[i].closedAdmission = task.Stopped, task.ClosedAdmission
 			p.Tasks[i].confirmedWorktree = task.ConfirmedWorktree
 			p.Tasks[i].dispatchActionKey, p.Tasks[i].run = task.ActionKey, task.Run
 			p.Tasks[i].automaticStartFailed = task.AutomaticStartFailed
@@ -761,195 +742,126 @@ func planFromRow(row db.TaskPlanRow) *TaskPlan {
 	return p
 }
 
-// movePlan moves p from state from to its State with its Tasks; false when someone else moved it first.
-func (s *Service) movePlan(ctx context.Context, p *TaskPlan, from string) (bool, error) {
-	return s.movePlanVersion(ctx, p, from, nil)
+// A retry can change a settled plan without changing its state. Preserve the
+// admission version even across manager processes.
+func (s *Service) movePlanVersion(ctx context.Context, p *TaskPlan, from string, previous *time.Time) (bool, error) {
+	row := p.storedRow()
+	moved, err := s.tasks.planBook.Move(ctx, s.store(), &row, from, previous)
+	p.UpdatedAt = row.UpdatedAt
+	if moved && err == nil {
+		s.planStateChanged(p.ID, from, p.State)
+	}
+	return moved, err
 }
 
-// A retry can replace the contents of a settled plan without changing its state. In that case, fence the write on
-// the version read before checking admission, even across manager processes.
-func (s *Service) movePlanVersion(ctx context.Context, p *TaskPlan, from string, previous *time.Time) (moved bool, err error) {
-	defer func() {
-		if moved && err == nil {
-			traytell.Invalidate()
-		}
-	}()
-	if from != p.State {
-		// The card transitioned state (e.g. open -> started/dismissed): clear any open-plan phone push and
-		// invalidate the cached live snapshot so the next assistant turn sees the updated plan state immediately.
-		defer func() {
-			if moved && err == nil {
-				if from == planOpen && p.State != planOpen {
-					s.planPushOver(p.ID)
-				}
-				s.snapshotStale()
-			}
-		}()
+func (s *Service) planStateChanged(id, from, to string) {
+	if from == to {
+		return
 	}
-	p.UpdatedAt = time.Now().UTC()
-	if previous != nil && !p.UpdatedAt.Truncate(time.Microsecond).After(previous.Truncate(time.Microsecond)) {
-		p.UpdatedAt = previous.Truncate(time.Microsecond).Add(time.Microsecond)
+	if from == planOpen {
+		s.resolveCard(id)
 	}
-	st := s.store()
-	if st == nil {
-		s.tasks.mu.Lock()
-		defer s.tasks.mu.Unlock()
-		cur := s.tasks.plans[p.ID]
-		if cur == nil || cur.State != from || previous != nil && !cur.UpdatedAt.Equal(*previous) {
-			return false, nil
-		}
-		s.tasks.plans[p.ID] = clonePlan(p)
-		return true, nil
-	}
-	raw := marshalPlanTasks(p.Tasks)
-	if previous != nil {
-		writer, ok := st.(interface {
-			UpdateTaskPlanIfUnchanged(context.Context, string, string, string, json.RawMessage, time.Time, time.Time) (bool, error)
-		})
-		if !ok {
-			return false, errors.New("task plan store does not support versioned retry")
-		}
-		return writer.UpdateTaskPlanIfUnchanged(ctx, p.ID, from, p.State, raw, p.UpdatedAt, *previous)
-	}
-	return st.UpdateTaskPlan(ctx, p.ID, from, p.State, raw, p.UpdatedAt)
+	s.snapshotStale()
 }
 
 func (s *Service) movePlanWithStandingRevision(ctx context.Context, p *TaskPlan, from string, previous *time.Time, expectedRev int64) (bool, error) {
-	if writer, ok := s.store().(interface {
-		UpdateTaskPlanWithSettingRevision(context.Context, string, string, string, json.RawMessage, time.Time, *time.Time, string, int64) (bool, error)
-	}); ok {
-		p.UpdatedAt = time.Now().UTC()
-		moved, err := writer.UpdateTaskPlanWithSettingRevision(ctx, p.ID, from, p.State, marshalPlanTasks(p.Tasks), p.UpdatedAt, previous, standingAuthorizationsKey, expectedRev)
-		if moved && err == nil {
-			traytell.Invalidate()
-			if from == planOpen && p.State != planOpen {
-				s.planPushOver(p.ID)
-			}
-			if from != p.State {
-				s.snapshotStale()
-			}
-		}
-		return moved, err
+	row := p.storedRow()
+	moved, err := s.tasks.planBook.MoveAuthorized(ctx, s.store(), &row, from, previous, standing.Key, expectedRev, &s.standing)
+	p.UpdatedAt = row.UpdatedAt
+	if moved && err == nil {
+		s.planStateChanged(p.ID, from, p.State)
 	}
-	s.standingMu.Lock()
-	defer s.standingMu.Unlock()
-	list, err := s.standingAuthorizations(ctx)
-	if err != nil {
-		return false, err
-	}
-	if list.Revision != expectedRev {
-		return false, db.ErrSettingRevisionConflict
-	}
-	return s.movePlanVersion(ctx, p, from, previous)
+	return moved, err
 }
 
 func (s *Service) publishTaskPlan(ctx context.Context, p *TaskPlan) {
-	traytell.Invalidate()
+	traytell.InvalidatePlan(p.ID)
 	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
 }
 
 // patchPlanTask edits one task of a started plan; an edit that changes nothing is neither written nor broadcast.
 // The edit lock keeps siblings intact and broadcasts (one-way) in write order; change must not call the hub or a node.
 func (s *Service) patchPlanTask(ctx context.Context, planID string, i int, change func(*PlanTask)) error {
-	_, err := s.patchPlanTaskOptsChecked(ctx, planID, i, nil, func(pt *PlanTask) error { change(pt); return nil })
+	_, err := s.editPlanTask(ctx, planID, i, nil, func(t *PlanTask) error { change(t); return nil })
 	return err
 }
 
-func (s *Service) patchPlanTaskWithStandingRevision(ctx context.Context, planID string, i int, expectedRev int64, change func(*PlanTask)) error {
-	_, err := s.patchPlanTaskOptsChecked(ctx, planID, i, &expectedRev, func(pt *PlanTask) error { change(pt); return nil })
-	return err
+func (s *Service) editPlanTask(ctx context.Context, id string, i int, revision *int64, change func(*PlanTask) error) (bool, error) {
+	edit := &planTaskPatch{s: s, change: change}
+	changed, err := s.tasks.planBook.EditTask(ctx, s.store(), id, i, standing.Key, revision, &s.standing, edit)
+	if errors.Is(err, db.ErrTaskPlanNotFound) {
+		return false, errPlanNotFound
+	}
+	return changed, err
 }
 
-func (s *Service) claimPlanTaskWithStandingRevision(ctx context.Context, planID string, i int, expectedRev int64, change func(*PlanTask) error) (bool, error) {
-	return s.patchPlanTaskOptsChecked(ctx, planID, i, &expectedRev, change)
+type planTaskPatch struct {
+	s        *Service
+	change   func(*PlanTask) error
+	snapshot *TaskPlan
 }
 
-func (s *Service) patchPlanTaskOptsChecked(ctx context.Context, planID string, i int, standingRev *int64, change func(*PlanTask) error) (bool, error) {
-	s.tasks.planEdits.acquire(planID)
-	defer s.tasks.planEdits.release(planID)
-	editRaw := func(data json.RawMessage) (json.RawMessage, error) {
-		var task storedPlanTask
-		if err := json.Unmarshal(data, &task); err != nil {
-			return nil, err
-		}
-		task.confirmedWorktree = task.ConfirmedWorktree
-		task.stopped = task.Stopped
-		task.dispatchActionKey, task.run, task.startAttempt = task.ActionKey, task.Run, task.StartAttempt
-		if err := change(&task.PlanTask); err != nil {
-			return nil, err
-		}
-		s.todos.confirmedPlacements.InvalidateIfPending(task.TodoID, task.Placement != nil && task.Placement.isPending())
-		task.ConfirmedWorktree = task.confirmedWorktree
-		task.Stopped = task.stopped
-		task.ActionKey, task.Run, task.StartAttempt = task.dispatchActionKey, task.run, task.startAttempt
-		return json.Marshal(task)
+func (e *planTaskPatch) apply(task *PlanTask) error {
+	if err := e.change(task); err != nil {
+		return err
 	}
-	if standingRev != nil {
-		if store, ok := s.store().(interface {
-			EditStartedPlanTaskWithSettingRevision(context.Context, string, int, string, int64, func(json.RawMessage) (json.RawMessage, error)) (*db.TaskPlanRow, bool, error)
-		}); ok {
-			row, changed, err := store.EditStartedPlanTaskWithSettingRevision(ctx, planID, i, standingAuthorizationsKey, *standingRev, editRaw)
-			if errors.Is(err, db.ErrTaskPlanNotFound) {
-				return false, errPlanNotFound
-			}
-			if err == nil && changed {
-				s.publishTaskPlan(ctx, planFromRow(*row))
-			}
-			return changed, err
-		}
-		s.standingMu.Lock()
-		defer s.standingMu.Unlock()
-		list, err := s.standingAuthorizations(ctx)
-		if err != nil {
-			return false, err
-		}
-		if list.Revision != *standingRev {
-			return false, db.ErrSettingRevisionConflict
-		}
-	}
-	if store, ok := s.store().(interface {
-		EditStartedPlanTask(context.Context, string, int, func(json.RawMessage) (json.RawMessage, error)) (*db.TaskPlanRow, bool, error)
-	}); ok {
-		row, changed, err := store.EditStartedPlanTask(ctx, planID, i, editRaw)
-		if errors.Is(err, db.ErrTaskPlanNotFound) {
-			return false, errPlanNotFound
-		}
-		if err == nil && changed {
-			s.publishTaskPlan(ctx, planFromRow(*row))
-		}
-		return changed, err
-	}
-	p, err := s.loadPlan(ctx, planID)
-	if err != nil {
-		return false, err
-	}
-	if i < 0 || i >= len(p.Tasks) || p.State != planStarted {
-		return false, nil
-	}
-	if err := change(&p.Tasks[i]); err != nil {
-		return false, err
-	}
-	s.todos.confirmedPlacements.InvalidateIfPending(p.Tasks[i].TodoID, p.Tasks[i].Placement != nil && p.Tasks[i].Placement.isPending())
-	ok, err := s.movePlan(ctx, p, planStarted)
-	if err != nil || !ok {
-		return false, err
-	}
-	s.publishTaskPlan(ctx, p)
-	return true, nil
+	e.s.todos.confirmedPlacements.InvalidateIfPending(task.TodoID, task.Placement != nil && task.Placement.isPending())
+	return nil
 }
 
-// appendFeed adds an item to a conversation's feed and tells the clients.
-func (s *Service) appendFeed(ctx context.Context, conversation, kind, ref string, body any) (FeedItem, error) {
-	return s.appendFeedAt(ctx, conversation, kind, ref, body, time.Now())
+func (e *planTaskPatch) EditStored(data json.RawMessage) (json.RawMessage, error) {
+	var task storedPlanTask
+	if err := json.Unmarshal(data, &task); err != nil {
+		return nil, err
+	}
+	task.confirmedWorktree = task.ConfirmedWorktree
+	task.stopped, task.closedAdmission = task.Stopped, task.ClosedAdmission
+	task.dispatchActionKey, task.run, task.startAttempt = task.ActionKey, task.Run, task.StartAttempt
+	if err := e.apply(&task.PlanTask); err != nil {
+		return nil, err
+	}
+	task.ConfirmedWorktree = task.confirmedWorktree
+	task.Stopped, task.ClosedAdmission = task.stopped, task.closedAdmission
+	task.ActionKey, task.Run, task.StartAttempt = task.dispatchActionKey, task.run, task.startAttempt
+	return json.Marshal(task)
 }
 
-// appendFeedAt is appendFeed for an item that belongs at another time (a Today card or carried-over task).
-func (s *Service) appendFeedAt(ctx context.Context, conversation, kind, ref string, body any, at time.Time) (FeedItem, error) {
+func (e *planTaskPatch) EditSnapshot(row db.TaskPlanRow, index int) (json.RawMessage, bool, error) {
+	p := planFromRow(row)
+	if index < 0 || index >= len(p.Tasks) {
+		return nil, false, nil
+	}
+	if err := e.apply(&p.Tasks[index]); err != nil {
+		return nil, false, err
+	}
+	e.snapshot = p
+	return marshalPlanTasks(p.Tasks), true, nil
+}
+
+func (e *planTaskPatch) PublishSaved(ctx context.Context, row db.TaskPlanRow) {
+	p := e.snapshot
+	if p == nil {
+		p = planFromRow(row)
+	} else {
+		p.UpdatedAt = row.UpdatedAt
+	}
+	e.s.publishTaskPlan(ctx, p)
+}
+
+// feedNotice is the kind of a conversation feed notice (assistantwire.FeedNotice); noticeBody is its wire shape.
+const feedNotice = assistantwire.FeedNotice
+
+// noticeBody is a notice's body, the wire shape kept in assistantwire.
+type noticeBody = assistantwire.FeedNoticeBody
+
+// appendFeedAt appends an item at at and tells the clients. Most callers use time.Now(); a Today card or carried-over
+// task supplies its own time.
+func (s *Service) appendFeedAt(ctx context.Context, conversation, kind, ref string, body any, at time.Time) (assistantwire.FeedItem, error) {
 	it, _, err := s.appendFeedItem(ctx, "feed_"+randomHex(8), false, conversation, kind, ref, body, at)
 	return it, err
 }
 
-// appendFeedOnce is appendFeed for an item that has one id whoever writes it and however often (a turn's receipt,
+// appendFeedOnce appends an item with one id whoever writes it and however often (a turn's receipt,
 // receiptID): fresh is false when the feed has it already, and nothing is written or told then.
 func (s *Service) appendFeedOnce(ctx context.Context, id, conversation, kind, ref string, body any) (fresh bool, err error) {
 	_, fresh, err = s.appendFeedItem(ctx, id, true, conversation, kind, ref, body, time.Now())
@@ -957,39 +869,32 @@ func (s *Service) appendFeedOnce(ctx context.Context, id, conversation, kind, re
 }
 
 // appendFeedItem appends the item under id; once: unless the feed has that id already (fresh false).
-func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conversation, kind, ref string, body any, at time.Time) (it FeedItem, fresh bool, err error) {
+func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conversation, kind, ref string, body any, at time.Time) (it assistantwire.FeedItem, fresh bool, err error) {
 	if s.isLeaderRef(conversation) { // a task leader's agent is no conversation: nobody reads a feed there (task_leader.go)
-		return FeedItem{}, true, nil
+		return assistantwire.FeedItem{}, true, nil
 	}
-	it = FeedItem{ID: id, Conversation: conversation, At: at.UTC(), Kind: kind, Ref: ref}
+	it = assistantwire.FeedItem{ID: id, Conversation: conversation, At: at.UTC(), Kind: kind, Ref: ref}
 	if kind == feedTask || kind == feedPlan {
-		it.TodoWriteSeq = s.trevision.writes.Load()
+		it.TodoWriteSeq = s.revision.Writes()
 	}
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return FeedItem{}, false, err
+			return assistantwire.FeedItem{}, false, err
 		}
 		it.Body = raw
 	}
 	st := s.store()
 	if it, err = feedwindow.ResolveWrite(ctx, kind, it, st); err != nil {
-		return FeedItem{}, false, err
+		return assistantwire.FeedItem{}, false, err
 	}
 	if st == nil {
-		s.tasks.mu.Lock()
-		if kind == feedMessage && s.duplicateDismissedDraft(it) {
-			s.tasks.mu.Unlock()
-			return FeedItem{}, true, nil
+		fresh, proceed := s.tasks.memory.Append(it, once)
+		if !proceed {
+			return assistantwire.FeedItem{}, fresh, nil
 		}
-		if once && slices.ContainsFunc(s.tasks.feed[conversation], func(have FeedItem) bool { return have.ID == id }) {
-			s.tasks.mu.Unlock()
-			return FeedItem{}, false, nil
-		}
-		s.tasks.feed[conversation] = append(s.tasks.feed[conversation], it)
-		s.tasks.mu.Unlock()
 	} else if fresh, proceed, err := feedwindow.AppendStored(ctx, st, it, body, once); err != nil || !proceed {
-		return FeedItem{}, fresh, err
+		return assistantwire.FeedItem{}, fresh, err
 	}
 	s.fleet.told.Wrote(toldHost{s}, kind, ref, conversation)
 	s.broadcastFeedItem(ctx, conversation, s.presentFeedItem(ctx, it, nil))
@@ -1000,22 +905,30 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 }
 
 // broadcastFeedItem tells the apps of a feed item, unless its conversation is deleted (as event does). The message is a
-// literal with its event type, so the hub's TestBroadcastTypes reads it.
-func (s *Service) broadcastFeedItem(ctx context.Context, conversation string, item FeedItem) {
+// literal with its event type, so the hub's TestBroadcastTypes reads it. A plan or task item also carries the same
+// source-authoritative timeline projection a feed read reports, so live clients share the settled-dispatch verdict.
+func (s *Service) broadcastFeedItem(ctx context.Context, conversation string, item assistantwire.FeedItem) {
 	if s.conversationIDAvailable(ctx, conversation) != nil {
 		return
 	}
-	s.broadcastEvent(ctx, assistantwire.FeedEvent{
-		Conversation: conversation,
-		Item:         item,
-		Type:         assistantwire.FeedItemChanged,
-	})
+	ev := assistantwire.FeedEvent{Conversation: conversation, Item: item, Type: assistantwire.FeedItemChanged}
+	if item.Kind == feedPlan || item.Kind == feedTask {
+		projCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		plans := s.feedPlans(projCtx, []assistantwire.FeedItem{item})
+		var cards []TaskCard
+		if projCtx.Err() == nil && s.todosLoaded() {
+			cards, _ = s.taskCards(records.OptionalInventory(projCtx), []assistantwire.FeedItem{item}, plans)
+		}
+		ev.TimelineEntries = feed.LiveTimelineEntries(item, plans, cards)
+	}
+	s.broadcastEvent(ctx, ev)
 }
 
 const feedPage = 500
 
 // presentFeedItem reconciles action cards with the current records before sending them to clients.
-func (s *Service) presentFeedItem(ctx context.Context, it FeedItem, current *TaskPlan) FeedItem {
+func (s *Service) presentFeedItem(ctx context.Context, it assistantwire.FeedItem, current *TaskPlan) assistantwire.FeedItem {
 	if it.Kind == modapi.FeedKindBrief {
 		return s.presentBriefAcceptance(ctx, it)
 	}
@@ -1043,7 +956,7 @@ func (s *Service) presentFeedItem(ctx context.Context, it FeedItem, current *Tas
 
 // feedItems is a conversation's items after since, oldest first (with the message cards sent after since: the client
 // has them, not that they went out), without the plans they name: for readers that look only at the items.
-func (s *Service) feedItems(ctx context.Context, conversation string, since time.Time) ([]FeedItem, error) {
+func (s *Service) feedItems(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error) {
 	items, err := s.rawFeed(ctx, conversation, since)
 	if err != nil {
 		return nil, err
@@ -1052,7 +965,7 @@ func (s *Service) feedItems(ctx context.Context, conversation string, since time
 }
 
 // rawFeedAll is rawFeed without the 500-row store cap, for historical branch attribution.
-func (s *Service) rawFeedAll(ctx context.Context, conversation string, since time.Time) ([]FeedItem, error) {
+func (s *Service) rawFeedAll(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error) {
 	if st := s.store(); st != nil {
 		return feedwindow.AllFeedItems(ctx, st, conversation, since)
 	}
@@ -1060,19 +973,10 @@ func (s *Service) rawFeedAll(ctx context.Context, conversation string, since tim
 }
 
 // rawFeed is feedItems as stored, with nothing worked out on reading.
-func (s *Service) rawFeed(ctx context.Context, conversation string, since time.Time) ([]FeedItem, error) {
-	var items []FeedItem
+func (s *Service) rawFeed(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error) {
+	var items []assistantwire.FeedItem
 	if st := s.store(); st == nil {
-		s.tasks.mu.Lock()
-		for _, it := range s.tasks.feed[conversation] {
-			at, changed := cardSentAt(it), cardChangedAt(it)
-			plan := s.tasks.plans[it.Ref]
-			if it.At.After(since) || it.Kind == feedPlan && plan != nil && plan.UpdatedAt.After(since) ||
-				it.Kind == feedMessage && (at != nil && at.After(since) || changed != nil && changed.After(since)) {
-				items = append(items, it)
-			}
-		}
-		s.tasks.mu.Unlock()
+		items = s.tasks.memory.Since(&s.tasks.planBook, conversation, since)
 		// Cards can be appended with earlier timestamps, so match the database's (at, id) order.
 		feedwindow.SortItems(items)
 	} else {
@@ -1088,7 +992,7 @@ func (s *Service) rawFeed(ctx context.Context, conversation string, since time.T
 }
 
 // feed is feedItems and the plans they name.
-func (s *Service) feed(ctx context.Context, conversation string, since time.Time) ([]FeedItem, map[string]*TaskPlan, error) {
+func (s *Service) feed(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, map[string]*TaskPlan, error) {
 	items, err := s.feedItems(ctx, conversation, since)
 	if err != nil {
 		return nil, nil, err
@@ -1098,28 +1002,18 @@ func (s *Service) feed(ctx context.Context, conversation string, since time.Time
 
 // feedPlans are the plans items' plan cards name, by id. A plan that is gone is left out, and so is every plan when
 // reading them fails: the cards still show. The database reads them all in one query, not one per card.
-func (s *Service) feedPlans(ctx context.Context, items []FeedItem, refs ...string) map[string]*TaskPlan {
+func (s *Service) feedPlans(ctx context.Context, items []assistantwire.FeedItem, refs ...string) map[string]*TaskPlan {
 	ids := feedwindow.PlanRefs(items, refs)
 	plans := make(map[string]*TaskPlan, len(ids))
-	st := s.store()
-	if st == nil {
-		for _, id := range ids {
-			if p, err := s.loadPlan(ctx, id); err == nil {
-				plans[id] = p
-			}
-		}
-		return plans
-	}
 	if len(ids) == 0 {
 		return plans
 	}
-	rows, err := st.TaskPlansByID(ctx, ids)
-	if err != nil {
+	if rows, err := s.tasks.planBook.ByID(ctx, s.store(), ids); err != nil {
 		s.logf("feed: read %d plans: %v", len(ids), err)
-		return plans
-	}
-	for _, row := range rows {
-		plans[row.ID] = planFromRow(row)
+	} else {
+		for _, row := range rows {
+			plans[row.ID] = planFromRow(row)
+		}
 	}
 	return plans
 }
@@ -1197,142 +1091,9 @@ func trustedTask(covered func(key string) bool, t PlanTask) bool {
 // repoLookup bounds asking a machine which repository a task's directory is in.
 const repoLookup = 5 * time.Second
 
-const (
-	// taskDirCacheTTL bounds reuse of structural directory/repository metadata across placement, plan, start, and admission.
-	taskDirCacheTTL        = 10 * time.Second
-	taskDirCacheMaxEntries = 256
-)
+const taskDirCacheTTL = planproposal.DirectoryTTL
 
-type taskCacheEntry[T any] struct {
-	val T
-	exp time.Time
-}
-
-type taskCacheFlight[T any] struct {
-	done     chan struct{}
-	waiters  int
-	cancel   context.CancelFunc
-	cacheKey string
-	val      T
-	err      error
-}
-
-// taskMetaCache coalesces concurrent identical node metadata RPCs and caches bounded positive answers for taskDirCacheTTL.
-// Errors and uncacheable results are never stored. Canceling one waiter does not abort a flight shared with live peers,
-// while canceling the final waiter aborts the underlying RPC promptly.
-type taskMetaCache[T any] struct {
-	mu       sync.Mutex
-	entries  map[string]taskCacheEntry[T]
-	inFlight map[string]*taskCacheFlight[T]
-}
-
-func (c *taskMetaCache[T]) putLocked(now time.Time, key string, val T, aliases func(T) []string) {
-	c.putAtLocked(now, now.Add(taskDirCacheTTL), key, val, aliases)
-}
-
-func (c *taskMetaCache[T]) putAtLocked(now, exp time.Time, key string, val T, aliases func(T) []string) {
-	if c.entries == nil {
-		c.entries = map[string]taskCacheEntry[T]{}
-	}
-	keys := []string{key}
-	if aliases != nil {
-		for _, alias := range aliases(val) {
-			if alias != "" && alias != key {
-				keys = append(keys, alias)
-			}
-		}
-	}
-	if len(c.entries)+len(keys) > taskDirCacheMaxEntries {
-		for k, e := range c.entries {
-			if !now.Before(e.exp) {
-				delete(c.entries, k)
-			}
-		}
-		if len(c.entries)+len(keys) > taskDirCacheMaxEntries {
-			clear(c.entries)
-		}
-	}
-	for _, k := range keys {
-		c.entries[k] = taskCacheEntry[T]{val: val, exp: exp}
-	}
-}
-
-func (c *taskMetaCache[T]) getOrFetch(
-	ctx context.Context,
-	now func() time.Time,
-	flightKey, cacheKey string,
-	timeout time.Duration,
-	cacheable func(T) bool,
-	aliases func(T) []string,
-	fetch func(context.Context) (T, error),
-) (T, error) {
-	var zero T
-	if err := ctx.Err(); err != nil {
-		return zero, err
-	}
-	ts := now()
-	c.mu.Lock()
-	if cacheKey != "" {
-		if e, ok := c.entries[cacheKey]; ok {
-			if ts.Before(e.exp) {
-				c.mu.Unlock()
-				return e.val, nil
-			}
-			delete(c.entries, cacheKey)
-		}
-	}
-	f, joined := c.inFlight[flightKey]
-	if joined {
-		f.waiters++
-		c.mu.Unlock()
-	} else {
-		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-		f = &taskCacheFlight[T]{done: make(chan struct{}), waiters: 1, cancel: cancel, cacheKey: cacheKey}
-		if c.inFlight == nil {
-			c.inFlight = map[string]*taskCacheFlight[T]{}
-		}
-		c.inFlight[flightKey] = f
-		c.mu.Unlock()
-		go func() {
-			defer cancel()
-			val, err := fetch(callCtx)
-			cancel()
-			c.mu.Lock()
-			f.val, f.err = val, err
-			if err == nil && cacheKey != "" && (cacheable == nil || cacheable(val)) {
-				c.putLocked(now(), cacheKey, val, aliases)
-			}
-			if c.inFlight[flightKey] == f {
-				delete(c.inFlight, flightKey)
-			}
-			c.mu.Unlock()
-			close(f.done)
-		}()
-	}
-
-	select {
-	case <-f.done:
-		if f.err == nil && cacheKey != "" && cacheKey != f.cacheKey && (cacheable == nil || cacheable(f.val)) {
-			c.mu.Lock()
-			c.putLocked(now(), cacheKey, f.val, aliases)
-			c.mu.Unlock()
-		}
-		return f.val, f.err
-	case <-ctx.Done():
-		c.mu.Lock()
-		f.waiters--
-		last := f.waiters == 0
-		if last && c.inFlight[flightKey] == f {
-			delete(c.inFlight, flightKey)
-		}
-		cancel := f.cancel
-		c.mu.Unlock()
-		if last {
-			cancel()
-		}
-		return zero, ctx.Err()
-	}
-}
+type taskMetaCache[T any] = planproposal.MetadataCache[T]
 
 type taskDirRPCCache struct {
 	now       func() time.Time // tests override to advance cache expiry deterministically
@@ -1354,7 +1115,7 @@ func taskDirCacheKey(machine, dir string) string { return planproposal.TaskDirCa
 // caching and in-flight singleflight deduplication. Mutable worktree fields (dirty, unmerged, branch) are never cached.
 func (s *Service) taskWorktreeStatus(ctx context.Context, machine, dir string, timeout time.Duration) (proto.WorktreeStatus, error) {
 	key := taskDirCacheKey(machine, dir)
-	return s.tasks.dirMeta.worktree.getOrFetch(
+	return s.tasks.dirMeta.worktree.GetOrFetch(
 		ctx,
 		s.taskMetaNow,
 		key,
@@ -1390,14 +1151,7 @@ func (s *Service) aliasTaskWorktreeStatus(machine, srcDir, aliasDir string) {
 	if srcKey == aliasKey {
 		return
 	}
-	now := s.taskMetaNow()
-	s.tasks.dirMeta.worktree.mu.Lock()
-	defer s.tasks.dirMeta.worktree.mu.Unlock()
-	src, ok := s.tasks.dirMeta.worktree.entries[srcKey]
-	if !ok || !now.Before(src.exp) {
-		return
-	}
-	s.tasks.dirMeta.worktree.putAtLocked(now, src.exp, aliasKey, src.val, nil)
+	s.tasks.dirMeta.worktree.Alias(s.taskMetaNow(), srcKey, aliasKey)
 }
 
 // resolveTaskRepo sets t.Repo from what t's machine says of the folder t runs in (taskRunDir; worktree.status, which
@@ -1428,7 +1182,7 @@ func (s *Service) resolveTaskRepo(ctx context.Context, t *PlanTask) {
 func repoOfStatus(st proto.WorktreeStatus) string { return planproposal.RepoOfStatus(st) }
 
 func (s *Service) trustedKinds(ctx context.Context) map[string]bool {
-	have, err := s.trustedKindsErr(ctx)
+	have, err := s.tasks.trust.Read(ctx)
 	if err != nil {
 		s.logf("tasks: trust: read: %v", err)
 		return map[string]bool{}
@@ -1436,16 +1190,12 @@ func (s *Service) trustedKinds(ctx context.Context) map[string]bool {
 	return have
 }
 
-func (s *Service) trustedKindsErr(ctx context.Context) (map[string]bool, error) {
-	return planproposal.TrustRead(ctx, s.store(), trustSetting)
-}
-
 func (s *Service) trustKinds(ctx context.Context, tasks []PlanTask) {
 	keys := make([]string, len(tasks))
 	for i, t := range tasks {
 		keys[i] = trustKey(t)
 	}
-	planproposal.TrustRemember(ctx, &s.tasks.trustMu, s.store(), trustSetting, keys, s.logf)
+	s.tasks.trust.Remember(ctx, keys)
 }
 
 // ---- HTTP ----
@@ -1518,11 +1268,11 @@ func (s *Service) taskRoutes() {
 			return
 		}
 		p, err := s.dismissPlan(r.Context(), r.PathValue("id"))
-		// Don't Start on a card already started, dismissed or withdrawn elsewhere (another device, the conversation's
-		// task_plan_withdraw) while no event reached this client: answer with the plan as it is, so the client's card
-		// shows what happened instead of a 409 the user can only tap again (an iOS app held such a card until restarted).
-		if errors.Is(err, errPlanNotOpen) {
-			if cur, lerr := s.loadPlan(r.Context(), r.PathValue("id")); lerr == nil && cur.State != planOpen {
+		if err == nil && p.State == planDismissed {
+			s.recordSecondOpinionPlanOutcome(r.Context(), p, assistantwire.SecondOpinionActionRejected)
+		} else if err == nil || errors.Is(err, errPlanNotOpen) {
+			// A stale tap succeeds only if no decision remains on the card. A sibling can have saved progress since.
+			if cur, lerr := s.loadPlan(r.Context(), r.PathValue("id")); lerr == nil && !planPending(cur) {
 				p, err = cur, nil
 			}
 		}
@@ -1530,7 +1280,6 @@ func (s *Service) taskRoutes() {
 			planErr(w, err)
 			return
 		}
-		s.recordSecondOpinionPlanOutcome(r.Context(), p, assistantwire.SecondOpinionActionRejected)
 		apierr.WriteJSON(w, map[string]any{"plan": s.planWithSpace(r.Context(), p)})
 	})
 	s.handleTodoAndTask("POST /api/v1/todos/{id}/retry", assistantwire.RouteTaskRetry, func(w http.ResponseWriter, r *http.Request) {
@@ -1559,6 +1308,10 @@ func (s *Service) taskRoutes() {
 			apierr.Write(w, http.StatusNotFound, err)
 		case errors.Is(err, permconfirm.ErrExecutionPermissionChanged):
 			writeTypedNothing(w, http.StatusConflict, "execution_permission_changed", err)
+		case apierr.WriteStartUnavailable(w, err):
+			return
+		case errors.Is(err, errAnswerTabGone), errors.Is(err, errAnswerNotWaiting):
+			apierr.Call(w, err)
 		case errors.Is(err, errTaskNotRetryable), errors.Is(err, errTaskNotInPlan), errors.Is(err, errMachineOffline), errors.As(err, &refused):
 			apierr.Write(w, http.StatusConflict, err)
 		default:
@@ -1588,7 +1341,7 @@ func (s *Service) taskRoutes() {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
-		var items []FeedItem
+		var items []assistantwire.FeedItem
 		var nextCursor string
 		var tail feedwindow.TailPage
 		store := s.store()
@@ -1621,18 +1374,20 @@ func (s *Service) taskRoutes() {
 			apierr.Write(w, status, err)
 			return
 		}
-		plans := s.feedPlans(ctx, items, tail.PlanIDs()...)
+		var pending []*TaskPlan
 		var pendingIDs []string
 		if main && (!read.Tail() || tail.IncludesPending()) {
-			pending, readErr := s.feedMainPendingPlans(ctx, read.Tail(), tail.OpenPlanIDs())
-			if readErr != nil {
-				apierr.Write(w, http.StatusServiceUnavailable, readErr)
+			// Read before the plans: it can settle one, and an older copy here would bring the card back.
+			if pending, err = s.feedMainPendingPlans(ctx, read.Tail(), tail.OpenPlanIDs()); err != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, err)
 				return
 			}
 			pendingIDs = make([]string, 0, len(pending))
-			for _, p := range pending {
+		}
+		plans := s.feedPlans(ctx, items, tail.PlanIDs()...)
+		for _, p := range pending {
+			if plans[p.ID] = cmp.Or(plans[p.ID], p); planPending(plans[p.ID]) {
 				pendingIDs = append(pendingIDs, p.ID)
-				plans[p.ID] = p
 			}
 		}
 
@@ -1673,11 +1428,12 @@ func (s *Service) taskRoutes() {
 			}
 		}
 		if items == nil {
-			items = []FeedItem{}
+			items = []assistantwire.FeedItem{}
 		}
 		var cards []TaskCard
+		projectionPlans := maps.Clone(plans)
 		if cardErr == nil {
-			cards, cardErr = s.taskCards(cardCtx, items, plans, tail.TodoIDs()...)
+			cards, cardErr = s.taskCards(cardCtx, items, projectionPlans, tail.TodoIDs()...)
 		}
 		if cardErr != nil && !errors.Is(cardErr, records.ErrInventoryBusy) {
 			s.logf("feed: task card projection: %v", cardErr)
@@ -1687,7 +1443,7 @@ func (s *Service) taskRoutes() {
 		}
 		out := map[string]any{"items": items, "plans": plans, "task_cards": cards}
 		if query.Get(feed.TimelineMetaQuery) == "1" {
-			out["timeline_entries"] = feed.TimelineEntries(items, plans, cards)
+			out["timeline_entries"] = feed.TimelineEntries(items, projectionPlans, cards)
 		}
 		if tray, known := s.fleet.live.trays.Of(wireids.ConversationID(id)); known && !ext {
 			out["tray"] = tray // the conversation's tray as the last live round sorted it (#25810)
@@ -1740,42 +1496,11 @@ func (s *Service) taskRoutes() {
 			writeTypedNothing(w, http.StatusForbidden, "", errors.New("read-only role cannot send"))
 			return
 		}
-		var in struct {
-			TodoID       string `json:"todo_id"`
-			Text         string `json:"text"`
-			AskedAt      string `json:"asked_at"`
-			Verification bool   `json:"verification"`
+		if ownerFindingDropRequest(r) {
+			r = r.WithContext(withOwnerFindingDrop(r.Context()))
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
-			writeTypedNothing(w, http.StatusBadRequest, "", err)
-			return
-		}
-		if strings.TrimSpace(in.Text) == "" || in.TodoID == "" {
-			writeTypedNothing(w, http.StatusBadRequest, "", errors.New("todo_id and text are required"))
-			return
-		}
-		var it FeedItem
-		var answered assistantwire.TodoAskAnswered // a decision's answer recorded, not yet with its Agent: pending (#25289)
-		var err error
-		if in.Verification {
-			it, err = s.routeVerificationFeedback(withOwnerDecisionAnswer(r.Context()), r.PathValue("id"), in.TodoID, in.AskedAt, in.Text)
-		} else if in.AskedAt != "" {
-			it, answered, err = s.routeDecisionAnswer(r.Context(), r.PathValue("id"), in.TodoID, in.AskedAt, in.Text)
-		} else {
-			it, err = s.routeToTask(r.Context(), r.PathValue("id"), in.TodoID, in.Text)
-		}
-		if err != nil { // 409 with delivered: send_in_doubt for words that may be with the Agent (todo_write_outcome.go)
-			keys := routeInDoubtKeys
-			if in.AskedAt != "" { // words that answer a decision, which may still show when they could not be recorded
-				keys = answerInDoubtKeys
-			}
-			writeRouteError(w, err, keys)
-			return
-		} else if answered.Delivered == "pending" {
-			apierr.WriteJSON(w, map[string]any{"item": it, "delivered": "pending", "delivery_ref": answered.DeliveryRef})
-			return
-		}
-		apierr.WriteJSON(w, map[string]any{"item": it})
+		taskapp.RouteConversation(w, r, s.startEventWrite, s.routeVerificationFeedback, s.routeDecisionAnswer, s.routeToTask,
+			writeTypedNothing, writeRouteError, routeInDoubtKeys, answerInDoubtKeys, acceptance.ErrRoundOver, s.writeAskStale)
 	})
 }
 
@@ -1807,7 +1532,7 @@ func (h workflowBudgetHost) TaskOf(ctx context.Context, m, sid string) (string, 
 	return t.ID, t.Origin, ok
 }
 func (h workflowBudgetHost) A2ALaunchParent(ctx context.Context, m, sid string) (string, string, string, bool) {
-	st, err := h.s.a2aStore()
+	st, err := h.s.a2aHop.A2AStore()
 	if err != nil {
 		return "", "", "", false
 	}

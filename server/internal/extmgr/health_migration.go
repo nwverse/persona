@@ -3,7 +3,6 @@ package extmgr
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,12 +12,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -32,7 +32,7 @@ type migrationTargetStore interface {
 // storage space, required record grants and required contributions. The caller supplies the Health contract through
 // the generic modapi policy; no Health ID is hardcoded here.
 func (h *Manager) InspectClaimedMigrationTarget(ctx context.Context, contract modapi.ClaimedModuleContract) (db.HealthMigrationInstallation, error) {
-	out := db.HealthMigrationInstallation{SupportedFormats: []int{1}}
+	out := db.HealthMigrationInstallation{}
 	if h == nil || h.extensions == nil || h.extensions.reg == nil {
 		return out, errors.New("extension registry is unavailable")
 	}
@@ -40,8 +40,8 @@ func (h *Manager) InspectClaimedMigrationTarget(ctx context.Context, contract mo
 	if p == nil || p.Full == nil {
 		return out, fmt.Errorf("claimed module %s is not installed", contract.ID)
 	}
-	out.Problem = p.Problem
-	out.Official = officialPackage(p.Record, h.signedMarketSpec(ctx))
+	out.Problem, out.Development = p.Problem, moduleslot.DevelopmentPackage(contract, p.Record)
+	out.Official = h.installedOfficialPackage(ctx, p.Record)
 	out.Signed = out.Official
 	out.Remote = p.Record.Remote != nil
 	out.ConverterSupported = p.Full.Runtime.SpeaksRPC()
@@ -55,7 +55,8 @@ func (h *Manager) InspectClaimedMigrationTarget(ctx context.Context, contract mo
 		return out, fmt.Errorf("active storage space not found: %w", err)
 	}
 	identity := claimedProviderIdentity(h.opts.ManagerID, p)
-	target, err := spaces.ReadMigrationTarget(ctx, p.Record.ID, p.Record.StorageKey(), string(contract.ID),
+	// The installation row is keyed by its storage key, even when its public ID differs.
+	target, err := spaces.ReadMigrationTarget(ctx, p.Record.StorageKey(), p.Record.StorageKey(), string(contract.ID),
 		string(identity.DeviceInstallationID), p.Record.InstalledAt)
 	if err != nil {
 		return out, err
@@ -65,49 +66,9 @@ func (h *Manager) InspectClaimedMigrationTarget(ctx context.Context, contract mo
 	}
 	target.PackageVersion = p.Record.Version
 	out.Target = target
-	out.GrantsComplete = p.Record.GrantedDigest != "" && p.Record.GrantedDigest == extension.Digest(p.Full) &&
-		p.Record.Source == extension.SourceInstalled && p.Full.Runtime.SpeaksRPC()
-	for _, collection := range contract.RequiredRecords {
-		if !p.Record.Granted.Storage.AllowsRecord(extension.RecordCollection(collection)) {
-			out.GrantsComplete = false
-		}
-	}
-	out.ContributionsComplete = true
-	for _, required := range contract.RequiredContributions {
-		point, id, _ := cutMigrationContribution(required)
-		if !slices.Contains(p.Full.Items(point), id) {
-			out.ContributionsComplete = false
-		}
-	}
+	out.GrantsComplete = moduleslot.GrantsComplete(p, contract)
+	out.ContributionsComplete = moduleslot.ContributionsComplete(p.Full, contract)
 	return out, nil
-}
-
-func cutMigrationContribution(value string) (point, id string, found bool) {
-	for i := 0; i < len(value); i++ {
-		if value[i] == '/' {
-			return value[:i], value[i+1:], true
-		}
-	}
-	return value, "", false
-}
-
-// offlineMigrationDomain is the neutral response from the plugin-private converter. The Manager never interprets the
-// record values here; it validates transport shapes and passes normalized bytes to the seed path.
-type offlineMigrationDomain struct {
-	Version int
-	Counts  map[string]int64
-	MaxSeq  int64
-	Digest  string
-	Ops     []offlineMigrationOp
-}
-
-// offlineMigrationOp is one base64-decoded converter operation.
-type offlineMigrationOp struct {
-	Collection string
-	Key        string
-	SortKey    []byte
-	Value      []byte
-	SourceSeq  int64
 }
 
 // OfflineMigrationProcess is a dedicated stdio RPC process with no hub token, secrets, grants, network callbacks or
@@ -128,8 +89,9 @@ func (h *Manager) StartOfflineMigrationConverter(ctx context.Context, target db.
 	command, dir := commandOverride, dirOverride
 	if command == "" {
 		p := h.extensions.reg.SnapshotExact(target.Extension)
-		if p == nil || p.Full == nil {
-			return nil, errors.New("official converter package is unavailable")
+		if p == nil || p.Full == nil || p.Record.PackageDigest != target.PackageDigest || p.Record.Version != target.PackageVersion ||
+			p.Record.StorageKey() != target.StorageKey || p.Record.InstalledAt.UnixMicro() != target.InstallationGeneration {
+			return nil, errors.New("the checked package is no longer the installed one")
 		}
 		runtimeCommand, ok := p.Full.Runtime.Command.For(runtime.GOOS + "-" + runtime.GOARCH)
 		if !ok || len(p.Full.Runtime.Args) != 0 || extension.IsBuiltinCommand(runtimeCommand) {
@@ -182,88 +144,58 @@ func startOfflineMigrationProcess(ctx context.Context, command, dir, extensionID
 	initCtx, initCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer initCancel()
 	params := map[string]any{
-		"protocol":  extension.Protocol,
-		"hub":       map[string]any{},
-		"extension": map[string]any{"id": extensionID, "version": version},
-		"granted":   map[string]any{},
-		"migration_context": map[string]any{
-			"token": token, "installation": installationID,
-		},
+		"protocol":          extension.Protocol,
+		"hub":               map[string]any{},
+		"extension":         map[string]any{"id": extensionID, "version": version},
+		"granted":           map[string]any{},
+		"migration_context": map[string]any{"token": token, "installation": installationID},
 	}
 	var result any
-	if err := peer.Call(initCtx, "initialize", params, &result); err != nil {
+	if err := peer.Call(initCtx, extwire.MethodInitialize, params, &result); err != nil {
 		process.Close()
 		return nil, fmt.Errorf("initialize offline converter: %w", err)
 	}
 	return process, nil
 }
 
-// Convert calls exactly health_migration/convert for one frozen domain.
-func (p *OfflineMigrationProcess) Convert(ctx context.Context, domain string, rows json.RawMessage) (offlineMigrationDomain, error) {
+// migrationPageFormat is the converter request whose rows are one page of a domain. A package from before it refuses.
+const migrationPageFormat = 2
+
+// ConvertMigrationPage calls exactly health_migration/convert for one page. The Manager never interprets the record
+// values here; it validates transport shapes and passes normalized bytes to the seed path.
+func (p *OfflineMigrationProcess) ConvertMigrationPage(ctx context.Context, domain string, rows json.RawMessage) ([]db.HealthMigrationSeedOp, error) {
 	if p == nil || p.peer == nil {
-		return offlineMigrationDomain{}, errors.New("converter is closed")
+		return nil, errors.New("converter is closed")
 	}
 	params := struct {
 		Version int             `json:"version"`
 		Domain  string          `json:"domain"`
 		Token   string          `json:"token"`
 		Rows    json.RawMessage `json:"rows"`
-	}{Version: 1, Domain: domain, Token: p.token, Rows: rows}
+	}{Version: migrationPageFormat, Domain: domain, Token: p.token, Rows: rows}
 	var response struct {
 		Version int `json:"version"`
-		Summary struct {
-			Counts map[string]int64 `json:"counts"`
-			MaxSeq int64            `json:"max_seq"`
-			Digest string           `json:"digest"`
-		} `json:"summary"`
-		Ops []struct {
+		Ops     []struct {
 			Collection string `json:"collection"`
 			Key        string `json:"key"`
-			SortKeyB64 string `json:"sort_key_b64"`
-			DataB64    string `json:"data_b64"`
+			SortKey    []byte `json:"sort_key_b64"`
+			Data       []byte `json:"data_b64"`
 			SourceSeq  int64  `json:"source_seq"`
 		} `json:"ops"`
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	if err := p.peer.Call(callCtx, "health_migration.convert", params, &response); err != nil {
-		return offlineMigrationDomain{}, err
+	if err := p.peer.Call(callCtx, extwire.MethodHealthMigrationConvert, params, &response); err != nil {
+		return nil, err
 	}
-	out := offlineMigrationDomain{Version: response.Version, Counts: response.Summary.Counts,
-		MaxSeq: response.Summary.MaxSeq, Digest: response.Summary.Digest}
-	for _, op := range response.Ops {
-		sortKey, err := base64.StdEncoding.DecodeString(op.SortKeyB64)
-		if err != nil {
-			return offlineMigrationDomain{}, fmt.Errorf("invalid converter sort key: %w", err)
-		}
-		value, err := base64.StdEncoding.DecodeString(op.DataB64)
-		if err != nil {
-			return offlineMigrationDomain{}, fmt.Errorf("invalid converter value: %w", err)
-		}
-		out.Ops = append(out.Ops, offlineMigrationOp{Collection: op.Collection, Key: op.Key,
-			SortKey: sortKey, Value: value, SourceSeq: op.SourceSeq})
+	if response.Version != migrationPageFormat {
+		return nil, fmt.Errorf("converter answered in format %d", response.Version)
 	}
-	return out, nil
-}
-
-// ConvertMigrationDomain converts a snapshot domain through the isolated converter and returns persistence-layer seed ops.
-func (p *OfflineMigrationProcess) ConvertMigrationDomain(ctx context.Context, domain string,
-	rows json.RawMessage) (db.HealthMigrationDomainResult, error) {
-	result, err := p.Convert(ctx, domain, rows)
-	if err != nil {
-		return db.HealthMigrationDomainResult{}, err
+	ops := make([]db.HealthMigrationSeedOp, len(response.Ops))
+	for i, op := range response.Ops {
+		ops[i] = db.HealthMigrationSeedOp{Collection: op.Collection, Key: op.Key, SortKey: op.SortKey, Value: op.Data, SourceSeq: op.SourceSeq}
 	}
-	ops := make([]db.HealthMigrationSeedOp, 0, len(result.Ops))
-	for _, op := range result.Ops {
-		ops = append(ops, db.HealthMigrationSeedOp{
-			Collection: op.Collection, Key: op.Key, SortKey: op.SortKey,
-			Value: op.Value, SourceSeq: op.SourceSeq,
-		})
-	}
-	return db.HealthMigrationDomainResult{
-		Version: result.Version, Counts: result.Counts, MaxSeq: result.MaxSeq,
-		Digest: result.Digest, Ops: ops,
-	}, nil
+	return ops, nil
 }
 
 // Close terminates the isolated process and waits for it.

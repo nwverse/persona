@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/extensions/lark/syncstore"
 	"github.com/nwverse/persona/server/extensions/lark/syncstore/syncstoretest"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
@@ -30,11 +31,15 @@ import (
 // Two hubs read one made-up platform by one clock. One hands its sync to the extension and takes it back, the other never
 // does and says what is right. The extension's side is its real scheduler over the host's storage in memory.
 
-const switchOwner = "ou_owner"
+const (
+	switchOwner = "ou_owner"
+	standInID   = "example-successor" // the public id of the extension beside the hub
+)
 
 var (
-	errCrashed = errors.New("the hub ended here")
-	errFenced  = errors.New("another process has the storage")
+	errCrashed    = errors.New("the hub ended here")
+	errFenced     = errors.New("another process has the storage")
+	errTokenCheck = errors.New("the token source check failed")
 )
 
 type hub struct {
@@ -60,7 +65,9 @@ type switchHost struct {
 	left  int
 	after bool
 	dead  bool
-	calls int
+	// failTakeBack makes the owner transaction fail after the successor stopped.
+	failTakeBack bool
+	calls        int
 }
 
 // at is one call that changes something. It says whether to do it, and what to answer.
@@ -100,19 +107,22 @@ type switchStore struct {
 	h *switchHost
 }
 
-func (s switchStore) HandOverLarkSync(ctx context.Context, held larksyncwire.Tenure, check larksyncwire.Saved) (larksyncwire.Tenure, error) {
+func (s switchStore) HandOverLarkSync(ctx context.Context, held capabilitywire.Tenure, to capabilitywire.SuccessorID, check larksyncwire.Saved) (capabilitywire.Tenure, error) {
 	do, err := s.h.at()
 	if !do {
-		return larksyncwire.Tenure{}, err
+		return capabilitywire.Tenure{}, err
 	}
-	next, err2 := s.memSyncStore.HandOverLarkSync(ctx, held, check)
+	next, err2 := s.memSyncStore.HandOverLarkSync(ctx, held, to, check)
 	return next, errors.Join(err, err2)
 }
 
-func (s switchStore) TakeBackLarkSync(ctx context.Context, held larksyncwire.Tenure, fill func(larksyncwire.Saved) error, check larksyncwire.Saved) (larksyncwire.Tenure, error) {
+func (s switchStore) TakeBackLarkSync(ctx context.Context, held capabilitywire.Tenure, fill func(larksyncwire.Saved) error, check larksyncwire.Saved) (capabilitywire.Tenure, error) {
+	if s.h.failTakeBack {
+		return capabilitywire.Tenure{}, errCrashed
+	}
 	do, err := s.h.at()
 	if !do {
-		return larksyncwire.Tenure{}, err
+		return capabilitywire.Tenure{}, err
 	}
 	next, err2 := s.memSyncStore.TakeBackLarkSync(ctx, held, fill, check)
 	return next, errors.Join(err, err2)
@@ -124,30 +134,46 @@ type standIn struct {
 	storage *syncstoretest.Records
 	process int
 	job     *syncjob.Sync // nil while it does not run
+	// verifyErr makes the pre-handover token check fail without changing anything.
+	verifyErr error
+	verifies  int
+	// stopErr is answered after the process ended, as when its storage cannot be bound. startErr is answered by every
+	// start. Neither ends the hub.
+	stopErr, startErr error
+	starts            int
 }
 
-func (e *standIn) Stop(context.Context) (syncstore.Records, error) {
+func (e *standIn) VerifyToken(context.Context) (capabilitywire.SuccessorID, error) {
+	e.verifies++
+	return standInID, e.verifyErr
+}
+
+func (e *standIn) Stop(context.Context) (capabilitywire.Records, error) {
 	do, err := e.hub.host.at()
 	if do {
 		e.process++
 		e.job = nil
 	}
-	return process{e.storage, e, e.process, true}, err
+	return wireProcess{process{e.storage, e, e.process, true}}, errors.Join(err, e.stopErr)
 }
 
-func (e *standIn) Start(context.Context) (syncstore.Records, error) {
+func (e *standIn) Start(context.Context) (capabilitywire.Records, error) {
+	e.starts++
+	if e.startErr != nil {
+		return nil, e.startErr
+	}
 	do, err := e.hub.host.at()
 	if do {
 		e.boot()
 	}
-	return process{e.storage, e, e.process, true}, err
+	return wireProcess{process{e.storage, e, e.process, true}}, err
 }
 
-func (e *standIn) Records(context.Context) (syncstore.Records, error) {
+func (e *standIn) Records(context.Context) (capabilitywire.Records, error) {
 	if e.job == nil {
 		return nil, errors.New("it does not run")
 	}
-	return process{e.storage, e, e.process, true}, nil
+	return wireProcess{process{e.storage, e, e.process, true}}, nil
 }
 
 func (e *standIn) boot() {
@@ -193,6 +219,13 @@ func (p process) PutItems(_ context.Context, in wire.ConnectorItemsPutParams) (w
 
 func (p process) ConnectorChanged(string, string) error { return nil }
 
+// wireProcess adapts the test process's ext-batch commit to the host wire contract.
+type wireProcess struct{ process }
+
+func (w wireProcess) RecordsCommit(ctx context.Context, p wire.RecordsCommitParams) (wire.RecordsCommitResult, error) {
+	return w.process.RecordsCommit(ctx, ext.RecordBatch{RequestID: string(p.RequestID), Guards: p.Guards, Ops: p.Ops})
+}
+
 // hubTokens are what the extension kept of the hub's refreshes.
 type hubTokens struct{ hub *hub }
 
@@ -228,6 +261,7 @@ func newHub(t *testing.T, clk *syncreadtest.Clock, url string, extension bool) *
 	}
 	h.boot()
 	h.key, _ = h.adopt(t, larksyncwire.PrimaryBot, switchOwner, "tok", "ref", 1000*24*time.Hour)
+	t.Setenv("PERSONA_LARKSYNC_SITES", fmt.Sprintf(`{%q:["personal.example.test"]}`, h.key))
 	h.edit(func(b *syncBinding) { b.Tier = larksyncwire.TierFull })
 	return h
 }
@@ -239,15 +273,21 @@ func (h *hub) edit(fn func(*syncBinding)) {
 	}
 }
 
-func (h *hub) owner() larksyncwire.Owner {
+// owner is who has the sync. The record names the extension exactly while that is the owner.
+func (h *hub) owner() capabilitywire.Owner {
+	h.t.Helper()
 	h.store.lmu.Lock()
 	defer h.store.lmu.Unlock()
-	return h.store.tenureLocked().Owner
+	now := h.store.tenureLocked()
+	if want := map[capabilitywire.Owner]capabilitywire.SuccessorID{capabilitywire.OwnerExtension: standInID}[now.Owner]; now.Extension != want {
+		h.t.Fatalf("the owner is %s of %q, want %q", now.Owner, now.Extension, want)
+	}
+	return now.Owner
 }
 
 // rests: the extension has the sync and no account to read.
 func (h *hub) rests() bool {
-	return h.owner() == larksyncwire.OwnerExtension && len(h.ext.storage.Colls["accounts"]) == 0
+	return h.owner() == capabilitywire.OwnerExtension && len(h.ext.storage.Colls["accounts"]) == 0
 }
 
 // look is one look of every scheduler there is, and the knowledge base's after it.
@@ -264,7 +304,7 @@ func (h *hub) look() {
 
 func (h *hub) pull() {
 	h.t.Helper()
-	extension := h.owner() == larksyncwire.OwnerExtension
+	extension := h.owner() == capabilitywire.OwnerExtension
 	if extension && h.ext.job == nil {
 		return // no connector
 	}
@@ -311,7 +351,7 @@ func (h *hub) holds() string {
 	h.t.Helper()
 	var d syncstore.Digest
 	var err error
-	if h.owner() == larksyncwire.OwnerExtension {
+	if h.owner() == capabilitywire.OwnerExtension {
 		err = syncstore.New(process{h.ext.storage, h.ext, h.ext.process, false}, h.clk.Now).Read(h.t.Context(), &d)
 	} else {
 		err = h.store.ReadLarkSync(h.t.Context(), fromHub{&d})
@@ -374,7 +414,7 @@ func (p *platform) write(doc string) {
 	syncreadtest.DocxDoc(p.open, doc, p.docs[doc], fmt.Sprintf("%s at %d \x00", doc, p.docs[doc]))
 	var files []any
 	for _, d := range slices.Sorted(maps.Keys(p.docs)) {
-		files = append(files, map[string]any{"token": d, "name": "T " + d, "type": "docx", "url": p.open.URL + "/docx/" + d,
+		files = append(files, map[string]any{"token": d, "name": "T " + d, "type": "docx", "url": "https://personal.example.test/docx/" + d,
 			"modified_time": syncreadtest.Secs(p.clk.Now()), "owner_id": switchOwner})
 	}
 	p.open.Data("/open-apis/drive/v1/files", map[string]any{"files": files})
@@ -426,7 +466,7 @@ func TestTheSyncGoesAndComesBack(t *testing.T) {
 	step("its daily run", 24*time.Hour)
 	p.write("docB")
 	step("another", 24*time.Hour)
-	if moved.store.commits != commits || moved.owner() != larksyncwire.OwnerExtension {
+	if moved.store.commits != commits || moved.owner() != capabilitywire.OwnerExtension {
 		t.Fatalf("the built-in stored %d runs beside the extension", moved.store.commits-commits)
 	}
 
@@ -445,7 +485,7 @@ func TestTheSyncGoesAndComesBack(t *testing.T) {
 	runs := moved.ext.storage.Commits
 	step("the built-in's chat run", 20*time.Minute)
 	step("its daily run again", 24*time.Hour)
-	if moved.ext.storage.Commits != runs || moved.owner() != larksyncwire.OwnerBuiltin {
+	if moved.ext.storage.Commits != runs || moved.owner() != capabilitywire.OwnerBuiltin {
 		t.Fatalf("the extension stored %d commits beside the built-in", moved.ext.storage.Commits-runs)
 	}
 	if err := moved.svc.HandOver(t.Context()); err != nil {
@@ -493,7 +533,7 @@ func TestTheSyncChangesHandsOnceWhereverTheHubEnds(t *testing.T) {
 		}
 		for range rapid.IntRange(1, 4).Draw(rt, "switches") {
 			from, name, change := moved.owner(), "hand over", moved.svc.HandOver
-			if from == larksyncwire.OwnerExtension {
+			if from == capabilitywire.OwnerExtension {
 				name, change = "take back", moved.svc.TakeBack
 			}
 			moved.host.left, moved.host.after = rapid.IntRange(0, 14).Draw(rt, "ends at"), rapid.Bool().Draw(rt, "after the call")
@@ -519,7 +559,7 @@ func TestTheSyncChangesHandsOnceWhereverTheHubEnds(t *testing.T) {
 				}
 				// Nothing went back or on by itself. The same is asked for again, or the opposite.
 				again := moved.svc.HandOver
-				if (from == larksyncwire.OwnerExtension) != rapid.Bool().Draw(rt, "change of mind") {
+				if (from == capabilitywire.OwnerExtension) != rapid.Bool().Draw(rt, "change of mind") {
 					again = moved.svc.TakeBack
 				}
 				err = again(t.Context())
@@ -561,6 +601,7 @@ func TestTheSyncStaysWhenItCannotGo(t *testing.T) {
 			h.adopt(t, "bsync", "ou_other", "tok", "ref", time.Hour)
 		}, errOtherApp},
 		{"a run is under way", func(h *hub) { h.svc.claimRun(h.key) }, errRunning},
+		{"the pre-handover token check fails", func(h *hub) { h.ext.verifyErr = errTokenCheck }, errTokenCheck},
 		{"a value too large for a record's key", func(h *hub) {
 			h.store.index["feishu_doc:"+strings.Repeat("x", 300)] = larksyncwire.IndexRecord{Key: "feishu_doc:" + strings.Repeat("x", 300)}
 		}, syncstore.ErrTooLarge},
@@ -577,8 +618,11 @@ func TestTheSyncStaysWhenItCannotGo(t *testing.T) {
 			if err := h.svc.HandOver(t.Context()); !errors.Is(err, c.want) {
 				t.Fatalf("%v, want %v", err, c.want)
 			}
-			if h.owner() != larksyncwire.OwnerBuiltin || h.holds() != before || ext.storage.Commits != 0 || ext.job == nil {
+			if h.owner() != capabilitywire.OwnerBuiltin || h.holds() != before || ext.storage.Commits != 0 || ext.job == nil {
 				t.Fatalf("owner %s, %d commits, runs %v", h.owner(), ext.storage.Commits, ext.job != nil)
+			}
+			if c.name == "the pre-handover token check fails" && ext.verifies != 1 {
+				t.Fatalf("the token check ran %d times, want 1", ext.verifies)
 			}
 		})
 	}
@@ -595,7 +639,7 @@ func TestTheSyncStaysWhenItIsTooLarge(t *testing.T) {
 	if err := h.svc.HandOver(t.Context()); !errors.Is(err, syncstore.ErrTooLarge) {
 		t.Fatal(err)
 	}
-	if h.owner() != larksyncwire.OwnerBuiltin || h.ext.storage.Commits != 0 || h.ext.job == nil {
+	if h.owner() != capabilitywire.OwnerBuiltin || h.ext.storage.Commits != 0 || h.ext.job == nil {
 		t.Fatalf("owner %s, %d commits", h.owner(), h.ext.storage.Commits)
 	}
 	p.say("oc_a")
@@ -664,7 +708,7 @@ func TestALateRunMeetsTheSwitch(t *testing.T) {
 			}
 		}
 	}
-	if err := h.svc.HandOver(t.Context()); !errors.Is(err, errChanged) || h.owner() != larksyncwire.OwnerBuiltin {
+	if err := h.svc.HandOver(t.Context()); !errors.Is(err, errChanged) || h.owner() != capabilitywire.OwnerBuiltin {
 		t.Fatalf("%v, owner %s: the late run is lost", err, h.owner())
 	}
 	if h.ext.job == nil {
@@ -675,13 +719,13 @@ func TestALateRunMeetsTheSwitch(t *testing.T) {
 	if err := h.svc.HandOver(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := late("later"); !errors.Is(err, larksyncwire.ErrNotOwner) {
+	if err := late("later"); !errors.Is(err, capabilitywire.ErrNotOwner) {
 		t.Fatalf("a run after the switch: %v", err)
 	}
 	if err := h.svc.TakeBack(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := late("latest"); !errors.Is(err, larksyncwire.ErrNotOwner) {
+	if err := late("latest"); !errors.Is(err, capabilitywire.ErrNotOwner) {
 		t.Fatalf("a run of the earlier tenure after the way back: %v", err)
 	}
 	if n := len(h.store.outboxOf("late")); n != 1 {
@@ -710,5 +754,104 @@ func TestTheStoppedExtensionCannotWrite(t *testing.T) {
 	_ = old.Tick(t.Context())
 	if h.ext.storage.Commits != commits || h.holds() != before {
 		t.Fatalf("the stopped process stored %d commits", h.ext.storage.Commits-commits)
+	}
+}
+
+// Once the extension owner is saved but no successor is installed, the scheduler must skip quietly: the shared
+// errNoSuccessor sentinel is recognized and must not produce an error log every five minutes.
+func TestNoSuccessorQuietlySkipsBesideTheExtension(t *testing.T) {
+	p := newPlatform(t)
+	h := newHub(t, p.clk, p.open.URL, true)
+	h.look()
+	if err := h.svc.HandOver(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if h.owner() != capabilitywire.OwnerExtension {
+		t.Fatalf("owner after handover = %s", h.owner())
+	}
+	h.ext = nil // the successor plugin is gone (uninstalled)
+	if err := h.svc.attend(t.Context()); !errors.Is(err, errNoSuccessor) {
+		t.Fatalf("attend without a successor = %v, want errNoSuccessor", err)
+	}
+	h.host.logs = nil
+	h.svc.tickOnce(t.Context())
+	for _, line := range h.host.logged() {
+		if strings.Contains(line, "beside the extension") || strings.Contains(line, "no verified extension") {
+			t.Fatalf("the expected skip must not log an error: %q", line)
+		}
+	}
+}
+
+// A failed TakeBack after the process stopped must start the successor again, so the app-token provider stays up
+// while the owner is still the extension.
+func TestTakeBackFailureRestartsTokenProcess(t *testing.T) {
+	p := newPlatform(t)
+	h := newHub(t, p.clk, p.open.URL, true)
+	h.look()
+	if err := h.svc.HandOver(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ext := h.ext
+	before := ext.process
+	h.host.failTakeBack = true
+	if err := h.svc.TakeBack(t.Context()); err == nil {
+		t.Fatal("want the owner transaction failure")
+	}
+	h.host.failTakeBack = false
+	if ext.process <= before+1 {
+		t.Fatalf("the successor was stopped (%d) but not restarted after the failed takeback (process=%d)", before, ext.process)
+	}
+	if ext.job == nil {
+		t.Fatal("the token-trading process did not come back")
+	}
+	if h.owner() != capabilitywire.OwnerExtension {
+		t.Fatalf("owner must stay extension until the transaction commits, got %s", h.owner())
+	}
+	// Once restarted, the way back succeeds and the built-in owner is saved.
+	if err := h.svc.TakeBack(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if h.owner() != capabilitywire.OwnerBuiltin {
+		t.Fatalf("owner after takeback = %s", h.owner())
+	}
+}
+
+// Whatever fails after the process ended, the extension is started again exactly once and the owner stays: it trades the
+// app's tokens under either owner.
+func TestAFailedSwitchStartsTheExtensionOnce(t *testing.T) {
+	p := newPlatform(t)
+	errStorage, errStart := errors.New("the storage cannot be bound"), errors.New("it does not start")
+	for _, c := range []struct {
+		name  string
+		back  bool
+		spoil func(h *hub)
+		want  error
+		owner capabilitywire.Owner
+		runs  bool
+	}{
+		{"hand over, stop", false, func(h *hub) { h.ext.stopErr = errStorage }, errStorage, capabilitywire.OwnerBuiltin, true},
+		{"take back, stop", true, func(h *hub) { h.ext.stopErr = errStorage }, errStorage, capabilitywire.OwnerExtension, true},
+		{"take back, owner", true, func(h *hub) { h.host.failTakeBack = true }, errCrashed, capabilitywire.OwnerExtension, true},
+		{"take back, start after the owner is saved", true, func(h *hub) { h.ext.startErr = errStart }, errStart, capabilitywire.OwnerBuiltin, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHub(t, p.clk, p.open.URL, true)
+			h.look()
+			change := h.svc.HandOver
+			if c.back {
+				if err := h.svc.HandOver(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				change = h.svc.TakeBack
+			}
+			c.spoil(h)
+			h.ext.starts = 0
+			if err := change(t.Context()); !errors.Is(err, c.want) {
+				t.Fatalf("%v, want %v", err, c.want)
+			}
+			if h.ext.starts != 1 || (h.ext.job != nil) != c.runs || h.owner() != c.owner {
+				t.Fatalf("started %d times, runs %v, owner %s", h.ext.starts, h.ext.job != nil, h.owner())
+			}
+		})
 	}
 }

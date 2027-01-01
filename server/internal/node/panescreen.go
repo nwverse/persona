@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -36,7 +37,7 @@ func (n *Node) readScreen(ctx context.Context, id string, lines int, source stri
 	a, ok := n.agent(id)
 	if !ok {
 		// A claude the user started in tmux has no host agent: its own record names the pane (#2562).
-		if pane := n.outsidePaneOf(id); pane != "" {
+		if pane := n.OutsidePaneOf(id); pane != "" {
 			text, status, err := n.readOutsideScreen(ctx, id, pane, source, lines, ansi, card)
 			return text, status, false, err
 		}
@@ -68,11 +69,11 @@ func (n *Node) readScreen(ctx context.Context, id string, lines int, source stri
 		return text, a.AgentStatus, false, err
 	}
 	if ansi {
-		text, err := n.readPaneANSI(ctx, a.PaneID, source, lines)
+		text, err := n.ReadPaneANSI(ctx, a.PaneID, source, lines)
 		return text, a.AgentStatus, false, err
 	}
 	if lines == screen.DialogLines && source == "visible" { // a screen card's read: what the answer will read too (#6318)
-		classify := card && liveCodexApprovalPane(a)
+		classify := card && codexask.LiveApprovalPane(a)
 		var checkpoint uint64
 		if classify {
 			checkpoint = n.cx.childApprovalCheckpoint()
@@ -102,7 +103,7 @@ func (n *Node) readOutsideScreen(ctx context.Context, id, pane, source string, l
 		return text, status, err
 	}
 	if ansi {
-		text, err := n.readPaneANSI(ctx, pane, source, lines)
+		text, err := n.ReadPaneANSI(ctx, pane, source, lines)
 		return text, status, err
 	}
 	if lines == screen.DialogLines && source == "visible" { // a screen card's read: what the answer will read too
@@ -154,7 +155,7 @@ func (n *Node) screenBefore(ctx context.Context, id string, anchor []string, lin
 		// The same rows with their colors: herdr reads both from one grid, so row i is row i — unless output arrived
 		// between the two reads (a full scrollback then keeps its row count but shifts), so the colored rows are used
 		// only when they show the plain page's text; otherwise the plain page is still right.
-		if colored, err := n.readPaneANSI(ctx, a.PaneID, "recent", herdrScrollbackLines); err == nil {
+		if colored, err := n.ReadPaneANSI(ctx, a.PaneID, "recent", herdrScrollbackLines); err == nil {
 			rows := strings.Split(strings.TrimRight(strings.ReplaceAll(colored, "\r\n", "\n"), "\n"), "\n")
 			if len(rows) == len(all) && sameRows(page, rows[start:at]) {
 				page = rows[start:at]
@@ -212,7 +213,7 @@ func (n *Node) screenRefresh(id string) int64 {
 		pane = a.PaneID
 	} else if p, ok := strings.CutPrefix(id, panePrefix); ok {
 		pane = p
-	} else if p, ok := n.keptPane(id); ok {
+	} else if p, ok := n.reclaimer().KeptPane(id); ok {
 		pane = p.PaneID
 	}
 	if pane == "" {

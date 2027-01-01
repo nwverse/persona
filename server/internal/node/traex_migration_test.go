@@ -37,7 +37,7 @@ func TestTraexPaginatedMigrationReplacesCachedRollout(t *testing.T) {
 	if err := n.refreshCodexAppHistory(threadMain); err != nil {
 		t.Fatal(err)
 	}
-	if got := n.transcriptPath(threadMain); got == legacy || got == "" {
+	if got := n.TranscriptPath(threadMain); got == legacy || got == "" {
 		t.Fatalf("cached rollout still hides paginated history: %s", got)
 	}
 	again, err := n.file(threadMain)
@@ -52,7 +52,7 @@ func TestTraexPaginatedMigrationReplacesCachedRollout(t *testing.T) {
 	if !fileExists(legacy) {
 		t.Fatal("migration reader removed the CLI's retained rollout")
 	}
-	n.agents[threadMain] = host.Agent{Agent: traexAgent, PaneID: "w1:p2", Cwd: "/work/app", AgentStatus: proto.StatusIdle}
+	seedLiveAgent(n, threadMain, host.Agent{Agent: traexAgent, PaneID: "w1:p2", Cwd: "/work/app", AgentStatus: proto.StatusIdle})
 	rows := n.sessionList(context.Background(), false)
 	for _, s := range rows {
 		if s.SessionID == threadMain {

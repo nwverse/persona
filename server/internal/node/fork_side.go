@@ -9,32 +9,23 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Side chats (#19005; docs/protocol/protocol.md "Side chats"): a question asked beside an Agent session, the way the
-// Claude app's side chat works. The side knows the session's conversation, works in its folder with its agent,
-// launcher, model and permission mode, and never writes to it: the session's own transcript and a turn it is running
-// are left alone. The side is a session of its own, linked to the session it was opened from (sessionState.SideOf),
-// which the list names as its parent_agent_id, so the managers fold it under that session as a side (folded_as "side")
-// and the clients' Side sessions panels show it.
-//
-// Two ways, the first that works:
-//   - a native fork (fork.go): a copy of the whole conversation under a new id (Claude Code's transcript, or a runtime
-//     with caps.fork: Antigravity, Paseo, pi, the runtime SDK), when the session can fork and is not mid-turn;
-//   - otherwise a new session of the same agent in the same folder whose first message carries a read-only record of
-//     the session's conversation, built by the engine-switch handoff's code (engine_handoff_build.go, no model call).
-// Either way the question goes in behind a side-chat note (prompts.SideChat), which every client draws as one
-// collapsed context row.
+// Side chats (#19005; docs/protocol/protocol.md "Side chats"): a question asked beside an Agent session without
+// mutating it. The side links to its source (record.View.SideOf -> parent_agent_id) so managers fold it as "side".
+// Uses a native fork when available and not mid-turn; otherwise starts a new session with a read-only handoff record.
 
-// sideTextCap bounds the question, in runes.
-const sideTextCap = 32000
-
-// sideItemsLimit is how many of the session's latest items a record built from the node's own read covers, for a
-// session the handoff readers do not know (a runtime's other than Antigravity).
-const sideItemsLimit = 400
+const (
+	sideTextCap    = 32000 // bounds the question, in runes
+	sideItemsLimit = 400   // latest items read when handoff readers do not know the session
+)
 
 // sideResult is what session.fork with side answers: the side's id, and when the question could not be delivered
 // after the side was made (a fork whose first message failed), why; the side is listed and folded either way.
@@ -48,50 +39,50 @@ type sideResult struct {
 func (n *Node) side(ctx context.Context, parentID, text, lang, clientMsgID string, images []proto.Image) (sideResult, error) {
 	text = strings.TrimSpace(text)
 	if text == "" && len(images) == 0 {
-		return sideResult{}, refusal("side_text_required", "Write the question or attach an image for the side chat", nil)
+		return sideResult{}, sessionexec.Refusal("side_text_required", "Write the question or attach an image for the side chat", nil)
 	}
 	if utf8.RuneCountInString(text) > sideTextCap {
-		return sideResult{}, refusal("side_text_too_long", "The question is too long for a side chat", nil)
+		return sideResult{}, sessionexec.Refusal("side_text_too_long", "The question is too long for a side chat", nil)
 	}
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return sideResult{}, err
 	}
 	parent, ok := n.sideParent(ctx, parentID)
 	if !ok {
-		return sideResult{}, refusal("side_unsupported", "This session is not on this computer's list", nil)
+		return sideResult{}, sessionexec.Refusal("side_unsupported", "This session is not on this computer's list", nil)
 	}
-	if isGuest, _, _, _, _ := n.guestSessionInfo(parent.SessionID, parent.Cwd); isGuest {
-		return sideResult{}, refusal("side_unsupported", "A guest conversation cannot have a side chat", nil)
+	if isGuest, _, _, _, _ := n.guests(nil).Resolve(parent.SessionID, parent.Cwd); isGuest {
+		return sideResult{}, sessionexec.Refusal("side_unsupported", "A guest conversation cannot have a side chat", nil)
 	}
-	if n.isVisitorSession(parent.SessionID) {
-		return sideResult{}, refusal("side_unsupported", "A visitor session cannot have a side chat", nil)
+	if n.sessionFlags().Visitor(parent.SessionID) {
+		return sideResult{}, sessionexec.Refusal("side_unsupported", "A visitor session cannot have a side chat", nil)
 	}
 	if reason := nodekit.SideRefusal(parent, n.isAssistantSession(parent.SessionID), subagentSep); reason != "" {
-		return sideResult{}, refusal("side_unsupported", reason, nil)
+		return sideResult{}, sessionexec.Refusal("side_unsupported", reason, nil)
 	}
 	note := prompts.SideChat{Language: lang, Parent: strings.TrimSpace(parent.Title), Message: text}
-	if n.forkable(parent) && !nodekit.SideRunning(parent) {
+	if n.forkableIn(parent, nil) && !nodekit.SideRunning(parent) {
 		id, err := n.fork(ctx, parent.SessionID, "")
 		switch {
 		case err == nil:
-			n.markSide(id, parent.SessionID)
+			n.markSide(id, parent.SessionID, "")
 			note.Forked = true
 			res := sideResult{SessionID: id}
 			if err := n.sideSend(ctx, id, prompts.RenderSideChat(note), clientMsgID, images); err != nil {
 				res.SendError = err.Error()
 			}
 			return res, nil
-		case !slices.Contains([]string{"fork_unsupported", "fork_turn_running"}, rpcCode(err)):
+		case !slices.Contains([]string{"fork_unsupported", "fork_turn_running"}, runtimeextras.RPCCode(err)):
 			return sideResult{}, err
 		}
-		// mid-turn after all, or not forkable on a closer look: the record below
+		// mid-turn after all, or not forkableIn on a closer look: the record below
 	}
 	note.Record = n.sideRecord(ctx, parent)
 	id, err := n.sideStart(ctx, parent, prompts.RenderSideChat(note), clientMsgID, images)
 	if err != nil {
 		return sideResult{}, err
 	}
-	n.markSide(id, parent.SessionID)
+	n.markSide(id, parent.SessionID, "")
 	return sideResult{SessionID: id}, nil
 }
 
@@ -111,24 +102,21 @@ func (n *Node) sideParent(ctx context.Context, id string) (proto.Session, bool) 
 	return proto.Session{}, false
 }
 
-// markSide records that session id is a side chat of parent, with a record when the session has none yet (a
-// runtime's fork the node keeps no state for).
-func (n *Node) markSide(id, parent string) {
+// markSide records that id is a side chat of parent, merging restrictions from parent and optional source.
+func (n *Node) markSide(id, parent, source string) {
 	if id == "" || id == parent {
 		return
 	}
 	cwd := ""
-	if _, ok := n.state.get(id); !ok {
+	if _, ok := n.state.Get(id); !ok {
 		cwd = n.sessionCwd(id)
 	}
 	ro, bc := n.isDispatchReadonly(parent), n.sessionBoundaryConstraints(parent)
-	n.state.updateOrCreate(id, sessionState{Cwd: cwd, DispatchReadonly: ro, BoundaryConstraints: bc, StartedAt: time.Now().UTC()}, func(st *sessionState) bool {
-		if st.SideOf == parent && (!ro || st.DispatchReadonly) && (!bc.Active() || st.BoundaryConstraints.Equal(proto.MergeBoundaryConstraints(st.BoundaryConstraints, bc))) {
-			return false
-		}
-		st.SideOf, st.DispatchReadonly, st.BoundaryConstraints = parent, st.DispatchReadonly || ro, proto.MergeBoundaryConstraints(st.BoundaryConstraints, bc)
-		return true
-	})
+	if source != "" && source != parent && source != id {
+		ro = ro || n.isDispatchReadonly(source)
+		bc = proto.MergeBoundaryConstraints(bc, n.sessionBoundaryConstraints(source))
+	}
+	n.state.LinkSide(id, parent, cwd, ro, bc, time.Now().UTC())
 	n.notifySessions()
 }
 
@@ -165,13 +153,11 @@ func firstValidEffort(launcher string, candidates ...string) string {
 }
 
 func (n *Node) sideStartParams(parent proto.Session, prompt, clientMsgID string, images []proto.Image) map[string]any {
-	var st sessionState
-	if n.state != nil {
-		st, _ = n.state.get(parent.SessionID)
-	}
-	cwd := firstNonEmpty(parent.Cwd, st.Cwd)
-	launcher := firstNonEmpty(parent.Launcher, st.Launcher)
-	model := firstNonEmpty(parent.Model, st.Model)
+	st, _ := n.state.Get(parent.SessionID)
+	_, owned := n.state.PersonaStart(parent.SessionID)
+	cwd, launcher := firstNonEmpty(parent.Cwd, st.Cwd()), firstNonEmpty(parent.Launcher, st.Launcher())
+	modeLauncher := firstNonEmpty(parent.Agent, launcher, "claude")
+	model := modelswitch.InheritedModelForAgent(parent.Agent, parent.SourceKind, parent.RequestedModel, firstNonEmpty(n.pickedModel(parent.SessionID), st.Model()), parent.Model, owned)
 	params := map[string]any{"cwd": cwd, "prompt": prompt, "name_hint": parent.Title}
 	if len(images) > 0 {
 		params["images"] = images
@@ -183,32 +169,25 @@ func (n *Node) sideStartParams(parent proto.Session, prompt, clientMsgID string,
 		params["agent_type"] = parent.Agent
 	}
 	if model != "" {
-		params["model"] = model
+		params["model"], params["explicit_model"] = model, model
 	}
-	modeLauncher := firstNonEmpty(parent.Agent, launcher, "claude")
 	if mode := firstValidMode(modeLauncher, parent.PermissionMode); mode != "" {
 		params["permission_mode"] = mode
 	}
-	modelEffort := st.ModelEffort
-	if parent.Model != "" && st.Model != "" && !agySameModel(parent.Model, st.Model) {
-		modelEffort = ""
-	}
+	modelEffort := modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agySameModel)
 	n.mu.Lock()
-	m := n.modes[parent.SessionID]
+	m, _ := n.settings.View(parent.SessionID)
 	n.mu.Unlock()
-	notedEffort := ""
-	if m.Effort != "" && (m.agyEffortModel == "" || model == "" || agySameModel(model, m.agyEffortModel)) {
-		notedEffort = m.Effort
-	}
+	notedEffort := m.EffortFor(model)
 	if !proto.IsOrchestratorModelID(model) {
-		if effort := firstValidEffort(modeLauncher, parent.Effort, notedEffort, st.AppEffort, modelEffort); effort != "" {
+		if effort := firstValidEffort(modeLauncher, parent.Effort, notedEffort, st.AppEffort(), modelEffort); effort != "" {
 			params["effort"] = effort
 		}
 	}
 	if parent.Host != "" && n.checkStartHost(parent.Host) == nil {
 		params["host"] = parent.Host
 	}
-	if st.DispatchReadonly {
+	if st.DispatchReadonly() {
 		params["enforce_readonly"] = true
 	}
 	if clientMsgID != "" {
@@ -245,10 +224,10 @@ func (n *Node) sideRecord(ctx context.Context, parent proto.Session) string {
 	if agent == "" {
 		agent = "claude"
 	}
-	if agent == "claude" || agent == "codex" || agent == agyAgent {
-		note, err := n.handoffNoteFor([]handoffSpan{{SessionID: parent.SessionID, Agent: agent}}, handoffNote{From: agent, To: agent, Side: true})
+	if _, ok := n.cli(agent).(switchflow.Source); ok {
+		note, err := n.handoffNoteFor([]modelswitch.HandoffSpan{{SessionID: parent.SessionID, Agent: agent}}, modelswitch.HandoffNote{From: agent, To: agent, Side: true})
 		if err == nil && len(note.Items) > 0 {
-			return buildHandoff(note)
+			return modelswitch.BuildHandoff(note)
 		}
 	}
 	raw, err := json.Marshal(map[string]any{"session_id": parent.SessionID, "limit": sideItemsLimit})
@@ -263,22 +242,5 @@ func (n *Node) sideRecord(ctx context.Context, parent proto.Session) string {
 	if len(items) == 0 {
 		return ""
 	}
-	return buildHandoff(handoffNote{Items: items, From: agent, To: agent, Side: true})
-}
-
-// sideLinks are the side chats the node opened, by their session id: the session each was opened from.
-func (s *stateFile) sideLinks() map[string]string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out map[string]string
-	for id, v := range s.Sessions {
-		if v.SideOf == "" {
-			continue
-		}
-		if out == nil {
-			out = map[string]string{}
-		}
-		out[id] = v.SideOf
-	}
-	return out
+	return modelswitch.BuildHandoff(modelswitch.HandoffNote{Items: items, From: agent, To: agent, Side: true})
 }

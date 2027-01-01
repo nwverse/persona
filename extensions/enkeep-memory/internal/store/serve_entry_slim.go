@@ -694,7 +694,9 @@ func stripEntryColdFieldsInPlace(e *entry.Entry) (coldLazyMeta, bool) {
 		if needVerdictTrim {
 			vs := make([]entry.Verdict, len(e.Verdicts))
 			for i, v := range e.Verdicts {
-				vs[i] = entry.Verdict{Mark: v.Mark, By: v.By}
+				vs[i] = v
+				vs[i].Note = ""
+				vs[i].At = ""
 			}
 			e.Verdicts = vs
 			stripped = true
@@ -757,6 +759,7 @@ func restoreEntryColdFieldsInPlace(dst, src *entry.Entry) {
 	if dst == nil || src == nil {
 		return
 	}
+	dst.ClearFullTextPrivacyHints()
 	dst.Default = src.Default
 	dst.OriginVersion = src.OriginVersion
 	dst.IngestedAt = src.IngestedAt
@@ -805,6 +808,10 @@ func restoreEntryColdFieldsInPlace(dst, src *entry.Entry) {
 			}
 			if vs[i].At == "" {
 				vs[i].At = src.Verdicts[i].At
+			}
+			if vs[i].Disposition == nil && src.Verdicts[i].Disposition != nil {
+				d := *src.Verdicts[i].Disposition
+				vs[i].Disposition = &d
 			}
 		}
 		dst.Verdicts = vs
@@ -968,18 +975,30 @@ func (s *Store) propagateEntryLazyPtrLocked(id string, oldPtr, newPtr *entry.Ent
 // so a subsequent Save() refuses to overwrite on-disk cold fields or emit false tombstones.
 // Call with s.mu held.
 func (s *Store) HydrateEntryFullLocked(id string) {
+	_, _ = s.hydrateEntryFullLocked(id, false)
+}
+
+// HydrateEntryFullStrictLocked materializes all lazy fields of id (complete evidence,
+// MemberSummary, and serve-slimmed cold fields) into a CoW-safe entry pointer, returning any
+// sidecar read or missing-record error immediately without partial mutation so write callers
+// can abort fail-closed. Call with s.mu held.
+func (s *Store) HydrateEntryFullStrictLocked(id string) (*entry.Entry, error) {
+	return s.hydrateEntryFullLocked(id, true)
+}
+
+func (s *Store) hydrateEntryFullLocked(id string, strict bool) (*entry.Entry, error) {
 	if s == nil || s.S == nil {
-		return
+		return nil, nil
 	}
 	e := s.S.Entries[id]
 	if e == nil {
-		return
+		return nil, nil
 	}
 	evMeta, evLazy := entryIsLazy(e, s.S.evLazy)
 	_, msLazy := entryIsMSLazy(e, s.S.msLazy)
 	_, coldLazy := entryIsColdLazy(e, s.S.coldLazy)
 	if !evLazy && !msLazy && !coldLazy {
-		return
+		return e, nil
 	}
 
 	var (
@@ -1036,8 +1055,11 @@ func (s *Store) HydrateEntryFullLocked(id string) {
 			coldOK = true
 		}
 	}
+	if strict && failErr != nil {
+		return nil, failErr
+	}
 	if !evOK && !msOK && !coldOK {
-		return
+		return e, failErr
 	}
 
 	if s.publishedGen > 0 && e.Gen() <= s.publishedGen {
@@ -1062,6 +1084,7 @@ func (s *Store) HydrateEntryFullLocked(id string) {
 		restoreEntryColdFieldsInPlace(e, diskE)
 		s.deleteColdLazyKeyLocked(id)
 	}
+	return e, failErr
 }
 
 // HydrateAllEntriesLocked materializes all lazy evidence, MemberSummaries, and serve-slimmed cold fields back
@@ -1274,7 +1297,7 @@ func (s *Store) dehydrateServeEntriesImpl(committed map[string]*entry.Entry) {
 		}
 
 		if wantEv {
-			meta := makeLazyEvidenceMeta(e, e.Evidence)
+			meta := makeLazyEvidenceMeta(e, e.Evidence, s.S.QuoteHintLookup())
 			// Allocate a fresh 1-element slice to disconnect the backing array of the full evidence slice.
 			e.Evidence = []entry.Evidence{e.Evidence[len(e.Evidence)-1]}
 			if evMap == nil {
@@ -1295,6 +1318,7 @@ func (s *Store) dehydrateServeEntriesImpl(committed map[string]*entry.Entry) {
 			msChanged = true
 		}
 		if wantCold {
+			e.SealFullTextPrivacyHints()
 			if meta, stripped := stripEntryColdFieldsInPlace(e); stripped {
 				if coldMap == nil {
 					coldMap = make(map[string]coldLazyMeta, len(s.S.coldLazy)+256)

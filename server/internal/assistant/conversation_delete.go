@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
@@ -72,7 +76,7 @@ func (s *Service) loadDeletedConversations(ctx context.Context) error {
 	}
 	rows := map[string]deletedConversation{}
 	if st != nil {
-		if _, err := st.Setting(ctx, deletedConversationsKey, &rows); err != nil {
+		if _, err := st.Setting(bgDeletionReadCtx(ctx), deletedConversationsKey, &rows); err != nil {
 			return err
 		}
 	}
@@ -92,12 +96,24 @@ func (s *Service) loadDeletedConversationsCached(ctx context.Context) error {
 			return nil
 		}
 		if !b.loadedAt.IsZero() {
-			if age := b.clock().Sub(b.loadedAt); age >= 0 && age < deletedConversationsTTL {
+			if age := b.clock().Sub(b.loadedAt); age >= 0 && age < bgDeletionCacheTTL(ctx, deletedConversationsTTL) {
 				return nil
 			}
 		}
 	}
 	return s.loadDeletedConversations(ctx)
+}
+
+// deletedConversationRows returns a copy of the deletion ledger rows, loading or refreshing the cached ledger under
+// its lock. Callers outside this file use it instead of touching the book's lock or map directly.
+func (s *Service) deletedConversationRows(ctx context.Context) ([]deletedConversation, error) {
+	b := &s.deletedConversations
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := s.loadDeletedConversations(ctx); err != nil {
+		return nil, err
+	}
+	return slices.Collect(maps.Values(b.rows)), nil
 }
 
 // deletedConversationsSnapshot returns the cached deletion ledger, loading or
@@ -143,7 +159,7 @@ func (s *Service) refreshDurableConversationDeletion(ctx context.Context, machin
 
 func (s *Service) deletedConversation(ctx context.Context, machine, id string) (deletedConversation, bool, error) {
 	if st, ok := s.store().(durableConversationDeletions); ok {
-		for _, alias := range s.physicalAliases(machine) {
+		for _, alias := range s.PhysicalAliases(machine) {
 			raw, found, err := st.ConversationDeletion(ctx, alias, id)
 			if err != nil {
 				return deletedConversation{}, false, err
@@ -168,7 +184,7 @@ func (s *Service) deletedConversation(ctx context.Context, machine, id string) (
 	if len(b.rows) == 0 {
 		return deletedConversation{}, false, nil
 	}
-	for _, alias := range s.physicalAliases(machine) {
+	for _, alias := range s.PhysicalAliases(machine) {
 		if row, ok := lookupRuntimeListID(b.rows, alias, id); ok {
 			return row, true, nil
 		}
@@ -219,7 +235,7 @@ func (s *Service) deletionRows(ctx context.Context, machine string, list []proto
 	if len(rows) == 0 {
 		return list
 	}
-	aliases := s.physicalAliases(machine)
+	aliases := s.PhysicalAliases(machine)
 	var seen map[string]bool
 	w := 0
 	for i := range list {
@@ -332,13 +348,17 @@ func (s *Service) deleteConversationWithOptions(ctx context.Context, machine, id
 	cfg := s.settings(ctx)
 	seat, _ := s.activeSupervisor(ctx, id)
 	isLead := seat.IsDirection() || s.isLeader(ctx, id)
-	if key := convpins.DeleteProtectionKeyFor(cfg.Main == id || s.isBackground(ctx, id), isLead, convpins.HasPin(cfg.PinnedConversations, id), endDirection); key != "" {
+	isGrouped, err := s.tags.GroupedForDelete(ctx, s, cfg.Groups.SavedGroups(), cfg.Groups.Filters(), id, s.archive().Has(id))
+	if err != nil {
+		return false, err
+	}
+	if key := convpins.DeleteProtectionKeyForWithGroup(cfg.Main == id || s.isBackground(ctx, id), isLead, cfg.Lists.Has(id), isGrouped, endDirection); key != "" {
 		return false, &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), key)}
 	}
-	var d direction
+	var d directionowner.Direction
 	var loaded bool
 	if endDirection {
-		d, _, loaded = s.directionSnapshot(ctx, id)
+		d, _, loaded = s.directions().Snapshot(ctx, id)
 	}
 	endingDirection, canHandBack, err := convpins.PrepareDeleteDirection(endDirection, isLead, loaded, d.Outside != nil, d.EndedAt != nil, s.lang(ctx), errDirectionUnavailable)
 	if err != nil {
@@ -353,22 +373,20 @@ func (s *Service) deleteConversationWithOptions(ctx context.Context, machine, id
 			c = row
 		}
 	}
-	waiting, readable := s.relayWaitingFor(id)
+	waiting, readable := s.relays.WaitingFor(id)
 	if !readable {
 		return false, i18n.Err("assistant-conversation_delete.queue_unavailable")
 	}
-	if c.Starting || c.Status == proto.StatusWorking || c.Status == proto.StatusBlocked || c.PendingInteractions > 0 || backgroundRunning(c) ||
-		(c.Compaction != nil && c.Compaction.State == proto.CompactionRunning) || len(c.Queued) > 0 || waiting {
+	if c.Starting || c.Status == proto.StatusWorking || c.Status == proto.StatusBlocked || c.PendingInteractions > 0 || todoruntime.BackgroundRunning(c) ||
+		(c.Compaction != nil && c.Compaction.State == proto.CompactionRunning) || proto.HasQueuedInput(c) || waiting {
 		return false, &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.busy")}
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, err
 	}
 	visitOpenTodos := func(yield func(origin, supervisor string) bool) {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		for _, task := range s.todos.todos {
-			if task.DoneAt == nil && !task.Cancelled() && !yield(task.Origin, supervisorOf(*task)) {
+		for _, p := range s.todos.parties() {
+			if p.open && !p.cancelled && !yield(p.origin, p.supervisor) {
 				return
 			}
 		}
@@ -415,7 +433,7 @@ func (s *Service) searchIndex() *searchindex.Component {
 			return s.settings(ctx).MachineID
 		},
 		OwnerLines:      s.searchOwnerLines,
-		PhysicalAliases: s.physicalAliases,
+		PhysicalAliases: s.PhysicalAliases,
 		StoreDurable:    func() bool { return s.todoDB() != nil },
 	}))
 	return s.search.Load()
@@ -432,7 +450,7 @@ func (s *Service) searchDeletionLedger(ctx context.Context) func(machine, sessio
 	return func(machine, session string) bool {
 		aliases, ok := aliasesByMachine[machine]
 		if !ok {
-			aliases = s.physicalAliases(machine)
+			aliases = s.PhysicalAliases(machine)
 			aliasesByMachine[machine] = aliases
 		}
 		for _, alias := range aliases {
@@ -450,7 +468,7 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	if err := s.supervisors(ctx).EndSpaceConversation(ctx, id, "deleted"); err != nil {
 		return err
 	}
-	if pins, placed := slices.Clone(s.settings(ctx).PinnedConversations), slices.Clone(s.settings(ctx).AgentConversations); convpins.DropPin(&pins, id) || convpins.DropPlacement(&placed, id) { // no pin/placement: profile and cache stay as they are
+	if lists := s.settings(ctx).Lists; lists.Drop(id) || lists.DropPlacement(id) { // no pin/placement: profile and cache stay as they are
 		if _, err := s.editPin(ctx, convpins.Cleanup(id)); errors.Is(err, settings.ErrProfileConflict) {
 			return &rpc.Error{Code: "cleanup_conflict", Message: i18n.T(s.lang(ctx), "extension-status.settings_moved")}
 		} else if err != nil {
@@ -478,12 +496,18 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	return nil
 }
 
-// A pin racing with deletion must either protect this chat or see its tombstone.
+// A pin or sidebar group racing with deletion must either protect this chat or see its tombstone.
 func (s *Service) commitConversationDeletion(ctx context.Context, row deletedConversation) error {
 	s.prefs.change.Lock()
 	defer s.prefs.change.Unlock()
 	machine, id := row.Machine, row.ID
-	if key := convpins.DeleteProtectionKey(false, s.isLeader(ctx, id), convpins.HasPin(s.settings(ctx).PinnedConversations, id)); key != "" {
+	cfg := s.settings(ctx)
+	isLead := s.isLeader(ctx, id)
+	isGrouped, err := s.tags.GroupedForDelete(ctx, s, cfg.Groups.SavedGroups(), cfg.Groups.Filters(), id, s.archive().Has(id))
+	if err != nil {
+		return err
+	}
+	if key := convpins.DeleteProtectionKeyWithGroup(false, isLead, cfg.Lists.Has(id), isGrouped); key != "" {
 		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), key)}
 	}
 	st := s.store()
@@ -616,7 +640,7 @@ func (s *Service) writeConversationJSON(ctx context.Context, w http.ResponseWrit
 }
 
 func conversationWrite(method string) bool {
-	if a2aDeliveryMethod(method) {
+	if a2ahop.DeliveryMethod(method) {
 		return true
 	}
 	switch method {

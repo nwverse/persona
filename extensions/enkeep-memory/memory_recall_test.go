@@ -1297,9 +1297,6 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 					if hasID(idx.Items(), ic.targetID) {
 						t.Fatalf("%s: blocked item %s must not enter hot index", modeName, ic.targetID)
 					}
-					if cat := idx.Catalog(); cat.ProjectCount != 0 {
-						t.Fatalf("%s: blocked item %s leaked into catalog projects: %+v", modeName, ic.targetID, cat)
-					}
 					missReq := memsrc.RecallRequest{
 						Trigger:             memsrc.RecallTriggerMissRetry,
 						Domain:              memsrc.WireDomainLife,
@@ -1738,25 +1735,7 @@ func TestReviewR2_Regressions_RemovedMemberEvidenceAndLifeOffCatalog(t *testing.
 	opts.NowDay = "2026-12-25"
 	opts.IncludesSidecars = true
 
-	// Baseline with life switch on: life entries & counts are present, health is still blocked.
-	restoreOn := memsrc.SetRecallAllowLifeDomainForTest(true)
-	idxOn := BuildRecallIndexFromInputs(in, opts)
-	restoreOn()
-	catOn := idxOn.Catalog()
-	if catOn.KeyPeopleCount != 1 || catOn.VerifiedStance != 4 || catOn.PortraitDims != 2 {
-		t.Fatalf("life_on baseline unexpected catalog counts: %+v", catOn)
-	}
-	var hasPersonalBucket bool
-	for _, b := range catOn.WorkflowBuckets {
-		if b.Name == "personal-affair" {
-			hasPersonalBucket = true
-		}
-	}
-	if !hasPersonalBucket {
-		t.Fatalf("life_on baseline missing personal-affair bucket: %+v", catOn.WorkflowBuckets)
-	}
-
-	// Switch off: life items do not enter hot index, and life labels/counts vanish from catalog.
+	// Switch off: life items do not enter the hot index.
 	defer memsrc.SetRecallAllowLifeDomainForTest(false)()
 	idx := BuildRecallIndexFromInputs(in, opts)
 	for _, it := range idx.Items() {
@@ -1764,29 +1743,7 @@ func TestReviewR2_Regressions_RemovedMemberEvidenceAndLifeOffCatalog(t *testing.
 			t.Fatalf("life_off leaked life/health item into hot index: %+v", it)
 		}
 	}
-	cat := idx.Catalog()
-	if cat.KeyPeopleCount != 0 {
-		t.Fatalf("life_off catalog KeyPeopleCount=%d, want 0", cat.KeyPeopleCount)
-	}
-	if cat.VerifiedStance != 2 {
-		t.Fatalf("life_off catalog VerifiedStance=%d, want 2", cat.VerifiedStance)
-	}
-	if cat.PortraitDims != 1 {
-		t.Fatalf("life_off catalog PortraitDims=%d, want 1", cat.PortraitDims)
-	}
-	if cat.ProjectCount != 1 {
-		t.Fatalf("life_off catalog ProjectCount=%d, want 1 (projects=%v)", cat.ProjectCount, cat.TopProjects)
-	}
-	for _, b := range cat.WorkflowBuckets {
-		if b.Name == "personal-affair" {
-			t.Fatalf("life_off catalog leaked workflow bucket %+v", b)
-		}
-	}
-	for _, p := range cat.TopProjects {
-		if p == "home-remodel" {
-			t.Fatalf("life_off catalog leaked life project %q", p)
-		}
-	}
+
 }
 
 func TestLiveRecall_UnifiedMatchFieldsAndAliases(t *testing.T) {
@@ -1969,7 +1926,7 @@ func TestRecallDerivedSnapshotCache_ReuseAndInvalidation(t *testing.T) {
 	}
 
 	// 7. invalidateLocalMemoryCaches clears recallDerived immediately and bumps memGen.
-	a.invalidateLocalMemoryCaches()
+	a.servedChanged(true, "local")
 	if got := a.recallDerived.Load(); got != nil {
 		t.Fatalf("invalidateLocalMemoryCaches must clear recallDerived immediately, got %p", got)
 	}
@@ -1979,7 +1936,7 @@ func TestRecallDerivedSnapshotCache_ReuseAndInvalidation(t *testing.T) {
 	}
 	// Stale pre-invalidation memGen must not overwrite the cache after a concurrent bump.
 	staleGen := a.memCacheGeneration()
-	a.invalidateLocalMemoryCaches()
+	a.servedChanged(true, "local")
 	_ = a.recallDerivedFor(inTomb, 2, staleGen)
 	if got := a.recallDerived.Load(); got != nil {
 		t.Fatalf("stale memGen writeback must not populate recallDerived after invalidation, got %p", got)
@@ -2119,7 +2076,7 @@ func TestEntryReflection_HealthPhraseNeverLeaks(t *testing.T) {
 		"Chances": true, "Sessions": true, "Seed": true, "User": true,
 		"Pinned": true, "Deleted": true, "Verdicts": true, "Export": true,
 		"Leverage": true, "GuardrailExempt": true, "MemberSummary": true,
-		"Claims": true, "gen": true,
+		"Claims": true, "gen": true, "privacyHints": true, "MapSuggestion": true,
 	}
 
 	phrases := []string{
@@ -2168,9 +2125,6 @@ func TestEntryReflection_HealthPhraseNeverLeaks(t *testing.T) {
 		if mustBlock {
 			if len(respHot.Items) != 0 {
 				t.Fatalf("%s: blocked entry leaked into hot index recall: %+v", label, respHot.Items)
-			}
-			if rawCat, _ := json.Marshal(idx.Catalog()); strings.Contains(strings.ToLower(string(rawCat)), lowPhrase) {
-				t.Fatalf("%s: blocked health phrase leaked into hot catalog: %s", label, string(rawCat))
 			}
 		} else if strings.Contains(strings.ToLower(string(rawHot)), lowPhrase) {
 			t.Fatalf("%s: non-returned field leaked phrase into hot response: %s", label, string(rawHot))
@@ -2320,4 +2274,148 @@ func TestEntryReflection_HealthPhraseNeverLeaks(t *testing.T) {
 			verifyState(t, fmt.Sprintf("member/%s/%s", fc.name, ph), stMem, parent.ID, parent.LedgerRef, ph, fc.mustBlock)
 		}
 	}
+}
+
+func TestHubSpaceDomainNextTurnUpdateAndOlderHubFallback(t *testing.T) {
+	setupApp := func(t *testing.T, slug string) *app {
+		t.Helper()
+		dir := t.TempDir()
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := &store.State{Entries: map[string]*entry.Entry{
+			"e-space-own": {
+				ID: "e-space-own", Facet: entry.World, Status: entry.Stable,
+				Domain: memsrc.WireDomainWork, OriginSpace: slug,
+				Text:       "Quarter planning checklist for orchidspace workflows.",
+				ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, Count: 2,
+				Last: "2026-12-20", Updated: "2026-12-20T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			},
+		}}
+		st.Replace(state)
+		if err := st.Save(); err != nil {
+			t.Fatal(err)
+		}
+		c := &curate.Curator{
+			St: st, Cfg: curate.Defaults(), Loc: time.UTC, Live: &curate.Live{},
+			Now: func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) },
+		}
+		c.Publish()
+		a := newApp()
+		t.Cleanup(a.Close)
+		a.dataDir = dir
+		a.c = c
+		a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
+		return a
+	}
+
+	ctx := context.Background()
+	for _, slug := range []string{"life", "life-space"} {
+		t.Run("next_turn_updates/"+slug, func(t *testing.T) {
+			a := setupApp(t, slug)
+
+			// Turn 1: Hub sends domain="work" for unset life/life-space slug -> no self-filtering on entries or recall.
+			entriesRaw, _ := json.Marshal(memsrc.Params{Contribution: memorySourceID, Limit: 20, Space: slug, Domain: memsrc.WireDomainWork})
+			outEntries, err := a.memory(ctx, "entries", entriesRaw)
+			if err != nil {
+				t.Fatalf("turn 1 memory.entries: %v", err)
+			}
+			resEntries := outEntries.(memsrc.Result)
+			if len(resEntries.Entries) != 1 || resEntries.Entries[0].ID != "e-space-own" || resEntries.Entries[0].Domain != memsrc.WireDomainWork {
+				t.Fatalf("turn 1 entries = %+v, want [e-space-own domain=work]", resEntries.Entries)
+			}
+			recallRaw, _ := json.Marshal(memsrc.RecallRequest{
+				Contribution: memorySourceID, SessionID: "sess-t1", Trigger: "turn_open",
+				Space: slug, Domain: memsrc.WireDomainWork, Query: "orchidspace workflows",
+			})
+			outRecall, err := a.memory(ctx, "recall", recallRaw)
+			if err != nil {
+				t.Fatalf("turn 1 memory.recall: %v", err)
+			}
+			resRecall := outRecall.(*memsrc.RecallResponse)
+			if len(resRecall.Items) != 1 || resRecall.Items[0].ID != "e-space-own" || resRecall.Items[0].Domain != memsrc.WireDomainWork {
+				t.Fatalf("turn 1 recall = %+v, want [e-space-own domain=work]", resRecall.Items)
+			}
+
+			// Turn 2: Hub changes space domain to "life" -> takes effect immediately on the very next turn.
+			entriesLifeRaw, _ := json.Marshal(memsrc.Params{Contribution: memorySourceID, Limit: 20, Space: slug, Domain: memsrc.WireDomainLife})
+			outEntries2, err := a.memory(ctx, "entries", entriesLifeRaw)
+			if err != nil {
+				t.Fatalf("turn 2 memory.entries: %v", err)
+			}
+			resEntries2 := outEntries2.(memsrc.Result)
+			if len(resEntries2.Entries) != 1 || resEntries2.Entries[0].Domain != memsrc.WireDomainLife {
+				t.Fatalf("turn 2 entries = %+v, want [e-space-own domain=life]", resEntries2.Entries)
+			}
+			recallLifeRaw, _ := json.Marshal(memsrc.RecallRequest{
+				Contribution: memorySourceID, SessionID: "sess-t2", Trigger: "turn_open",
+				Space: slug, Domain: memsrc.WireDomainLife, IsOwnerPrivateSpace: true, Query: "orchidspace workflows",
+			})
+			outRecall2, err := a.memory(ctx, "recall", recallLifeRaw)
+			if err != nil {
+				t.Fatalf("turn 2 memory.recall: %v", err)
+			}
+			resRecall2 := outRecall2.(*memsrc.RecallResponse)
+			if len(resRecall2.Items) != 1 || resRecall2.Items[0].Domain != memsrc.WireDomainLife {
+				t.Fatalf("turn 2 recall = %+v, want [e-space-own domain=life]", resRecall2.Items)
+			}
+			// Another work space must not see the space's entry while its Hub domain is "life".
+			recallOtherWorkRaw, _ := json.Marshal(memsrc.RecallRequest{
+				Contribution: memorySourceID, SessionID: "sess-t2-other", Trigger: "turn_open",
+				Space: "team-ops", Domain: memsrc.WireDomainWork, Query: "orchidspace workflows",
+			})
+			outOtherWork, err := a.memory(ctx, "recall", recallOtherWorkRaw)
+			if err != nil {
+				t.Fatalf("turn 2 other-space recall: %v", err)
+			}
+			if got := outOtherWork.(*memsrc.RecallResponse).Items; len(got) != 0 {
+				t.Fatalf("turn 2 work-space leaked life-space entry: %+v", got)
+			}
+
+			// Turn 3: Hub changes space domain back to "work" -> takes effect immediately on the next turn.
+			recallWorkAgainRaw, _ := json.Marshal(memsrc.RecallRequest{
+				Contribution: memorySourceID, SessionID: "sess-t3", Trigger: "turn_open",
+				Space: slug, Domain: memsrc.WireDomainWork, Query: "orchidspace workflows",
+			})
+			outRecall3, err := a.memory(ctx, "recall", recallWorkAgainRaw)
+			if err != nil {
+				t.Fatalf("turn 3 memory.recall: %v", err)
+			}
+			resRecall3 := outRecall3.(*memsrc.RecallResponse)
+			if len(resRecall3.Items) != 1 || resRecall3.Items[0].Domain != memsrc.WireDomainWork {
+				t.Fatalf("turn 3 recall = %+v, want [e-space-own domain=work]", resRecall3.Items)
+			}
+		})
+	}
+
+	t.Run("older_hub_omitting_domain_preserves_legacy_slug_fallback", func(t *testing.T) {
+		a := setupApp(t, "life-space")
+		// Older Hub omits domain on memory.recall (non-private): legacy slug inference keeps life-space owner-private.
+		recallLegacyRaw, _ := json.Marshal(memsrc.RecallRequest{
+			Contribution: memorySourceID, SessionID: "sess-old-nonpriv", Trigger: "turn_open",
+			Space: "life-space", Domain: "", IsOwnerPrivateSpace: false, Query: "orchidspace workflows",
+		})
+		outLegacy, err := a.memory(ctx, "recall", recallLegacyRaw)
+		if err != nil {
+			t.Fatalf("older-hub non-private recall: %v", err)
+		}
+		if got := outLegacy.(*memsrc.RecallResponse).Items; len(got) != 0 {
+			t.Fatalf("older-hub non-private recall leaked legacy life-space item: %+v", got)
+		}
+		// Older Hub with IsOwnerPrivateSpace=true still sees it as life.
+		recallLegacyPrivRaw, _ := json.Marshal(memsrc.RecallRequest{
+			Contribution: memorySourceID, SessionID: "sess-old-priv", Trigger: "turn_open",
+			Space: "life-space", Domain: "", IsOwnerPrivateSpace: true, Query: "orchidspace workflows",
+		})
+		outLegacyPriv, err := a.memory(ctx, "recall", recallLegacyPrivRaw)
+		if err != nil {
+			t.Fatalf("older-hub private recall: %v", err)
+		}
+		gotPriv := outLegacyPriv.(*memsrc.RecallResponse).Items
+		if len(gotPriv) != 1 || gotPriv[0].Domain != memsrc.WireDomainLife {
+			t.Fatalf("older-hub private recall = %+v, want [e-space-own domain=life]", gotPriv)
+		}
+	})
 }

@@ -15,11 +15,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
 func TestAssistantPreparePerDirectory(t *testing.T) {
+	installTestToolPath(t, filepath.Join(t.TempDir(), "tools"))
 	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
 	for _, custom := range []bool{false, true} {
@@ -39,35 +42,35 @@ func TestAssistantPreparePerDirectory(t *testing.T) {
 			const firstDir, secondDir = ".persona/assistant", ".persona/managers/second/assistant"
 			first := prepareAssistantForTest(t, n, firstDir, []string{"example"}, map[string]string{"shared": "example"})
 			second := prepareAssistantForTest(t, n, secondDir, []string{"other"}, map[string]string{"shared": "other"})
-			if n.assistantBin(first) != filepath.Join(n.dir, "assistant-bin") {
+			if toolgate.AssistantBin(n.dir, n.home, first) != filepath.Join(n.dir, "assistant-bin") {
 				t.Fatal("the default assistant's command directory changed")
 			}
-			if n.assistantBin(first) == n.assistantBin(second) {
+			if toolgate.AssistantBin(n.dir, n.home, first) == toolgate.AssistantBin(n.dir, n.home, second) {
 				t.Fatal("the assistants share a command directory")
 			}
 			check := func(cwd, connector string) {
 				t.Helper()
-				if got := n.signedInConnectors(cwd); !slices.Equal(got, []string{connector}) {
+				if got := n.preparations.Selection(cwd).Connectors; !slices.Equal(got, []string{connector}) {
 					t.Fatalf("connectors for %s: %v", cwd, got)
 				}
-				if got := n.connectorCLIs(cwd); len(got) != 1 || got["shared"] != connector {
+				if got := n.preparations.ConnectorCLIs(cwd); len(got) != 1 || got["shared"] != connector {
 					t.Fatalf("command lines for %s: %v", cwd, got)
 				}
-				b, err := os.ReadFile(filepath.Join(n.assistantBin(cwd), "shared"))
+				b, err := os.ReadFile(filepath.Join(toolgate.AssistantBin(n.dir, n.home, cwd), "shared"))
 				if err != nil || !strings.Contains(string(b), " tool --cli "+connector+" ") {
 					t.Fatalf("wrapper for %s: %q, %v", cwd, b, err)
 				}
 			}
 			// A later sync and process launch must still use the first directory's prepare.
-			n.syncAssistantSkills(first)
+			n.preparations.Sync(first, n.dir, n.home, n.bin, n.logger)
 			for _, cwd := range []string{first, second} {
-				env, release := n.assistantLarkEnv(cwd, "")
+				env, release := n.commandLaunch().Process(cwd, "")
 				release()
-				wantPath := n.assistantBin(cwd) + string(os.PathListSeparator) + os.Getenv("PATH")
+				wantPath := toolgate.AssistantBin(n.dir, n.home, cwd) + string(os.PathListSeparator) + os.Getenv("PATH")
 				if secgate.OpGuardActive(n.dir) {
-					wantPath = n.assistantBin(cwd) + string(os.PathListSeparator) + prependPathList(os.Getenv("PATH"), secgate.OpGuardBinDir(n.dir))
+					wantPath = toolgate.AssistantBin(n.dir, n.home, cwd) + string(os.PathListSeparator) + secgate.PrependPathList(os.Getenv("PATH"), secgate.OpGuardBinDir(n.dir))
 				}
-				if !slices.Contains(env, "PERSONA_ASSISTANT_BIN="+n.assistantBin(cwd)) ||
+				if !slices.Contains(env, "PERSONA_ASSISTANT_BIN="+toolgate.AssistantBin(n.dir, n.home, cwd)) ||
 					!slices.Contains(env, "PATH="+wantPath) {
 					t.Fatalf("the process does not use its own command directory: %v", env)
 				}
@@ -75,14 +78,14 @@ func TestAssistantPreparePerDirectory(t *testing.T) {
 			check(first, "example")
 			check(second, "other")
 			// Callers receive snapshots, not the map's mutable slices and maps.
-			n.signedInConnectors(first)[0] = "changed"
-			n.connectorCLIs(first)["shared"] = "changed"
+			n.preparations.Selection(first).Connectors[0] = "changed"
+			n.preparations.ConnectorCLIs(first)["shared"] = "changed"
 			check(first, "example")
 			prepareAssistantForTest(t, n, firstDir, nil, nil)
-			if n.mayCall(first, "example_list") || len(n.connectorCLIs(first)) != 0 {
+			if n.preparations.MayCall(first, "example_list") || len(n.preparations.ConnectorCLIs(first)) != 0 {
 				t.Fatal("signed-out connectors remain available")
 			}
-			if _, err := os.Stat(filepath.Join(n.assistantBin(first), "shared")); !os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(toolgate.AssistantBin(n.dir, n.home, first), "shared")); !os.IsNotExist(err) {
 				t.Fatalf("signed-out command remains: %v", err)
 			}
 			check(second, "other")
@@ -103,11 +106,11 @@ func TestAssistantPrepareSymlinkDirectory(t *testing.T) {
 	}
 	cwd := prepareAssistantForTest(t, n, ".persona/assistant", []string{"example"}, map[string]string{"ex": "example"})
 	real := filepath.Join(n.dir, "assistant")
-	if !n.mayCall(real, "example_list") || n.connectorCLIs(real)["ex"] != "example" || n.assistantBin(real) != n.assistantBin(cwd) {
+	if !n.preparations.MayCall(real, "example_list") || n.preparations.ConnectorCLIs(real)["ex"] != "example" || toolgate.AssistantBin(n.dir, n.home, real) != toolgate.AssistantBin(n.dir, n.home, cwd) {
 		t.Fatal("the resolved session directory lost its prepare state or command path")
 	}
 	prepareAssistantForTest(t, n, ".persona/assistant", nil, nil)
-	if n.mayCall(cwd, "example_list") || len(n.connectorCLIs(cwd)) != 0 {
+	if n.preparations.MayCall(cwd, "example_list") || len(n.preparations.ConnectorCLIs(cwd)) != 0 {
 		t.Fatal("preparing through the alias did not replace the same directory's state")
 	}
 }
@@ -116,7 +119,7 @@ func TestAssistantPrepareScopesSkillConsumers(t *testing.T) {
 	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
 	old := assistantskills.Requires
-	assistantskills.Requires = map[string]string{"persona-office": "example"}
+	assistantskills.Requires = map[string]string{"persona-views": "example"}
 	t.Cleanup(func() { assistantskills.Requires = old })
 	n, _ := testNode(t)
 	n.dir, n.bin, n.logger = t.TempDir(), "/opt/example/personad", log.New(io.Discard, "", 0)
@@ -125,17 +128,17 @@ func TestAssistantPrepareScopesSkillConsumers(t *testing.T) {
 	for _, cwd := range []string{first, second} {
 		checkSkill := func(root string) {
 			t.Helper()
-			_, err := os.Stat(filepath.Join(cwd, root, "skills", "persona-office", "SKILL.md"))
+			_, err := os.Stat(filepath.Join(cwd, root, "skills", "persona-views", "SKILL.md"))
 			if cwd == first && err != nil || cwd == second && !os.IsNotExist(err) {
 				t.Fatalf("skill presence for %s/%s: %v", cwd, root, err)
 			}
 		}
 		n.assistantRuntimeSkills(cwd)
 		checkSkill(".agents")
-		n.syncAssistantSkills(cwd)
+		n.preparations.Sync(cwd, n.dir, n.home, n.bin, n.logger)
 		checkSkill(".agents")
 		checkSkill(".claude")
-		_, release := n.assistantLarkEnv(cwd, "")
+		_, release := n.commandLaunch().Process(cwd, "")
 		release()
 		checkSkill(".claude")
 	}
@@ -146,8 +149,8 @@ func TestAssistantPrepareScopesSkillConsumers(t *testing.T) {
 			t.Fatal(err)
 		}
 		skills := out.(map[string]any)["skills"].([]assistantskills.Skill)
-		hasOffice := slices.ContainsFunc(skills, func(s assistantskills.Skill) bool { return s.Name == "persona-office" })
-		if hasOffice != (cwd == "" || cwd == first) {
+		hasSkill := slices.ContainsFunc(skills, func(s assistantskills.Skill) bool { return s.Name == "persona-views" })
+		if hasSkill != (cwd == "" || cwd == first) {
 			t.Fatalf("skills.list for %q: %v", cwd, skills)
 		}
 	}
@@ -221,7 +224,7 @@ func TestSkillsListPreparedDirectoryFallback(t *testing.T) {
 	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
 	old := assistantskills.Requires
-	assistantskills.Requires = map[string]string{"persona-office": "example"}
+	assistantskills.Requires = map[string]string{"persona-views": "example"}
 	t.Cleanup(func() { assistantskills.Requires = old })
 	const defaultDir = ".persona/assistant"
 	const otherDir = ".persona/managers/other/assistant"
@@ -255,7 +258,7 @@ func TestSkillsListPreparedDirectoryFallback(t *testing.T) {
 			}
 			params := map[string]any{}
 			if tc.cwd != "" {
-				params["cwd"] = n.assistantDirOf(tc.cwd)
+				params["cwd"] = assistantguest.AssistantDirOf(n.dir, n.home, tc.cwd)
 			}
 			raw, _ := json.Marshal(params)
 			out, err := n.handle(context.Background(), "skills.list", raw)
@@ -263,8 +266,8 @@ func TestSkillsListPreparedDirectoryFallback(t *testing.T) {
 				t.Fatal(err)
 			}
 			skills := out.(map[string]any)["skills"].([]assistantskills.Skill)
-			hasOffice := slices.ContainsFunc(skills, func(s assistantskills.Skill) bool { return s.Name == "persona-office" })
-			if hasOffice != tc.want {
+			hasViews := slices.ContainsFunc(skills, func(s assistantskills.Skill) bool { return s.Name == "persona-views" })
+			if hasViews != tc.want {
 				t.Fatalf("skills.list: %v, want connector skill present: %v", skills, tc.want)
 			}
 		})
@@ -410,7 +413,7 @@ func TestViewsGuideRuntimeReplacementRestoresFullInstructions(t *testing.T) {
 	}
 	// A restart drops only the in-memory prepare map. The same gate used before every runtime send must recognize
 	// the managed directory from its on-disk mode and restore the saved full text.
-	n.assistantPrepared = nil
+	n.preparations = toolgate.Preparations{}
 	if !n.assistantInstructionDirectoryPrepared(cwd) {
 		t.Fatal("the on-disk instruction mode did not restore the managed fallback identity")
 	}
@@ -455,12 +458,12 @@ func TestWorkGuideSurvivesNodeRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		cwd := out.(map[string]any)["cwd"].(string)
-		n.assistantPrepared = nil
+		n.preparations = toolgate.Preparations{}
 		args := n.codexAssistantArgs("test", false)
 		if index := slices.Index(args, "mcp_tool_list_changed"); index < 1 || args[index-1] != "--enable" {
 			t.Fatal("wrong Codex discovery mode", args)
 		}
-		_, release, _ := n.assistantLarkEnvNamed(cwd, "resumed")
+		_, release, _ := n.commandLaunch().Pending(cwd, "resumed")
 		release()
 		for _, runtime := range []string{".claude", ".agents"} {
 			dir := filepath.Join(cwd, runtime, "skills")
@@ -489,7 +492,7 @@ func TestWorkGuidePrepareAppliesFeatureChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 		cwd := out.(map[string]any)["cwd"].(string)
-		n.assistantPrepared = nil
+		n.preparations = toolgate.Preparations{}
 		n.assistantRuntimeSkills(cwd)
 		for _, runtime := range []string{".claude", ".agents"} {
 			dir := filepath.Join(cwd, runtime, "skills", "persona-work", "references")

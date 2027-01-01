@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -23,9 +25,7 @@ func TestSupervisionDigestDefaultsAndLegacyCompatibility(t *testing.T) {
 	if got := supervisionDigestPolicyOf(Settings{SupervisionBatchMinutes: &legacy}); got.Enabled || got.Batch != 45*time.Minute {
 		t.Fatalf("unset master must preserve the legacy manager interval: %+v", got)
 	}
-	if supervisionDigestSwitchOn(Settings{SupervisionBatchMinutes: &legacy}) {
-		t.Fatal("an unset new master must not display the unified policy as enabled")
-	}
+	failSupervisionIf(t, supervisionDigestSwitchOn(Settings{SupervisionBatchMinutes: &legacy}), "an unset new master must not display the unified policy as enabled")
 	off := false
 	if got := supervisionDigestPolicyOf(Settings{SupervisionDigestEnabled: &off, SupervisionBatchMinutes: &legacy}); got.Enabled || got.Batch != 0 {
 		t.Fatalf("explicit off must disable the optional interval: %+v", got)
@@ -45,25 +45,25 @@ func TestSupervisionDigestDefaultsAndLegacyCompatibility(t *testing.T) {
 func TestSupervisionDigestProtectedSignalsNeverWait(t *testing.T) {
 	// These are the user's four immediate classes plus decisions, failures and acceptance. The latest custody rules
 	// also classify ordinary review and done reports as Return; this test fails if batching swallows them again.
-	cases := map[string]superviseSignal{
-		"agent replies settled": {Kind: sigAgentSendReplies},
-		"ready for acceptance":  {Kind: sigReview},
-		"parked time reached":   {Kind: sigParkedDue},
-		"agent reports done":    {Kind: sigReport, Report: upReportDone},
-		"owner decision":        {Kind: sigDecide},
-		"needs user":            {Kind: sigNeedsYou},
-		"blocked report":        {Kind: sigReport, Report: upReportBlocked},
-		"start failure":         {Kind: sigFailed},
-		"P0 decision":           {Kind: sigStuckEscalated},
-		"explicit P0 notice":    {Kind: sigNoProgress, P0: true},
+	cases := map[string]supervisequeue.Signal{
+		"agent replies settled": {Kind: supervisequeue.SigAgentSendReplies},
+		"ready for acceptance":  {Kind: supervisequeue.SigReview},
+		"parked time reached":   {Kind: supervisequeue.SigParkedDue},
+		"agent reports done":    {Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportDone},
+		"owner decision":        {Kind: supervisequeue.SigDecide},
+		"needs user":            {Kind: supervisequeue.SigNeedsYou},
+		"blocked report":        {Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked},
+		"start failure":         {Kind: supervisequeue.SigFailed},
+		"P0 decision":           {Kind: supervisequeue.SigStuckEscalated},
+		"explicit P0 notice":    {Kind: supervisequeue.SigNoProgress, P0: true},
 	}
 	for name, g := range cases {
-		if !g.immediate() {
+		if !relay.SignalClass(g).AtOnce() {
 			t.Errorf("%s (%s/%s) is not immediate", name, g.Kind, g.Report)
 		}
 	}
-	for _, g := range []superviseSignal{{Kind: sigStalled}, {Kind: sigNoProgress}, {Kind: sigLoopNoop}, {Kind: sigCheck}} {
-		if g.immediate() {
+	for _, g := range []supervisequeue.Signal{{Kind: supervisequeue.SigStalled}, {Kind: supervisequeue.SigNoProgress}, {Kind: supervisequeue.SigLoopNoop}, {Kind: supervisequeue.SigCheck}} {
+		if relay.SignalClass(g).AtOnce() {
 			t.Errorf("routine %s became immediate without a reason", g.Kind)
 		}
 	}
@@ -102,9 +102,7 @@ func TestSupervisionDigestSettingsPut(t *testing.T) {
 		t.Fatalf("partial PUT: %d %s", rec.Code, rec.Body.String())
 	}
 	v = s.settings(context.Background())
-	if !v.supervisionDigestOn() || supervisionTodoIntervalMinutesOf(v) != 7 {
-		t.Fatal("partial PUT reset digest settings")
-	}
+	failSupervisionIf(t, !v.supervisionDigestOn() || supervisionTodoIntervalMinutesOf(v) != 7, "partial PUT reset digest settings")
 }
 
 func TestSupervisionDigestSameTodoHoldDoesNotBlockOthers(t *testing.T) {
@@ -112,20 +110,18 @@ func TestSupervisionDigestSameTodoHoldDoesNotBlockOthers(t *testing.T) {
 	s.supervise.init()
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	s.supervise.todoTold[supervisionTodoToldKey("lead", "cooling")] = now.Add(-time.Minute)
-	groups := map[string][]superviseSignal{"lead": {
-		{Todo: "cooling", Kind: sigNoProgress, Key: "a", At: now},
-		{Todo: "fresh", Kind: sigNoProgress, Key: "b", At: now},
+	groups := map[string][]supervisequeue.Signal{"lead": {
+		{Todo: "cooling", Kind: supervisequeue.SigNoProgress, Key: "a", At: now},
+		{Todo: "fresh", Kind: supervisequeue.SigNoProgress, Key: "b", At: now},
 	}}
 	order := s.gateDigestBatchesForPolicy(context.Background(), []string{"lead"}, groups, now,
 		supervisionDigestPolicy{Enabled: true, Batch: 0, TodoInterval: 10 * time.Minute, DedupWindow: 30 * time.Minute}, 0)
-	if len(order) != 1 || len(groups["lead"]) != 1 || groups["lead"][0].Todo != "fresh" {
-		t.Fatalf("fresh task was blocked by another task's cooldown: order=%v groups=%+v", order, groups)
-	}
+	failSupervisionIf(t, len(order) != 1 || len(groups["lead"]) != 1 || groups["lead"][0].Todo != "fresh", "fresh task was blocked by another task's cooldown: order=%v groups=%+v", order, groups)
 	if _, waiting := s.supervise.pending["cooling|no_progress"]; !waiting {
 		t.Fatal("cooling to-do was not returned to pending")
 	}
-	if !s.supervise.pending["cooling|no_progress"].batchUntil.Equal(now.Add(9 * time.Minute)) {
-		t.Fatalf("cooling deadline = %v", s.supervise.pending["cooling|no_progress"].batchUntil)
+	if !s.supervise.pending["cooling|no_progress"].BatchUntil.Equal(now.Add(9 * time.Minute)) {
+		t.Fatalf("cooling deadline = %v", s.supervise.pending["cooling|no_progress"].BatchUntil)
 	}
 }
 
@@ -135,8 +131,8 @@ func TestSupervisionDigestModelFailureReleasesBeforeMergeWindow(t *testing.T) {
 	s.supervise.init()
 	s.digestUrgencyModel = &cannedJSON{err: errors.New("model timeout")}
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	groups := map[string][]superviseSignal{"lead": {
-		{Todo: "task", Kind: sigReviewNudge, Key: "nudge", At: now, Detail: "needs a look"},
+	groups := map[string][]supervisequeue.Signal{"lead": {
+		{Todo: "task", Kind: supervisequeue.SigReviewNudge, Key: "nudge", At: now, Detail: "needs a look"},
 	}}
 	order := s.gateDigestBatchesForPolicy(context.Background(), []string{"lead"}, groups, now,
 		supervisionDigestPolicy{Enabled: true, Batch: time.Hour, TodoInterval: 10 * time.Minute}, 0)
@@ -159,11 +155,11 @@ func TestSupervisionDigestHighPriorityReleasesWholeRecipient(t *testing.T) {
 	}
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	s.supervise.batch["lead"] = now.Add(time.Hour)
-	s.supervise.pending["other|no_progress"] = superviseSignal{Todo: "other", Kind: sigNoProgress, Key: "b",
-		At: now, batchTo: "lead", batchUntil: now.Add(time.Hour)}
-	groups := map[string][]superviseSignal{"lead": {
-		{Todo: "urgent", Kind: sigNoProgress, Key: "a", At: now},
-		{Todo: "other", Kind: sigNoProgress, Key: "b", At: now},
+	s.supervise.pending["other|no_progress"] = supervisequeue.Signal{Todo: "other", Kind: supervisequeue.SigNoProgress, Key: "b",
+		At: now, BatchTo: "lead", BatchUntil: now.Add(time.Hour)}
+	groups := map[string][]supervisequeue.Signal{"lead": {
+		{Todo: "urgent", Kind: supervisequeue.SigNoProgress, Key: "a", At: now},
+		{Todo: "other", Kind: supervisequeue.SigNoProgress, Key: "b", At: now},
 	}}
 	order := s.gateDigestBatchesForPolicy(context.Background(), []string{"lead"}, groups, now,
 		supervisionDigestPolicy{Enabled: true, Batch: time.Hour, TodoInterval: 10 * time.Minute}, 0)
@@ -177,18 +173,14 @@ func TestSupervisionDigestPriorityPromotionOverridesRoutineVerdict(t *testing.T)
 	s.supervise.init()
 	s.todos.todos = map[string]*Todo{"urgent": {ID: "urgent", Priority: "high"}}
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	g := superviseSignal{Todo: "urgent", Kind: sigNoProgress, Key: "a", At: now,
-		digestUrgency: supervisionUrgencyRoutine, batchTo: "lead", batchUntil: now.Add(time.Hour)}
-	s.supervise.pending[g.id()] = g
+	g := supervisequeue.Signal{Todo: "urgent", Kind: supervisequeue.SigNoProgress, Key: "a", At: now,
+		DigestUrgency: supervisionUrgencyRoutine, BatchTo: "lead", BatchUntil: now.Add(time.Hour)}
+	s.supervise.pending[g.ID()] = g
 	s.refreshPendingDigestPriority()
-	got := s.supervise.pending[g.id()]
-	if !got.digestAtOnce() || got.digestUrgency != supervisionUrgencyImmediate {
-		t.Fatalf("priority promotion did not override the routine verdict: %+v", got)
-	}
-	wait, ok := digestWaitForPolicy(now, []superviseSignal{got}, superviseTimings{gather: time.Second})
-	if !ok || wait > time.Second {
-		t.Fatalf("promoted notice still waits for its old batch: %v %v", wait, ok)
-	}
+	got := s.supervise.pending[g.ID()]
+	failSupervisionIf(t, !relay.DigestAtOnce(got) || got.DigestUrgency != supervisionUrgencyImmediate, "priority promotion did not override the routine verdict: %+v", got)
+	wait, ok := digestWaitForPolicy(now, []supervisequeue.Signal{got}, superviseTimings{gather: time.Second})
+	failSupervisionIf(t, !ok || wait > time.Second, "promoted notice still waits for its old batch: %v %v", wait, ok)
 }
 
 func TestNoteDigestRoutineTodosSkipsImmediateWakes(t *testing.T) {
@@ -196,15 +188,15 @@ func TestNoteDigestRoutineTodosSkipsImmediateWakes(t *testing.T) {
 	s.supervise.init()
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	policy := supervisionDigestPolicy{Enabled: true, TodoInterval: 10 * time.Minute}
-	s.noteDigestRoutineTodos("lead", []superviseSignal{
-		{Todo: "failure", Kind: sigFailed},
-		{Todo: "urgent", Kind: sigNoProgress, digestUrgency: supervisionUrgencyImmediate},
+	s.noteDigestRoutineTodos("lead", []supervisequeue.Signal{
+		{Todo: "failure", Kind: supervisequeue.SigFailed},
+		{Todo: "urgent", Kind: supervisequeue.SigNoProgress, DigestUrgency: supervisionUrgencyImmediate},
 	}, now, policy)
 	if len(s.supervise.todoTold) != 0 {
 		t.Fatalf("an immediate wake started the same-to-do cooldown: %+v", s.supervise.todoTold)
 	}
-	s.noteDigestRoutineTodos("lead", []superviseSignal{
-		{Todo: "routine", Kind: sigNoProgress, digestUrgency: supervisionUrgencyRoutine},
+	s.noteDigestRoutineTodos("lead", []supervisequeue.Signal{
+		{Todo: "routine", Kind: supervisequeue.SigNoProgress, DigestUrgency: supervisionUrgencyRoutine},
 	}, now, policy)
 	if got := s.supervise.todoTold[supervisionTodoToldKey("lead", "routine")]; !got.Equal(now) {
 		t.Fatalf("routine wake did not record its own task: %v", got)
@@ -216,8 +208,8 @@ func TestSupervisionDigestDedupWindowAppliesOnlyToOrdinaryNotices(t *testing.T) 
 	st := &memStore{}
 	s, _ := newQuietServiceOn(t, st)
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	entry := prompts.SuperviseEntry{ID: "todo_a", Kind: sigNoProgress, Last: "unchanged"}
-	g := superviseSignal{Todo: "todo_a", Kind: sigNoProgress, Key: "sweep-1"}
+	entry := prompts.SuperviseEntry{ID: "todo_a", Kind: supervisequeue.SigNoProgress, Last: "unchanged"}
+	g := supervisequeue.Signal{Todo: "todo_a", Kind: supervisequeue.SigNoProgress, Key: "sweep-1"}
 	key, hash := digestFingerprint(entry, g)
 	ack := func(at time.Time, routine bool) {
 		b := &s.supervise
@@ -229,7 +221,7 @@ func TestSupervisionDigestDedupWindowAppliesOnlyToOrdinaryNotices(t *testing.T) 
 		b.dedup[key] = superviseFingerprint{Hash: hash, At: at, Todo: g.Todo, Routine: routine}
 	}
 	ack(now, false)
-	if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now.Add(time.Hour)); err != nil || len(out) != 0 {
+	if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now.Add(time.Hour)); err != nil || len(out) != 0 {
 		t.Fatalf("default-off task-bound fingerprint changed: %d, %v", len(out), err)
 	}
 	on := true
@@ -239,16 +231,16 @@ func TestSupervisionDigestDedupWindowAppliesOnlyToOrdinaryNotices(t *testing.T) 
 		v.SupervisionDedupWindowMinutes = &window
 	})
 	ack(now, true)
-	if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now.Add(6*time.Minute)); err != nil || len(out) != 1 {
+	if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now.Add(6*time.Minute)); err != nil || len(out) != 1 {
 		t.Fatalf("configured 5m window did not expire the routine fingerprint: %d, %v", len(out), err)
 	}
 	zero := 0
 	setSettings(t, s, func(v *Settings) { v.SupervisionDedupWindowMinutes = &zero })
-	if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now.Add(7*time.Minute)); err != nil || len(out) != 1 {
+	if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now.Add(7*time.Minute)); err != nil || len(out) != 1 {
 		t.Fatalf("zero window must not suppress a routine fingerprint by elapsed time: got %d, %v", len(out), err)
 	}
 	entry.Last = "new routine progress wording"
-	if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now.Add(8*time.Minute)); err != nil || len(out) != 1 {
+	if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now.Add(8*time.Minute)); err != nil || len(out) != 1 {
 		t.Fatalf("zero window suppressed a new routine fingerprint: %d, %v", len(out), err)
 	}
 }
@@ -256,23 +248,15 @@ func TestSupervisionDigestDedupWindowAppliesOnlyToOrdinaryNotices(t *testing.T) 
 func TestDigestOffIgnoresUrgencyVerdicts(t *testing.T) {
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	p := superviseTimings{gather: time.Second, every: 10 * time.Minute, urgent: time.Minute}
-	held := []superviseSignal{{Kind: sigNoProgress, At: now, digestUrgency: supervisionUrgencyImmediate}}
+	held := []supervisequeue.Signal{{Kind: supervisequeue.SigNoProgress, At: now, DigestUrgency: supervisionUrgencyImmediate}}
 	legacyWait, legacyOK := digestWaitWithUrgency(now, now, held, p, false)
 	enabledWait, enabledOK := digestWaitWithUrgency(now, now, held, p, true)
-	if !legacyOK || legacyWait != p.every {
-		t.Fatalf("legacy scheduler treated a stale urgency verdict as immediate: %v %v", legacyWait, legacyOK)
-	}
-	if !enabledOK || enabledWait != p.gather {
-		t.Fatalf("enabled digest urgency must release at the gather: %v %v", enabledWait, enabledOK)
-	}
-	heldForBatch := superviseSignal{Kind: sigNoProgress, batchUntil: now.Add(time.Hour),
-		digestUrgency: supervisionUrgencyImmediate}
-	if !supervisionBatchDeferred(heldForBatch, now, false) {
-		t.Fatal("off policy let a stale immediate verdict bypass the legacy batch deadline")
-	}
-	if supervisionBatchDeferred(heldForBatch, now, true) {
-		t.Fatal("enabled policy did not honor its immediate verdict")
-	}
+	failSupervisionIf(t, !legacyOK || legacyWait != p.every, "legacy scheduler treated a stale urgency verdict as immediate: %v %v", legacyWait, legacyOK)
+	failSupervisionIf(t, !enabledOK || enabledWait != p.gather, "enabled digest urgency must release at the gather: %v %v", enabledWait, enabledOK)
+	heldForBatch := supervisequeue.Signal{Kind: supervisequeue.SigNoProgress, BatchUntil: now.Add(time.Hour),
+		DigestUrgency: supervisionUrgencyImmediate}
+	failSupervisionIf(t, !supervisionBatchDeferred(heldForBatch, now, false), "off policy let a stale immediate verdict bypass the legacy batch deadline")
+	failSupervisionIf(t, supervisionBatchDeferred(heldForBatch, now, true), "enabled policy did not honor its immediate verdict")
 }
 
 func (v Settings) supervisionDigestOn() bool {

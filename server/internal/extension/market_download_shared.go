@@ -2,10 +2,11 @@ package extension
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,7 +16,7 @@ import (
 // the download went with it: asking again started from nothing, next to a second download of the same package on
 // the same link, which then stalled. Now a package (by its cache, sha256 and declared size) downloads once at a time: who asks for
 // it meanwhile waits for that download and sees its progress, and a download whose callers all went away goes on
-// into the cache within its budget, so the next try joins it or finds the package there. Only the user's Cancel
+// into the cache within its budget, so the next try joins it or finds the package there. A logo request alone never keeps it alive. The user's Cancel
 // (a caller leaving with ErrUserCanceled) stops it, when nobody else waits for it.
 
 // ErrUserCanceled is the cause a preview's context is canceled with when the user cancels it: a download nobody
@@ -26,21 +27,53 @@ var ErrUserCanceled = errors.New("canceled by the user")
 // mid-way (a running one writes at least every StallAfter, or gives up).
 const staleFetchAfter = 10 * time.Minute
 
+// fetchKey uniquely identifies an in-flight download's cache, validation contract, and transport source so callers
+// with different URLs, OCI vs non-OCI rules, markets, mirrors, or credentials never share failures or bypass checks.
+type fetchKey struct {
+	cache     string
+	sha256    string
+	size      int64
+	oci       bool
+	url       string
+	spec      string
+	mirror    string
+	tokenHash string
+}
+
+func sharedFetchKey(m *Market, pkg *MarketPackage, oci *ociReference) fetchKey {
+	var tokenHash string
+	if m.Token != "" {
+		sum := sha256.Sum256([]byte(m.Token))
+		tokenHash = hex.EncodeToString(sum[:])
+	}
+	return fetchKey{
+		cache:     filepath.Clean(m.Cache),
+		sha256:    strings.ToLower(pkg.SHA256),
+		size:      pkg.Size,
+		oci:       oci != nil,
+		url:       pkg.URL,
+		spec:      m.Spec.String(),
+		mirror:    m.RegistryMirror,
+		tokenHash: tokenHash,
+	}
+}
+
 var fetches = struct {
 	sync.Mutex
-	m map[string]*fetching
-}{m: map[string]*fetching{}}
+	m map[fetchKey]*fetching
+}{m: map[fetchKey]*fetching{}}
 
 // fetching is one download going on; its fields but emit's are guarded by fetches.
 type fetching struct {
-	dir     string // its own directory in the cache, removed once it ended and nobody waits for it
-	cancel  context.CancelFunc
-	done    chan struct{}
-	waiters int
-	ended   bool
-	name    string // when ended: the name it goes by, and file in dir, or why it failed
-	file    string
-	err     error
+	dir       string // its own directory in the cache, removed once it ended and nobody waits for it
+	cancel    context.CancelFunc
+	done      chan struct{}
+	waiters   int
+	warmCache bool // an explicit preview or install left without canceling
+	ended     bool
+	name      string // when ended: the name it goes by, and file in dir, or why it failed
+	file      string
+	err       error
 
 	// emit: what each step reported last (for a caller joining on the way), and who gets what comes next.
 	emit     sync.Mutex
@@ -51,13 +84,13 @@ type fetching struct {
 }
 
 // sharedFetch downloads pkg to file through the one download of it going on, starting it when there is none.
-func (m *Market) sharedFetch(ctx context.Context, pkg *MarketPackage, oci *ociReference, file string) (string, error) {
+func (m *Market) sharedFetch(ctx context.Context, pkg *MarketPackage, oci *ociReference, file string, warmCache bool) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err // nothing starts for a caller already gone
 	}
-	// Size is part of the validation contract: the same bytes can be offered with conflicting sizes.
-	// Separate fetches prevent a failed or accepted size from being inherited by another caller.
-	key := filepath.Clean(m.Cache) + "\x00" + strings.ToLower(pkg.SHA256) + "\x00" + strconv.FormatInt(pkg.Size, 10)
+	// Size, transport kind (OCI vs non-OCI), source URL/market, mirror, and credentials are part of the fetch
+	// contract: separate fetches prevent a failed source or unvalidated non-OCI filename from being inherited.
+	key := sharedFetchKey(m, pkg, oci)
 	fetches.Lock()
 	f := fetches.m[key]
 	if f == nil {
@@ -90,7 +123,10 @@ func (m *Market) sharedFetch(ctx context.Context, pkg *MarketPackage, oci *ociRe
 	defer fetches.Unlock()
 	f.waiters--
 	if !f.ended {
-		if f.waiters == 0 && errors.Is(context.Cause(ctx), ErrUserCanceled) {
+		if warmCache {
+			f.warmCache = !errors.Is(context.Cause(ctx), ErrUserCanceled)
+		}
+		if f.waiters == 0 && !f.warmCache {
 			if fetches.m[key] == f {
 				delete(fetches.m, key) // whoever asks next starts a new one
 			}
@@ -111,7 +147,7 @@ func (m *Market) sharedFetch(ctx context.Context, pkg *MarketPackage, oci *ociRe
 }
 
 // startFetch starts pkg's download (fetches held).
-func (m *Market) startFetch(key string, pkg *MarketPackage, oci *ociReference) (*fetching, error) {
+func (m *Market) startFetch(key fetchKey, pkg *MarketPackage, oci *ociReference) (*fetching, error) {
 	if err := os.MkdirAll(m.Cache, 0o700); err != nil {
 		return nil, err
 	}
@@ -184,8 +220,15 @@ func (f *fetching) unwatch(id int) {
 
 // dropStaleFetches removes the download directories a run that ended mid-way left in cache.
 func dropStaleFetches(cache string) {
-	dirs, _ := filepath.Glob(filepath.Join(cache, ".fetch-*"))
-	for _, dir := range dirs {
+	entries, err := os.ReadDir(cache)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), ".fetch-") {
+			continue
+		}
+		dir := filepath.Join(cache, e.Name())
 		newest := time.Time{}
 		for _, p := range []string{dir, filepath.Join(dir, "download")} {
 			if fi, err := os.Stat(p); err == nil && fi.ModTime().After(newest) {

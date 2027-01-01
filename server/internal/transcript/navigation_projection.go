@@ -93,8 +93,8 @@ func NavigationRow(row logwire.Item, position int) logwire.NavigationRow {
 		ID:                logwire.NavigationItemID(it.ID),
 		Seq:               it.Seq,
 		Position:          position,
-		Role:              it.Role,
-		Kind:              it.Kind,
+		Role:              logwire.NavigationRole(it.Role),
+		Kind:              logwire.NavigationKind(it.Kind),
 		TS:                it.TS,
 		SourceFingerprint: it.SourceFingerprint,
 		Compact:           it.Compact != nil,
@@ -187,8 +187,10 @@ func NavigationRow(row logwire.Item, position int) logwire.NavigationRow {
 		TaskReviewBackground:   ev.taskReviewBackground,
 		SupervisionFinishVis:   ev.supervisionFinishVis,
 	}
-	nav.Highlight, _ = json.Marshal(highlight)
-	nav.Meta, _ = json.Marshal(meta)
+	highlightBytes, _ := json.Marshal(highlight)
+	metaBytes, _ := json.Marshal(meta)
+	nav.Highlight = logwire.NavigationHighlightJSON(highlightBytes)
+	nav.Meta = logwire.NavigationMetaJSON(metaBytes)
 	return nav
 }
 
@@ -201,7 +203,7 @@ func decodeNavigationMeta(row logwire.NavigationRow) navigationMetaPayload {
 }
 
 func decodeNavigationHighlight(row logwire.NavigationRow) highlightEvent {
-	ev := highlightEvent{id: string(row.ID), seq: row.Seq, role: row.Role, kind: row.Kind}
+	ev := highlightEvent{id: string(row.ID), seq: row.Seq, role: string(row.Role), kind: string(row.Kind)}
 	if len(row.Highlight) == 0 {
 		return ev
 	}
@@ -241,7 +243,7 @@ func inputGroupsFromNavigation(rows []logwire.NavigationRow, extract func(proto.
 	var order []inputGroup
 	for i, row := range rows {
 		meta := decodeNavigationMeta(row)
-		if row.Role != "user" || (row.Kind != proto.KindText && row.Kind != proto.KindImage) || meta.ToolUseID != "" {
+		if row.Role != logwire.NavigationRoleUser || (row.Kind != logwire.NavigationKindText && row.Kind != logwire.NavigationKindImage) || meta.ToolUseID != "" {
 			continue
 		}
 		id := inputStem(string(row.ID))
@@ -311,62 +313,27 @@ func answerFromNavigation(rows []logwire.NavigationRow) string {
 	return answer.String()
 }
 
-func projectInputPreviewsFromNavigation(rows []logwire.NavigationRow, selected map[proto.UserInputRef]bool) []proto.UserInputPosition {
-	excerpt := func(pos proto.UserInputRef) bool { return selected == nil || selected[pos] }
-	order := inputGroupsFromNavigation(rows, excerpt)
-	out := make([]proto.UserInputPosition, 0, len(order))
+func projectInputPreviewsFromNavigation(rows []logwire.NavigationRow, selected previewSelection, highlights bool) []proto.UserInputPosition {
+	order := inputGroupsFromNavigation(rows, selected.includes)
+	out := make([]proto.UserInputPosition, 0, selected.capacity(len(order)))
 	end := len(rows)
 	for i := len(order) - 1; i >= 0; i-- {
 		g := &order[i]
-		if g.present && !g.excluded {
-			if excerpt(g.position.Ref()) {
-				g.position.Answer = answerFromNavigation(rows[g.start+1 : end])
-				if g.hasBody {
-					g.position.Attachments = 0
-				}
-				out = append(out, g.position)
-			}
-			end = g.start
-		} else if g.otherExchange {
-			end = g.start
+		user := g.present && !g.excluded
+		if !user && !g.otherExchange {
+			continue
 		}
-	}
-	slices.Reverse(out)
-	return out
-}
-
-func previewsWithHighlightsFromNavigation(rows []logwire.NavigationRow, positions []proto.UserInputRef) []proto.UserInputPosition {
-	if len(positions) == 0 {
-		return []proto.UserInputPosition{}
-	}
-	selected := make(map[proto.UserInputRef]bool, len(positions))
-	for _, pos := range positions {
-		selected[pos] = true
-	}
-	order := inputGroupsFromNavigation(rows, func(pos proto.UserInputRef) bool { return selected[pos] })
-	out := make([]proto.UserInputPosition, 0, len(positions))
-	end := len(rows)
-	for i := len(order) - 1; i >= 0; i-- {
-		g := &order[i]
-		ref := g.position.Ref()
-		switch {
-		case g.present && !g.excluded:
-			if selected[ref] {
-				g.position.Answer = answerFromNavigation(rows[g.start+1 : end])
-				if g.hasBody {
-					g.position.Attachments = 0
-				}
-				out = append(out, g.position)
-			}
-			end = g.start
-		case g.otherExchange:
-			if selected[ref] {
+		if (user || highlights) && selected.includes(g.position.Ref()) {
+			if !user {
 				g.position.Preview = decodeNavigationMeta(rows[g.start]).NonUserPreview
-				g.position.Answer = answerFromNavigation(rows[g.start+1 : end])
-				out = append(out, g.position)
+			} else if g.hasBody {
+				g.position.Attachments = 0
 			}
-			end = g.start
+			g.position.Answer = answerFromNavigation(rows[g.start+1 : end])
+			out = append(out, g.position)
 		}
+		// Even an omitted exchange bounds the previous answer.
+		end = g.start
 	}
 	slices.Reverse(out)
 	return out
@@ -388,7 +355,7 @@ func NavigationUserInputs(rows []logwire.NavigationRow, history string, metaOnly
 			for i, pos := range positions {
 				refs[i] = pos.Ref()
 			}
-			previews := previewsWithHighlightsFromNavigation(rows, refs)
+			previews := NavigationInputPreviews(rows, refs, true)
 			byRef := make(map[proto.UserInputRef]proto.UserInputPosition, len(previews))
 			for _, p := range previews {
 				byRef[p.Ref()] = p
@@ -413,7 +380,7 @@ func NavigationUserInputs(rows []logwire.NavigationRow, history string, metaOnly
 		}
 		return index.Index(history)
 	default:
-		positions := projectInputPreviewsFromNavigation(rows, nil)
+		positions := projectInputPreviewsFromNavigation(rows, nil, false)
 		if positions == nil {
 			positions = []proto.UserInputPosition{}
 		}
@@ -427,12 +394,5 @@ func NavigationInputPreviews(rows []logwire.NavigationRow, positions []proto.Use
 	if len(positions) == 0 {
 		return []proto.UserInputPosition{}
 	}
-	if highlights {
-		return previewsWithHighlightsFromNavigation(rows, positions)
-	}
-	selected := make(map[proto.UserInputRef]bool, len(positions))
-	for _, pos := range positions {
-		selected[pos] = true
-	}
-	return projectInputPreviewsFromNavigation(rows, selected)
+	return projectInputPreviewsFromNavigation(rows, selectPreviews(positions), highlights)
 }

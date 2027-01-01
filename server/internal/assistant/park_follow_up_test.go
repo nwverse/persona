@@ -9,6 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -43,10 +47,10 @@ func TestParkReadyPRUsesCurrentHeadAndFreshFacts(t *testing.T) {
 	if _, err := reviewErr(s, task.ID, externalPRParkArgs(externalPRSource)); err != nil {
 		t.Fatal(err)
 	}
-	park := todoNow(s, task.ID).Supervision.parking()
+	park := todoNow(s, task.ID).Supervision.Parking()
 	start := park.At.Add(time.Minute)
 	reviewed := false // a provider read verified that the existing approval applies to an older head
-	pr := TodoPRStatus{URL: externalPRSource, State: "open", HeadOID: "a", Review: "approved", currentHeadReviewed: &reviewed}
+	pr := stages.TodoPRStatus{URL: externalPRSource, State: "open", HeadOID: "a", Review: "approved", CurrentHeadReviewed: &reviewed}
 	apply := func(at time.Time) {
 		t.Helper()
 		pr.CheckedAt = at
@@ -55,7 +59,7 @@ func TestParkReadyPRUsesCurrentHeadAndFreshFacts(t *testing.T) {
 		}
 	}
 	hasSignal := func(at time.Time) bool {
-		return slices.ContainsFunc(watchSignals(todoNow(s, task.ID), nil, at), func(g superviseSignal) bool {
+		return slices.ContainsFunc(watchSignals(todoNow(s, task.ID), nil, at), func(g supervisequeue.Signal) bool {
 			return g.Kind == "park_pr_review_due" && strings.Contains(g.Detail, pr.HeadOID)
 		})
 	}
@@ -74,12 +78,12 @@ func TestParkReadyPRUsesCurrentHeadAndFreshFacts(t *testing.T) {
 		t.Fatal("pushing a new head must start a new timer")
 	}
 	yes := true
-	pr.currentHeadReviewed = &yes
+	pr.CurrentHeadReviewed = &yes
 	apply(due.Add(73 * time.Hour))
 	if hasSignal(due.Add(73 * time.Hour)) {
 		t.Fatal("a current-head review must clear the reminder")
 	}
-	pr.Draft, pr.currentHeadReviewed = true, &reviewed
+	pr.Draft, pr.CurrentHeadReviewed = true, &reviewed
 	apply(due.Add(74 * time.Hour))
 	if hasSignal(due.Add(74 * time.Hour)) {
 		t.Fatal("a draft cannot accrue ready time")
@@ -98,9 +102,9 @@ func TestExhaustedParkReminderAppearsInBriefingUntilHandled(t *testing.T) {
 	if _, err := reviewErr(s, task.ID, externalPRParkArgs(externalPRSource)); err != nil {
 		t.Fatal(err)
 	}
-	until := todoNow(s, task.ID).Supervision.parking().Until
+	until := todoNow(s, task.ID).Supervision.Parking().Until
 	_, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
-		p := v.parking()
+		p := v.Parking()
 		p.DueAt, p.DueResends = until.Add(3*time.Hour), maxParkedDueResends
 		return true
 	})
@@ -120,15 +124,15 @@ func TestExhaustedParkReminderAppearsInBriefingUntilHandled(t *testing.T) {
 	if line := row(); !strings.Contains(line, "follow-up needed") || !strings.Contains(line, i18n.T(s.botLang(ctx), "assistant-briefing.park_reminder_unconfirmed")) {
 		t.Fatalf("exhausted park should be visible without claiming delivery: %q", line)
 	}
-	p := todoNow(s, task.ID).Supervision.parking()
-	s.relayDelivered(ctx, "conv1", relayMsg{Tool: superviseTool, Signals: encodeDigestSignals([]superviseSignal{
-		{Todo: task.ID, Kind: sigParkedDue, Key: parkKey(p)},
+	p := todoNow(s, task.ID).Supervision.Parking()
+	s.relayDelivered(ctx, "conv1", relay.Message{Tool: relay.SuperviseTool, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{
+		{Todo: task.ID, Kind: supervisequeue.SigParkedDue, Key: parkKey(p)},
 	})})
 	if line := row(); !strings.Contains(line, i18n.T(s.botLang(ctx), "assistant-briefing.park_reminder_delivered")) {
 		t.Fatalf("confirmed delivery must be distinct from handling: %q", line)
 	}
 	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
-		v.State = reviewPending
+		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {
 		t.Fatal(err)

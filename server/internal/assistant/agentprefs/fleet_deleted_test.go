@@ -1,6 +1,7 @@
 package agentprefs
 
 import (
+	"context"
 	"reflect"
 	"testing"
 	"time"
@@ -75,6 +76,13 @@ func TestHubDeletedNotes(t *testing.T) {
 		t.Fatal("WithoutHubDeleted wrote into its argument")
 	}
 	inPlace := append([]proto.Session(nil), list...)
+	if n := testing.AllocsPerRun(50, func() {
+		copy(inPlace, list)
+		c.FilterHubDeletedInPlace("mac", inPlace)
+	}); n != 0 {
+		t.Fatalf("filtering an owned list allocated %v times", n)
+	}
+	copy(inPlace, list)
 	kept := c.FilterHubDeletedInPlace("mac", inPlace)
 	if want := []proto.Session{list[1], list[2]}; !reflect.DeepEqual(kept, want) || &kept[0] != &inPlace[0] {
 		t.Fatalf("FilterHubDeletedInPlace: %v, want %v in the same array", kept, want)
@@ -85,5 +93,66 @@ func TestHubDeletedNotes(t *testing.T) {
 
 	if !c.SetHubDeleted(assistantwire.DeletedSessions{}) || c.SessionHiddenByHubDeletion("mac", list[0]) {
 		t.Fatal("notes taken back")
+	}
+}
+
+func TestHubSessionHidden(t *testing.T) {
+	c, _ := newPrefs(t, nil)
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	before, after := at.Add(-time.Hour), at.Add(time.Hour)
+	c.SetHubDeleted(assistantwire.DeletedSessions{Sessions: []assistantwire.DeletedSession{
+		{MachineID: "mac", SessionID: "s-del", DeletedAt: at},
+	}})
+
+	if c.HubSessionHidden("", "s-del", proto.Session{}, false) || c.HubSessionHidden("mac", "", proto.Session{}, false) {
+		t.Fatal("empty machine or session must not be hidden")
+	}
+	if !c.HubSessionHidden("mac", "s-del", proto.Session{}, false) {
+		t.Fatal("unlisted deleted session must be hidden")
+	}
+	if c.HubSessionHidden("mac", "s-other", proto.Session{}, false) {
+		t.Fatal("unlisted non-deleted session must stay visible")
+	}
+	if !c.HubSessionHidden("mac", "s-del", proto.Session{SessionID: "s-del", Status: proto.StatusDone, UpdatedAt: before}, true) {
+		t.Fatal("listed session older than deletion must be hidden")
+	}
+	if c.HubSessionHidden("mac", "s-del", proto.Session{SessionID: "s-del", Status: proto.StatusDone, UpdatedAt: after}, true) {
+		t.Fatal("listed session revived with newer activity must stay visible")
+	}
+}
+
+func TestAssistantConversationPointLookup(t *testing.T) {
+	c, _ := newPrefs(t, nil)
+	ctx := context.Background()
+	row := proto.Session{SessionID: "target", Assistant: true}
+	reads := 0
+	archive := func(_ context.Context, machine, id string) (proto.Session, bool, error) {
+		reads++
+		return row, machine == "box" && id == row.SessionID, nil
+	}
+	visible := func(_ context.Context, machine string, rows []proto.Session, complete bool) []proto.Session {
+		if len(rows) != 1 || complete {
+			t.Fatal("expected a single partial row")
+		}
+		if machine == "hidden" {
+			return nil
+		}
+		return rows
+	}
+	if c.VisibleAssistant(ctx, "hidden", "target", row, visible) || c.VisibleAssistant(ctx, "box", "other", row, visible) {
+		t.Fatal("hidden or mismatched hub row accepted")
+	}
+	check := func(machine string, live proto.Session, found bool, err error) bool {
+		return c.AssistantConversation(ctx, machine, "target", func() (proto.Session, bool, error) {
+			return live, found, err
+		}, archive, visible)
+	}
+	if !check("box", row, true, nil) || check("hidden", row, true, nil) ||
+		check("box", proto.Session{SessionID: "target"}, true, nil) ||
+		check("box", proto.Session{}, false, context.Canceled) || reads != 0 {
+		t.Fatal("live lookup fell through to the archive or ignored visibility")
+	}
+	if !check("box", proto.Session{}, false, nil) || check("other", proto.Session{}, false, nil) || reads != 2 {
+		t.Fatal("archive lookup did not use the machine and session key")
 	}
 }

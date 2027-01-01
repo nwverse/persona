@@ -13,7 +13,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,7 +27,7 @@ func TestInboxLocalReadOnlyBashScopeBoundaries(t *testing.T) {
 
 	t.Run("ModePlan disabled", func(t *testing.T) {
 		f := newInboxReadOnlyFixture(t, true, proto.ModePlan)
-		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
+		dec, _, err := f.n.commandGate().Check(context.Background(), testThread, f.repo, safeCmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || dec == "allow" {
 			t.Fatalf("ModePlan: dec=%q err=%v, want not allow", dec, err)
@@ -32,7 +36,7 @@ func TestInboxLocalReadOnlyBashScopeBoundaries(t *testing.T) {
 
 	t.Run("ModeBypass disabled for switch 3", func(t *testing.T) {
 		f := newInboxReadOnlyFixture(t, true, proto.ModeBypass)
-		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
+		dec, _, err := f.n.commandGate().Check(context.Background(), testThread, f.repo, safeCmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || dec == "allow" {
 			t.Fatalf("ModeBypass: dec=%q err=%v, want not allow from larkCheck", dec, err)
@@ -41,8 +45,8 @@ func TestInboxLocalReadOnlyBashScopeBoundaries(t *testing.T) {
 
 	t.Run("inSpace disabled", func(t *testing.T) {
 		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
-		f.n.gates().markSpace(testThread)
-		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
+		f.n.commandLink().Proxy().MarkSpace(testThread)
+		dec, _, err := f.n.commandGate().Check(context.Background(), testThread, f.repo, safeCmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || dec == "allow" {
 			t.Fatalf("inSpace: dec=%q err=%v, want not allow", dec, err)
@@ -51,8 +55,8 @@ func TestInboxLocalReadOnlyBashScopeBoundaries(t *testing.T) {
 
 	t.Run("remote runtime disabled", func(t *testing.T) {
 		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
-		f.n.gates().markRemote(testThread)
-		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
+		f.n.commandLink().Proxy().MarkRemote(testThread)
+		dec, _, err := f.n.commandGate().Check(context.Background(), testThread, f.repo, safeCmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || dec == "allow" {
 			t.Fatalf("remote: dec=%q err=%v, want not allow", dec, err)
@@ -61,10 +65,10 @@ func TestInboxLocalReadOnlyBashScopeBoundaries(t *testing.T) {
 
 	t.Run("guest session disabled", func(t *testing.T) {
 		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
-		st, _ := f.n.state.get(testThread)
+		st, _ := recordtest.Get(f.n.state, testThread)
 		st.Guest = []string{"kb_search"}
-		f.n.state.put(testThread, st)
-		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
+		recordtest.Put(f.n.state, testThread, st)
+		dec, _, err := f.n.commandGate().Check(context.Background(), testThread, f.repo, safeCmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || dec == "allow" {
 			t.Fatalf("guest: dec=%q err=%v, want not allow", dec, err)
@@ -73,8 +77,8 @@ func TestInboxLocalReadOnlyBashScopeBoundaries(t *testing.T) {
 
 	t.Run("non-inbox origin disabled", func(t *testing.T) {
 		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
-		f.n.processes.Session(testThread).origin = ""
-		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
+		f.n.processes.Session(testThread).TakenFor("")
+		dec, _, err := f.n.commandGate().Check(context.Background(), testThread, f.repo, safeCmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || dec == "allow" {
 			t.Fatalf("non-inbox: dec=%q err=%v, want not allow", dec, err)
@@ -87,7 +91,7 @@ func TestInboxLocalReadOnlyBashScopeBoundaries(t *testing.T) {
 		if _, err := f.n.invalidateAssistantLark(context.Background(), buswire.None{}); err != nil {
 			t.Fatal(err)
 		}
-		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
+		dec, _, err := f.n.commandGate().Check(context.Background(), testThread, f.repo, safeCmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || dec == "allow" {
 			t.Fatalf("invalidated cache: dec=%q err=%v, want fail-closed not allow", dec, err)
@@ -158,16 +162,17 @@ func TestInboxLocalReadOnlyBashRuntimesAndNoAlwaysBash(t *testing.T) {
 
 	t.Run("Codex command approval accepts readonly without card and prompts on mutation", func(t *testing.T) {
 		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
-		p := f.n.processes.Session(testThread)
-		p.agent = "codex"
-		c := &codexConn{n: f.n, p: p, files: map[string][]string{}}
+		p := startedLike(f.n.processes.Session(testThread), func(s *procNow) { s.Agent = "codex" })
+		f.n.processes.Register(testThread, "", p)
+		f.n.seat().Connects(p)
+		c := nodeassistant.NewCodexConn(p, agentexec.CodexLink{}, nil)
 
 		safeParams, _ := json.Marshal(map[string]any{
 			"itemId":  "item-1",
 			"command": "git -C " + filepath.ToSlash(f.repo) + " status",
 			"cwd":     f.repo,
 		})
-		res, err := c.decide(context.Background(), "item/commandExecution/requestApproval", safeParams)
+		res, err := f.n.decideCodex(context.Background(), c, "item/commandExecution/requestApproval", safeParams)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -184,7 +189,7 @@ func TestInboxLocalReadOnlyBashRuntimesAndNoAlwaysBash(t *testing.T) {
 			"command": "sed -i 's/a/b/' " + filepath.Join(f.repo, "f"),
 			"cwd":     f.repo,
 		})
-		res, err = c.decide(context.Background(), "item/commandExecution/requestApproval", writeParams)
+		res, err = f.n.decideCodex(context.Background(), c, "item/commandExecution/requestApproval", writeParams)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -232,13 +237,13 @@ func TestInboxLocalReadOnlyBashRuntimesAndNoAlwaysBash(t *testing.T) {
 		_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 			{SessionID: inboxSID, Title: "Inbox", Cwd: repo, Status: proto.StatusIdle, PermissionMode: proto.ModeDefault},
 		}})
-		waitFor(t, "agy inbox session listed", func() bool { _, _, ok := n.runtimes.rowOf(inboxSID); return ok })
-		h, _, ok := n.runtimes.belongs(inboxSID)
+		waitFor(t, "agy inbox session listed", func() bool { _, _, ok := n.runtimes.RowOf(inboxSID); return ok })
+		h, _, ok := n.runtimes.Belongs(inboxSID)
 		if !ok || h == nil {
 			t.Fatal("missing runtime conn for inboxSID")
 		}
-		n.processes.Register(inboxSID, "", &assistantProc{id: inboxSID, agent: agyAgent, origin: originInbox, cwd: repo, exited: make(chan struct{})})
-		n.persistModes(inboxSID, proto.ModeDefault, "")
+		n.processes.Register(inboxSID, "", testProc(agentexec.ProcessStart{ID: inboxSID, Agent: agyAgent, Origin: originInbox, Cwd: repo}))
+		n.writeModes(inboxSID, "", proto.ModeDefault, "", false, false)
 		no := false
 		hub.mu.Lock()
 		hub.resolve = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &no} }
@@ -316,10 +321,10 @@ func TestInboxReadOnlyBashFDBaseDirectoryCannotBypassLayer3(t *testing.T) {
 	if f.n.inboxReadOnlyPathAllowed("../.ssh", ".", true) {
 		t.Fatal("inboxReadOnlyPathAllowed unexpectedly allowed relative path against relative baseCwd")
 	}
-	if !f.n.inboxSecretPathDeniedWithMode("../.ssh/id_rsa", ".", false) {
+	if !f.n.inboxPolicyEngine().SecretPathDeniedFor(inboxpolicy.OwnSteps{}, "../.ssh/id_rsa", ".", false) {
 		t.Fatal("inboxSecretPathDeniedWithMode failed open on relative baseCwd")
 	}
-	if _, bad := f.n.resolveInboxBaseDir("sub", "."); !bad {
+	if _, bad := f.n.inboxPolicyEngine().ResolveBaseDir("sub", "."); !bad {
 		t.Fatal("resolveInboxBaseDir failed open on relative baseCwd")
 	}
 
@@ -383,10 +388,10 @@ func TestInboxReadOnlyBashFDBaseDirectoryCannotBypassLayer3(t *testing.T) {
 						cmd  string
 					}{"quoted tilde pointing to Antigravity mcp_config.json", "cat '~/agy_mcp'"},
 				)
-				if !f.n.inboxSecretPathDeniedWithMode("~/agy_mcp", cleanRepo, false) {
+				if !f.n.inboxPolicyEngine().SecretPathDeniedFor(inboxpolicy.OwnSteps{}, "~/agy_mcp", cleanRepo, false) {
 					t.Fatal("inboxSecretPathDeniedWithMode missed literal <baseCwd>/~/agy_mcp symlink")
 				}
-				if !f.n.inboxRuntimePermissionSecretDenied("Read", json.RawMessage(`{"file_path":"~/agy_mcp"}`), cleanRepo) {
+				if !f.n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "Read", json.RawMessage(`{"file_path":"~/agy_mcp"}`), cleanRepo) {
 					t.Fatal("inboxRuntimePermissionSecretDenied missed literal <baseCwd>/~/agy_mcp symlink")
 				}
 			}
@@ -401,12 +406,12 @@ func TestInboxReadOnlyBashFDBaseDirectoryCannotBypassLayer3(t *testing.T) {
 		}
 		// Non-Bash whitespace-prefixed and whitespace-only symlinks in cleanRepo must be caught without trimming.
 		if os.Symlink(filepath.Join(f.home, ".ssh", "id_rsa"), filepath.Join(cleanRepo, " link_ssh")) == nil {
-			if !f.n.inboxSecretPathDeniedWithMode(" link_ssh", cleanRepo, false) {
+			if !f.n.inboxPolicyEngine().SecretPathDeniedFor(inboxpolicy.OwnSteps{}, " link_ssh", cleanRepo, false) {
 				t.Fatal("inboxSecretPathDeniedWithMode trimmed leading space and missed ' link_ssh' symlink")
 			}
 		}
 		if os.Symlink(filepath.Join(f.home, ".ssh", "id_rsa"), filepath.Join(cleanRepo, " ")) == nil {
-			if !f.n.inboxRuntimePermissionSecretDenied("Read", json.RawMessage(`{"file_path":" "}`), cleanRepo) {
+			if !f.n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "Read", json.RawMessage(`{"file_path":" "}`), cleanRepo) {
 				t.Fatal("inboxRuntimePermissionSecretDenied dropped whitespace-only path ' '")
 			}
 		}
@@ -415,31 +420,31 @@ func TestInboxReadOnlyBashFDBaseDirectoryCannotBypassLayer3(t *testing.T) {
 			return string(b)
 		}
 		if os.Symlink(filepath.Join(f.home, ".ssh"), filepath.Join(cleanRepo, " link_dir")) == nil {
-			if !f.n.inboxRuntimePermissionSecretDenied("Read", json.RawMessage(`{"cwd":" link_dir","path":"id_rsa"}`), cleanRepo) {
+			if !f.n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "Read", json.RawMessage(`{"cwd":" link_dir","path":"id_rsa"}`), cleanRepo) {
 				t.Fatal("inboxRuntimePermissionSecretDenied trimmed cwd ' link_dir'")
 			}
-			if !f.n.inboxRuntimePermissionSecretDenied("Glob", json.RawMessage(`{"path":`+jsonStr(cleanRepo)+`,"pattern":" link_dir/*"}`), cleanRepo) {
+			if !f.n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "Glob", json.RawMessage(`{"path":`+jsonStr(cleanRepo)+`,"pattern":" link_dir/*"}`), cleanRepo) {
 				t.Fatal("inboxPatternCheck trimmed leading whitespace from ' link_dir/*' pattern")
 			}
 		}
 		if os.Symlink(filepath.Join(agyDir, "mcp_config.json"), filepath.Join(cleanRepo, "mcp_link ")) == nil {
-			if !f.n.inboxRuntimePermissionSecretDenied("Glob", json.RawMessage(`{"path":`+jsonStr(cleanRepo)+`,"pattern":"./mcp_link "}`), cleanRepo) {
+			if !f.n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "Glob", json.RawMessage(`{"path":`+jsonStr(cleanRepo)+`,"pattern":"./mcp_link "}`), cleanRepo) {
 				t.Fatal("inboxPatternCheck trimmed trailing whitespace from './mcp_link ' pattern")
 			}
 		}
 		// Multi-candidate baseDirs must not drop secondary candidates when resolving nested toolInput cwds.
-		if !f.n.inboxRuntimePermissionSecretDenied("Read", json.RawMessage(`{"cwd":"antigravity-cli","file_path":"mcp_config.json"}`), " "+filepath.Join(f.home, ".gemini")) {
+		if !f.n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "Read", json.RawMessage(`{"cwd":"antigravity-cli","file_path":"mcp_config.json"}`), " "+filepath.Join(f.home, ".gemini")) {
 			t.Fatal("inboxRuntimePermissionSecretDenied dropped secondary baseDirs candidate when resolving nested cwd")
 		}
 		// file:// URI with trailing control whitespace must still match isInboxSharedMemoryPath.
-		memDir := f.n.memoryDir(filepath.Join(f.home, ".persona", "assistant"))
-		if !f.n.isInboxSharedMemoryPath("file://"+filepath.ToSlash(filepath.Join(memDir, "MEMORY.md"))+"\n", cleanRepo) {
+		memDir := f.n.memoryOwner().Dir(filepath.Join(f.home, ".persona", "assistant"))
+		if !f.n.inboxPolicyEngine().SharedMemoryPath("file://"+filepath.ToSlash(filepath.Join(memDir, "MEMORY.md"))+"\n", cleanRepo) {
 			t.Fatal("isInboxSharedMemoryPath missed file:// URI with trailing newline")
 		}
 		// On POSIX, backslash is a literal filename character: `~\leak` must resolve under baseCwd, not $HOME.
 		if runtime.GOOS != "windows" {
 			if os.Symlink(filepath.Join(f.home, ".ssh", "id_rsa"), filepath.Join(cleanRepo, `~\leak`)) == nil {
-				if !f.n.inboxSecretPathDeniedWithMode(`~\leak`, cleanRepo, false) {
+				if !f.n.inboxPolicyEngine().SecretPathDeniedFor(inboxpolicy.OwnSteps{}, `~\leak`, cleanRepo, false) {
 					t.Fatal(`inboxSecretPathDeniedWithMode expanded ~\leak on POSIX instead of checking <baseCwd>/~\leak`)
 				}
 			}
@@ -447,7 +452,7 @@ func TestInboxReadOnlyBashFDBaseDirectoryCannotBypassLayer3(t *testing.T) {
 	}
 	for _, tc := range rejected {
 		t.Run("reject/"+tc.name, func(t *testing.T) {
-			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanRepo, tc.cmd,
+			dec, reason, err := f.n.commandGate().Check(context.Background(), testThread, cleanRepo, tc.cmd,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil {
 				t.Fatal(err)
@@ -459,7 +464,7 @@ func TestInboxReadOnlyBashFDBaseDirectoryCannotBypassLayer3(t *testing.T) {
 	}
 
 	// Positive control: benign relative --base-directory inside cleanRepo stays allowed.
-	dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanRepo, "fd --base-directory sub --search-path .",
+	dec, reason, err := f.n.commandGate().Check(context.Background(), testThread, cleanRepo, "fd --base-directory sub --search-path .",
 		proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil {
 		t.Fatal(err)
@@ -477,7 +482,7 @@ func TestInboxReadOnlyBashFDBaseDirectoryCannotBypassLayer3(t *testing.T) {
 		"fd --base-directory ~/work/sub --search-path .",
 		"git -C ~/work/sub status",
 	} {
-		dec, reason, err := f.n.larkCheck(context.Background(), testThread, assistantDir, cmd,
+		dec, reason, err := f.n.commandGate().Check(context.Background(), testThread, assistantDir, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil {
 			t.Fatal(err)
@@ -504,7 +509,7 @@ func TestInboxReadOnlyEnvAssignPolicy(t *testing.T) {
 		"EXAMPLE_ACCOUNT=2 ex POST /c/1/m | jq .":                      false,
 	}
 	for cmd, want := range cases {
-		larkCfg := f.n.assistantLark(context.Background())
+		larkCfg := f.n.commandLink().Config(context.Background())
 		v := larkgate.ClassifyLark(cmd, larkCfg.Gates, f.repo, nil)
 		if got := f.n.inboxLocalReadOnlyBash(cmd, f.repo, f.repo, larkCfg, v); got != want {
 			t.Errorf("%q = %v want %v deny=%q other=%v", cmd, got, want, v.Deny, v.Other)
@@ -515,7 +520,7 @@ func TestInboxReadOnlyEnvAssignPolicy(t *testing.T) {
 // TestInboxReadOnlyBashNodeWiringSmoke is the lean *Node adapter integration
 // oracle. The exhaustive rule/AST/command/path tables live in
 // internal/node/secgate/inbox_readonly_bash_test.go; here we only prove the
-// thin adapter binds the real Node host and maps the real larkVerdict through
+// thin adapter binds the real Node host and maps the real larkgate.LarkVerdict through
 // larkCheck end to end (decision plus no permission card on the allow path).
 func TestInboxReadOnlyBashNodeWiringSmoke(t *testing.T) {
 	needsLarkGate(t)
@@ -529,7 +534,7 @@ func TestInboxReadOnlyBashNodeWiringSmoke(t *testing.T) {
 	}
 	for _, cmd := range allowed {
 		before := len(f.fh.interactions())
-		dec, reason, err := f.n.larkCheck(context.Background(), testThread, f.repo, cmd,
+		dec, reason, err := f.n.commandGate().Check(context.Background(), testThread, f.repo, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil {
 			t.Fatal(err)
@@ -550,7 +555,7 @@ func TestInboxReadOnlyBashNodeWiringSmoke(t *testing.T) {
 		"python3 -c 'print(1)'",
 	}
 	for _, cmd := range rejected {
-		dec, reason, err := f.n.larkCheck(context.Background(), testThread, f.repo, cmd,
+		dec, reason, err := f.n.commandGate().Check(context.Background(), testThread, f.repo, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil {
 			t.Fatal(err)
@@ -562,7 +567,7 @@ func TestInboxReadOnlyBashNodeWiringSmoke(t *testing.T) {
 
 	// The disabled switch must not auto-allow the local read-only path.
 	fOff := newInboxReadOnlyFixture(t, false, proto.ModeDefault)
-	dec, _, err := fOff.n.larkCheck(context.Background(), testThread, fOff.repo, "git status",
+	dec, _, err := fOff.n.commandGate().Check(context.Background(), testThread, fOff.repo, "git status",
 		proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil {
 		t.Fatal(err)
@@ -571,11 +576,4 @@ func TestInboxReadOnlyBashNodeWiringSmoke(t *testing.T) {
 		t.Fatal("disabled AllowInboxLocalReadOnlyBash switch unexpectedly allowed git status")
 	}
 
-	// The root white-box help wrapper still delegates to secgate.
-	if !inboxHelpOrVersionAllowed([]string{"git", "diff", "--help"}, nil) {
-		t.Fatal("root inboxHelpOrVersionAllowed wrapper should delegate to secgate")
-	}
-	if inboxHelpOrVersionAllowed([]string{"rm", "--help"}, nil) {
-		t.Fatal("root wrapper must keep the secgate help allowlist")
-	}
 }

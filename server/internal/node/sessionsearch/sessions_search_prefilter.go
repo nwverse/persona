@@ -1,4 +1,4 @@
-// Package sessionsearch prefilters transcript lines and caches search candidate metadata.
+// Package sessionsearch prefilters transcript lines for a search.
 //
 //persona:layer application
 package sessionsearch
@@ -11,6 +11,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/transcript"
 
 	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
 	"github.com/nwverse/persona/server/internal/node/usagezst"
@@ -89,7 +91,7 @@ func FileMayMatch(ctx context.Context, path string, pf *Prefilter) bool {
 	defer f.Close()
 	var r io.Reader = f
 	if usagezst.IsZst(path) {
-		zr, closeZst, err := usagezst.NewReader(f)
+		zr, closeZst, err := transcript.NewZstdReader(f)
 		if err != nil {
 			return true
 		}

@@ -5,9 +5,11 @@ import { navigate } from "../../lib/router";
 import { useStore } from "../../lib/store";
 import { Button } from "../../ui/atoms";
 import { formatDate, t } from "../../i18n";
-import { requestRunningTray } from "../../lib/direct-waiting";
 import { DigestHead, DigestRow, DigestSection } from "./Digest";
 import { stateName } from "../../lib/state-labels";
+
+import { requestRunningTray } from "../../lib/direct-waiting";
+export { requestRunningTray };
 
 type TodayCardViewProps = {
   body: TodayBody;

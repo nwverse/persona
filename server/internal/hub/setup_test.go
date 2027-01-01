@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -24,7 +23,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
 var updateGolden = flag.Bool("update-hubjson-golden", false, "rewrite testdata/hubjson/*.golden.json")
@@ -179,7 +181,7 @@ func fakeHubWith(t *testing.T, token *string, passwordSet bool, builtinOnline fu
 			w.WriteHeader(401)
 			return
 		}
-		writeJSON(w, map[string]any{"managers": []managerInfo{{ID: "assistant", Builtin: true, Online: builtinOnline(), Deploy: "service"}}})
+		writeJSON(w, map[string]any{"managers": []federation.ManagerInfo{{ID: "assistant", Builtin: true, Online: builtinOnline(), Deploy: "service"}}})
 	})
 	mux.HandleFunc("POST /api/v1/admin/setup-code", func(w http.ResponseWriter, r *http.Request) {
 		if passwordSet {
@@ -296,7 +298,7 @@ func TestSetupNewInstall(t *testing.T) {
 	e, out := testSetupEnv(t, home, o, cmds, "docker", "systemctl", "loginctl", "herdr")
 	// The hub "starts" when the units do: the token is what setup wrote.
 	e.pingDB = func(context.Context, string) error {
-		cfg, _ := readHubJSON(e.root)
+		cfg, _ := httpauth.ReadHubJSON(e.root)
 		raw, _ := cfg.Get("token")
 		_ = json.Unmarshal(raw, &token)
 		return nil
@@ -443,10 +445,8 @@ func TestSetupKeepsAnExistingHubJSON(t *testing.T) {
 }
 
 // A hub installed before claude / herdr (#4083): rerunning setup once they are there adds this machine while hub.json
-// has "machines": [], and restarts the running hub so it sees it; never in a container, with PERSONA_LOCAL_NODE=0, over
-// machines already there, or while a manager keeps any machine (their entries left hub.json for its own list). When
-// who keeps what does not read, it adds nothing and says why. It reads that after the database step, which starts a
-// stopped database.
+// has "machines": [] (including in a container when PERSONA_LOCAL_NODE!=0), and restarts the hub; never with
+// PERSONA_LOCAL_NODE=0, without herdr/claude, over existing machines, or while a manager keeps any machine.
 func TestSetupAddsTheLocalMachineLater(t *testing.T) {
 	for _, c := range []struct {
 		name, prog, machines  string
@@ -457,8 +457,12 @@ func TestSetupAddsTheLocalMachineLater(t *testing.T) {
 	}{
 		{name: "empty list, claude", prog: "claude", machines: `,"machines":[]`, want: "local"},
 		{name: "empty list, herdr", prog: "herdr", machines: `,"machines":[]`, want: "local"},
+		{name: "empty list, no agents", machines: `,"machines":[]`},
 		{name: "PERSONA_LOCAL_NODE=0", prog: "claude", machines: `,"machines":[]`, localNode0: true},
-		{name: "in a container", prog: "claude", machines: `,"machines":[]`, container: true},
+		{name: "in a container, claude", prog: "claude", machines: `,"machines":[]`, container: true, want: "local"},
+		{name: "in a container, herdr", prog: "herdr", machines: `,"machines":[]`, container: true, want: "local"},
+		{name: "in a container, no agents", machines: `,"machines":[]`, container: true},
+		{name: "in a container, PERSONA_LOCAL_NODE=0", prog: "claude", machines: `,"machines":[]`, container: true, localNode0: true},
 		{name: "machines listed", prog: "claude", machines: `,"machines":[{"id":"remote1","name":"remote1","kind":"ssh"}]`, want: "ssh"},
 		{name: "a manager keeps this machine", prog: "claude", machines: `,"machines":[]`, kept: map[string]string{"host1": "assistant"}},
 		{name: "a manager keeps another machine", prog: "claude", machines: `,"machines":[]`, kept: map[string]string{"remote1": "mgr-b"}},
@@ -531,11 +535,25 @@ func TestSetupAddsTheLocalMachineLater(t *testing.T) {
 				cmds.called("systemctl --user restart personad") != added {
 				t.Fatalf("added=%v: calls %v, output:\n%s", added, cmds.calls, out)
 			}
-			if wantReads := c.machines == `,"machines":[]` && !c.localNode0 && !c.container; (reads == 1) != wantReads || reads > 1 {
+			if wantReads := c.machines == `,"machines":[]` && !c.localNode0 && c.prog != ""; (reads == 1) != wantReads || reads > 1 {
 				t.Fatalf("who keeps what read %d times, want it read: %v", reads, wantReads)
 			}
 			if said := strings.Contains(out.String(), "有问题｜配置：hub.json 里没有电脑，但读不了哪些电脑归管理者管（connection refused）"); said != c.keptErr {
 				t.Fatalf("read failure said=%v, want %v:\n%s", said, c.keptErr, out)
+			}
+			// Fresh config() path: verify same container/agent/PERSONA_LOCAL_NODE rules for initial setup.
+			if c.machines == `,"machines":[]` && !c.keptErr && !c.dbStopped && len(c.kept) == 0 {
+				fe, fout := testSetupEnv(t, setupTestHome(t), setupOptions{listen: ":18660", tls: ":18662", noService: true}, &fakeCommands{}, c.prog)
+				fe.getenv, fe.isContainer = e.getenv, e.isContainer
+				if _, err := fe.config(); err != nil {
+					t.Fatalf("fresh config: %v\n%s", err, fout)
+				}
+				var fcfg Config
+				if b, err := os.ReadFile(filepath.Join(fe.root, "hub.json")); err != nil || json.Unmarshal(b, &fcfg) != nil {
+					t.Fatalf("fresh hub.json: %v", err)
+				} else if wantLocal := c.want == "local"; (len(fcfg.Machines) == 1 && fcfg.Machines[0].Kind == "local") != wantLocal || (!wantLocal && !bytes.Contains(b, []byte(`"machines": []`))) {
+					t.Fatalf("fresh machines=%+v (wantLocal=%v) in %s", fcfg.Machines, wantLocal, b)
+				}
 			}
 		})
 	}
@@ -676,8 +694,8 @@ func TestSetupAdminURL(t *testing.T) {
 // Rerunning with --listen / --tls (#4484): only a value that differs from hub.json's is mentioned, with both sides.
 func TestSetupKeptListenNote(t *testing.T) {
 	lan := ip4(192, 168, 1, 20)
-	file := func(s string) *jsonObject {
-		o, err := parseJSONObject([]byte(s))
+	file := func(s string) *httpauth.JSONObject {
+		o, err := managerconf.ParseObject([]byte(s))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -687,7 +705,7 @@ func TestSetupKeptListenNote(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		o    setupOptions
-		raw  *jsonObject
+		raw  *httpauth.JSONObject
 		want []string // "" when there is no note
 	}{
 		{"flags not given", setupOptions{listen: ":1", tls: ":2"}, fresh, nil},
@@ -722,7 +740,7 @@ func TestSetupFillsAFileNoHubHasRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.pingDB = func(_ context.Context, u string) error {
-		cfg, _ := readHubJSON(e.root)
+		cfg, _ := httpauth.ReadHubJSON(e.root)
 		raw, _ := cfg.Get("token")
 		_ = json.Unmarshal(raw, &token)
 		if u != "postgres://dbsh" {
@@ -774,7 +792,7 @@ func TestSetupRecordsTheInstallLanguage(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.pingDB = func(context.Context, string) error {
-				cfg, _ := readHubJSON(e.root)
+				cfg, _ := httpauth.ReadHubJSON(e.root)
 				raw, _ := cfg.Get("token")
 				_ = json.Unmarshal(raw, &token)
 				return nil
@@ -902,7 +920,7 @@ func TestSetupMacLaunchAgent(t *testing.T) {
 	e.goos, e.uid = "darwin", 501
 	e.run = func(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
 		if name == "launchctl" && len(args) > 0 && args[0] == "bootstrap" { // the hub comes up with the agent
-			cfg, _ := readHubJSON(e.root)
+			cfg, _ := httpauth.ReadHubJSON(e.root)
 			raw, _ := cfg.Get("token")
 			_ = json.Unmarshal(raw, &token)
 		}
@@ -942,21 +960,6 @@ func TestAdminFirstSetupCodeFromTheLAN(t *testing.T) {
 	setup, _ := h.adminCore().NewSetupCode()
 	if code, st, _ := lan.do("POST", "/api/v1/admin/setup", `{"password":"a good password","setup_code":"`+setup+`"}`); code != 200 || st["logged_in"] != true {
 		t.Fatalf("with the code: %d %v", code, st)
-	}
-}
-
-func TestFillMissing(t *testing.T) {
-	dst, _ := parseJSONObject([]byte(`{"a":1,"admin":{"access":"lan"},"machines":[{"id":"x"}],"n":null}`))
-	src, _ := parseJSONObject([]byte(`{"a":2,"admin":{"access":"any","first_setup":"code"},"machines":[],"b":3,"n":{"x":1}}`))
-	if err := fillMissing(dst, src); err != nil {
-		t.Fatal(err)
-	}
-	got, _ := dst.Indented()
-	var v map[string]any
-	_ = json.Unmarshal(got, &v)
-	admin := v["admin"].(map[string]any)
-	if v["a"] != float64(1) || v["b"] != float64(3) || admin["access"] != "lan" || admin["first_setup"] != "code" || len(v["machines"].([]any)) != 1 || v["n"] != nil {
-		t.Fatalf("%s", got)
 	}
 }
 
@@ -1033,21 +1036,6 @@ func TestSetupMacHubRunningElsewhere(t *testing.T) {
 	}
 	if cmds.called("launchctl bootstrap") || !strings.Contains(out.String(), "不是 launchd 服务起的") {
 		t.Fatalf("calls %v\n%s", cmds.calls, out)
-	}
-}
-
-func TestLaunchdJob(t *testing.T) {
-	job, ok := launchdJob([]byte(`<plist version="1.0"><dict><key>Label</key><string>a.b</string><key>Program</key><string>/x/personad</string><key>RunAtLoad</key><true/></dict></plist>`))
-	if !ok || job.Label() != "a.b" || !slices.Equal(job.Args(), []string{"/x/personad"}) || job.Disabled() {
-		t.Fatalf("%+v %v", job, ok)
-	}
-	// Program is what runs; ProgramArguments[0] only names it.
-	job, ok = launchdJob([]byte(`<plist version="1.0"><dict><key>Program</key><string>/x/persona-hub</string><key>ProgramArguments</key><array><string>/x/personad</string><string>hub</string></array><key>Disabled</key><true/></dict></plist>`))
-	if !ok || !slices.Equal(job.Args(), []string{"/x/persona-hub", "hub"}) || !job.Disabled() {
-		t.Fatalf("%+v %v", job, ok)
-	}
-	if _, ok := launchdJob([]byte("bplist00")); ok {
-		t.Fatal("binary plist parsed")
 	}
 }
 
@@ -1192,7 +1180,7 @@ func TestSetupPrintsInItsLanguage(t *testing.T) {
 		e, out := testSetupEnv(t, home, o, cmds, "docker", "systemctl", "loginctl", "herdr")
 		e.l = l
 		e.pingDB = func(context.Context, string) error {
-			cfg, _ := readHubJSON(e.root)
+			cfg, _ := httpauth.ReadHubJSON(e.root)
 			raw, _ := cfg.Get("token")
 			_ = json.Unmarshal(raw, &token)
 			return nil

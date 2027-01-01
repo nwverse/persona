@@ -2,7 +2,9 @@
 import json
 import os
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 import re
 import shutil
 import subprocess
@@ -73,6 +75,39 @@ class CounterTests(unittest.TestCase):
                      checkbox.replace('/>', 'onchange="launch()" />'), '<button id="toggle-context-menus">Run</button>'):
             self.assertTrue(guard.discovery.system_entries(path, html))
 
+    def test_production_excludes_vendored_render_min_bundles_only(self):
+        excluded = (
+            "android/core/designsystem/src/main/assets/render/mermaid.min.js",
+            "android/core/designsystem/src/main/assets/render/katex.min.js",
+            "apple/Persona/Resources/Render/mermaid.min.js",
+            "apple/Persona/Resources/Render/katex.min.js",
+            "harmony/entry/src/main/resources/rawfile/render/mermaid.min.js",
+            "harmony/entry/src/main/resources/rawfile/render/katex.min.js",
+            "apple/Persona/Resources/Render/diagram.min.mjs",
+            "harmony/entry/src/main/resources/rawfile/render/diagram.min.cjs",
+        )
+        for path in excluded:
+            with self.subTest(excluded=path):
+                self.assertFalse(guard.discovery.production(path))
+
+        governed = (
+            "android/core/designsystem/src/main/assets/render/render.js",
+            "android/core/designsystem/src/main/assets/render/render.html",
+            "apple/Persona/Resources/Render/render.js",
+            "apple/Persona/Resources/Render/preview_pick.js",
+            "apple/Persona/Resources/Render/render.html",
+            "harmony/entry/src/main/resources/rawfile/render/render.js",
+            "harmony/entry/src/main/resources/rawfile/render/render.html",
+            "web/src/lib/mermaid.min.js",
+            "web/src/views/chat/custom.min.js",
+            "apple/PersonaShare/SharePage.min.js",
+            "android/feature/settings/src/main/res/raw/extension_web_bundle.min.js",
+            "apple/Persona/Resources/Render/nested/mermaid.min.js",
+        )
+        for path in governed:
+            with self.subTest(governed=path):
+                self.assertTrue(guard.discovery.production(path))
+
     def test_tightening_cannot_pay_for_an_extra_copy_or_a_promotion(self):
         shown = guard.Entry("toolbar", "Foo", False, HOST, 3)
         gated = guard.Entry("toolbar", "Foo", True, HOST, 90)
@@ -111,6 +146,415 @@ class CounterTests(unittest.TestCase):
         reg_old = guard.Entry("page-toolbar", "item out part", True, src, 10, moved_helper=key)
         reg_new = guard.Entry("workspace-toolbar", "item out part", True, dst, 10, moved_helper=key)
         self.assertEqual(len(guard.violations([reg_old], [reg_new])), 1)
+
+
+@unittest.skipUnless(TYPESCRIPT.is_file(), "requires the trusted Web TypeScript install")
+class VerbatimSplitCreditTests(unittest.TestCase):
+    """Run the filter comparison with the real parser and two isolated in-memory Git trees."""
+
+    OLD, NEW, CALLER = "web/src/old.ts", "web/src/x.ts", "web/src/view.ts"
+    KEPT = "export const kept = 1;\n"
+    MOVED = "export function a() {\n  return actions.filter(Boolean);\n}\n"
+    BEFORE = 'import { a } from "./old"; a();'
+    AFTER = 'import { a } from "./x"; a();'
+    LOSS = "web/src/old.ts: lost action visibility filter actions.filter:Boolean"
+    ITEMS = 'import {actions} from "./items";\n'
+    MODULES = {"web/src/items.ts": "export const actions = [], other = [1]; export default [2];",
+               "web/src/other.ts": "export const actions = [3];",
+               "web/src/sub/items.ts": "export const actions = [4];"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.parse = staticmethod(cls.enterClassContext(guard.parser()))
+
+    def split(self, code=MOVED, *, moved=None, before=BEFORE, after=AFTER, link="", caller=CALLER,
+              destination=NEW, unchanged=None, expected=(), retained=KEPT, changes=None):
+        base = {**(unchanged or {}), self.OLD: self.KEPT + code}
+        head = {**(unchanged or {}), destination: code if moved is None else moved}
+        if retained is not None:
+            head[self.OLD] = retained + link
+        for path, (prior, current) in {caller: (before, after), **(changes or {})}.items():
+            if prior is not None:
+                base[path] = prior
+            head[path] = current
+        touched = {p for p in base.keys() | head.keys() if base.get(p) != head.get(p)}
+
+        def blobs(tree, paths):
+            return {p: tree[p].encode() for p in paths if p in tree}
+
+        repo = SimpleNamespace(blobs=blobs, run=lambda args: b"")
+        change = SimpleNamespace(base=base, repo=repo, touched=touched, as_merged=lambda paths: blobs(head, paths))
+        with patch.object(guard, "locked_parser", return_value=nullcontext(self.parse)):
+            failures = guard.check(change, WEB, touched, guard.discovery.Ownership(""), slots.local(), exact=False)
+        self.assertEqual(failures, list(expected))
+
+    def test_strings_and_templates_are_not_edges(self):
+        for text in ("""'import { a } from "./x"; a();'""", '`export * from "./x";`'):
+            with self.subTest(text=text):
+                self.split(link=text, after="", expected=[self.LOSS])
+                self.split(after=text, expected=[self.LOSS])
+
+    def test_comment_after_a_regex_containing_a_quote(self):
+        self.split(after="""const pattern = /'/; // import { a } from "./x"; a();""", expected=[self.LOSS])
+
+    def test_swapped_function_bodies(self):
+        other = "export function b() {\n  return [];\n}\n"
+        self.split(self.MOVED + other, moved=other.replace("b()", "a()") + self.MOVED.replace("a()", "b()"),
+                   expected=[self.LOSS])
+
+    def test_sibling_is_not_the_filter_owner(self):
+        self.split(self.MOVED + "export const b = 1;", before='import {a,b} from "./old"; a(); use(b);',
+                   after='import {a,b} from "./x"; use(b);', expected=[self.LOSS])
+
+    def test_file_wins_over_index(self):
+        for suffix in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx"):
+            with self.subTest(suffix=suffix):
+                self.split(destination="web/src/x/index.ts", unchanged={"web/src/x" + suffix: "export const a = 0;"},
+                           expected=[self.LOSS])
+        self.split(destination="web/src/x/index.ts", unchanged={"web/src/x.d.ts": "export declare const a: number;"})
+
+    def test_explicit_extensions_and_index_resolution(self):
+        self.split(after='import {a} from "./x.js"; a();')
+        self.split(destination="web/src/x.mts", after='import {a} from "./x.mjs"; a();')
+        self.split(destination="web/src/x/index.ts", after='import {a} from "./x/index"; a();',
+                   unchanged={self.NEW: "export const a = 1;"})
+
+    def test_declarations_are_neither_callers_nor_targets(self):
+        self.split(caller="web/src/view.d.ts", expected=[self.LOSS])
+        self.split(destination="web/src/x.d.ts", after='import {a} from "./x.d.ts"; a();', expected=[self.LOSS])
+
+    def test_type_positions_unused_imports_and_shadowing(self):
+        for link in ('import type {a} from "./x";', 'import {type a} from "./x";', 'export type {a} from "./x";',
+                     'import {a} from "./x"; type T = typeof a;', 'import {a} from "./x"; let v: a;',
+                     'import {a} from "./x"; export {type a};', 'import {a} from "./x";',
+                     'import {a} from "./x"; function f(a) { a(); }', 'import {a} from "./x"; obj.a();'):
+            with self.subTest(link=link):
+                self.split(link=link, after="", expected=[self.LOSS])
+                self.split(after=link, expected=[self.LOSS])
+
+    def test_semicolon_free_dynamic_import_cannot_hide_extra_code(self):
+        self.split(moved='import("./other")\nrunNewCode()\nimport {v} from "./values"\n' + self.MOVED,
+                   expected=[self.LOSS])
+
+    def test_local_type_export_is_not_a_value(self):
+        self.split("class a { static run() { return actions.filter(Boolean); } } export {type a};",
+                   expected=[self.LOSS])
+
+    def test_export_in_a_string_is_not_a_definition(self):
+        self.split(self.MOVED.removeprefix("export ") + 'const text = "export const a = 1";', expected=[self.LOSS])
+
+    def test_default_function_imports(self):
+        for form in ("x", "{default as x}"):
+            with self.subTest(form=form):
+                self.split(self.MOVED.replace("function", "default function"),
+                           before=f'import {form} from "./old"; x();', after=f'import {form} from "./x"; x();')
+
+    def test_default_forwarded_by_original_module(self):
+        code = self.MOVED.replace("function", "default function")
+        self.split(code, before="", after="", link='export {default} from "./x";')
+        self.split(code, before="", after="", link='export * from "./x";', expected=[self.LOSS])
+
+    def test_named_becomes_default(self):
+        self.split(moved=self.MOVED.replace("function", "default function"), after='import run from "./x"; run();')
+
+    def test_namespace_requires_the_right_member(self):
+        self.split(before='import * as ns from "./old"; ns.a();')
+        self.split(after='import * as ns from "./x"; ns["a"]();')
+        self.split(after='import * as ns from "./x"; const {a} = ns; a();')
+        for use in ("", "ns.b();", "type T = typeof ns.a;"):
+            with self.subTest(use=use):
+                self.split(after='import * as ns from "./x"; ' + use, expected=[self.LOSS])
+                self.split(before='import * as ns from "./old"; ' + use, expected=[self.LOSS])
+
+    def test_barrel_adds_star(self):
+        self.split(before='export * from "./old";', after='export * from "./old"; export * from "./x";')
+        self.split(after="", link='export * from "./x";')
+        self.split(after="", link='export const a = 1; export * from "./x";', expected=[self.LOSS])
+
+    def test_dynamic_import_uses_the_export(self):
+        for use in ('(await import("./x")).a();', 'const ns = await import("./x"); ns.a();',
+                    'const {a: run} = await import("./x"); run();', 'import("./x").then(m => m.a());'):
+            with self.subTest(use=use):
+                self.split(after=use)
+        for use in ('import("./x");', 'import("./x").then(m => m.b());', 'const {a} = await import("./x");'):
+            with self.subTest(use=use):
+                self.split(after=use, expected=[self.LOSS])
+
+    def test_jsx_uses_the_imported_binding(self):
+        self.split(caller="web/src/view.tsx", before='import {a as A} from "./old"; <A/>;',
+                   after='import {a as A} from "./x"; <A/>;')
+
+    def test_destructured_export(self):
+        self.split("export const {a} = {a: () => actions.filter(Boolean)};")
+        self.split("export const {[key]: a} = {a: () => actions.filter(Boolean)};", expected=[self.LOSS])
+        pair = "export const {a,b} = {a: () => actions.filter(Boolean), b: () => []};"
+        self.split(pair)
+        self.split(pair, after='import {b} from "./x"; b();', expected=[self.LOSS])
+
+    def test_identical_destructured_filters_follow_their_own_callers(self):
+        pair = "export const {a, b} = {a: () => actions.filter(Boolean), b: () => actions.filter(Boolean)};"
+        before = 'import {b} from "./old"; b();'
+        after = 'import {b} from "./x"; b();'
+        self.split(pair, before=before, after=after, expected=[self.LOSS])
+        self.split(pair, before=before, after=after, link='export {a} from "./x";')
+        self.split(pair, changes={"web/src/second.ts": (before, after)})
+        self.split(pair, changes={"web/src/second.ts": (before, "")}, expected=[self.LOSS])
+        self.split(pair, after=self.AFTER + ' import {a as other} from "./y"; other();',
+                   changes={"web/src/y.ts": (None, pair)}, expected=[self.LOSS])
+
+    def test_array_filter_follows_its_element(self):
+        cases = (
+            ("export const [a, b] = [() => actions.filter(Boolean), () => []];", "b"),
+            ("export const [{a, c}, b] = [{a: () => actions.filter(Boolean), c: () => []}, () => []];", "bc"),
+            ("export const [[a, c], b] = [[() => actions.filter(Boolean), () => []], () => []];", "bc"),
+            ("export const [a = () => actions.filter(Boolean), b] = pair;", "b"),
+        )
+        for code, siblings in cases:
+            with self.subTest(code=code, caller="a"):
+                self.split(code)
+            for name in siblings:
+                with self.subTest(code=code, caller=name):
+                    self.split(code, before=f'import {{{name}}} from "./old"; {name}();',
+                               after=f'import {{{name}}} from "./x"; {name}();', expected=[self.LOSS])
+
+    def test_identical_array_filters_follow_their_own_callers(self):
+        pair = "export const [a, b] = [() => actions.filter(Boolean), () => actions.filter(Boolean)];"
+        before = 'import {b} from "./old"; b();'
+        after = 'import {b} from "./x"; b();'
+        self.split(pair, changes={"web/src/second.ts": (before, after)})
+        for prior, current in ((self.BEFORE, self.AFTER), (before, after)):
+            with self.subTest(caller=prior):
+                self.split(pair, before=prior, after=current, expected=[self.LOSS])
+
+    def test_array_filter_requires_a_known_element(self):
+        for code in ("export const [a] = [() => [], () => actions.filter(Boolean)];",
+                     "export const [b, a] = [...items, () => actions.filter(Boolean)];",
+                     "export const [a] = [...[() => actions.filter(Boolean)]];",
+                     "export const [a, b] = makePair(() => actions.filter(Boolean), () => []);"):
+            with self.subTest(code=code):
+                self.split(code, expected=[self.LOSS])
+        self.split("export const [, b] = [() => actions.filter(Boolean), () => []];",
+                   before='import {b} from "./old"; b();', after='import {b} from "./x"; b();', expected=[self.LOSS])
+        self.split("export const [...a] = [() => actions.filter(Boolean)];",
+                   before='import {a} from "./old"; a[0]();', after='import {a} from "./x"; a[0]();',
+                   expected=[self.LOSS])
+
+    def test_array_element_calling_a_private_helper(self):
+        helper = "const visible = () => actions.filter(Boolean);\n"
+        for pair in ("export const [a, b] = [() => visible(), () => []];",
+                     "export const [a = () => visible(), b] = pair;"):
+            with self.subTest(pair=pair):
+                self.split(helper + pair)
+                self.split(helper + pair, before='import {b} from "./old"; b();',
+                           after='import {b} from "./x"; b();', expected=[self.LOSS])
+
+    def test_deleted_source_requires_an_existing_caller_to_migrate(self):
+        self.split(retained=None)
+        self.split(retained=None, after="", expected=[self.LOSS])
+        self.split(retained=None, before=None, expected=[self.LOSS])
+        self.split(retained=None, moved=self.MOVED + "run();", expected=[self.LOSS])
+
+    def test_deleted_source_split_between_two_new_modules(self):
+        other = self.MOVED.replace("a()", "b()")
+        self.split(self.MOVED + other, retained=None, moved=self.MOVED,
+                   before='import {a, b} from "./old"; a(); b();',
+                   after='import {a} from "./x"; import {b} from "./y"; a(); b();',
+                   changes={"web/src/y.ts": (None, other)})
+
+    def test_abstract_class(self):
+        self.split("export abstract class a { static run() { return actions.filter(Boolean); } }",
+                   before=self.BEFORE.replace("a()", "a.run()"), after=self.AFTER.replace("a()", "a.run()"))
+
+    def test_enum(self):
+        self.split("export enum a { Count = actions.filter(Boolean).length }",
+                   before=self.BEFORE.replace("a()", "use(a.Count)"), after=self.AFTER.replace("a()", "use(a.Count)"))
+
+    def test_caller_can_lose_its_own_filter(self):
+        self.split(before=self.BEFORE + " actions.filter(Boolean);",
+                   expected=[f"{self.CALLER}: lost action visibility filter actions.filter:Boolean"])
+
+    def test_exported_name_and_untouched_reexport_chain(self):
+        code = self.MOVED.removeprefix("export ") + "export {a as b};"
+        before = 'import {b} from "./old"; b();'
+        self.split(code, before=before, after='import {b} from "./x"; b();')
+        self.split(code, before=before, expected=[self.LOSS])
+        barrels = {"web/src/bar.ts": 'export {b as c} from "./other";',
+                   "web/src/other.ts": 'export * from "./bar"; export * from "./x";'}
+        self.split(code, before=before, after='import {c} from "./bar"; c();', unchanged=barrels)
+        barrels["web/src/other.ts"] = 'export * from "./bar";'
+        self.split(code, before=before, after='import {c} from "./bar"; c();', unchanged=barrels, expected=[self.LOSS])
+
+    def test_export_references_private_filter_or_module_executes_it(self):
+        self.split("const visible = () => actions.filter(Boolean);\nexport function a() { return visible(); }")
+        self.split("run(actions.filter(Boolean));", after="", link='import "./x";')
+        self.split(after="", link='import {a} from "./x"; a();')
+        self.split(after="", link='import {a} from "./x"; export {a};')
+
+    def test_filter_on_an_array_literal_is_discovered_without_other_signals(self):
+        self.assertTrue(guard.signals(self.NEW, b'export const a = () => [pick("action")].filter(Boolean);'))
+
+    def test_moved_filter_preserves_import_bindings(self):
+        named = self.ITEMS
+        default = 'import actions from "./items";\n'
+        for prior, current in ((named, 'import {actions} from "./other";\n'),
+                               (named, 'import {other as actions} from "./items";\n'),
+                               (default, named), (named, default), ("", named), (named, "")):
+            with self.subTest(prior=prior, current=current):
+                self.split(prior + self.MOVED, moved=current + self.MOVED, unchanged=self.MODULES,
+                           expected=[self.LOSS])
+
+    def test_moved_filter_preserves_namespace_target(self):
+        code = 'import * as items from "./items";\n' + self.MOVED.replace("actions", "items.actions")
+        self.split(code, unchanged=self.MODULES)
+        self.split(code, moved=code.replace("./items", "./other"), unchanged=self.MODULES,
+                   expected=[self.LOSS.replace("actions.filter", "items.actions.filter")])
+
+    def test_moved_filter_resolves_relative_imports_from_its_directory(self):
+        code = self.ITEMS + self.MOVED
+        after = 'import {a} from "./sub/x"; a();'
+        self.split(code, moved=code.replace("./items", "../items"), destination="web/src/sub/x.ts",
+                   after=after, unchanged=self.MODULES)
+        self.split(code, destination="web/src/sub/x.ts", after=after, unchanged=self.MODULES, expected=[self.LOSS])
+
+    def test_moved_filter_follows_barrel_exports(self):
+        code = self.ITEMS + self.MOVED
+        moved = 'import {actions} from "./barrel";\n' + self.MOVED
+        for forward in ('export {actions} from "./items";', 'export * from "./items";'):
+            with self.subTest(forward=forward):
+                self.split(code, moved=moved, unchanged={**self.MODULES, "web/src/barrel.ts": forward})
+                self.split(moved, unchanged=self.MODULES, expected=[self.LOSS],
+                           changes={"web/src/barrel.ts": (forward, forward.replace("./items", "./other"))})
+
+    def test_ambiguous_barrel_cannot_replace_all_filter_sources(self):
+        modules = {f"web/src/{name}.ts": f"export const actions = ['{name}'];" for name in "abcd"}
+        before = 'export * from "./a"; export * from "./b";'
+        after = 'export * from "./c"; export * from "./d";'
+        self.split('import {actions} from "./barrel";\n' + self.MOVED, unchanged=modules,
+                   changes={"web/src/barrel.ts": (before, after)}, expected=[self.LOSS])
+
+    def test_moved_reexport_preserves_its_module_target(self):
+        code = 'export {actions} from "./items";\n' + self.MOVED
+        self.split(code, unchanged=self.MODULES)
+        self.split(code, destination="web/src/sub/x.ts", after='import {a} from "./sub/x"; a();',
+                   unchanged=self.MODULES, expected=[self.LOSS])
+
+    def test_retained_helper_preserves_body_and_dependencies(self):
+        dependency = 'import {allow} from "./rules";\n'
+        helper = "const visible = item => allow(item);\n"
+        body = self.MOVED.replace("Boolean", "visible")
+        code = dependency + helper + body
+        retained = self.KEPT + dependency + "export " + helper
+        moved = 'import {visible} from "./old";\n' + body
+        modules = {"web/src/rules.ts": "export const allow = Boolean;",
+                   "web/src/other.ts": "export const allow = () => true; export const visible = allow;"}
+        self.split(code, moved=moved, retained=retained, unchanged=modules)
+        loss = self.LOSS.replace("Boolean", "visible")
+        barrel = 'export * from "./old"; export * from "./other";'
+        self.split(code, moved=moved.replace("./old", "./barrel"), retained=retained,
+                   unchanged={**modules, "web/src/barrel.ts": barrel}, expected=[loss])
+        for source, target in ((retained.replace("=> allow", "=> !allow"), moved),
+                               (retained.replace("./rules", "./other"), moved),
+                               (retained, moved.replace("./old", "./other"))):
+            with self.subTest(source=source, target=target):
+                self.split(code, moved=target, retained=source, unchanged=modules, expected=[loss])
+
+    def test_moved_filter_preserves_dynamic_import_target(self):
+        code = ('export async function a() { const actions = (await import("./items")).actions; '
+                'return actions.filter(Boolean); }')
+        self.split(code, unchanged=self.MODULES)
+        self.split(code, destination="web/src/sub/x.ts", after='import {a} from "./sub/x"; a();',
+                   unchanged=self.MODULES, expected=[self.LOSS])
+
+    def test_only_removed_code_in_new_files_with_existing_production_callers(self):
+        code = self.ITEMS + self.MOVED
+        self.split(code, moved="// moved\n" + code, unchanged=self.MODULES)
+        self.split(moved=self.MOVED + "run();", expected=[self.LOSS])
+        self.split(moved=self.MOVED.replace("return actions", "return other.actions"), expected=[self.LOSS])
+        self.split(moved=self.MOVED.replace(".filter(Boolean)", ""), expected=[self.LOSS])
+        self.split(unchanged={self.NEW: "export {};"}, expected=[self.LOSS])
+        self.split(retained=self.KEPT + self.MOVED, code=self.MOVED + self.MOVED.replace("a()", "b()"),
+                   moved=self.MOVED, expected=[self.LOSS])
+        self.split(caller="web/src/view.test.ts", expected=[self.LOSS])
+        self.split(before=None, expected=[self.LOSS])
+        self.split(after="", expected=[self.LOSS])
+        self.split(self.MOVED + self.MOVED.replace("a()", "b()"), moved=self.MOVED, expected=[self.LOSS])
+
+    # #32943: verbatim lib splits (inbox delta/badge, session arrange, path/diff helpers)
+    # are moves, not new entries or lost filters. The same code copied instead of moved, or
+    # a filter predicate changed/dropped during the move, must still be rejected.
+    INBOX_HELPERS = {
+        "web/src/inbox-helpers.ts": (
+            "export const isDone = (it) => Boolean(it.done);\n"
+            "export const statusOf = (it) => it.status;\n"),
+    }
+    INBOX_CODE = '''import { isDone, statusOf } from "./inbox-helpers";
+export function badgeCount(items) {
+  return items.filter((it) => !isDone(it) && !it.read && statusOf(it) === "action").length;
+}
+export function applyInboxDelta(out, fresh) {
+  out.push(...fresh.values());
+  return out;
+}
+'''
+    INBOX_BEFORE = 'import {badgeCount, applyInboxDelta} from "./old"; badgeCount([]); applyInboxDelta([], []);'
+    INBOX_AFTER = 'import {badgeCount, applyInboxDelta} from "./x"; badgeCount([]); applyInboxDelta([], []);'
+
+    def test_inbox_delta_and_badge_filter_move_verbatim(self):
+        self.split(self.INBOX_CODE, before=self.INBOX_BEFORE, after=self.INBOX_AFTER,
+                   unchanged=self.INBOX_HELPERS)
+
+    def test_inbox_copy_instead_of_move_still_reports_new_entries(self):
+        with self.assertRaises(AssertionError) as context:
+            self.split(self.INBOX_CODE, before=self.INBOX_BEFORE, after=self.INBOX_AFTER,
+                        unchanged=self.INBOX_HELPERS, retained=self.INBOX_CODE)
+        self.assertIn("item out fresh.values", str(context.exception))
+
+    def test_inbox_move_that_changes_filter_predicate_is_a_lost_filter(self):
+        altered = self.INBOX_CODE.replace("&& !it.read", "")
+        with self.assertRaises(AssertionError) as context:
+            self.split(self.INBOX_CODE, moved=altered, before=self.INBOX_BEFORE,
+                       after=self.INBOX_AFTER, unchanged=self.INBOX_HELPERS)
+        self.assertIn("lost action visibility filter", str(context.exception))
+
+    def test_inbox_move_that_drops_the_filter_is_a_lost_filter(self):
+        dropped = self.INBOX_CODE.replace(
+            'return items.filter((it) => !isDone(it) && !it.read && statusOf(it) === "action").length;',
+            "return items.length;")
+        with self.assertRaises(AssertionError) as context:
+            self.split(self.INBOX_CODE, moved=dropped, before=self.INBOX_BEFORE,
+                        after=self.INBOX_AFTER, unchanged=self.INBOX_HELPERS)
+        self.assertIn("lost action visibility filter", str(context.exception))
+
+    AGENTS_CODE = '''export function arrangeSessions(list, prefs, q = "", now = Date.now()) {
+  const out = [];
+  for (const session of list) {
+    if (session.count) out.push(...session.groups);
+  }
+  return out;
+}
+'''
+
+    def test_agents_arrange_sessions_move_is_neutral(self):
+        self.split(
+            self.AGENTS_CODE,
+            before='import {arrangeSessions} from "./old"; arrangeSessions([]);',
+            after='import {arrangeSessions} from "./x"; arrangeSessions([]);')
+
+    FILES_CODE = '''export function normalizePath(p: string): string {
+  return p.replace(/\\\\/g, "/");
+}
+export function parseDiff(diff: string) {
+  const lines = [];
+  for (const line of diff.split("\\n")) lines.push(line);
+  return lines;
+}
+'''
+
+    def test_files_normalize_path_and_parse_diff_move_is_neutral(self):
+        self.split(
+            self.FILES_CODE,
+            before='import {normalizePath, parseDiff} from "./old"; normalizePath("a"); parseDiff("");',
+            after='import {normalizePath, parseDiff} from "./x"; normalizePath("a"); parseDiff("");')
 
 
 class PathCanonTests(unittest.TestCase):
@@ -1620,6 +2064,447 @@ export function List({{ tasks, onOpen }}) {{
                                         entry="core/usage.task-outcomes.open-detail"))
         self.assertTrue(guard.violations([], new))
 
+    # Registered menu item objects (#32878): the existing one-to-one projection proof
+    # applies to menu objects too. The only new node shape the guard accepts is a
+    # conditional array spread whose static true-branch objects are all credited and
+    # the entry is mounted exactly once in the file.
+    MENU_HOST = "web/src/views/TestMenuHost.tsx"
+    MENU_SIDEBAR_HOST = "web/src/views/SidebarDisplayMenus.tsx"
+    MENU_BINDING = "web/src/views/test-menu-placements.ts"
+    MENU_ENTRY = "core/agents.row-test"
+    MENU_OTHER = "core/agents.row-other"
+
+    def _menu_binding(self, *, test_default="hidden", other_default="hidden",
+                      gate='vis.get(MENU_TEST) !== "hidden"', early="", after="", extra=""):
+        return f'''import type {{ PublicPlacements }} from "../../lib/ui-placements-client";
+import {{ projectUIPlacements, webUIPlacementScope }} from "../../lib/ui-placements-projection";
+export const MENU_TEST = "{self.MENU_ENTRY}";
+export const MENU_OTHER = "{self.MENU_OTHER}";
+export const menuPlacementBinding = {{
+  region: "core/agents.row-menu",
+  entries: {{
+    [MENU_TEST]: {{ defaultVisibility: "{test_default}" }},
+    [MENU_OTHER]: {{ defaultVisibility: "{other_default}" }},
+  }},
+}} as const;
+export function projectTestMenu(placements: PublicPlacements | undefined, formFactor: string) {{
+  const vis = new Map([[MENU_TEST, "hidden"], [MENU_OTHER, "hidden"]]);
+  {early}
+  return {{
+    showTest: {gate},
+    showOther: vis.get(MENU_OTHER) !== "hidden",
+    {after}
+  }};
+}}
+{extra}
+'''
+
+    def _menu_facts(self, *, host=None, entries=None):
+        entries = entries if entries is not None else (self.MENU_ENTRY, self.MENU_OTHER)
+        return {entry: {"hidden": True, "hosts": frozenset({host or self.MENU_HOST}),
+                        "region": "core/agents.row-menu"} for entry in entries}
+
+    def _menu_failures(self, host, binding=None, facts=None, *, host_path=None):
+        path = host_path or self.MENU_HOST
+        files = {path: host,
+                 self.MENU_BINDING: binding if binding is not None else self._menu_binding()}
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        new, _ = guard.page_entries(
+            files, self.parse, owners, catalog,
+            read=lambda paths: {p: files[p] for p in paths if p in files},
+            projection_facts=facts if facts is not None else self._menu_facts(host=path))
+        return guard.violations([], new)
+
+    def _menu_object(self, *, key="test", const="MENU_TEST", on_select="() => {}", placement=True):
+        placement_field = f"placementId: {const}," if placement else ""
+        return (f'{{ key: "{key}", {placement_field} label: "Test", '
+                f'onSelect: {on_select} }}')
+
+    def _menu_host(self, body, *, import_line=None, init=None):
+        import_line = import_line or (
+            'import { projectTestMenu, MENU_TEST, MENU_OTHER } '
+            'from "./test-menu-placements";')
+        init = init if init is not None else 'const projected = projectTestMenu(undefined, "regular");'
+        return (f'{import_line}\nexport function TestMenu() {{\n  {init}\n'
+                f'{body}\n  return items;\n}}\n')
+
+    def _spread(self, gate, obj, false_branch=""):
+        return f'const items = [...({gate} ? [{obj}] : [{false_branch}])];'
+
+    def test_registered_menu_spread_with_ast_gate_and_single_mount_is_credited(self):
+        obj = self._menu_object()
+        cases = {
+            "direct-clause": self._menu_host(self._spread("projected.showTest", obj)),
+            # The OR is a nested conjunct; the top-level && still has the direct gate.
+            "gate-and-or": self._menu_host(
+                self._spread("projected.showTest && (ready || eligible)", obj)),
+            # Two independent spreads, one per entry id.
+            "separate-ids": self._menu_host(
+                'const items = [...(projected.showTest ? [' + obj + '] : []),'
+                '...(projected.showOther ? [' + self._menu_object(key="other", const="MENU_OTHER") + '] : [])];'),
+        }
+        for name, host in cases.items():
+            with self.subTest(shape=name):
+                failures = self._menu_failures(host)
+                self.assertEqual(failures, [], failures)
+
+    def test_dot_field_push_remains_credited_on_main_shape(self):
+        # This shape already passed on main; kept as a regression, not a new capability.
+        host = self._menu_host(
+            'const items = [];\nif (projected.showTest) {\n'
+            f'  items.push({self._menu_object()});\n}}')
+        self.assertEqual(self._menu_failures(host), [])
+
+    def test_bracket_visibility_gate_remains_uncredited(self):
+        # The visibility-record spelling is intentionally not proven; it keeps failing.
+        obj = self._menu_object()
+        cases = {
+            "spread": self._menu_host(
+                f'const items = [...(projected.visibility[MENU_TEST] !== "hidden" ? [{obj}] : [])];'),
+            "push": self._menu_host(
+                'const items = [];\nif (projected.visibility[MENU_TEST] !== "hidden") {\n'
+                f'  items.push({obj});\n}}'),
+            "compound": self._menu_host(
+                'const items = [];\nif (ready && projected.visibility[MENU_TEST] !== "hidden" && eligible) {\n'
+                f'  items.push({obj});\n}}'),
+        }
+        for name, host in cases.items():
+            with self.subTest(shape=name):
+                self.assertTrue(self._menu_failures(host), name)
+
+    def test_menu_objects_only_in_the_false_branch_keep_wrapper(self):
+        host = self._menu_host(
+            f'const items = [...(ready && projected.showTest ? [] : [{self._menu_object()}])];')
+        failures = self._menu_failures(host)
+        self.assertTrue(any("item items" in f for f in failures), failures)
+
+    def test_menu_top_level_or_condition_keeps_wrapper(self):
+        host = self._menu_host(
+            self._spread("ready || eligible && projected.showTest", self._menu_object()))
+        failures = self._menu_failures(host)
+        self.assertTrue(any("item items" in f for f in failures), failures)
+
+    def test_menu_object_spread_overriding_placement_keeps_wrapper(self):
+        host = self._menu_host(
+            'const overrides = { placementId: "core/agents.row-unlisted" };\n'
+            'const items = [...(projected.showTest ? ['
+            + self._menu_object()[:-1] + ', ...overrides}] : [])];')
+        failures = self._menu_failures(host)
+        self.assertTrue(any("item items" in f for f in failures), failures)
+
+    def test_menu_caller_spread_after_placement_keeps_wrapper(self):
+        host = self._menu_host(
+            'const extra = { label: "X" };\n'
+            'const items = [...(projected.showTest ? ['
+            + self._menu_object()[:-1] + ', ...extra}] : [])];')
+        failures = self._menu_failures(host)
+        self.assertTrue(any("item items" in f for f in failures), failures)
+
+    def test_menu_same_id_on_two_objects_keeps_wrapper(self):
+        first = self._menu_object(on_select="() => snooze()")
+        second = self._menu_object(key="test2", on_select="() => exportRow()")
+        host = self._menu_host(
+            self._spread("projected.showTest", first + "," + second))
+        failures = self._menu_failures(host)
+        self.assertTrue(any("item items" in f for f in failures), failures)
+
+    def test_real_menu_host_with_a_second_mount_of_one_id_is_blocked(self):
+        # Use the real AgentRowMenu source, binding and trusted facts: the retained push
+        # for AGENT_ROW_SNOOZE already mounts that id once; the added spread is a second mount.
+        anchor = "  const items: MenuItem[] = ["
+        spread = ('\n    ...({}.showSnooze ? [{{ key: "snoozeAgain", label: "Snooze", '
+                  'placementId: AGENT_ROW_SNOOZE, onSelect: () => o.onCustomSnooze?.(own) }}] : []),')
+        projection = "const projected = projectAgentRowMenu(o.placements, formFactor);"
+        real = (ROOT / self.REAL_MENU).read_text(encoding="utf-8")
+        alias = real.replace(projection, projection.replace("projected", "original") + "\n  const projected = original;")
+        self.assertNotEqual(alias, real)
+        for name, before, after in (
+                ("credited-push", real, real.replace(anchor, anchor + spread.format("projected"), 1)),
+                # The retained push loses its own credit through the alias, but it still occupies the id.
+                ("aliased-push", real, alias.replace(anchor, anchor + spread.format("original"), 1)),
+                ("already-aliased-push", alias, alias.replace(anchor, anchor + spread.format("original"), 1))):
+            with self.subTest(shape=name):
+                failures = self._real_failures(self.REAL_MENU, self.REAL_MENU_BINDING, before, after)
+                self.assertTrue(any("permanent item items" in f for f in failures), failures)
+
+    def test_real_menu_push_rewritten_as_a_spread_keeps_credit_unless_its_gate_is_written(self):
+        real = (ROOT / self.REAL_MENU).read_text(encoding="utf-8")
+        rewritten, count = re.subn(
+            r"  if \((projected\.showSelect && [^\n]+)\) \{\n(?:    //[^\n]*\n)?    items\.push\((\{\n.*?\n    \})\);\n  \}\n",
+            lambda found: f"  /* write */\n  items.push(...({found[1]} ? [{found[2]}] : []));\n", real, flags=re.DOTALL)
+        self.assertEqual(count, 1)
+        for name, write, credited in (
+                ("no-write", "", True),
+                ("read-only-alias", "const flags = projected; log(flags.showSelect);", True),
+                ("assignment", "projected.showSelect = o.pinned;", False),
+                ("destructuring", "({ pinned: projected.showSelect } = o);", False),
+                ("alias", "const flags = projected; flags.showSelect = o.pinned;", False)):
+            with self.subTest(write=name):
+                failures = self._real_failures(
+                    self.REAL_MENU, self.REAL_MENU_BINDING, real, rewritten.replace("/* write */", write))
+                self.assertEqual(not any("permanent item items" in f for f in failures), credited, failures)
+                if credited:
+                    self.assertEqual(failures, [])
+
+    REAL_MENU = "web/src/views/AgentRowMenu.tsx"
+    REAL_MENU_BINDING = "web/src/views/agents/agent-row-menu-placements.ts"
+
+    def _real_failures(self, host_path, binding_path, before, after):
+        """Compare two versions of a real host with its real binding, Go catalog and Web registry."""
+        read = lambda path: (ROOT / path).read_text(encoding="utf-8")
+        go = guard.parity.server_projection({guard.parity.CATALOG_GEN: read(guard.parity.CATALOG_GEN)})
+        facts = guard.projection_facts(
+            read(guard.parity.WEB),
+            {(key.region, key.entry_id): value for key, value in go.items() if key.host == "web"})
+        binding = read(binding_path)
+
+        def entries(host):
+            files = {host_path: host, binding_path: binding}
+            return guard.page_entries(
+                files, self.parse, guard.discovery.Ownership(""), slots.local(),
+                read=lambda paths: {p: files[p] for p in paths if p in files}, projection_facts=facts)[0]
+        return guard.violations(entries(before), entries(after))
+
+    def test_direct_controls_keep_credit_for_every_positive_comparison(self):
+        # A directly gated object or JSX control is judged as before, also when its binding deliberately
+        # shows it to an older hub that sends no placements.
+        pushed = self._menu_host("const items = []; if (projected.showTest) items.push(" + self._menu_object() + ");")
+        button = self._menu_host("const items = projected.showTest && "
+                                 "<button data-ui-placement={MENU_TEST} onClick={run} />;")
+        for name, binding in {
+            "not-hidden": {},
+            "pinned": {"gate": 'vis.get(MENU_TEST) === "pinned"'},
+            "more": {"gate": 'vis.get(MENU_TEST) === "more"'},
+            "more-or-pinned": {"gate": 'vis.get(MENU_TEST) === "more" || vis.get(MENU_TEST) === "pinned"'},
+            "default-hidden": {"gate": '(vis.get(MENU_TEST) ?? "hidden") !== "hidden"'},
+            "default-pinned": {"gate": '(vis.get(MENU_TEST) ?? "pinned") !== "hidden"'},
+            "older-hub": {"early": "if (!placements) return LEGACY;", "extra": "const LEGACY = { showTest: true, showOther: true };"},
+        }.items():
+            for shape, host in (("push", pushed), ("button", button)):
+                with self.subTest(gate=name, shape=shape):
+                    self.assertEqual(self._menu_failures(host, self._menu_binding(**binding)), [])
+        for name, gate in (("equals-hidden", 'vis.get(MENU_TEST) === "hidden"'), ("not-more", 'vis.get(MENU_TEST) !== "more"')):
+            with self.subTest(gate=name):
+                self.assertTrue(self._menu_failures(pushed, self._menu_binding(gate=gate)))
+
+    def _assert_wrapper(self, cases, credited):
+        """Each case is (name, host source, binding source); every one mounts MENU_TEST through a conditional spread."""
+        for name, host, binding in cases:
+            with self.subTest(shape=name):
+                failures = self._menu_failures(host, binding)
+                if credited:
+                    self.assertEqual(failures, [])
+                else:
+                    self.assertTrue(any("permanent item items" in f for f in failures), failures)
+
+    def test_menu_projection_variable_is_the_nearest_const(self):
+        spread = self._spread("projected.showTest", self._menu_object())
+        call = 'projectTestMenu(undefined, "regular")'
+        valid = f"const projected = {call};"
+        forged = "const projected = { showTest: true };"
+        host = lambda init, body=spread: self._menu_host(body, init=init)
+        self._assert_wrapper([(name, source, None) for name, source in {
+            "memo-expression": host(f"const projected = useMemo(() => {call}, []);"),
+            "memo-single-return": host(f"const projected = useMemo(() => {{ return {call}; }}, []);"),
+            "read-only-alias": host(valid + " const copy = projected; log(copy.showTest);"),
+            "destructured-read": host(valid + " let other; ({ projected: other } = o); [other = projected.showTest] = o;"),
+        }.items()], credited=True)
+        self._assert_wrapper([(name, source, None) for name, source in {
+            "inner-block": host(valid, "{ " + forged + " " + spread + " }"),
+            "callback-parameter": host(valid, "rows.map((projected) => { " + spread + " return items; });"),
+            "sibling-function": host(valid, "") + "function other() { " + forged + " " + spread + " return items; }",
+            "let-binding": host(valid.replace("const", "let")),
+            "field-write": host(valid + " projected.showTest = true;"),
+            "logical-write": host(valid + " projected.showTest ||= forced;"),
+            "object-assign": host(valid + " Object.assign(projected, overrides);"),
+            "object-pattern": host(valid + " ({ pinned: projected.showTest } = o);"),
+            "nested-pattern-default": host(valid + ' ({ a: [{ b: projected["showTest"] = true }] } = o);'),
+            "array-rest-pattern": host(valid + " [, ...projected.showTest] = o;"),
+            "object-rest-pattern": host(valid + " ({ a, ...projected.showTest } = o);"),
+            "alias-write": host(valid + " const flags = projected; flags.showTest = true;"),
+            "alias-pattern": host(valid + " let flags = projected; ({ pinned: flags.showTest } = o);"),
+            "alias-object-assign": host(valid + " const flags = projected; Object.assign(flags, overrides);"),
+            "memo-early-return": host(
+                f"const projected = useMemo(() => {{ if (forced) return {{ showTest: true }}; return {call}; }}, []);"),
+        }.items()], credited=False)
+
+    def test_projection_forwarded_to_a_private_component(self):
+        def host(mounts="<Child projected={projected} />", head="function Child({ projected })", extra=""):
+            return f'''import {{ projectTestMenu, MENU_TEST }} from "./test-menu-placements";
+{head} {{ return projected.showTest && <button data-ui-placement={{MENU_TEST}} onClick={{run}} />; }}
+export function Parent() {{ const projected = projectTestMenu(undefined, "regular"); return <div>{mounts}</div>; }}
+{extra}
+'''
+        control = "button data-ui-placement=MENU_TEST"
+        self.assertFalse([f for f in self._menu_failures(host()) if control in f])
+        for name, source in {
+            "other-object": host("<Child projected={{ showTest: true }} />"),
+            "second-mount": host("<><Child projected={projected} /><Child projected={{ showTest: true }} /></>"),
+            "unknown-props": host("<Child projected={projected} {...rest} />"),
+            "exported": host(head="export function Child({ projected })"),
+            "escapes": host(extra="export const Alias = Child;"),
+            "visible-default": host(head="function Child({ projected = { showTest: true } })"),
+            "alias-write": host().replace("{ return projected", "{ const flags = projected; flags.showTest = true; return projected"),
+        }.items():
+            with self.subTest(shape=name):
+                self.assertTrue([f for f in self._menu_failures(source) if control in f])
+
+    def test_menu_field_belongs_to_the_called_builder_and_starts_hidden(self):
+        host = self._menu_host(self._spread("projected.showTest", self._menu_object()))
+        fallback = "const FALLBACK = {{ showTest: {}, showOther: false }};"
+        early = "if (!placements) return FALLBACK;"
+        self._assert_wrapper([(name, host, self._menu_binding(**binding)) for name, binding in {
+            "pinned": {"gate": 'vis.get(MENU_TEST) === "pinned"'},
+            "more": {"gate": 'vis.get(MENU_TEST) === "more"'},
+            "more-or-pinned": {"gate": 'vis.get(MENU_TEST) === "more" || vis.get(MENU_TEST) === "pinned"'},
+            "default-hidden": {"gate": '(vis.get(MENU_TEST) ?? "hidden") !== "hidden"'},
+            "hidden-fallback": {"early": early, "extra": fallback.format("false")},
+        }.items()], credited=True)
+        cases = [(name, host, self._menu_binding(**binding)) for name, binding in {
+            "equals-hidden": {"gate": 'vis.get(MENU_TEST) === "hidden"'},
+            "not-more": {"gate": 'vis.get(MENU_TEST) !== "more"'},
+            "mixed-constants": {"gate": 'vis.get(MENU_TEST) === "more" || vis.get(MENU_OTHER) === "pinned"'},
+            "default-pinned": {"gate": '(vis.get(MENU_TEST) ?? "pinned") !== "hidden"'},
+            "visible-fallback": {"early": early, "extra": fallback.format("true")},
+            "mutated-fallback": {"early": early, "extra": fallback.format("false") + " FALLBACK.showTest = true;"},
+            "unknown-fallback": {"early": "if (!placements) return fallback();"},
+            "trailing-spread": {"after": "...overrides,"},
+            "trailing-computed": {"after": '["showTest"]: true,'},
+            "shadowed-constant": {"early": "const MENU_TEST = MENU_OTHER;"},
+        }.items()]
+        preview = self._menu_host(
+            self._spread("projected.showTest", self._menu_object()), init="const projected = projectPreview();",
+            import_line='import { projectTestMenu, projectPreview, MENU_TEST } from "./test-menu-placements";')
+        cases.append(("other-builder", preview, self._menu_binding(
+            extra="export function projectPreview() { return { showTest: true }; }")))
+        self._assert_wrapper(cases, credited=False)
+
+    def test_menu_object_names_its_entry_in_placement_id_only(self):
+        dom = '"data-ui-placement": MENU_TEST,'
+        objects = {
+            "unlisted-id": self._menu_object().replace("placementId: MENU_TEST,", dom + ' placementId: "unlisted",'),
+            "missing-id": self._menu_object().replace("placementId: MENU_TEST,", dom),
+            "both": self._menu_object().replace("placementId: MENU_TEST,", dom + " placementId: MENU_TEST,"),
+        }
+        self._assert_wrapper([(name, self._menu_host(self._spread("projected.showTest", item)), None)
+                              for name, item in objects.items()], credited=False)
+        pushed = self._menu_host(f"const items = []; if (projected.showTest) items.push({objects['unlisted-id']});")
+        self.assertTrue(self._menu_failures(pushed))
+
+    def test_uncredited_mount_still_occupies_its_entry(self):
+        item = self._menu_object(key="old")
+        spread = "items.push(" + self._spread("projected.showTest", self._menu_object())[len("const items = ["):-2] + ");"
+        renamed = 'import { projectTestMenu, MENU_TEST, MENU_TEST as RENAMED } from "./test-menu-placements";'
+        self.assertEqual(self._menu_failures(self._menu_host("const items = []; " + spread)), [])
+        self._assert_wrapper([(name, self._menu_host("const items = []; " + old + " " + spread, import_line=line), None)
+                              for name, old, line in (
+            ("strict-true", f"if (projected.showTest === true) items.push({item});", None),
+            ("alias", f"const copy = projected; if (copy.showTest) items.push({item});", None),
+            ("bracket", f'if (projected.visibility[MENU_TEST] !== "hidden") items.push({item});', None),
+            ("ungated", f"items.push({item});", None),
+            ("string-id", f"items.push({item.replace('MENU_TEST', chr(34) + self.MENU_ENTRY + chr(34))});", None),
+            ("renamed-import", f"items.push({item.replace('MENU_TEST', 'RENAMED')});", renamed),
+            ("jsx-string-id", f'log(<button data-ui-placement="{self.MENU_ENTRY}" onClick={{run}} />);', None),
+        )], credited=False)
+
+    def test_select_occupies_its_entry_once_however_many_options_it_has(self):
+        def host(const, body=""):
+            return self._menu_host(
+                f"const picker = projected.{'showTest' if const == 'MENU_TEST' else 'showOther'} && "
+                f"<select data-ui-placement={{{const}}} onChange={{pick}}>"
+                '<option value="">None</option><option value="all">All</option>'
+                "{rows.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}</select>;\n" + body)
+        spread = self._spread("projected.showTest", self._menu_object())
+        self.assertEqual(self._menu_failures(host("MENU_TEST")), [])
+        self._assert_wrapper([("other-entry", host("MENU_OTHER", spread), None),
+                              ("no-select", self._menu_host(spread), None)], credited=True)
+        self._assert_wrapper([
+            ("same-entry", host("MENU_TEST", spread), None),
+            ("string-id", host("MENU_TEST", spread).replace(
+                "data-ui-placement={MENU_TEST}", f'data-ui-placement="{self.MENU_ENTRY}"'), None)], credited=False)
+
+    def test_menu_spread_with_an_uncredited_object_is_still_reported(self):
+        mixed = self._menu_host(
+            'const items = [...(projected.showTest ? ['
+            + self._menu_object()
+            + ', { key: "plain", label: "Plain", onSelect: () => {} }] : [])];')
+        failures = self._menu_failures(mixed)
+        # The spread wrapper and the key-only object are both findings; the registered
+        # object inside the same spread is credited.
+        self.assertEqual(len(failures), 2, failures)
+        self.assertTrue(any("permanent item items" in item for item in failures), failures)
+        self.assertTrue(any("key=plain" in item for item in failures), failures)
+
+    def test_menu_key_only_and_unregistered_entries_are_reported(self):
+        key_only = self._menu_host(
+            'const items = [{ key: "only", label: "Only", onSelect: () => {} }];')
+        self.assertTrue(self._menu_failures(key_only))
+        unregistered = self._menu_host(
+            self._spread("projected.showTest", self._menu_object()))
+        self.assertTrue(self._menu_failures(unregistered, facts=self._menu_facts(entries=())))
+
+    def test_menu_duplicate_identical_push_mount_still_fails(self):
+        obj = self._menu_object()
+        host = self._menu_host(
+            'const items = [];\nif (projected.showTest) {\n'
+            f'  items.push({obj});\n  items.push({obj});\n}}')
+        failures = self._menu_failures(host)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("action id=" + self.MENU_ENTRY, failures[0], failures)
+
+    def test_menu_projection_credit_rejects_bad_binding_gate_host_and_alias(self):
+        obj = self._menu_object()
+        cases = {
+            "borrowed-dot-gate": self._menu_host(
+                'const items = [];\nif (projected.showOther) {\n'
+                f'  items.push({obj});\n}}'),
+            "binding-not-hidden": self._menu_host(
+                self._spread("projected.showTest", obj)),
+            "host-not-registered": self._menu_host(
+                self._spread("projected.showTest", obj)),
+            "negated-dot-gate": self._menu_host(
+                'const items = [];\nif (!projected.showTest) {\n'
+                f'  items.push({obj});\n}}'),
+            "no-condition": self._menu_host(
+                f'const items = [];\nitems.push({obj});'),
+            "missing-import": self._menu_host(
+                self._spread("projected.showTest", obj),
+                import_line='import { projectTestMenu } from "./test-menu-placements";'),
+            "missing-binding-module": self._menu_host(
+                self._spread("projected.showTest", obj),
+                import_line='import { projectTestMenu, MENU_TEST } from "./missing-menu-placements";'),
+            "renamed-import": self._menu_host(
+                self._spread("projected.showTest", obj),
+                import_line='import { projectTestMenu, MENU_OTHER as MENU_TEST } from "./test-menu-placements";'),
+            "shadowed-constant": self._menu_host(
+                self._spread("projected.showTest", obj),
+                init='const projected = projectTestMenu(undefined, "regular");'
+                     ' const MENU_TEST = "core/agents.row-missing";'),
+        }
+        facts = self._menu_facts()
+        for name, host in cases.items():
+            with self.subTest(shape=name):
+                if name == "binding-not-hidden":
+                    binding = self._menu_binding(test_default="more")
+                    failures = self._menu_failures(host, binding=binding, facts=facts)
+                elif name == "host-not-registered":
+                    failures = self._menu_failures(
+                        host, facts=self._menu_facts(host="web/src/views/OtherHost.tsx"))
+                elif name == "missing-binding-module":
+                    failures = self._menu_failures(host, binding="export {};")
+                else:
+                    failures = self._menu_failures(host, facts=facts)
+                self.assertTrue(failures, name)
+
+    def test_sidebar_display_menu_path_is_not_filename_special_cased(self):
+        # The builder is generic; the real SidebarDisplayMenus host is not in the
+        # registry migratedHosts, so it must not be accepted by path name alone.
+        host = self._menu_host(self._spread("projected.showTest", self._menu_object()))
+        failures = self._menu_failures(
+            host, host_path=self.MENU_SIDEBAR_HOST, facts=self._menu_facts(host=self.MENU_HOST))
+        self.assertTrue(failures, failures)
+
     def test_component_with_only_atomic_actions_is_not_a_new_control(self):
         catalog = slots.local()
         owners = guard.discovery.Ownership("")
@@ -2007,7 +2892,10 @@ export function TypeSelect({ types, value, onChange }) {
                 entries, filters = guard.page_entries({path: source}, self.parse, owners, catalog)
                 surfaces = {entry.surface for entry in entries}
                 # Message renderers can compose content without owning an action. Require a real JSX mount.
-                mounts = {e["owner"] for e in self.parse(path, source)["entries"] if e["kind"] == "mount"}
+                parsed_entries = self.parse(path, source)["entries"]
+                mounts = {e["owner"] for e in parsed_entries if e["kind"] == "mount"} | {
+                    e["local"] for e in parsed_entries if e["kind"] == "mount" and e.get("local")
+                }
                 for name in set.union(*roles.values()):
                     if (path, name) in RETIRED_COMPOSER_ESSENTIALS:
                         # The parser intentionally retired this essential pin before the catalog
@@ -2026,6 +2914,13 @@ export function TypeSelect({ types, value, onChange }) {
                     elif name in root.get("bindings", ()):
                         self.assertTrue(any(e.identity == name and e.registered and "root-overlays" in e.surface
                                             for e in entries), name)
+                    elif name in root.get("containers", ()):
+                        location = catalog.location(path, name)
+                        self.assertTrue(
+                            location in surfaces
+                            or any("root-overlays" in e.surface for e in entries),
+                            f"{location} not live in {surfaces}",
+                        )
                     elif name in catalog.essential_controls.get(path, {}):
                         self.assertTrue(any(value.startswith(name + ":essential ") for _, value in filters), name)
                     elif name in catalog.composer_hosts.get(path, ()) and len(catalog.locations[path, name]) == 1:
@@ -2033,9 +2928,26 @@ export function TypeSelect({ types, value, onChange }) {
                                         any(value.startswith(name + ":") for _, value in filters), name)
                     elif name in catalog.message_hosts.get(path, ()):
                         self.assertIn(name, mounts)
-                    elif path in (chat_path("message-action-model.ts"), chat_path("message-display-mode.ts"), "web/src/lib/turns.ts"):
+                    elif path in (
+                        chat_path("message-action-model.ts"),
+                        chat_path("message-display-mode.ts"),
+                        "web/src/lib/turns.ts",
+                    ):
                         # A projection can own an authorization check without rendering a control.
                         self.assertTrue(any(value.startswith(name + ":") for _, value in filters), name)
+                    elif path in (
+                        "web/src/lib/extension-conversation-placement.ts",
+                        "web/src/lib/labs-extension-conversation.ts",
+                        "web/src/views/link/link-routing-placements.ts",
+                    ):
+                        # Placement/Labs configuration sources export typed hooks/sources used by host views
+                        # without rendering JSX directly.
+                        self.assertRegex(source, rf"\bexport\s+(?:const|function)\s+{re.escape(name)}\b")
+                    elif path == "web/src/views/extensions/ExtensionSlots.tsx" and name in (
+                        "conversationBindingReady",
+                        "discussionPlacement",
+                    ):
+                        self.assertTrue(binding_anchor_is_live(source, name), name)
                     else:
                         location = catalog.location(path, name)
                         if (location not in surfaces
@@ -2472,8 +3384,8 @@ function Progress({ tasks }) {
         # from the same snapshot and both modules are part of the real header reachability graph (#34453).
         # MessageActions lazy-mounts MessageOutlineSlot the same way, once its placement is visible (#39086).
         lazy_sources = {CHAT + "SwarmBoardSlot.tsx", CHAT + "SwarmBoardBar.tsx", CHAT + "MessageOutlineSlot.tsx"}
-        # The Composer slot renderer also reaches the statically imported dictation control.
-        slot_sources = {CHAT + "ComposerDictation.tsx"}
+        # The Composer slot renderer reaches the dictation control and its local chunk error boundary.
+        slot_sources = {CHAT + "ComposerDictation.tsx", "web/src/views/LazyPart.tsx"}
         self.assertEqual(loaded - set(WEB["builders"]["callers"]) - {HOST, BINDING, guard.parity.WEB},
                          WEB["bindings"]["renderers"].keys() | set(WEB["bindings"]["children"]) |
                          WEB["builders"]["arrays"].keys() |

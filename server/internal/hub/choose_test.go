@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,7 +63,7 @@ func TestChooseValidation(t *testing.T) {
 	withBody := chooseCard("with-body", false)
 	withBody.Questions[0].Body = "Read the draft first."
 	reportInteraction(t, h, withBody)
-	rev, multiRev := askRev(one.Questions[0]), askRev(many.Questions[0])
+	rev, multiRev := pushburst.AskRev(one.Questions[0]), pushburst.AskRev(many.Questions[0])
 	mux := h.routes()
 	for _, tc := range []struct {
 		name, id, body string
@@ -125,7 +126,7 @@ func TestChooseAnswersAndReceipts(t *testing.T) {
 		}
 		card := chooseCard(id, multi)
 		reportInteraction(t, h, card)
-		body := `{` + picks + `,"rev":"` + askRev(card.Questions[0]) + `","client_id":"tap-` + id + `"}`
+		body := `{` + picks + `,"rev":"` + pushburst.AskRev(card.Questions[0]) + `","client_id":"tap-` + id + `"}`
 		code, out := chooseRequest(t, mux, h.cfg.Token, id, body, "en", "")
 		if code != 200 || out["ok"] != true {
 			t.Fatalf("choose: %d %v", code, out)
@@ -156,7 +157,7 @@ func TestChooseAnswersAndReceipts(t *testing.T) {
 	}
 	card := chooseCard("header", false)
 	reportInteraction(t, h, card)
-	body := `{"option":1,"rev":"` + askRev(card.Questions[0]) + `"}`
+	body := `{"option":1,"rev":"` + pushburst.AskRev(card.Questions[0]) + `"}`
 	for range 2 {
 		if code, out := chooseRequest(t, mux, h.cfg.Token, card.ID, body, "en", "00000000-0000-4000-8000-000000000051"); code != 200 || out["ok"] != true {
 			t.Fatalf("header receipt: %d %v", code, out)
@@ -173,7 +174,7 @@ func TestChooseOfflineRetryAndEndedSnapshot(t *testing.T) {
 	h.store = store
 	card := chooseCard("one", false)
 	reportInteraction(t, h, card)
-	body := `{"option":0,"rev":"` + askRev(card.Questions[0]) + `","client_id":"tap-offline"}`
+	body := `{"option":0,"rev":"` + pushburst.AskRev(card.Questions[0]) + `","client_id":"tap-offline"}`
 	mux := h.routes()
 	if code, out := chooseRequest(t, mux, h.cfg.Token, card.ID, body, "en", ""); code != 503 || out["code"] != assistantwire.CodeAssistantOffline {
 		t.Fatalf("offline: %d %v", code, out)
@@ -219,7 +220,7 @@ func TestChooseAuthentication(t *testing.T) {
 	manager.mu.Unlock()
 	card := chooseCard("one", false)
 	reportInteraction(t, h, card)
-	body := `{"option":0,"rev":"` + askRev(card.Questions[0]) + `"}`
+	body := `{"option":0,"rev":"` + pushburst.AskRev(card.Questions[0]) + `"}`
 	mux := h.routes()
 	if code, out := chooseRequest(t, mux, "jd_invalid", card.ID, body, "en", ""); code != 401 || calls.Load() != 0 {
 		t.Fatalf("unauthorized: %d %v", code, out)
@@ -254,7 +255,7 @@ func TestChooseDroppedReplyKeepsReceipt(t *testing.T) {
 	}()
 	card := chooseCard("uncertain", false)
 	reportInteraction(t, h, card)
-	body := `{"option":0,"rev":"` + askRev(card.Questions[0]) + `","client_id":"tap-uncertain"}`
+	body := `{"option":0,"rev":"` + pushburst.AskRev(card.Questions[0]) + `","client_id":"tap-uncertain"}`
 	mux := h.routes()
 	if code, out := chooseRequest(t, mux, h.cfg.Token, card.ID, body, "en", ""); code != 502 || out["code"] != assistantwire.CodeAssistantInDoubt || out["delivered"] != "unknown" {
 		t.Fatalf("dropped response: %d %v", code, out)

@@ -13,15 +13,35 @@ import (
 // Antigravity proxy's historical dispatch name, accepted as an input alias and
 // still seen in older transcripts and runtime events.
 const (
-	FoldCallTool  = "persona_tool_call"
-	FoldCallAlias = "persona_call"
+	FoldSearchTool = "persona_tools_search"
+	FoldCallTool   = "persona_tool_call"
+	FoldCallAlias  = "persona_call"
 )
 
-// FoldAliasEnv is the process environment marker the node injects into a legacy
+// FoldAliasEnv is the process environment marker older nodes inject into a legacy
 // alias MCP registration. A personad mcp process started with
 // PERSONA_MCP_ALIAS=1 advertises exactly the two fold meta-tools instead of
 // duplicating the whole permitted catalog under the old namespace.
 const FoldAliasEnv = "PERSONA_MCP_ALIAS"
+
+// These read tools return a JSON page whose continuation belongs to the entire
+// page. Keep the declarations local so direct calls also work before tools/list
+// and with older nodes that only advertise an input schema.
+var mcpJSONPageTools = map[string]bool{
+	"health_devices_query":   true,
+	"health_tell_list":       true,
+	"health_workout_receipt": true,
+	"owner_messages":         true,
+	"phone_health_samples":   true,
+	"phone_photos_recent":    true,
+	"repositories_list":      true,
+	"task_list":              true,
+}
+
+// MCPRequiresWholeJSONPage reports whether a resolved tool name opts out of text splicing.
+func MCPRequiresWholeJSONPage(name string) bool {
+	return mcpJSONPageTools[name]
+}
 
 // EnvironmentMap mirrors only the process-owned values supplied by the caller.
 // Canonical presence wins over a legacy alias, even for an empty value.
@@ -40,56 +60,11 @@ func EnvironmentMap(input map[string]string) map[string]string {
 	return out
 }
 
-// AddMCPAliases registers the built-in handler under both namespaces. The legacy
-// alias entry is a cloned registration carrying FoldAliasEnv=1, so its process
-// advertises only the two fold meta-tools; extension namespaces are not
-// cloned, and their permission scopes never change.
-func AddMCPAliases(servers map[string]any) map[string]any {
-	return MCPRegistrationServers(servers, true)
-}
-
-// MCPRegistrationServers prepares the built-in handler for a new process. Legacy
-// peers retain the alias; negotiated assistant starts, including resumes, use only
-// Persona. Extension namespaces and their permission scopes never change.
-//
-// In legacy mode the alias entry is a cloned registration whose environment
-// carries FoldAliasEnv=1: the alias's personad mcp then advertises only
-// the two fold meta-tools, so the old namespace no longer duplicates the full
-// tool catalog. The canonical persona entry is never marked, and the two entries
-// never share a mutable environment map.
-func MCPRegistrationServers(servers map[string]any, legacy bool) map[string]any {
-	if servers == nil {
-		return nil
-	}
-	builtin := servers["persona"]
-	if builtin == nil {
-		if !legacy {
-			delete(servers, MCPServer)
-		}
-		return servers
-	}
-	config, ok := builtin.(map[string]any)
-	if !ok {
-		if legacy {
-			servers[MCPServer] = builtin
-		} else {
-			delete(servers, MCPServer)
-		}
-		return servers
-	}
-	normalizeRegistrationEnv(config)
-	if legacy {
-		servers[MCPServer] = foldAliasServerConfig(config)
-	} else {
-		delete(servers, MCPServer)
-	}
-	return servers
-}
-
-// normalizeRegistrationEnv mirrors canonical and pre-rename environment names on the
-// built-in registration's env map, accepting both map[string]string and the
-// generic map[string]any form produced by JSON-decoded configurations.
-func normalizeRegistrationEnv(config map[string]any) {
+// MCPRegistrationServers keeps the built-in registration and its environment
+// consistent across launches. Extension registrations keep their own scopes.
+func MCPRegistrationServers(servers map[string]any) map[string]any {
+	delete(servers, MCPServer)
+	config, _ := servers["persona"].(map[string]any)
 	switch env := config["env"].(type) {
 	case map[string]string:
 		config["env"] = EnvironmentMap(env)
@@ -110,52 +85,23 @@ func normalizeRegistrationEnv(config map[string]any) {
 		}
 		config["env"] = outEnv
 	}
+	return servers
 }
 
-// foldAliasServerConfig clones a normalized MCP server config and adds the
-// PERSONA_MCP_ALIAS=1 marker to its environment without touching the canonical
-// entry's maps.
-func foldAliasServerConfig(config map[string]any) map[string]any {
-	alias := make(map[string]any, len(config)+1)
-	for k, v := range config {
-		alias[k] = v
-	}
-	switch env := config["env"].(type) {
-	case map[string]string:
-		env2 := make(map[string]string, len(env)+1)
-		for k, v := range env {
-			env2[k] = v
-		}
-		env2[FoldAliasEnv] = "1"
-		alias["env"] = env2
-	case map[string]any:
-		env2 := make(map[string]any, len(env)+1)
-		for k, v := range env {
-			env2[k] = v
-		}
-		env2[FoldAliasEnv] = "1"
-		alias["env"] = env2
-	default:
-		alias["env"] = map[string]string{FoldAliasEnv: "1"}
-	}
-	return alias
-}
-
-// MCPToolNames recognizes both namespaces in historical transcripts, regardless
-// of which names a newly started process registers or permits.
+// MCPToolNames recognizes both namespaces in historical transcripts.
 func MCPToolNames(tools []string) []string {
-	return MCPAllowedToolNames(tools, true)
-}
-
-// MCPAllowedToolNames returns exactly the tool names permitted by the process's
-// registration policy. Use MCPToolNames instead when reading historical calls.
-func MCPAllowedToolNames(tools []string, legacy bool) []string {
 	out := make([]string, 0, len(tools)*2)
 	for _, name := range tools {
-		out = append(out, "mcp__persona__"+name)
-		if legacy {
-			out = append(out, "mcp__"+MCPServer+"__"+name)
-		}
+		out = append(out, "mcp__persona__"+name, "mcp__"+MCPServer+"__"+name)
+	}
+	return out
+}
+
+// MCPAllowedToolNames qualifies the exact grants for a new process.
+func MCPAllowedToolNames(tools []string) []string {
+	out := make([]string, len(tools))
+	for i, name := range tools {
+		out[i] = "mcp__persona__" + name
 	}
 	return out
 }
@@ -206,33 +152,6 @@ func MCPToolIdentity(name string) string {
 		return tool
 	}
 	return Tool(name)
-}
-
-func CodexMCPAliases(args []string) []string {
-	out := append([]string(nil), args...)
-	hasConfig := func(target string) bool {
-		for i := 0; i+1 < len(out); i++ {
-			if out[i] == "-c" {
-				if out[i+1] == target {
-					return true
-				}
-				i++
-			}
-		}
-		return false
-	}
-	for i := 0; i+1 < len(args); i++ {
-		if args[i] == "-c" {
-			if strings.HasPrefix(args[i+1], "mcp_servers.persona.") {
-				alias := strings.Replace(args[i+1], "mcp_servers.persona.", "mcp_servers."+MCPServer+".", 1)
-				if !hasConfig(alias) {
-					out = append(out, "-c", alias)
-				}
-			}
-			i++
-		}
-	}
-	return out
 }
 
 // foldMetaBare strips any Persona MCP namespace qualification from a tool name

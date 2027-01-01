@@ -1,5 +1,6 @@
 import SwiftUI
 import PersonaWire
+import PersonaExtensionWire
 
 /// Concurrent multi-source conversation store for all enabled `contributes.messaging` sources on a hub.
 /// Each source keeps its own pagination cursor, pinned snapshot, and error state; failed refreshes retain the last
@@ -12,6 +13,7 @@ final class MessagingMultiSourceModel {
         var conversations: [LarkConversation] = []
         var pinned: [LarkConversation] = []
         var nextCursor: String?
+        var pager = CursorPager()
         var loadedPages = 1
         var failed = false
         var pageFailed = false
@@ -21,6 +23,7 @@ final class MessagingMultiSourceModel {
     private nonisolated struct RefreshPayload: Sendable {
         let conversations: [LarkConversation]
         let nextCursor: String?
+        let pager: CursorPager
         let loadedPages: Int
         let pinned: [LarkConversation]?
     }
@@ -130,17 +133,27 @@ final class MessagingMultiSourceModel {
                         do {
                             var rows: [LarkConversation] = []
                             var seenKeys = Set<String>()
-                            var seenCursors = Set<String>()
+                            var pager = CursorPager(maxPages: targetPages)
                             var cursor: String?
-                            var fetchedPages = 0
-                            repeat {
+                            var nextCursorAfterTarget: String?
+                            while true {
                                 let page = try await api.messagingConversations(source.id, cursor: cursor, pinned: false)
                                 for item in stamp(page.conversations) where seenKeys.insert(item.key).inserted {
                                     rows.append(item)
                                 }
-                                fetchedPages += 1
-                                cursor = page.nextCursor.flatMap { $0.isEmpty || !seenCursors.insert($0).inserted ? nil : $0 }
-                            } while cursor != nil && fetchedPages < targetPages
+                                switch pager.advance(nextCursor: page.nextCursor) {
+                                case .next(let next):
+                                    cursor = next
+                                case .pageLimitReached:
+                                    nextCursorAfterTarget = CursorPager.normalize(page.nextCursor)
+                                    cursor = nil
+                                case .finished, .cycle:
+                                    nextCursorAfterTarget = nil
+                                    cursor = nil
+                                }
+                                if cursor == nil { break }
+                            }
+                            let fetchedPages = pager.pagesLoaded
 
                             let pinnedList: [LarkConversation]?
                             if caps.hasPinned {
@@ -155,7 +168,8 @@ final class MessagingMultiSourceModel {
                             }
                             return .success(RefreshPayload(
                                 conversations: rows,
-                                nextCursor: cursor,
+                                nextCursor: nextCursorAfterTarget,
+                                pager: pager,
                                 loadedPages: fetchedPages,
                                 pinned: pinnedList
                             ))
@@ -180,6 +194,7 @@ final class MessagingMultiSourceModel {
             case .success(let payload):
                 bucket.conversations = payload.conversations
                 bucket.nextCursor = payload.nextCursor
+                bucket.pager = payload.pager
                 bucket.loadedPages = max(1, payload.loadedPages)
                 if let pins = payload.pinned {
                     bucket.pinned = pins
@@ -233,8 +248,8 @@ final class MessagingMultiSourceModel {
                                 if let stampAccountName { copy.accountName = stampAccountName }
                                 return copy
                             }
-                            let cleanNext = page.nextCursor.flatMap { $0.isEmpty || $0 == cursor ? nil : $0 }
-                            return .success((stamped, cleanNext))
+                            let cleanNext = CursorPager.normalize(page.nextCursor)
+                            return .success((stamped, cleanNext == cursor ? nil : cleanNext))
                         } catch {
                             return .failure(error)
                         }
@@ -259,7 +274,14 @@ final class MessagingMultiSourceModel {
                 for item in items where seen.insert(item.key).inserted {
                     bucket.conversations.append(item)
                 }
-                bucket.nextCursor = next
+                if let current = bucket.nextCursor {
+                    bucket.pager.markVisited(current)
+                }
+                if let next, !bucket.pager.hasVisited(next) {
+                    bucket.nextCursor = next
+                } else {
+                    bucket.nextCursor = nil
+                }
                 bucket.loadedPages += 1
                 bucket.pageFailed = false
             case .failure:
@@ -565,7 +587,7 @@ private struct LarkConversationsPage: View {
                         ForEach(rows) { row in
                             feedLink(row)
                                 .id(row.id)
-                                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { scroll.reader.row(row.id, top: $0) }
+                                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY.rounded() } action: { scroll.reader.row(row.id, top: $0) } // perf-ok: quantized single-axis Y into unobserved ReaderAnchor; List rows cannot resolve a named space (#5438)
                                 .onDisappear { scroll.reader.gone(row.id) }
                                 .onScrollVisibilityChange(threshold: 0.01) { visible in
                                     if visible, row.id == prefetch { Task { await moreActive() } }
@@ -689,12 +711,10 @@ private struct LarkConversationsPage: View {
         .onChange(of: shelf.isEmpty) { _, empty in
             if empty { pins = LarkPinnedInteraction(); scroll.resetShelf() }
         }
-        // The Agents and their pins, read again on the hub's `agents` events (PersonalAgentSync).
+        // The Agents and their pins, read again on the hub's `agents` and `agents.prefs` events (PersonalAgentSync).
         .tabActiveTask(id: (model.connection.shown == .online) && mixesAgents) {
             guard mixesAgents, let api = model.hub?.api else { return }
-            async let pinsRead: Void = PersonalAgentPrefsStore.shared.load(api)
-            await agentFeed.watch(api)
-            await pinsRead
+            await agentFeed.watch(api, prefs: .shared)
         }
         .onDisappear { pins.cancelDrag(); store.holdScrolling(false); store.willChange = {} }
         .onChange(of: path.isEmpty, initial: true) { _, root in
@@ -903,7 +923,9 @@ private struct LarkConversationsPage: View {
                     Button(pinned ? String(localized: "lark.agent.unpin", defaultValue: "Unpin", comment: "Messages: unpin a personal AI assistant")
                                   : String(localized: "lark.agent.pin", defaultValue: "Pin", comment: "Messages: pin a personal AI assistant to the shelf"),
                            systemImage: pinned ? Theme.Icon.unpin : Theme.Icon.pin) {
-                        PersonalAgentPrefsStore.shared.update(model.hub?.api) { $0.togglePin(s.id) }
+                        PersonalAgentPrefsStore.shared.update(model.hub?.api, { $0.togglePin(s.id) }) { message in
+                            model.toast = Toast(String(localized: "Couldn't save: \(message)"), style: .error)
+                        }
                     }
                 }
         case .coding(let s):

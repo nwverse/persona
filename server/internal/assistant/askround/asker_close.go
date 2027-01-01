@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // This file is the asking conversation's side of #18759, as pure decisions over values the root reads: which question
@@ -181,7 +182,7 @@ func ExpiredResolution(ix proto.Interaction, r proto.Resolution, fleetOn bool, n
 // interaction's history says ("expired", "resolved", "dismissed", "cancelled": fleet_ix_own.go), "" when it says
 // nothing yet; with no history, its time being up says it.
 func QuestionExpired(ix proto.Interaction, outcome string, now time.Time) bool {
-	if ix.ToolName != "ask_user" {
+	if !toolcaps.ForQuestion(ix.ToolName).Ask() {
 		return false
 	}
 	switch outcome {
@@ -257,7 +258,7 @@ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 // conversation (#18759): the record's own book and the to-do's state, the owner's decisions, the asking conversation's
 // relay, and the drop notice the root already knows how to send. Eight methods, all of them things the root does anyway.
 type AskerCloseHost interface {
-	// LookupAskTodo is the record of to-do id (errAcceptStore's kind of error when the book can't be read).
+	// LookupAskTodo is the record of to-do id (acceptance.ErrStore's kind of error when the book can't be read).
 	LookupAskTodo(ctx context.Context, id string) (AskTodo, bool, error)
 	// ClaimAnswer claims to-do id's question for an answer (an asker's close is one); false when it is claimed or over.
 	ClaimAnswer(ctx context.Context, id string) (claimed bool, err error)

@@ -36,7 +36,10 @@ import {
 } from "../views/inbox/inbox-detail-toolbar-placements";
 import {
   projectWebPreviewToolbar,
+  WEB_PREVIEW_COMMENTS,
   WEB_PREVIEW_COPY_LINK,
+  WEB_PREVIEW_OUTLINE,
+  WEB_PREVIEW_RELOAD,
   WEB_PREVIEW_OPEN_TAB,
   WEB_PREVIEW_TOOLBAR_REGION,
 } from "../views/link/web-preview-toolbar-placements";
@@ -49,6 +52,7 @@ import {
   DEVICES_PAIRED_DEVICES,
   DEVICES_SHARE_SETUP,
   DEVICES_VIEW_MODE,
+  DEVICES_WORK_DIR,
   projectDevicesActions,
 } from "../views/machines/devices-actions-placements";
 import {
@@ -264,7 +268,7 @@ describe("Limit-only overflow runtime parity across 10 Web regions", () => {
       DEVICES_CONNECTION_DETAILS,
       DEVICES_PAIRED_DEVICES,
     ]);
-    expect([...res.hidden]).toEqual([DEVICES_LOAD_DEFINITION]);
+    expect([...res.hidden]).toEqual([DEVICES_LOAD_DEFINITION, DEVICES_WORK_DIR]);
     expect(res.limit).toBe(3);
   });
 
@@ -287,7 +291,9 @@ describe("Limit-only overflow runtime parity across 10 Web regions", () => {
   it("core/web-and-document-preview.toolbar keeps defaults and spills overflow on limit-only", () => {
     const res = projectWebPreviewToolbar(makeLimitOnly(WEB_PREVIEW_TOOLBAR_REGION, "web:regular", 0), "regular");
     expect(res.pinned).toEqual([]);
-    expect(res.more).toEqual([WEB_PREVIEW_OPEN_TAB, WEB_PREVIEW_COPY_LINK]);
+    expect(res.more).toEqual([
+      WEB_PREVIEW_OPEN_TAB, WEB_PREVIEW_OUTLINE, WEB_PREVIEW_COMMENTS, WEB_PREVIEW_COPY_LINK, WEB_PREVIEW_RELOAD,
+    ]);
     expect(res.hidden.size).toBe(0);
     expect(res.limit).toBe(0);
   });

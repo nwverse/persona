@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -219,6 +220,18 @@ func IsReleasedReadonlyStageCandidate(p *assistantwire.RolePipeline, machine, se
 	return false
 }
 
+// SameStagePath reports whether two stage working directories refer to the same
+// directory in their node's path syntax, normalizing Windows verbatim prefixes,
+// slash direction, trailing separators, and case.
+func SameStagePath(a, b string) bool {
+	a = localpath.StripWinExtendedPath(strings.TrimSpace(a))
+	b = localpath.StripWinExtendedPath(strings.TrimSpace(b))
+	if a == "" || b == "" {
+		return false
+	}
+	return proto.NodeKey(a) == proto.NodeKey(b)
+}
+
 // LiveStageSession is the newest recorded stage session for the Agent currently linked to the to-do, or a synthetic
 // one from the link itself when that session predates stage-session recording.
 func LiveStageSession(p *assistantwire.RolePipeline, machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID, agent, cwd string) assistantwire.RolePipelineStageSession {
@@ -226,7 +239,7 @@ func LiveStageSession(p *assistantwire.RolePipeline, machine assistantwire.RoleP
 		for i := len(p.StageSessions) - 1; i >= 0; i-- {
 			ss := p.StageSessions[i]
 			if ss.MachineID == machine && ss.SessionID == session {
-				if cwd != "" && ss.Cwd != cwd {
+				if cwd != "" && !SameStagePath(ss.Cwd, cwd) {
 					ss.Cwd, ss.Worktree = cwd, false
 				}
 				return ss
@@ -239,10 +252,15 @@ func LiveStageSession(p *assistantwire.RolePipeline, machine assistantwire.RoleP
 // WriterFor returns only the latest writer of this checkout. An older assignment
 // cannot authorize work on a replacement machine or in a different directory.
 func WriterFor(p *assistantwire.RolePipeline, ref assistantwire.RolePipelineStageSession) (assistantwire.RolePipelineStageSession, bool) {
+	ss, found := latestWriter(p)
+	return ss, found && ss.MachineID == ref.MachineID && SameStagePath(ss.Cwd, ref.Cwd)
+}
+
+func latestWriter(p *assistantwire.RolePipeline) (assistantwire.RolePipelineStageSession, bool) {
 	for i := len(p.StageSessions) - 1; i >= 0; i-- {
 		ss := p.StageSessions[i]
 		if !ss.ReadOnly && ss.SessionID != "" {
-			return ss, ss.MachineID == ref.MachineID && ss.Cwd != "" && ss.Cwd == ref.Cwd
+			return ss, true
 		}
 	}
 	return assistantwire.RolePipelineStageSession{}, false
@@ -332,7 +350,7 @@ func StartRequest(spec *assistantwire.RolePipelinePlanSpec, roles []assistantwir
 			stages[i].ReadOnly = true
 		}
 	}
-	return assistantwire.RolePipelineStartRequest{Stages: stages, MaxReworkRounds: spec.MaxReworkRounds}, true
+	return assistantwire.RolePipelineStartRequest{Stages: stages, MaxReworkRounds: spec.MaxReworkRounds, HoldReviews: readonly}, true
 }
 
 // BlocksReview reports whether a running pipeline has not passed its final contract yet, and why. An agent that
@@ -532,8 +550,17 @@ func cmpOr(a, b string) string {
 	return b
 }
 
-// StageMessage renders the compact handoff an advancing stage receives on an existing or newly started Agent.
+// StageMessage renders the compact handoff an advancing stage receives on an existing Agent session.
 func StageMessage(p *assistantwire.RolePipeline, stageIndex int, locale, title, notes string) string {
+	return stageMessage(p, stageIndex, locale, title, notes, false)
+}
+
+// NewSessionStageMessage renders the compact handoff a newly started stage Agent receives.
+func NewSessionStageMessage(p *assistantwire.RolePipeline, stageIndex int, locale, title, notes string) string {
+	return stageMessage(p, stageIndex, locale, title, notes, true)
+}
+
+func stageMessage(p *assistantwire.RolePipeline, stageIndex int, locale, title, notes string, newSession bool) string {
 	if p == nil || stageIndex < 0 || stageIndex >= len(p.Stages) {
 		return ""
 	}
@@ -545,7 +572,8 @@ func StageMessage(p *assistantwire.RolePipeline, stageIndex int, locale, title, 
 	}
 	prompt := prompts.RoleStagePrompt{
 		Language: language, Index: stageIndex + 1, Total: len(p.Stages), Role: string(stage.Role), Kind: string(stage.Kind),
-		Prompt: stage.Prompt, Commit: stage.Contract.Commit, Artifact: stage.Contract.Artifact, Verdict: stage.Contract.Verdict,
+		NewSession: newSession,
+		Prompt:     stage.Prompt, Commit: stage.Contract.Commit, Artifact: stage.Contract.Artifact, Verdict: stage.Contract.Verdict,
 	}
 	if rework != nil {
 		prompt.Rework, prompt.Round, prompt.Findings, prompt.Head = true, rework.Round, formatReworkFindings(rework.Findings), rework.Head
@@ -756,6 +784,10 @@ func OutcomeFor(decision assistantwire.RolePipelineDecision, seatRole assistantw
 	case decision.WaitReview:
 		out.WaitReview = true
 		out.Note = "Collaboration pipeline: the final stage passed. The task is now in pending review; the supervisor reviews it with task_review."
+	case decision.Withheld && !decision.Rework:
+		// Its supervisor gets the stage with the reason and this opinion (handOverNotStarted).
+		out.Intermediate = true
+		out.Note = "Collaboration pipeline: your opinion is recorded, but " + decision.Reason + ". Leave the checkout as it is: do not reset, clean or commit anything. The supervisor takes it from here."
 	case decision.State == assistantwire.RolePipelineNeedsUser:
 		out.NeedsUser = true
 		out.Note = "Collaboration pipeline: it now needs the user (" + decision.Reason + ")."
@@ -770,6 +802,9 @@ func OutcomeFor(decision assistantwire.RolePipelineDecision, seatRole assistantw
 		out.Note = fmt.Sprintf("Collaboration pipeline: stage accepted; stage %d is next.", decision.NextStage+1)
 	default:
 		out.Note = "Collaboration pipeline: recorded."
+	}
+	if decision.CheckoutNote != "" {
+		out.Note += " About the checkout: " + decision.CheckoutNote + "."
 	}
 	return out
 }
@@ -833,7 +868,7 @@ func WriterMode(r assistantwire.ResolvedLaunchWire) string {
 func HandoffDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipelineStage, prev assistantwire.RolePipelineStageSession, confirmed, planCap string, lookup func(machine, session string) (assistantwire.ResolvedLaunchWire, bool), observedMode ...func(machine, session string) string) (assistantwire.LaunchDraftInput, assistantwire.RolePipelineStageSession, bool) {
 	launchFor := func(ss assistantwire.RolePipelineStageSession) assistantwire.ResolvedLaunchWire {
 		r, ok := lookup(string(ss.MachineID), string(ss.SessionID))
-		if !ok || r.Todo != string(p.TodoID) || string(r.Machine) != string(ss.MachineID) || ss.Cwd == "" || r.Workdir != ss.Cwd {
+		if !ok || r.Todo != string(p.TodoID) || string(r.Machine) != string(ss.MachineID) || !SameStagePath(r.Workdir, ss.Cwd) {
 			return assistantwire.ResolvedLaunchWire{}
 		}
 		return r
@@ -896,6 +931,7 @@ func WorkerDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipeline
 	d := assistantwire.LaunchDraftInput{Machine: machine, Workdir: cwd, Preset: string(stage.Role), Todo: string(p.TodoID), ReadonlyWork: stage.ReadOnly}
 	if stage.ReadOnly {
 		d.Capability, d.LegacyPermissionMode = "readonly", "plan"
+		d.PipelineReview = ReviewsOnInstructions(p, stage)
 	}
 	for i := len(p.HotSwaps) - 1; i >= 0; i-- {
 		swap := p.HotSwaps[i]
@@ -915,7 +951,20 @@ func ResolvedStage(stage assistantwire.RolePipelineStage, r assistantwire.Resolv
 	if runtime == "unknown" {
 		runtime = ""
 	}
-	return StageLaunch{Launcher: r.LegacyLauncher, Runtime: runtime, Model: r.EffectiveModel(), Channel: r.Channel, Effort: r.Effort, Speed: r.Speed, ReadOnly: r.Capability == "readonly", Worktree: stage.Worktree}
+	return StageLaunch{Launcher: r.LegacyLauncher, Runtime: runtime, Model: r.EffectiveModel(), Channel: r.Channel, Effort: r.Effort, Speed: r.Speed, ReadOnly: stage.ReadOnly, Worktree: stage.Worktree}
+}
+
+// MayReviewOnInstructions reports whether p's reviews may run on their own Agents' instructions where those cannot be held
+// to read-only. A task that was itself asked to only read keeps the hard guard, also in a document from before it was
+// recorded, which cannot tell why all its stages read.
+func MayReviewOnInstructions(p *assistantwire.RolePipeline) bool {
+	return p != nil && (p.ReviewByInstructions || !PureReadOnly(p))
+}
+
+// ReviewsOnInstructions is MayReviewOnInstructions for one stage: only reviews and verifications do, never other stages
+// that read.
+func ReviewsOnInstructions(p *assistantwire.RolePipeline, stage assistantwire.RolePipelineStage) bool {
+	return stage.ReadOnly && stage.Reviews() && MayReviewOnInstructions(p)
 }
 
 // PreviewPlan normalizes a planned task's role pipeline before approval, returning (nil, nil) when
@@ -934,11 +983,13 @@ func PureReadOnly(p *assistantwire.RolePipeline) bool {
 }
 
 // PreviewDirect checks the entire plan before agent_start creates a terminal.
-func PreviewDirect(a *assistantwire.AgentStartInput, roles []assistantwire.CollaborationRole, maxRework int, now time.Time) (*assistantwire.RolePipelineStartRequest, *assistantwire.RolePipeline, error) {
+// trusted is asked whether the caller's reviews may run on instructions alone (TrustsReviews).
+func PreviewDirect(a *assistantwire.AgentStartInput, roles []assistantwire.CollaborationRole, maxRework int, now time.Time, trusted func() bool) (*assistantwire.RolePipelineStartRequest, *assistantwire.RolePipeline, error) {
 	in, ok := StartRequest(a.RolePipeline, roles, dispatchcap.ReadonlyIntent(false, a.PermissionMode, a.Capability))
 	if !ok {
 		return nil, nil, nil
 	}
+	in.HoldReviews = in.HoldReviews || !trusted()
 	preview, err := Normalize("agent-start", a.Prompt, in, maxRework, now, roles)
 	if err != nil {
 		return nil, nil, fmt.Errorf("the role pipeline is not valid; no agent was started: %w", err)

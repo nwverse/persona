@@ -40,8 +40,6 @@ func TestPlacesThatSealAreKnown(t *testing.T) {
 		"internal/extmgr/extension_market_routes.go":                 1, // plugin_markets.token_sealed
 		"internal/extension/registry_settings.go":                    1, // plugin_secrets
 		"internal/extmgr/mailhost/store.go":                          2, // rewrap mail_accounts and mail.microsoft_client for the process pipe and back
-		"extensions/mail/store.go":                                   1, // transport box for accounts, Microsoft settings and sign-in state
-		"extensions/mail/program/box.go":                             1, // AES-GCM with only the derived Mail key
 		"internal/devices/sharing.go":                                2, // its box and sealShareToken: agent_shares.token_sealed
 		// other keys
 		"internal/assistant/knowledge/kb_owner.go": 1, // handles.key's cipher for the owner record
@@ -54,16 +52,16 @@ func TestPlacesThatSealAreKnown(t *testing.T) {
 		"internal/hub/peer_federation.go":                      2, // root federationPort SealKey adapter
 		"internal/hub/devices_service.go":                      1, // the hub's key: the computers' connector credentials
 		"internal/hub/previeworigin/previeworigin.go":          1, // the hub's HKDF-derived session key: self-contained preview session cookies, never stored
-		"internal/hub/artifacts_store.go":                      1, // the hub's key via HKDF ("persona/artifacts/link-seal/v1"): published_artifacts.token_sealed
+		"internal/hub/artifacts/artifacts_store.go":            1, // the hub's key via HKDF ("persona/artifacts/link-seal/v1"): published_artifacts.token_sealed
 		"internal/operations/dr/crypto.go":                     1, // offline PSDR0001 DR archive chunk encryption (AES-256-GCM), never stored in Postgres
-		"internal/hub/push_transport.go":                       1, // a phone's push key (pushcrypto)
+		"internal/hub/push/push_transport.go":                  1, // a phone's push key (pushcrypto)
 		"internal/pushcrypto/pushcrypto.go":                    1, // HPKE to a phone
 		"internal/webpush/webpush.go":                          1, // RFC 8291 to a browser's subscription keys: a message, never stored
 		"internal/proto/secretenv.go":                          1, // HPKE to a node's one-time stage key: a hand-off, never stored
 		"internal/proto/secretstore.go":                        1, // HPKE to the provider node's one-time key: write values, never stored by Persona
 		"internal/relay/relay.go":                              1, // the push relay's grants
 		"internal/modules/screen-share/screenlink/udp_wire.go": 1, // a live screen's UDP packets: keys from the direct route's TLS exporter, never stored
-		"internal/extmgr/browser_cookies_sync.go":              1, // ephemeral per-hub random AES-256-GCM relay key for cross-machine cookie sync, never stored
+		"internal/extmgr/cookiesync/cookiesync.go":             1, // ephemeral per-hub random AES-256-GCM relay key for cross-machine cookie sync, never stored
 	}
 	lineComment := regexp.MustCompile(`(?m)^\s*//.*$`) // comments may name them freely
 	seal := regexp.MustCompile(`\.Seal\(|[sS]ealKey\(|\.encrypt\(|SealWith(AAD)?\(|secretkey\.New`)

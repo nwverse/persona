@@ -20,6 +20,10 @@ import (
 
 // ---- checking ----
 
+// allowAgyEarlyProbeKey preserves the node-reconnect lifecycle exception: a reconnect may verify a possibly
+// changed account before the ordinary model reset deadline. User-initiated whole-channel retests do not set it.
+type allowAgyEarlyProbeKey struct{}
+
 // ProbeLauncherHealth runs launchers.check for launcher on machine; false when the machine could not be asked (no result).
 func (c *Component) ProbeLauncherHealth(ctx context.Context, machine, launcher string, requested ...string) (HealthResult, bool) {
 	if proto.IsExternalLauncher(launcher) || c.LauncherScopeErr(ctx, machine, launcher) != nil {
@@ -35,8 +39,26 @@ func (c *Component) ProbeLauncherHealth(ctx context.Context, machine, launcher s
 	if len(requested) > 0 && requested[0] != "" {
 		params["model"] = requested[0]
 	} else if observed.AgyQuota() {
-		if model, _ := observed.AgyQuotaProbe(time.Now()); model != "" {
-			params["model"] = model
+		if model, due := observed.AgyQuotaProbe(time.Now()); model != "" {
+			switch {
+			case due || ctx.Value(allowAgyEarlyProbeKey{}) == true:
+				params["model"] = model
+			default:
+				observed = c.refreshAgyAccountBeforeQuotaDeferral(ctx, machine, launcher, observed)
+				if !observed.AgyQuota() || observed.State == HealthOK {
+					// The fresh launcher listing found an account switch and dropped the old account's limits.
+					// Probe the channel normally so the new account can recover immediately.
+					break
+				}
+				if safe := c.agyUnaffectedProbeModel(ctx, machine, launcher, observed); safe != "" {
+					params["model"] = safe
+				} else {
+					// A whole-channel retest must not spend the limited model's request before its reset and count
+					// the inevitable 429 as another channel failure. Explicit model probes and the quota route do
+					// not take this branch. RecordHealth preserves the observed evidence for this no-request result.
+					return HealthResult{quotaDeferred: true, Observed: &observed, Model: observed.Model, Agent: observed.Agent}, true
+				}
+			}
 		}
 	} else if observed.Kind == ErrKindUsageLimit && observed.Unusable() {
 		if models := observed.LimitFamilies(); len(models) > 0 {
@@ -63,6 +85,22 @@ func (c *Component) ProbeLauncherHealth(ctx context.Context, machine, launcher s
 		res.QuotaScope = c.probeFallbackQuotaScope(ctx, machine, launcher, observedScope)
 	}
 	return HealthResult{Ok: res.OK, NotLoggedIn: res.NotLoggedIn, quotaRefreshed: res.QuotaRefreshed, Agent: res.Agent, Model: res.Model, Scope: res.QuotaScope, Millis: res.Millis, Err: res.Error, Source: HealthSourceCheck, Observed: &observed}, true
+}
+
+// refreshAgyAccountBeforeQuotaDeferral pays for one zero-model launcher-list read before a whole-channel retest
+// skips an unexpired limited model. The listing carries the current account scope and runs the existing switch
+// cleanup. A cache/read failure leaves the observed quota record unchanged for the conservative no-probe path.
+func (c *Component) refreshAgyAccountBeforeQuotaDeferral(ctx context.Context, machine, launcher string, observed LauncherHealth) LauncherHealth {
+	if !observed.AgyQuota() || observed.State == HealthOK || proto.IsAgyAccountLauncher(launcher) && launcher != "agy" {
+		return observed
+	}
+	if _, err := c.machineLauncherListing(WithLauncherRefresh(ctx), machine, ""); err != nil {
+		return observed
+	}
+	if current, ok := c.LauncherHealth(ctx, machine, launcher); ok {
+		return current
+	}
+	return observed
 }
 
 // HealthLaunchers are the launchers to check on machine: those it can start (its ~/.zshrc's, the managed ones) and
@@ -363,17 +401,38 @@ func installedRuntimesOn(d assistantwire.Device, list []proto.Launcher) map[stri
 	return out
 }
 
+// A named recovery check may revisit a hidden launcher whose configured start failed.
+// Ordinary checks and automatic repair still use the visible list. Opt-in applies to both.
+func (c *Component) withStartRecovery(ctx context.Context, machine, target string) context.Context {
+	if target != "" && len(c.HiddenLaunchers(ctx)) > 0 {
+		if rec, ok := c.LauncherHealth(ctx, machine, target); ok && rec.Source == HealthSourceStart && rec.Failing() {
+			return withAddedUnhidden(ctx, rec.Launcher)
+		}
+	}
+	return ctx
+}
+
 // CheckMachine checks machine d's launchers that are due (only: one by that name, at once); the records of launchers
 // it no longer has go. It returns the results and the launchers in scope for this check.
 func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cfg HealthConfig, cameOnline bool, only string) ([]LauncherHealth, []string) {
 	// The lists leave out what the settings do not allow. One memo for them and for whether the settings were read: a
 	// launcher that is missing because they were not is not gone.
 	read := WithSettingsMemo(ctx)
-	rules, settingsKnown := c.readDiscoveredRules(read)
-	list, hostRuntime, known, partial, err := c.machineLaunchersOn(read, d.ID, "")
+	// Cleanup needs the full inventory. Hiding a launcher must not erase a start failure
+	// or make the launcher eligible for additional probes and automatic repairs.
+	hidden := c.HiddenLaunchers(read)
+	inventory, hostRuntime, known, partial, err := c.machineLaunchersOn(WithUnhidden(read, hidden...), d.ID, "")
 	if err != nil {
 		c.host.Logf("launcher health: %s: launchers: %v", d.ID, err)
 		return nil, nil
+	}
+	read = c.withStartRecovery(read, d.ID, only)
+	rules, settingsKnown := c.readDiscoveredRules(read)
+	list := inventory
+	if len(rules.hidden) > 0 {
+		list = slices.DeleteFunc(slices.Clone(inventory), func(l proto.Launcher) bool {
+			return l.Source != "persona" && slices.Contains(rules.hidden, l.Name)
+		})
 	}
 	installed := installedRuntimesOn(d, list)
 	names, whileFailing, runtimes := c.HealthLaunchersOf(read, d.ID, list, known)
@@ -403,7 +462,7 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 	// list (login-shell discovery did not complete), missing launchers are not gone and keep their health records.
 	if settingsKnown && !partial {
 		listed := slices.Clone(names)
-		for _, l := range list {
+		for _, l := range inventory {
 			listed = append(listed, l.Name)
 		}
 		b := &c.health
@@ -440,7 +499,7 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 					continue
 				}
 				if len(dropped) > 0 {
-					r.Endpoints = kept
+					r.replaceEndpoints(kept)
 					if len(r.TransientMisses) > 0 {
 						r.TransientMisses = maps.Clone(r.TransientMisses)
 					}
@@ -504,7 +563,7 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 			continue // a runtime's launcher that works, or was never seen failing here: nothing to recheck (#10369)
 		}
 		since := now.Sub(r.CheckedAt)
-		if only == "" && recoverQuota && r.AgyQuota() {
+		if only == "" && cfg.Interval > 0 && recoverQuota && r.AgyQuota() {
 			if _, due := r.AgyQuotaProbe(now); !due && !(cameOnline && since >= HealthOnlineRecheck) {
 				continue
 			}
@@ -527,11 +586,21 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 			case ok && since < interval && !retryDue(now, r.quotaResetRetryAt()) && !(cameOnline && since >= HealthOnlineRecheck):
 				continue
 			}
-			if ok && r.Kind == ErrKindNotInTerminal && r.Failing() {
+			if ok && (r.Kind == ErrKindNotInTerminal || r.Kind == ErrKindTerminalReview) && r.Failing() {
 				continue // the login shell's check cannot tell (recordHealth): it waits for a start, or goes stale
 			}
 		}
-		if res, ok := c.probeLauncherWithRetry(ctx, d.ID, name); ok {
+		probeCtx := ctx
+		if cameOnline && since >= HealthOnlineRecheck {
+			probeCtx = context.WithValue(probeCtx, allowAgyEarlyProbeKey{}, true)
+		}
+		if res, ok := c.probeLauncherWithRetry(probeCtx, d.ID, name); ok {
+			if current, deferred, found := c.replayDeferredQuotaHealth(ctx, d.ID, name, res); deferred {
+				if found {
+					out = append(out, current)
+				}
+				continue
+			}
 			out = append(out, c.RecordHealth(ctx, d.ID, name, res))
 		} else if only == "" && recoverTransient && ctx.Err() == nil {
 			c.recordTransientHealthMiss(ctx, d.ID, name, r)
@@ -547,7 +616,7 @@ func (c *Component) checkMachineChannel(ctx context.Context, d assistantwire.Dev
 		records, _ := c.CheckMachine(ctx, d, cfg, false, "")
 		return dedupeHealthRecords(records)
 	}
-	read := WithSettingsMemo(ctx)
+	read := c.withStartRecovery(WithSettingsMemo(ctx), d.ID, channel)
 	rules, _ := c.readDiscoveredRules(read)
 	list, hostRuntime, known, partial, err := c.machineLaunchersOn(read, d.ID, "")
 	if err != nil {
@@ -584,10 +653,25 @@ func (c *Component) checkMachineChannel(ctx context.Context, d assistantwire.Dev
 			break
 		}
 		if res, ok := c.probeLauncherWithRetry(ctx, d.ID, name); ok {
+			if current, deferred, found := c.replayDeferredQuotaHealth(ctx, d.ID, name, res); deferred {
+				if found {
+					out = append(out, current)
+				}
+				continue
+			}
 			out = append(out, c.RecordHealth(ctx, d.ID, name, res))
 		}
 	}
 	return dedupeHealthRecords(out)
+}
+
+// replayDeferredQuotaHealth reports whether no probe ran and returns the unchanged record for the API response.
+func (c *Component) replayDeferredQuotaHealth(ctx context.Context, machine, launcher string, res HealthResult) (LauncherHealth, bool, bool) {
+	if !res.quotaDeferred {
+		return LauncherHealth{}, false, false
+	}
+	current, found := c.LauncherHealth(ctx, machine, launcher)
+	return current, true, found
 }
 
 func isDesktopAppLauncherName(name string) bool {
@@ -676,7 +760,7 @@ func dedupeHealthRecords(in []LauncherHealth) []LauncherHealth {
 // round, half an hour later. A fresh request is a new upstream stream and usually answers.
 func (c *Component) probeLauncherWithRetry(ctx context.Context, machine, launcher string) (HealthResult, bool) {
 	res, ok := c.ProbeLauncherHealth(ctx, machine, launcher)
-	if !ok || res.Ok || ClassifyLauncherError(res.Err) != ErrKindTimeout || ctx.Err() != nil {
+	if !ok || res.quotaDeferred || res.Ok || ClassifyLauncherError(res.Err) != ErrKindTimeout || ctx.Err() != nil {
 		return res, ok
 	}
 	c.host.Logf("launcher health: %s on %s timed out, checking once more: %s", launcher, machine, textfmt.Clip(textfmt.OneLine(res.Err), 200))
@@ -707,7 +791,7 @@ func (c *Component) HealthyMachine(ctx context.Context, launcher, except string,
 		r, ok := c.LauncherHealth(ctx, d.ID, launcher)
 		n := 1
 		switch {
-		case ok && r.Unusable():
+		case ok && r.Unusable() && !r.AgyQuota():
 			c.host.PlacementHit(ctx, d.ID, "launcher_unhealthy", i18n.Args{"kind": r.Kind})
 			continue
 		case ok && r.State == HealthOK:
@@ -919,7 +1003,7 @@ func (c *Component) runHealthRecheckKey(ctx context.Context, machine, launcher, 
 // terminal-shell failure cannot be settled by the probe's login shell; only a real start clears it.
 func (c *Component) LauncherUnusableNow(ctx context.Context, machine, launcher string) (LauncherHealth, bool) {
 	r, bad := c.LauncherUnusable(ctx, machine, launcher)
-	if !bad || r.Kind == ErrKindNotInTerminal {
+	if !bad || r.Kind == ErrKindNotInTerminal || r.Kind == ErrKindTerminalReview {
 		return r, bad
 	}
 	if r.Kind == ErrKindUsageLimit && time.Since(r.CheckedAt) < HealthRecheckThrottle {
@@ -1108,7 +1192,7 @@ func (c *Component) SignedInStandIn(ctx context.Context, machine, name string, l
 		if l.Name == name || strings.HasPrefix(l.Name, "agy@") || !StartableLauncher(l) || l.RemoteAgent || ReplacementAgentKind(l.Name, cmp.Or(l.Agent, "claude")) != kind {
 			continue
 		}
-		if r, ok := c.LauncherHealth(ctx, machine, l.Name); ok && r.Unusable() {
+		if r, ok := c.LauncherHealth(ctx, machine, l.Name); ok && r.Unusable() && (!r.AgyQuota() || c.AgyDefaultModelExhausted(ctx, machine, l.Name, r.Agent)) {
 			continue
 		}
 		return l.Name
@@ -1160,7 +1244,7 @@ func UnhealthyUnavailable(lang i18n.Lang, where string, left []UnhealthyLauncher
 			reason = i18n.T(lang, "assistant-model_pick.unhealthy_with_error", i18n.Args{"reason": reason, "error": line})
 		}
 		v := UnavailableLauncher{Name: l.Name, DisplayName: l.DisplayName, Kind: "launcher",
-			Agent: cmp.Or(l.AgentType, l.Agent), Code: UnavailableUnhealthy, Reason: reason}
+			Agent: cmp.Or(l.AgentType, l.Agent), Code: UnavailableUnhealthy, Reason: reason, QuotaRoute: l.QuotaRoute}
 		if notLoggedIn {
 			v.AuthStatus = assistantwire.LauncherAuthNotLoggedIn
 		}
@@ -1176,14 +1260,15 @@ func UnhealthyUnavailable(lang i18n.Lang, where string, left []UnhealthyLauncher
 const unhealthyLineMax = 160
 
 var unhealthyReasonKeys = map[string]string{
-	ErrKindAuth:        "assistant-model_pick.unhealthy_auth",
-	ErrKindModelRoute:  "assistant-model_pick.unhealthy_model_route",
-	ErrKindCLIOutdated: "assistant-model_pick.unhealthy_cli_outdated",
-	ErrKindTimeout:     "assistant-model_pick.unhealthy_timeout",
-	ErrKindUsageLimit:  "assistant-model_pick.unhealthy_usage_limit",
-	ErrKindUpstream:    "assistant-model_pick.unhealthy_upstream",
-	ErrKindOnboarding:  "assistant-model_pick.unhealthy_onboarding",
-	ErrKindNotLoggedIn: "assistant-model_pick.unhealthy_not_logged_in",
+	ErrKindAuth:           "assistant-model_pick.unhealthy_auth",
+	ErrKindModelRoute:     "assistant-model_pick.unhealthy_model_route",
+	ErrKindCLIOutdated:    "assistant-model_pick.unhealthy_cli_outdated",
+	ErrKindTimeout:        "assistant-model_pick.unhealthy_timeout",
+	ErrKindUsageLimit:     "assistant-model_pick.unhealthy_usage_limit",
+	ErrKindUpstream:       "assistant-model_pick.unhealthy_upstream",
+	ErrKindOnboarding:     "assistant-model_pick.unhealthy_onboarding",
+	ErrKindTerminalReview: "assistant-model_pick.unhealthy_terminal_review",
+	ErrKindNotLoggedIn:    "assistant-model_pick.unhealthy_not_logged_in",
 }
 
 // UnhealthyReasonKey is the catalog key that words a failure class in a picker row; an unknown class is "other".

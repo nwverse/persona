@@ -23,10 +23,24 @@ vi.hoisted(() => {
   })) as typeof window.matchMedia;
 });
 
+const messagesCardGate = vi.hoisted(() => {
+  let resolve!: () => void;
+  let loaded!: () => void;
+  const pending = new Promise<void>((r) => { resolve = r; });
+  const settled = new Promise<void>((r) => { loaded = r; });
+  return { pending, settled, started: false, release: () => resolve(), loaded: () => loaded() };
+});
+vi.mock("./NotificationsMessagesCard", async () => {
+  messagesCardGate.started = true;
+  await messagesCardGate.pending;
+  const actual = await vi.importActual("./NotificationsMessagesCard");
+  messagesCardGate.loaded();
+  return actual;
+});
+
 import { initI18n, t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { EXTENSION_NOTIFY_CATEGORIES_FEATURE } from "../../lib/extension-alerts";
-import { loadPages } from "../../lib/lazy-page";
 import { resetSourceConversationsForTest } from "../../lib/messaging-sources";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
 import { getState, reset as resetStore } from "../../lib/store";
@@ -106,7 +120,7 @@ function installNotificationFoldApi(
           ...prefs,
         });
       }
-      if (url.includes("/push/ln-mode")) return json({ enabled: false });
+      if (url.includes("/push/grading")) return json({ enabled: false });
       if (url.includes("/assistant/urgent-call")) {
         return urgentResponse ?? json({ can_write: true, settings: { ring_computers: false } });
       }
@@ -157,10 +171,11 @@ function installMockObservers(scrollerWidth = 1052) {
 }
 
 beforeAll(async () => {
-  await loadPages();
+  await import("./NotificationsPage");
 });
 
-beforeEach(async () => {
+beforeEach(async ({ task }) => {
+  if (!task.name.includes("lazy deep-link target")) messagesCardGate.release();
   mediaState.phone = false;
   mediaState.reduced = false;
   localStorage.clear();
@@ -197,6 +212,44 @@ afterEach(async () => {
 });
 
 describe("Settings v2 NotificationsPage", () => {
+  it("reveals a collapsed group when its lazy deep-link target mounts", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/devices/") && url.includes("/prefs")) {
+        return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
+      }
+      if (url.includes("/push/ln-mode")) return json({ enabled: false });
+      if (url.includes("/api/v1/messaging")) return json({ sources: [] });
+      return json({});
+    }));
+    history.replaceState(null, "", "/settings?tab=notifications#messages-agents");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    const group = host.querySelector<HTMLElement>('[data-settings-group="messages-sources"]')!;
+    expect(group.querySelector('[data-settings-row="messages-agents"]')).toBeNull();
+    expect(messagesCardGate.started).toBe(true);
+    expect(group.querySelector('[data-group-title] button[aria-expanded]')!.getAttribute("aria-expanded")).toBe("false");
+
+    messagesCardGate.release();
+    await act(async () => {
+      await messagesCardGate.settled;
+      await vi.dynamicImportSettled();
+    });
+    await flush();
+
+    const row = group.querySelector<HTMLElement>('[data-settings-row="messages-agents"]')!;
+    expect(row).not.toBeNull();
+    expect(group.querySelector('[data-group-title] button[aria-expanded]')!.getAttribute("aria-expanded")).toBe("true");
+    expect(row.closest("[inert]")).toBeNull();
+  });
+
   it("consolidates notifications and lazy message sources into 4 titled cards with 1:1 right-rail TOC and zero outer footers", async () => {
     const requests: { url: string; method: string; body?: unknown }[] = [];
     let prefsBody = {
@@ -222,7 +275,7 @@ describe("Settings v2 NotificationsPage", () => {
           }
           return json(prefsBody);
         }
-        if (url.includes("/push/ln-mode")) {
+        if (url.includes("/push/grading")) {
           if (method === "PUT" && body && typeof body === "object" && "enabled" in body) {
             lnEnabled = Boolean((body as { enabled: boolean }).enabled);
           }
@@ -380,7 +433,7 @@ describe("Settings v2 NotificationsPage", () => {
         if (url.includes("/devices/") && url.includes("/prefs")) {
           return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
         }
-        if (url.includes("/push/ln-mode")) return json({ enabled: false });
+        if (url.includes("/push/grading")) return json({ enabled: false });
         if (url.includes("/assistant/urgent-call")) {
           return json({ can_write: true, settings: { ring_computers: false } });
         }
@@ -423,7 +476,7 @@ describe("Settings v2 NotificationsPage", () => {
         if (url.includes("/devices/") && url.includes("/prefs")) {
           return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
         }
-        if (url.includes("/push/ln-mode")) return json({ enabled: false });
+        if (url.includes("/push/grading")) return json({ enabled: false });
         if (url.includes("/assistant/urgent-call")) {
           return json({ can_write: true, settings: { ring_computers: false } });
         }
@@ -493,7 +546,7 @@ describe("Settings v2 NotificationsPage", () => {
         if (url.includes("/devices/") && url.includes("/prefs")) {
           return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
         }
-        if (url.includes("/push/ln-mode")) return json({ enabled: false });
+        if (url.includes("/push/grading")) return json({ enabled: false });
         if (url.includes("/assistant/urgent-call")) {
           if (method === "PUT") {
             puts.push({ url, body: typeof init?.body === "string" ? JSON.parse(init.body) : init?.body });
@@ -762,7 +815,7 @@ describe("Settings v2 NotificationsPage", () => {
           if (prefsCalls === 1) return json({ error: "hub unreachable" }, 500);
           return json({ input: true, done: "off", quiet: { enabled: false, start: "23:00", end: "07:00" } });
         }
-        if (url.includes("/push/ln-mode")) {
+        if (url.includes("/push/grading")) {
           return json({ error: "not found" }, 404);
         }
         if (url.includes("/api/v1/messaging")) {
@@ -819,7 +872,7 @@ describe("Settings v2 NotificationsPage", () => {
         if (url.includes("/devices/") && url.includes("/prefs")) {
           return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
         }
-        if (url.includes("/push/ln-mode")) return json({ enabled: false });
+        if (url.includes("/push/grading")) return json({ enabled: false });
         if (url.includes("/api/v1/messaging")) return json({ sources: [] });
         if (url.includes("/settings/collab/lark")) {
           if (method === "PUT" && body) {
@@ -930,7 +983,7 @@ describe("Settings v2 NotificationsPage", () => {
         if (url.includes("/devices/") && url.includes("/prefs")) {
           return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
         }
-        if (url.includes("/push/ln-mode")) return json({ enabled: false });
+        if (url.includes("/push/grading")) return json({ enabled: false });
         if (url.includes("/api/v1/messaging")) return json({ sources: [] });
         return json({});
       }),
@@ -971,7 +1024,7 @@ describe("Settings v2 NotificationsPage", () => {
         if (url.includes("/devices/") && url.includes("/prefs")) {
           return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
         }
-        if (url.includes("/push/ln-mode")) return json({ enabled: false });
+        if (url.includes("/push/grading")) return json({ enabled: false });
         if (url.includes("/api/v1/messaging")) return json({ sources: [] });
         if (url.includes("/notification-categories")) {
           return json({ categories });
@@ -1101,7 +1154,7 @@ describe("Settings v2 NotificationsPage", () => {
         if (url.includes("/devices/") && url.includes("/prefs")) {
           return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
         }
-        if (url.includes("/push/ln-mode")) return json({ enabled: false });
+        if (url.includes("/push/grading")) return json({ enabled: false });
         if (url.includes("/api/v1/messaging")) return json({ sources: [] });
         if (url.includes("/assistant/attention")) {
           if (method === "PUT" && body && typeof body === "object" && "decay" in body) {

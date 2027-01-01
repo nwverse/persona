@@ -121,6 +121,26 @@ func DecisionDefault(deadline time.Time, reversible *bool, cardOnly, ownerOnly b
 	return after, reversible == nil || *reversible
 }
 
+// OwnerWaits is the deadline at (DecisionDefault, from the review's own asked) when the owner keeps a decision that would be
+// taken there waiting (assistant.direction_decisions_wait), and whether they do: a deadline the review gave only reminds,
+// and the ordinary one is not set. The recommendation can still be undone, so its risk, batch answers and holds for the
+// briefing stay as they are; whether it waits for a briefing is read from at, not from what this returns.
+func OwnerWaits(asked, at time.Time, waits bool) (time.Time, bool) {
+	if waits && asked.IsZero() {
+		at = time.Time{}
+	}
+	return at, waits
+}
+
+// NoDefaultReason is why a decision is never taken by default, for task_review's answer: ownerWaits (OwnerWaits), else
+// other.
+func NoDefaultReason(ownerWaits bool, other string) string {
+	if ownerWaits {
+		return "the user keeps priority and acceptance decisions waiting for their own answer"
+	}
+	return other
+}
+
 // ValidateReviewPreDecision checks verdict-scoped task_review arguments before decision parsing.
 func ValidateReviewPreDecision(verdict, outcome, coveredBy string, coverEnabled, hasNote, reworkHasUnmet bool) error {
 	if coverEnabled && coveredBy != "" && verdict != "accepted" && verdict != "parked" {
@@ -156,10 +176,11 @@ func ValidateReviewPostDecision(verdict string, decided, hasVisual, canWait, has
 	return nil
 }
 
-// NeedsUserReviewReply formats the tool_result text returned after task_review(verdict="needs_user").
+// NeedsUserReviewReply formats the tool_result text returned after task_review(verdict="needs_user"). OwnerWaits
+// (OwnerWaits): the user is reminded at the deadline only while the decision is with them.
 func NeedsUserReviewReply(
 	todoID, deadlineStr, whyOwner, notHeld, waitBacklogHint, visualNotice string,
-	reversible, grants, over, overSafetyCap, held, briefingOn, heldMainTold, phone, carded, hasRecommend, background bool,
+	reversible, grants, ownerWaits, over, overSafetyCap, held, briefingOn, heldMainTold bool, pushNotice string, carded, hasRecommend, background bool,
 	overCount, reworkCap, maxTotalReworkRounds int,
 ) string {
 	pushed := ""
@@ -167,6 +188,10 @@ func NeedsUserReviewReply(
 	case deadlineStr == "":
 		pushed = " It is never taken by default (" + whyOwner + "): if the user has not answered after a day, the hub hands it back " +
 			"to you to confirm its facts still hold, and it leaves their Needs you until you raise it again. If you leave it for a day, it comes back to them as it is."
+	case ownerWaits:
+		pushed = fmt.Sprintf(" It is never taken by default (%s): at the deadline (%s) nothing is taken, and the user is reminded only if it is "+
+			"still waiting for them then. If they have not answered after a day, or later when it was put to them only recently, the hub hands it "+
+			"back to you to confirm its facts still hold; once it is back with you, its deadline brings no reminder.", whyOwner, deadlineStr)
 	case reversible:
 		pushed = fmt.Sprintf(" If the user has not answered by %s, the hub takes the recommendation by default (it goes to the agent and is "+
 			"recorded on the to-do as taken at the deadline). Their answer on the card, the push or the to-do ends that; if they answer you "+
@@ -197,7 +222,7 @@ func NeedsUserReviewReply(
 		switch {
 		case !briefingOn:
 			where = "no daily briefing is on, so it is not pushed in its first 24 hours: they answer it there when they look"
-			if !grants {
+			if !grants && !ownerWaits {
 				where += ", and a reversible default is taken at its deadline"
 			}
 			where += "; one still open after those 24 hours is pushed once"
@@ -211,11 +236,10 @@ func NeedsUserReviewReply(
 			todoID, was, where, pushed, heldMainNote) + waitBacklogHint + visualNotice
 	}
 	if notHeld != "" {
-		pushed += " can_wait was ignored (" + notHeld + "): it is pushed as usual."
+		pushed += " can_wait was ignored (" + notHeld + ")."
 	}
-	if phone {
-		pushed += " A push with your recommendation also went to their phone; its \"OK\" takes the recommendation and sends it " +
-			"to the task's agent, which ends the decision too (drop a question of yours about it then)."
+	if pushNotice != "" {
+		pushed += pushNotice + " Don't push it again."
 	}
 	if carded {
 		said := "a card with what they are to decide went to them in Lark, and their answer goes to the task's agent"
@@ -235,8 +259,8 @@ func NeedsUserReviewReply(
 			was = overLabel()
 		}
 		tell := "Push what is to decide, with your recommendation, to the user with notify_user (they do not read this conversation)"
-		if phone {
-			tell = "Don't push it again"
+		if pushNotice != "" {
+			tell = "Leave the decision in Needs you"
 		}
 		return fmt.Sprintf("Task %s%s waits for the user (needs_user), and the main conversation was told. %s; review it again once "+
 			"they decide (that also ends the decision the briefing lists for it).%s", todoID, was, tell, pushed) + visualNotice
@@ -246,8 +270,12 @@ func NeedsUserReviewReply(
 			"still missing and ask how to go on (ask_user or in your answer); review it again once they decide (that also ends the decision "+
 			"the briefing lists for it).%s", todoID, overLabel(), pushed) + waitBacklogHint + visualNotice
 	}
-	return fmt.Sprintf("Task %s waits for the user. Ask them (ask_user, or in your answer, pushed with notify_user if they are away); "+
-		"review it again once they decide (that also ends the decision the briefing lists for it).%s", todoID, pushed) + waitBacklogHint + visualNotice
+	ask := "Ask them (ask_user, or in your answer, pushed with notify_user if they are away)"
+	if pushNotice != "" {
+		ask = "Ask them (ask_user or in your answer)"
+	}
+	return fmt.Sprintf("Task %s waits for the user. %s; "+
+		"review it again once they decide (that also ends the decision the briefing lists for it).%s", todoID, ask, pushed) + waitBacklogHint + visualNotice
 }
 
 // AcceptedReviewReply formats the tool_result text returned after task_review(verdict="accepted") closes a task.

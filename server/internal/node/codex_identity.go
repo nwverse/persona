@@ -1,24 +1,25 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"strings"
+
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"strings"
 )
 
 func (n *Node) ownedAssistantSource(id string) bool {
 	n.mu.Lock()
 	own := n.processes.Has(id)
-	path := n.paths[id]
+	path := n.localTranscripts.Paths().Path(id)
 	n.mu.Unlock()
 	if own || compat.IsAssistantTranscript(path) {
 		return true
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && identity.IsAssistantDir(st.Cwd) {
+		if st, ok := n.state.Get(id); ok && identity.IsAssistantDir(st.Cwd()) {
 			return true
 		}
 	}
@@ -27,24 +28,22 @@ func (n *Node) ownedAssistantSource(id string) bool {
 
 // assistantCodexParent reports whether parent is a live or owned headless assistant thread. Codex origin records the
 // raw parent thread id in the child's home; non-legacy homes expose the hashed source id instead, so check both.
-func (n *Node) assistantCodexParent(home, parent string, pass *codexListPass) bool {
+func (n *Node) assistantCodexParent(home, parent string, pass *listRound) bool {
 	if parent == "" {
 		return false
 	}
 	if n.isAssistantSessionIn(parent, pass) || n.ownedAssistantSource(parent) {
 		return true
 	}
-	if n.codices == nil || home == "" {
+	if n.codexPool == nil || home == "" {
 		return false
 	}
-	r := n.codices
-	r.mu.Lock()
-	legacy := r.config.LegacyHome
-	r.mu.Unlock()
+	r := n.codexPool
+	legacy := r.LegacyHome()
 	if legacy == "" {
 		return false
 	}
-	id := codexSourceID(home, parent, legacy)
+	id := codexhome.SourceID(home, parent, legacy)
 	return id != parent && (n.isAssistantSessionIn(id, pass) || n.ownedAssistantSource(id))
 }
 
@@ -53,13 +52,13 @@ func (n *Node) codexBlocked(id string) bool {
 	return n.codexBlockedIn(id, nil)
 }
 
-func (n *Node) codexBlockedIn(id string, pass *codexListPass) bool {
+func (n *Node) codexBlockedIn(id string, pass *codexRound) bool {
 	if pass != nil {
 		if b, ok := pass.codexBlocked[id]; ok {
 			return b
 		}
 	}
-	blocked := n.computeCodexBlocked(id)
+	blocked := n.codexPool.Blocked(id)
 	if pass != nil {
 		if pass.codexBlocked == nil {
 			pass.codexBlocked = make(map[string]bool)
@@ -69,40 +68,13 @@ func (n *Node) codexBlockedIn(id string, pass *codexListPass) bool {
 	return blocked
 }
 
-func (n *Node) computeCodexBlocked(id string) bool {
-	r := n.codices
-	if r == nil || id == "" {
-		return false
-	}
-	r.mu.Lock()
-	blocked := slices.Contains(r.config.BlockedIDs, id)
-	src, known := r.threads[id]
-	sameHome := src.home == r.config.LegacyHome
-	r.mu.Unlock()
-	if blocked {
-		return true
-	}
-	if !known || !sameHome || src.thread != id || !n.otherProduct(id) {
-		return false
-	}
-	r.mu.Lock()
-	if !slices.Contains(r.config.BlockedIDs, id) {
-		r.config.BlockedIDs = append(r.config.BlockedIDs, id)
-	}
-	r.mu.Unlock()
-	n.rememberCodex()
-	return true
-}
-
-// otherProduct says whether id is a session of another product on this machine (its transcript, or its live pane) and
+// OtherProduct says whether id is a session of another product on this machine (its transcript, or its live pane) and
 // not a thread of the assistant's own. A pane bound to one does not make it a Codex thread (codexPaneIdentity).
-func (n *Node) otherProduct(id string) bool {
-	n.codices.mu.Lock()
-	file := n.codices.claudeIDs[id]
-	n.codices.mu.Unlock()
+func (n *Node) OtherProduct(id string) bool {
+	file := n.codexPool.OtherTranscript(id)
 	n.mu.Lock()
-	a, live := n.agents[id]
-	path := n.paths[id]
+	a, live := n.panes.View().AgentOK(id)
+	path := n.localTranscripts.Paths().Path(id)
 	n.mu.Unlock()
 	return codexdaemon.OtherProduct(file, live && a.Agent != "codex", strings.Contains(path, "/projects/"), n.ownedAssistantSource(id))
 }
@@ -116,10 +88,8 @@ func markCodexConflict(s *proto.Session) {
 }
 
 func (n *Node) codexPaneHome(pane string) string {
-	if r := n.codices; r != nil {
-		r.mu.Lock()
-		home := r.byPane[pane]
-		r.mu.Unlock()
+	if r := n.codexPool; r != nil {
+		home, _ := r.PaneHomes(pane)
 		if home != "" {
 			return home
 		}
@@ -133,18 +103,8 @@ func (n *Node) codexRolloutHomes(pane string) []string {
 	local := n.codexHome()
 	observed := ""
 	var configured []string
-	if r := n.codices; r != nil {
-		r.mu.Lock()
-		observed = r.byPane[pane]
-		configured = slices.Clone(r.config.Homes)
-		r.mu.Unlock()
+	if r := n.codexPool; r != nil {
+		observed, configured = r.PaneHomes(pane)
 	}
 	return codexdaemon.RolloutHomes(local, observed, configured)
-}
-
-func (n *Node) codexPublicID(home, raw string) string {
-	if n.codices == nil || strings.HasPrefix(raw, "c0de-") {
-		return raw
-	}
-	return n.registerCodex(home, raw, "")
 }

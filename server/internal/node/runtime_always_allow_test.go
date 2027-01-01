@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -61,7 +63,7 @@ func startedAGYAssistant(t *testing.T, n *Node, host *fakeRuntime) string {
 
 func TestRuntimeAssistantAlwaysKeysScoping(t *testing.T) {
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	_ = prepareRuntimeAssistantEnvironment(t, n, true)
 	host := dialRuntime(t, n, agyKeepAlwaysHello())
@@ -230,15 +232,15 @@ func TestRuntimeAssistantAlwaysKeysScoping(t *testing.T) {
 }
 
 func TestRuntimeAssistantAlwaysKeysSecurityBoundaries(t *testing.T) {
-	oldCtx := larkContextFromCLI
-	larkContextFromCLI = func(context.Context, *Node, proto.AssistantLark, larkCall) larkCardContext {
-		return larkCardContext{}
+	oldCtx := larkgate.LarkContextFromCLI
+	larkgate.LarkContextFromCLI = func(context.Context, larkgate.RelayPeer, proto.AssistantLark, larkgate.LarkCall) larkgate.LarkCardContext {
+		return larkgate.LarkCardContext{}
 	}
-	t.Cleanup(func() { larkContextFromCLI = oldCtx })
+	t.Cleanup(func() { larkgate.LarkContextFromCLI = oldCtx })
 	t.Run("gated Lark write still runs larkCheck and never receives tool:Bash", func(t *testing.T) {
 		api := newFakeAPI(t)
 		n, hub := runtimeNode(t)
-		t.Cleanup(func() { n.gates().close() })
+		t.Cleanup(func() { n.commandLink().Proxy().Close() })
 		assistantHub(hub)
 		_ = prepareRuntimeAssistantEnvironment(t, n, true)
 		n.mu.Lock()
@@ -278,7 +280,7 @@ func TestRuntimeAssistantAlwaysKeysSecurityBoundaries(t *testing.T) {
 	t.Run("space session withholds AlwaysKeys for file, Bash, and Lark calls", func(t *testing.T) {
 		api := newFakeAPI(t)
 		n, hub := runtimeNode(t)
-		t.Cleanup(func() { n.gates().close() })
+		t.Cleanup(func() { n.commandLink().Proxy().Close() })
 		assistantHub(hub)
 		_ = prepareRuntimeAssistantEnvironment(t, n, true)
 		n.mu.Lock()
@@ -290,13 +292,13 @@ func TestRuntimeAssistantAlwaysKeysSecurityBoundaries(t *testing.T) {
 		}
 		host := dialRuntime(t, n, agyKeepAlwaysHello())
 		const spaceSid = "antigravity-health-1"
-		n.state.put(spaceSid, sessionState{Launcher: "antigravity", Cwd: healthDir})
+		recordtest.Put(n.state, spaceSid, recordtest.Row{Launcher: "antigravity", Cwd: healthDir})
 		if err := host.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 			{SessionID: spaceSid, Title: "Health", Cwd: healthDir, Space: "health", Status: proto.StatusIdle},
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "space session listed", func() bool { _, _, ok := n.runtimes.rowOf(spaceSid); return ok })
+		waitFor(t, "space session listed", func() bool { _, _, ok := n.runtimes.RowOf(spaceSid); return ok })
 
 		allow := true
 		hub.mu.Lock()
@@ -329,7 +331,7 @@ func TestRuntimeAssistantAlwaysKeysSecurityBoundaries(t *testing.T) {
 
 	t.Run("origin:inbox strips tool:Bash while keeping directory-scoped Edit and forwards origin hint", func(t *testing.T) {
 		n, hub := runtimeNode(t)
-		t.Cleanup(func() { n.gates().close() })
+		t.Cleanup(func() { n.commandLink().Proxy().Close() })
 		assistantHub(hub)
 		cwd := prepareRuntimeAssistantEnvironment(t, n, true)
 
@@ -340,13 +342,13 @@ func TestRuntimeAssistantAlwaysKeysSecurityBoundaries(t *testing.T) {
 
 		host := dialRuntime(t, n, agyKeepAlwaysHello())
 		const inboxSid = "antigravity-inbox-1"
-		n.state.put(inboxSid, sessionState{Launcher: "antigravity", Cwd: cwd, Origin: originInbox, OriginKnown: true})
+		recordtest.Put(n.state, inboxSid, recordtest.Row{Launcher: "antigravity", Cwd: cwd, Origin: originInbox, OriginKnown: true})
 		if err := host.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 			{SessionID: inboxSid, Title: "Inbox", Cwd: cwd, Status: proto.StatusIdle},
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "inbox session listed", func() bool { _, _, ok := n.runtimes.rowOf(inboxSid); return ok })
+		waitFor(t, "inbox session listed", func() bool { _, _, ok := n.runtimes.RowOf(inboxSid); return ok })
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -396,7 +398,7 @@ func TestRuntimeAssistantAlwaysKeysSecurityBoundaries(t *testing.T) {
 
 func TestRuntimeNonAssistantAGYAlwaysKeysParity(t *testing.T) {
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	host := dialRuntime(t, n, agyKeepAlwaysHello())
 	regularDir := t.TempDir()
 	const regSid = "antigravity-agent-1"
@@ -405,7 +407,7 @@ func TestRuntimeNonAssistantAGYAlwaysKeysParity(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "regular session listed", func() bool { _, _, ok := n.runtimes.rowOf(regSid); return ok })
+	waitFor(t, "regular session listed", func() bool { _, _, ok := n.runtimes.RowOf(regSid); return ok })
 
 	allow := true
 	hub.mu.Lock()
@@ -466,7 +468,7 @@ func TestRuntimeNonAssistantAGYAlwaysKeysParity(t *testing.T) {
 
 func TestScopedRuntimeAlwaysKeysToolAndInputHardening(t *testing.T) {
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	_ = prepareRuntimeAssistantEnvironment(t, n, true)
 	host := dialRuntime(t, n, agyKeepAlwaysHello())
@@ -539,7 +541,7 @@ func TestScopedRuntimeAlwaysKeysToolAndInputHardening(t *testing.T) {
 func TestRuntimeRemoteAgentNeverGetsAlwaysKeys(t *testing.T) {
 	t.Run("remote_agent runtime with keep_always and always_label gets no AlwaysKeys", func(t *testing.T) {
 		n, hub := runtimeNode(t)
-		t.Cleanup(func() { n.gates().close() })
+		t.Cleanup(func() { n.commandLink().Proxy().Close() })
 		assistantHub(hub)
 		remoteHello := map[string]any{
 			"runtime": "pac", "name": "PAC", "launcher": "pac",
@@ -556,7 +558,7 @@ func TestRuntimeRemoteAgentNeverGetsAlwaysKeys(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "remote session listed", func() bool { _, _, ok := n.runtimes.rowOf(sid); return ok })
+		waitFor(t, "remote session listed", func() bool { _, _, ok := n.runtimes.RowOf(sid); return ok })
 
 		allow := true
 		hub.mu.Lock()
@@ -582,18 +584,18 @@ func TestRuntimeRemoteAgentNeverGetsAlwaysKeys(t *testing.T) {
 
 	t.Run("latched RemoteAgent session on local keep_always runtime gets no AlwaysKeys", func(t *testing.T) {
 		n, hub := runtimeNode(t)
-		t.Cleanup(func() { n.gates().close() })
+		t.Cleanup(func() { n.commandLink().Proxy().Close() })
 		assistantHub(hub)
 		cwd := prepareRuntimeAssistantEnvironment(t, n, true)
 		host := dialRuntime(t, n, agyKeepAlwaysHello())
 		const sid = "antigravity-latched-remote"
-		n.state.put(sid, sessionState{Launcher: "antigravity", Cwd: cwd, RemoteAgent: true})
+		recordtest.Put(n.state, sid, recordtest.Row{Launcher: "antigravity", Cwd: cwd, RemoteAgent: true})
 		if err := host.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 			{SessionID: sid, Title: "Latched Remote", Cwd: cwd, Status: proto.StatusIdle},
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "latched remote session listed", func() bool { _, _, ok := n.runtimes.rowOf(sid); return ok })
+		waitFor(t, "latched remote session listed", func() bool { _, _, ok := n.runtimes.RowOf(sid); return ok })
 
 		allow := true
 		hub.mu.Lock()

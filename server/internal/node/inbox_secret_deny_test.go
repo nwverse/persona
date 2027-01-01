@@ -11,6 +11,9 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
+	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
 func inboxTestReadRule(path string, directory bool) string {
@@ -44,8 +47,8 @@ func TestReview12036InboxBareReadHasNoSecretDeny(t *testing.T) {
 	n.dir = filepath.Join(home, ".persona")
 	cwd := filepath.Join(n.dir, "assistant")
 	const id = "review-12036"
-	n.state.put(id, sessionState{Origin: originInbox})
-	flags := n.claudeAssistantMCPAndTools(id, cwd, true)
+	recordtest.Put(n.state, id, recordtest.Row{Origin: originInbox})
+	flags := n.claudeAssistantMCPAndTools(id, cwd)
 	allowed := strings.Split(mcpFlag(t, flags, "--allowedTools"), ",")
 	if !slices.Contains(allowed, "Read") {
 		t.Fatalf("precondition: bare Read not allowed: %q", allowed)
@@ -80,8 +83,8 @@ func TestInboxSecretDenyRulesCoverSharedLists(t *testing.T) {
 	n.dir = filepath.Join(home, ".persona")
 	cwd := filepath.Join(n.dir, "assistant")
 	const id = "inbox-secret-list"
-	n.state.put(id, sessionState{Origin: originInbox})
-	flags := n.claudeAssistantMCPAndTools(id, cwd, true)
+	recordtest.Put(n.state, id, recordtest.Row{Origin: originInbox})
+	flags := n.claudeAssistantMCPAndTools(id, cwd)
 	denied := inboxDeniedRules(flags)
 	var expected []string
 	for _, name := range identity.DataSecrets {
@@ -97,10 +100,10 @@ func TestInboxSecretDenyRulesCoverSharedLists(t *testing.T) {
 	for _, dir := range append(slices.Clone(identity.DataSecretDirs), "managers", "run", "extensions/run") {
 		expected = append(expected, inboxTestReadRule(filepath.Join(n.dir, dir), true))
 	}
-	for _, dir := range secretDirs {
+	for _, dir := range machinefile.SecretHomeDirs {
 		expected = append(expected, inboxTestReadRule(filepath.Join(home, dir), true))
 	}
-	for _, name := range secretFiles {
+	for _, name := range machinefile.SecretHomeFiles {
 		expected = append(expected, inboxTestReadRule(filepath.Join(home, name), false))
 	}
 	for _, rule := range expected {
@@ -114,8 +117,8 @@ func TestInboxSecretDenyRulesCoverSharedLists(t *testing.T) {
 	}
 
 	const ordinaryID = "ordinary-secret-list"
-	n.state.put(ordinaryID, sessionState{Origin: "user"})
-	ordinary := inboxDeniedRules(n.claudeAssistantMCPAndTools(ordinaryID, cwd, true))
+	recordtest.Put(n.state, ordinaryID, recordtest.Row{Origin: "user"})
+	ordinary := inboxDeniedRules(n.claudeAssistantMCPAndTools(ordinaryID, cwd))
 	for _, rule := range expected {
 		if slices.Contains(ordinary, rule) {
 			t.Errorf("ordinary conversation gained Inbox-only deny %q", rule)
@@ -128,8 +131,8 @@ func TestInboxSecretDenyRulesPreserveCommaPaths(t *testing.T) {
 	n, home := testNode(t)
 	n.dir = filepath.Join(home, ".persona,instance")
 	const id = "inbox-comma-secret"
-	n.state.put(id, sessionState{Origin: originInbox})
-	flags := n.claudeAssistantMCPAndTools(id, filepath.Join(n.dir, "assistant"), true)
+	recordtest.Put(n.state, id, recordtest.Row{Origin: originInbox})
+	flags := n.claudeAssistantMCPAndTools(id, filepath.Join(n.dir, "assistant"))
 	rule := inboxTestReadRule(filepath.Join(n.dir, "hub.json"), false)
 	if denied := inboxDeniedRules(flags); !slices.Contains(denied, rule) {
 		t.Fatalf("comma-containing path was split or lost: rule=%q denied=%q", rule, denied)
@@ -151,7 +154,7 @@ func TestInboxSecretDenyRulesResolveMissingTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.home, n.dir = linked, filepath.Join(linked, ".persona")
-	rules := n.inboxSecretDenyRules()
+	rules := inboxpolicy.ReadRulesFromEntries(n.inboxSecretDenyEntries(false))
 	for _, tc := range []struct {
 		rel       string
 		directory bool
@@ -192,16 +195,16 @@ func TestInboxDenyManagedAgyProfileSecrets(t *testing.T) {
 	leftToken := profileToken("left")
 
 	wantPattern := filepath.ToSlash(profilesRoot) + "/**"
-	if patterns := n.inboxAgySecretDenyPaths(); !slices.Contains(patterns, wantPattern) {
+	if patterns := inboxpolicy.PatternsFromEntries(n.inboxSecretDenyEntries(true)); !slices.Contains(patterns, wantPattern) {
 		t.Fatalf("inboxAgySecretDenyPaths missing %q: %q", wantPattern, patterns)
 	}
 	wantRule := "Read(/" + wantPattern + ")"
-	if rules := n.inboxSecretDenyRules(); !slices.Contains(rules, wantRule) {
+	if rules := inboxpolicy.ReadRulesFromEntries(n.inboxSecretDenyEntries(false)); !slices.Contains(rules, wantRule) {
 		t.Fatalf("inboxSecretDenyRules missing %q: %q", wantRule, rules)
 	}
 
 	for _, p := range []string{workToken, leftToken, registry} {
-		if !n.inboxSecretPathDenied(p) {
+		if !n.inboxPolicyEngine().SecretPathDeniedFor(inboxpolicy.OwnSteps{}, p, "", false) {
 			t.Errorf("inboxSecretPathDenied(%s) = false, want true", p)
 		}
 	}
@@ -215,7 +218,7 @@ func TestInboxDenyManagedAgyProfileSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !n.inboxRuntimePermissionSecretDenied("read_file", raw, cwd) {
+	if !n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "read_file", raw, cwd) {
 		t.Fatal("inboxRuntimePermissionSecretDenied allowed a managed OAuth token read")
 	}
 
@@ -223,14 +226,14 @@ func TestInboxDenyManagedAgyProfileSecrets(t *testing.T) {
 	link := filepath.Join(cwd, "token-link")
 	if err := os.Symlink(workToken, link); err != nil {
 		t.Skip("symlinks:", err)
-	} else if !n.inboxSecretPathDenied(link) {
+	} else if !n.inboxPolicyEngine().SecretPathDeniedFor(inboxpolicy.OwnSteps{}, link, "", false) {
 		t.Fatal("inboxSecretPathDenied allowed a symlink into the managed profiles folder")
 	}
 
 	// A lookalike sibling folder is not matched by the managed-profile rule.
 	sibling := filepath.Join(home, ".persona", "agy-profiles-backup", "notes.txt")
 	writeAgyProfileFixture(t, sibling, "ordinary")
-	if n.inboxSecretPathDenied(sibling) {
+	if n.inboxPolicyEngine().SecretPathDeniedFor(inboxpolicy.OwnSteps{}, sibling, "", false) {
 		t.Errorf("inboxSecretPathDenied(%s) = true, want false", sibling)
 	}
 }

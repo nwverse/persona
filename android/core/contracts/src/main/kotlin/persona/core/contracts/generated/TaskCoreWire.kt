@@ -235,8 +235,8 @@ data class CoreTaskWorking(
  * What a needs_you task asks of the owner (#38669), the kinds of the To-dos view's asks (todo-view.schema.json
  * OwnerAskKind). The task's own asks: decision, verify (check the result), retry (a start that failed), signin,
  * steps_proposed, duplicate. Its Agent's asks: question, plan (approve its plan), tool (approve a tool), secret,
- * form. A kind the manager does not know leaves needs out. A value this app does not know decodes to Unknown with the
- * raw value, and encodes back as it came.
+ * form, terminal (it waits in its terminal). A kind the manager does not know leaves needs out. A value this app does
+ * not know decodes to Unknown with the raw value, and encodes back as it came.
  */
 @Serializable(with = CoreTaskNeedsKindSerializer::class)
 sealed interface CoreTaskNeedsKind {
@@ -253,12 +253,13 @@ sealed interface CoreTaskNeedsKind {
     data object Tool : CoreTaskNeedsKind { override val raw: String = "tool" }
     data object Secret : CoreTaskNeedsKind { override val raw: String = "secret" }
     data object Form : CoreTaskNeedsKind { override val raw: String = "form" }
+    data object Terminal : CoreTaskNeedsKind { override val raw: String = "terminal" }
 
     /** A value this app does not know, kept as it came. */
     data class Unknown(override val raw: String) : CoreTaskNeedsKind
 
     companion object {
-        val ALL: List<CoreTaskNeedsKind> = listOf(CoreTaskNeedsKind.Decision, CoreTaskNeedsKind.Verify, CoreTaskNeedsKind.Retry, CoreTaskNeedsKind.Signin, CoreTaskNeedsKind.StepsProposed, CoreTaskNeedsKind.Duplicate, CoreTaskNeedsKind.Question, CoreTaskNeedsKind.Plan, CoreTaskNeedsKind.Tool, CoreTaskNeedsKind.Secret, CoreTaskNeedsKind.Form)
+        val ALL: List<CoreTaskNeedsKind> = listOf(CoreTaskNeedsKind.Decision, CoreTaskNeedsKind.Verify, CoreTaskNeedsKind.Retry, CoreTaskNeedsKind.Signin, CoreTaskNeedsKind.StepsProposed, CoreTaskNeedsKind.Duplicate, CoreTaskNeedsKind.Question, CoreTaskNeedsKind.Plan, CoreTaskNeedsKind.Tool, CoreTaskNeedsKind.Secret, CoreTaskNeedsKind.Form, CoreTaskNeedsKind.Terminal)
 
         fun of(raw: String): CoreTaskNeedsKind = when (raw) {
             "decision" -> CoreTaskNeedsKind.Decision
@@ -272,6 +273,7 @@ sealed interface CoreTaskNeedsKind {
             "tool" -> CoreTaskNeedsKind.Tool
             "secret" -> CoreTaskNeedsKind.Secret
             "form" -> CoreTaskNeedsKind.Form
+            "terminal" -> CoreTaskNeedsKind.Terminal
             else -> CoreTaskNeedsKind.Unknown(raw)
         }
     }
@@ -351,6 +353,46 @@ object CoreTaskPrioritySerializer : KSerializer<CoreTaskPriority> {
 }
 
 /**
+ * What a stored row is besides an ordinary task or personal item. The todos.kind column stores only the empty string
+ * (an ordinary row, omitted on the wire) or concern (constraint todos_kind_check): the main conversation's concern
+ * note, which is not a request to sync. A value this app does not know decodes to Unknown with the raw value, and
+ * encodes back as it came.
+ */
+@Serializable(with = CoreTaskKindSerializer::class)
+sealed interface CoreTaskKind {
+    val raw: String
+
+    data object Concern : CoreTaskKind { override val raw: String = "concern" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : CoreTaskKind
+
+    companion object {
+        val ALL: List<CoreTaskKind> = listOf(CoreTaskKind.Concern)
+
+        fun of(raw: String): CoreTaskKind = when (raw) {
+            "concern" -> CoreTaskKind.Concern
+            else -> CoreTaskKind.Unknown(raw)
+        }
+    }
+}
+
+object CoreTaskKindSerializer : KSerializer<CoreTaskKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.CoreTaskKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): CoreTaskKind {
+        val raw = decoder.decodeString()
+        val value = CoreTaskKind.of(raw)
+        if (value is CoreTaskKind.Unknown) TaskCoreWireDefects.unknownEnum?.invoke("CoreTaskKind", raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: CoreTaskKind) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
  * Whether an independent check supports this criterion or it was only reported met. A value this app does not know
  * decodes to Unknown with the raw value, and encodes back as it came.
  */
@@ -398,6 +440,94 @@ data class TaskStoryProgress(
     val at: String,
     val criterion: String,
     val verification: TaskProgressVerification,
+)
+
+/**
+ * The recorded reason a task or session could not start. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class TaskStartError(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * The stored stage vocabulary, such as code or general. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class TaskStageKind(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * The chat within the task's bound channel. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class TaskChatID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * The blocking task ID, or an empty string when the reader cannot see it. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class TaskPrerequisiteID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+@Serializable
+data class TaskPlanningAgent(
+    @SerialName("machine_id") val machineId: MachineID,
+    @SerialName("session_id") val sessionId: SessionID,
+    val title: String,
+    val cwd: String,
+    @SerialName("linked_at") val linkedAt: String,
+    @SerialName("released_at") val releasedAt: String? = null,
+    @SerialName("dismissed_at") val dismissedAt: String? = null,
+    @SerialName("start_error") val startError: TaskStartError? = null,
+)
+
+@Serializable
+data class TaskPlanningThread(
+    val channel: String,
+    @SerialName("chat_id") val chatId: TaskChatID,
+)
+
+@Serializable
+data class TaskPlanningLink(
+    @SerialName("todo_id") val todoId: TaskID,
+    val continues: TaskID? = null,
+    @SerialName("superseded_by") val supersededBy: TaskID? = null,
+)
+
+@Serializable
+data class TaskPlanning(
+    val notes: String,
+    val after: List<TaskID>,
+    val agents: List<TaskPlanningAgent>,
+    /**
+     * A hidden blocker keeps its position as an empty string.
+     */
+    @SerialName("prerequisite_blockers") val prerequisiteBlockers: List<TaskPrerequisiteID>,
+    @SerialName("require_accepted_after") val requireAcceptedAfter: Boolean,
+    /**
+     * False when the reader cannot see all dependencies. Do not start dependent work or replace the dependency list
+     * in that case.
+     */
+    @SerialName("dependencies_complete") val dependenciesComplete: Boolean,
+    @SerialName("start_error") val startError: TaskStartError? = null,
+    val stage: String? = null,
+    @SerialName("stage_kind") val stageKind: TaskStageKind? = null,
+    @SerialName("pr_url") val prUrl: String? = null,
+    /**
+     * A previously stored date without a time.
+     */
+    @SerialName("due_date") val dueDate: String? = null,
+    val thread: TaskPlanningThread? = null,
+    val lineage: List<TaskPlanningLink>? = null,
 )
 
 @Serializable
@@ -485,13 +615,51 @@ data class TaskSummary(
     val project: String? = null,
     /**
      * The effective direction id after the same explicit, supervisor, origin and parent-chain resolution as the
-     * To-dos board; absent when the task resolves to no direction.
+     * To-dos board; absent when the task resolves to no direction. Withheld from extension tokens, matching the
+     * legacy /todos list.
      */
     @SerialName("effective_direction_id") val effectiveDirectionId: ConversationID? = null,
     /**
      * The label of effective_direction_id from the owner's direction settings; absent when no label is known.
+     * Withheld from extension tokens.
      */
     @SerialName("effective_direction_name") val effectiveDirectionName: String? = null,
+    /**
+     * The task's explicit direction membership (the stored direction_id), independent of the
+     * supervisor/origin/parent-chain resolution behind effective_direction_id. Present for extension tokens as on the
+     * legacy /todos route; an id of a direction the token cannot see is not named by the direction list.
+     */
+    @SerialName("direction_id") val directionId: ConversationID? = null,
+    /**
+     * Monotonic server-owned state revision advanced on every committed edit or lifecycle transition (#39867).
+     * Omitted when zero or from older managers; pass it as expected_version on PATCH for optimistic concurrency
+     * control.
+     */
+    @SerialName("state_revision") val stateRevision: Long? = null,
+    /**
+     * The hub verified the owner asked for this task in an app or a message of theirs. Set by the hub alone;
+     * extensions cannot set it. Absent when false or from older managers.
+     */
+    @SerialName("owner_requested") val ownerRequested: Boolean? = null,
+    /**
+     * Set to concern on the main conversation's concern note; absent for ordinary tasks and personal items.
+     */
+    val kind: CoreTaskKind? = null,
+    /**
+     * The Inbox row the task was made from; absent when it did not originate from the Inbox. The value is an Inbox
+     * id, not a task id.
+     */
+    @SerialName("inbox_item") val inboxItem: InboxItemID? = null,
+    /**
+     * The source task this one was split from; absent when none. Withheld from an extension token when that source
+     * task is not shown to it, matching the legacy /todos route.
+     */
+    @SerialName("split_from") val splitFrom: TaskID? = null,
+    /**
+     * The task this one was merged into; absent when not merged. Withheld from an extension token when that target
+     * task is not shown to it, matching the legacy /todos route.
+     */
+    @SerialName("merged_into") val mergedInto: TaskID? = null,
     /**
      * The conversation that started the task, when it has one. Absent for a task started outside a conversation and
      * from an older manager.
@@ -527,6 +695,10 @@ data class TaskSummary(
      * Server close blocker; absent when completion is allowed or the task is closed.
      */
     @SerialName("close_guard") val closeGuard: TodoCloseGuard? = null,
+    /**
+     * Present on every row only when the list request includes planning.
+     */
+    val planning: TaskPlanning? = null,
 )
 
 /**
@@ -1088,8 +1260,8 @@ object RolePipelineHandlerKindSerializer : KSerializer<RolePipelineHandlerKind> 
 data class RolePipelineHandler(
     val kind: RolePipelineHandlerKind,
     val role: CollaborationRoleSlug? = null,
-    @SerialName("machine_id") val machineId: String? = null,
-    @SerialName("session_id") val sessionId: String? = null,
+    @SerialName("machine_id") val machineId: MachineID? = null,
+    @SerialName("session_id") val sessionId: SessionID? = null,
     @SerialName("retry_count") val retryCount: Int? = null,
     @SerialName("max_retries") val maxRetries: Int? = null,
     @SerialName("next_attempt_at") val nextAttemptAt: String? = null,

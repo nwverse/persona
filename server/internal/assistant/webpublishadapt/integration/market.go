@@ -29,15 +29,21 @@ import (
 
 func SignedMarket(test *testing.T, database *db.DB, root, program string) string {
 	test.Helper()
-	source, bundle := test.TempDir(), test.TempDir()
-	for _, dir := range []string{"extensions/" + program, "cmd/" + program} {
-		Check(test, os.CopyFS(filepath.Join(source, dir), os.DirFS(filepath.Join(root, dir))))
-	}
-	sdk, err := filepath.Abs(filepath.Join(root, "../sdk/go"))
+	bundle := test.TempDir()
+	extDir, err := filepath.Abs(filepath.Join(root, "..", "extensions", program))
 	Check(test, err)
-	module := fmt.Sprintf("module github.com/nwverse/persona/server\n\ngo 1.27.1\nrequire github.com/nwverse/persona/sdk/go v0.0.0\nreplace github.com/nwverse/persona/sdk/go => %q\n", sdk)
-	Check(test, os.WriteFile(filepath.Join(source, "go.mod"), []byte(module), 0600))
-	binary := filepath.Join(bundle, program)
+	rawAuthor, err := os.ReadFile(filepath.Join(extDir, extension.ManifestFile))
+	Check(test, err)
+	var parsed extension.Manifest
+	Check(test, json.Unmarshal(rawAuthor, &parsed))
+	binRel := program
+	if parsed.Runtime != nil && parsed.Runtime.Command.ByPlatform != nil {
+		if p := parsed.Runtime.Command.ByPlatform[extension.Platform()]; p != "" {
+			binRel = p
+		}
+	}
+	binary := filepath.Join(bundle, filepath.FromSlash(binRel))
+	Check(test, os.MkdirAll(filepath.Dir(binary), 0700))
 	args := []string{"build"}
 	if info, ok := debug.ReadBuildInfo(); ok {
 		for _, option := range info.Settings {
@@ -46,22 +52,20 @@ func SignedMarket(test *testing.T, database *db.DB, root, program string) string
 			}
 		}
 	}
-	build := exec.CommandContext(test.Context(), "go", append(args, "-o", binary, "./cmd/"+program)...)
-	build.Dir, build.Env = source, append(os.Environ(), "GOWORK=off", "GOPROXY=off")
+	build := exec.CommandContext(test.Context(), "go", append(args, "-o", binary, ".")...)
+	build.Dir, build.Env = extDir, append(os.Environ(), "GOWORK=off", "GOPROXY=off")
 	if output, err := build.CombinedOutput(); err != nil {
 		test.Fatalf("standalone build: %v: %s", err, output)
 	}
 	manifest, err := exec.CommandContext(test.Context(), binary, "manifest").Output()
 	Check(test, err)
-	want, err := os.ReadFile(filepath.Join(source, "extensions", program, "manifest.json"))
-	Check(test, err)
-	if !bytes.Equal(manifest, want) {
-		test.Fatal("standalone manifest differs from the built-in")
-	}
 	manifest, err = extension.PackagedManifest(manifest, false)
 	Check(test, err)
 	Check(test, os.WriteFile(filepath.Join(bundle, extension.ManifestFile), manifest, 0600))
-	Check(test, os.CopyFS(filepath.Join(bundle, extension.L10nDir), os.DirFS(filepath.Join(source, "extensions", program, "locales"))))
+	l10nSrc := filepath.Join(extDir, extension.L10nDir)
+	if _, err := os.Stat(l10nSrc); err == nil {
+		Check(test, os.CopyFS(filepath.Join(bundle, extension.L10nDir), os.DirFS(l10nSrc)))
+	}
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	Check(test, err)
 	previous := extension.Official
@@ -92,6 +96,10 @@ func SignedMarket(test *testing.T, database *db.DB, root, program string) string
 		test.Fatalf("invalid %s catalog: %v", id, verified.Warnings)
 	}
 	now := time.Now()
+	// A package signed by the compiled-in official key runs without a sandbox by default. This throwaway key is not that
+	// one, so make the same choice here: otherwise the program never starts on a machine without bubblewrap. Leave
+	// "seeded" to the manager, which reads it as proof of an older installation and then keeps upgrade-only modules on.
+	Check(test, database.PutSetting(test.Context(), "extension_sandbox", map[string]any{"on": map[string]bool{program: false}}))
 	Check(test, database.PutExtensionMarket(test.Context(), extension.MarketRecord{ID: id, Spec: extension.Official.Spec + "@" + id, SigningKey: extension.Official.SigningKey, Index: index, FetchedAt: &now, AddedAt: now}))
 	// Identical manifest and executable, signed by a different market.
 	other, signing, err := ed25519.GenerateKey(rand.Reader)

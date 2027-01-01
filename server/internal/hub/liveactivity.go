@@ -48,8 +48,8 @@ func (h *Hub) fleetStats() FleetStats {
 	return stats
 }
 
-func liveActivityPrefsOf(p NotifyPrefs) pushapp.LiveActivityPrefs {
-	left, right := p.Island.sides()
+func liveActivityPrefsOf(p push.NotifyPrefs) pushapp.LiveActivityPrefs {
+	left, right := p.Island.Sides()
 	return pushapp.LiveActivityPrefs{
 		LiveActivity:     p.LiveActivity,
 		LockDetails:      p.LockDetails,
@@ -62,17 +62,17 @@ func liveActivityPrefsOf(p NotifyPrefs) pushapp.LiveActivityPrefs {
 	}
 }
 
-func forDevice(s FleetState, p NotifyPrefs, stats FleetStats) FleetState {
+func forDevice(s FleetState, p push.NotifyPrefs, stats FleetStats) FleetState {
 	return pushapp.ForDevice(s, liveActivityPrefsOf(p), stats)
 }
 
 func fleetEmpty(s FleetState) bool { return pushapp.FleetEmpty(s) }
 
-func toLiveStartResult(o pushResult) pushapp.StartResult {
+func toLiveStartResult(o push.Result) pushapp.StartResult {
 	switch o {
-	case pushAccepted:
+	case push.ResultAccepted:
 		return pushapp.StartAccepted
-	case pushRefused:
+	case push.ResultRefused:
 		return pushapp.StartRefused
 	default:
 		return pushapp.StartUnknown
@@ -129,38 +129,38 @@ func newLiveActivities(h *Hub) *liveActivities {
 			return h.cfg.Notify.liveMetrics()
 		},
 		UserLang:      h.userLang,
-		IsMember:      h.isMember,
-		DRQuarantined: h.drQuarantined,
+		IsMember:      h.peerComponent().IsMember,
+		DRQuarantined: h.admin.dr.Quarantined,
 		PhoneOpen:     h.phoneOpen,
 		DesktopOnline: func() bool {
-			return h != nil && h.push != nil && h.push.desktopOnline != nil && h.push.desktopOnline()
+			return h != nil && h.push.OnDesktop()
 		},
 		PrivateOnly: func() bool {
-			return h != nil && h.push != nil && h.push.privateOnly
+			return h != nil && h.push.Private()
 		},
 		Device: func(id string) (db.Device, bool) {
 			if h == nil || h.push == nil {
 				return db.Device{}, false
 			}
-			return h.push.device(id)
+			return h.push.DeviceByID(id)
 		},
 		ListDevices: func() []db.Device {
 			if h == nil || h.push == nil {
 				return nil
 			}
-			return h.push.list()
+			return h.push.List()
 		},
 		Reachable: func(d db.Device) bool {
-			return h != nil && h.push != nil && h.push.reachable(d)
+			return h != nil && h.push != nil && h.push.Reachable(d)
 		},
 		DevicePrefs: func(raw json.RawMessage) pushapp.LiveActivityPrefs {
-			return liveActivityPrefsOf(devicePrefs(raw))
+			return liveActivityPrefsOf(push.DecodePrefs(raw))
 		},
 		InQuiet: func(raw json.RawMessage) bool {
-			return h != nil && h.push != nil && h.push.inQuiet(devicePrefs(raw))
+			return h != nil && h.push != nil && h.push.InQuiet(push.DecodePrefs(raw))
 		},
 		IsRevoked: func(credential string) bool {
-			return h != nil && h.push != nil && h.push.isRevoked(credential)
+			return h != nil && h.push != nil && h.push.IsRevoked(credential)
 		},
 		PrincipalID: func(ctx context.Context) string {
 			return principalOf(ctx).ID
@@ -169,16 +169,16 @@ func newLiveActivities(h *Hub) *liveActivities {
 			if h == nil || h.push == nil {
 				return pushapp.RegSnapshot{}, false
 			}
-			return h.push.deviceRegSnapshot(id)
+			return h.push.DeviceRegSnapshot(id)
 		},
 		RegistrationStale: func(device string, snap pushapp.RegSnapshot) bool {
-			return h != nil && h.push != nil && h.push.registrationStale(device, snap)
+			return h != nil && h.push != nil && h.push.RegistrationStale(device, snap)
 		},
 		DevicesForCredential: func(credential string) (map[string]db.Device, map[string]pushapp.RegSnapshot, map[string]struct{}) {
 			if h == nil || h.push == nil {
 				return nil, nil, nil
 			}
-			return h.push.devicesForCredential(credential)
+			return h.push.DevicesForCredential(credential)
 		},
 		SendLiveActivity: func(d db.Device, token string, payload map[string]any, priority string, gone func()) <-chan struct{} {
 			if h == nil || h.push == nil {
@@ -186,7 +186,7 @@ func newLiveActivities(h *Hub) *liveActivities {
 				close(done)
 				return done
 			}
-			return h.push.sendLiveActivity(d, token, payload, priority, gone)
+			return h.push.SendLiveActivity(d, token, payload, priority, gone)
 		},
 		SendStart: func(d db.Device, token string, payload map[string]any, gone func(), outcome func(pushapp.StartResult)) <-chan struct{} {
 			if h == nil || h.push == nil {
@@ -197,7 +197,7 @@ func newLiveActivities(h *Hub) *liveActivities {
 				close(done)
 				return done
 			}
-			return h.push.sendLiveActivityThen(d, token, compatibleStartPayload(d, payload), "10", gone, func(o pushResult) {
+			return h.push.SendLiveActivityThen(d, token, compatibleStartPayload(d, payload), "10", gone, func(o push.Result) {
 				if outcome != nil {
 					outcome(toLiveStartResult(o))
 				}
@@ -207,16 +207,16 @@ func newLiveActivities(h *Hub) *liveActivities {
 			if h == nil || h.push == nil {
 				return nil
 			}
-			return h.push.widgetDevices()
+			return h.push.WidgetDevices()
 		},
 		WakeWidgets: func(ids map[string]bool) {
 			if h != nil && h.push != nil {
-				h.push.wakeDevices("widgets", ids)
+				h.push.WakeDevices("widgets", ids)
 			}
 		},
 		Logf:          h.logf,
 		IdentityLabel: trafficIdentity,
-		StoreTimeout:  deviceStoreTimeout,
+		StoreTimeout:  push.DeviceStoreTimeout,
 		AnswerLimit:   helloPendingLimit,
 	})
 	return la
@@ -252,7 +252,7 @@ func (la *liveActivities) phoneConnectedLater(pushID, credential string) {
 	}
 	la.PhoneConnectedLater(pushID, credential)
 }
-func (la *liveActivities) settingsChanged(device string, before, after NotifyPrefs) {
+func (la *liveActivities) settingsChanged(device string, before, after push.NotifyPrefs) {
 	if la == nil {
 		return
 	}

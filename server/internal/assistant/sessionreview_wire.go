@@ -6,13 +6,16 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // The independent session review's side of the root package (internal/assistant/sessionreview): the component on
@@ -83,8 +86,8 @@ func (s *Service) sessionReviewInteractions(ctx context.Context) ([]proto.Intera
 		// Keep the cards already published rather than withdrawing a finished result during a store outage.
 		var kept []proto.Interaction
 		seen := map[string]bool{}
-		for _, v := range s.fleet.activeCardViews() {
-			if ix := v.Ix(); ix.ToolName == sessionReviewTool {
+		for _, v := range s.fleet.cards.Views() {
+			if ix := v.Ix(); toolcaps.ForQuestion(ix.ToolName).Review() {
 				kept = append(kept, ix)
 				seen[ix.ID] = true
 			}
@@ -130,10 +133,10 @@ var _ sessionreview.Host = sessionReviewHost{}
 // AnswerRefusal: fleet_ix.go's own errors, which the card routes answer with 400 (fleet_routes.go).
 func (h sessionReviewHost) AnswerRefusal(r proto.Resolution) error {
 	if r.EditedText != "" {
-		return errInvalidEditedAnswer
+		return cardanswer.ErrInvalidEditedAnswer
 	}
 	if r.SelectedSender != "" {
-		return errInvalidSenderSelection
+		return cardanswer.ErrInvalidSenderSelection
 	}
 	return nil
 }
@@ -156,7 +159,7 @@ func (h sessionReviewHost) CodeReviewCoord() *codereview.Coordinator { return h.
 func (h sessionReviewHost) CodeReviewHost() codereview.RunnerHost { return h.s.codeReviewHost() }
 
 func (h sessionReviewHost) FleetMachine(id string) (string, bool) {
-	m, ok := h.s.fleetMachine(id)
+	m, ok := h.s.fleetMachineByID(id, false)
 	return m.ID, ok
 }
 
@@ -176,7 +179,7 @@ func (h sessionReviewHost) PublishSoon() { h.s.publishSoon() }
 
 func (h sessionReviewHost) ResolveAnswer(ctx context.Context, id string, r proto.Resolution,
 	approver *assistantwire.HandoffApprover) error {
-	return h.s.resolveAnswer(ctx, id, r, true, nil, approver)
+	return h.s.resolveAnswerAt(ctx, id, r, true, nil, approver, nil)
 }
 
 func (h sessionReviewHost) ReviewChange(ctx context.Context, machine string, cwd string) (*proto.GitReview, string, error) {
@@ -192,7 +195,7 @@ func (h sessionReviewHost) ReviewConfig(ctx context.Context) assistantwire.Revie
 func (h sessionReviewHost) StartResolved(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any,
 	parentMachine, parentSession string) (proto.Session, error) {
 	return h.s.startResolved(ctx, r, params, launchCustodyMeta{
-		ParentMachine: parentMachine, ParentSession: parentSession, Origin: sourceReview,
+		ParentMachine: parentMachine, ParentSession: parentSession, Origin: todobook.SourceReview,
 	})
 }
 

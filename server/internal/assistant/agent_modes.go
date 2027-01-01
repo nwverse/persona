@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -142,7 +141,7 @@ func (s *Service) validateAgentModesTarget(ctx context.Context, self string, am 
 			return "", false, fmt.Errorf("cannot verify whether %s is a read-only task: %w. Nothing changed", label, err)
 		}
 		if ro {
-			return "", false, fmt.Errorf("%s is running a read-only task: its permission_mode cannot be changed through agent_modes. Nothing changed", label)
+			return "", false, fmt.Errorf("%s is running a read-only task: its permission_mode cannot be changed through agent_modes. For write access, continue the same task with task_plan: continues, continues_why and readonly: false. Nothing changed", label)
 		}
 	}
 	if err := agentwait.ModesCapabilityRefusal(c, agentLabel(c), am.Name, a.Model, a.Effort, effPerm); err != nil {
@@ -171,7 +170,7 @@ func (s *Service) isReadonlyTaskSession(ctx context.Context, machine, sid string
 	}
 	for _, plan := range plans {
 		if plan.State == planStarted && slices.ContainsFunc(plan.Tasks, func(t PlanTask) bool {
-			return t.TodoID == todo.ID && assistantwire.TaskEnforcesReadonly(t.Readonly, t.Resolved)
+			return t.TodoID == todo.ID && t.Readonly
 		}) {
 			return true, nil
 		}
@@ -207,7 +206,7 @@ func (s *Service) confirmAgentPermissionMode(ctx context.Context, machine, self 
 	if conv, ok := s.session(ctx, machine, self); ok {
 		ix.Cwd = conv.Cwd
 	}
-	r, err := s.ask(withCard(ctx, cardSecretForm), ix)
+	r, err := s.Ask(withCard(ctx, cardSecretForm), ix)
 	if errors.Is(err, errUserSpoke) {
 		return "The user wrote in the conversation instead of confirming: nothing changed.", false, nil
 	}

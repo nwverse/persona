@@ -7,9 +7,11 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -43,7 +45,7 @@ func refusal(code string) error {
 
 // hub is the manager's side of the rules: what is queued and what everybody was told, with the parts that a restart loses.
 type hub struct {
-	fails    map[string]int
+	tries    relay.Attempts[string]
 	backoff  map[string]time.Duration // by message
 	setup    supervisequeue.SetupTracker
 	offline  supervisequeue.OfflineTracker
@@ -64,10 +66,17 @@ func (h *hub) waits(conv, from string) bool {
 
 // next is what follows for the message id after a refusal with code.
 func (h *hub) next(conv, id, code string, queued, now time.Time) (end string, delay time.Duration) {
+	return h.nextOf(conv, id, code, classOf(code), queued, now)
+}
+
+func (h *hub) nextOf(conv, id, code string, failure int, queued, now time.Time) (end string, delay time.Duration) {
+	_, final := supervisequeue.PermanentRPCError(refusal(code))
+	relay.NewDelivery[string, any](&sync.Mutex{}, nil, &h.tries, nil, time.Now).Refused(conv, id, final, func(finals int, mended bool, _ time.Duration, _ time.Time) {
+		end, delay = h.holds().Next(finals, mended, conv, refusal(code), failure, 3, queued, retryBase, h.backoff[id], now)
+	})
 	if h.backoff == nil {
 		h.backoff = map[string]time.Duration{}
 	}
-	end, delay = h.holds().Next(&h.fails, conv, id, refusal(code), classOf(code), 3, queued, retryBase, h.backoff[id], now)
 	h.backoff[id] = delay
 	return end, delay
 }
@@ -114,6 +123,7 @@ func TestPaceOfEveryRefusal(t *testing.T) {
 		"usage_limit":     {0, none, none, time.Hour},                                    // its owner hears of the limit itself
 		"codex_writer_busy": {0, 62*time.Minute + 30*time.Second, 24*time.Hour + 2*time.Minute + 30*time.Second,
 			5 * time.Minute},
+		"codex_home_mismatch": {0, 0, none, supervisequeue.PausedWait},
 	}
 	for _, code := range []string{"claude_missing", "launcher_missing", "no_device", "node_outdated", "launcher_out_of_scope", "launcher_own_service",
 		"launcher_other_kind", "assistant_launcher_profile_switch", "assistant_model_unresolved", "codex_default_model_unavailable", "agy_not_logged_in",
@@ -134,7 +144,7 @@ func TestPaceOfEveryRefusal(t *testing.T) {
 		"steer_interrupt_failed", "rewind_busy", "fork_turn_running", "node_restarting", "node_reconnecting", "node_closed", "deadline", "rpc_limit_exceeded"} {
 		want[code] = brief
 	}
-	for _, code := range slices.Concat(supervisequeue.RelayBusyCodes, supervisequeue.RelayWaitCodes, supervisequeue.RelaySetupCodes, supervisequeue.RelayToolSetupCodes) {
+	for _, code := range slices.Concat(supervisequeue.RelayBusyCodes, supervisequeue.RelayWaitCodes, supervisequeue.RelaySetupCodes, supervisequeue.RelayToolSetupCodes, supervisequeue.RelayPausedSetupCodes) {
 		if _, ok := want[code]; !ok {
 			t.Errorf("%s has no pace here", code)
 		}
@@ -148,14 +158,13 @@ func TestPaceOfEveryRefusal(t *testing.T) {
 		h := &hub{queues: map[string][]queuedMessage{"chat": {{id: "1", from: "lead", tool: "conversation_send", queued: start}}}}
 		got, now := pace{none, none, none, 0}, start
 		for now.Sub(start) < 72*time.Hour {
-			end, own := h.holds().Next(&h.fails, "chat", "1", refusal(code), supervisequeue.FailureNotNow, 3, start, retryBase, h.backoff["1"], now)
+			end, own := h.nextOf("chat", "1", code, supervisequeue.FailureNotNow, start, now)
 			if end != "" {
 				if got.end = now.Sub(start); end != supervisequeue.CodeExpired {
 					t.Errorf("%s: ends with %s", code, end)
 				}
 				break
 			}
-			h.backoff = map[string]time.Duration{"1": own}
 			wait, owner, senders, about := h.fail("chat", "box", "1", code, now)
 			wait = max(wait, own, retryBase) // the drain's own
 			if owner > 0 {
@@ -173,6 +182,9 @@ func TestPaceOfEveryRefusal(t *testing.T) {
 				}
 			}
 			got.gap = max(got.gap, wait)
+			if wait >= supervisequeue.PausedWait {
+				break
+			}
 			now = now.Add(wait)
 		}
 		if got != want {
@@ -392,7 +404,7 @@ func TestHeldQueuesTellEverybodyOnce(t *testing.T) {
 					for key := range state[name].senders {
 						told = told || strings.HasPrefix(key, from+" ")
 					}
-					if told = told && h.waits(name, from); supervisequeue.Holding(h.notified, name, from, h.queues[name], queuedMessage.sentBy) != told {
+					if told = told && h.waits(name, from); supervisequeue.Holding(h.holds(), name, from, h.queues[name], queuedMessage.sentBy) != told {
 						rt.Fatalf("%s was told that its messages wait at %s, where one does: %v; notified %v", from, name, told, h.notified)
 					}
 				}
@@ -589,7 +601,7 @@ func TestEarlierVersionReadsTheMarks(t *testing.T) {
 // wait for it, and never one of which an earlier try may have arrived.
 func TestOnlyChangeHelps(t *testing.T) {
 	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
-	for code, want := range map[string]bool{"": false, "supervision_model_incompatible": false, "launcher_missing": true, "agy_not_logged_in": true, "explicit_switch_required": true, "bad_request": false, "usage_limit": true,
+	for code, want := range map[string]bool{"": false, "supervision_model_incompatible": false, "launcher_missing": true, "agy_not_logged_in": true, "explicit_switch_required": true, "codex_home_mismatch": true, "bad_request": false, "usage_limit": true,
 		"machine_offline": true, "agy_mcp_unavailable": false, "busy": false, "cursor_acp_unavailable": false, "internal": false} {
 		for _, doubt := range []bool{false, true} {
 			h := &hub{queues: map[string][]queuedMessage{"chat": {{from: "lead", tool: "conversation_send", queued: now}, {from: "lead", tool: "conversation_send", mayBeThere: doubt, queued: now}}}}
@@ -599,8 +611,9 @@ func TestOnlyChangeHelps(t *testing.T) {
 			if got := supervisequeue.OnlyChangeHelps(h.holds(), "chat", h.queues["chat"], queuedMessage.sentBy, now); got != (want && !doubt) {
 				t.Errorf("%q, in doubt %v: %v", code, doubt, got)
 			}
-			if code != "" && supervisequeue.OnlyChangeHelps(h.holds(), "chat", h.queues["chat"], queuedMessage.sentBy, now.Add(4*time.Hour)) {
-				t.Errorf("%q, refused four hours ago: a message that is only next in line does not keep the conversation there", code)
+			wantAfterFourHours := supervisequeue.PausedSetupCode(code) && !doubt
+			if code != "" && supervisequeue.OnlyChangeHelps(h.holds(), "chat", h.queues["chat"], queuedMessage.sentBy, now.Add(4*time.Hour)) != wantAfterFourHours {
+				t.Errorf("%q, refused four hours ago: got %v, want %v", code, !wantAfterFourHours, wantAfterFourHours)
 			}
 			if h.fail("chat", "box", "", "busy", now); supervisequeue.OnlyChangeHelps(h.holds(), "chat", h.queues["chat"], queuedMessage.sentBy, now) {
 				t.Errorf("%q, then busy: still not blocked", code)
@@ -615,18 +628,17 @@ func TestSenderOfAMessageThatWasTried(t *testing.T) {
 	type message = db.RelayMessage[struct{}, struct{}]
 	for name, tc := range map[string]struct {
 		msg     message
-		doubted map[string]time.Time
+		inDoubt bool
 		want    bool
 	}{
 		"never tried":         {msg: message{}},
 		"tried":               {msg: message{TriedAt: at}, want: true},
 		"in doubt":            {msg: message{DoubtedAt: at}, want: true},
 		"queued there":        {msg: message{DeliveryQueued: true}, want: true},
-		"in doubt, kept here": {doubted: map[string]time.Time{"1": at}, want: true},
-		"another in doubt":    {doubted: map[string]time.Time{"2": at}},
+		"in doubt, kept here": {inDoubt: true, want: true},
 	} {
 		tc.msg.From, tc.msg.Tool, tc.msg.At = "lead", "conversation_send", at
-		if got := supervisequeue.SenderOf("1", &tc.msg, tc.doubted); got != supervisequeue.SentBy("1", "lead", "conversation_send", tc.want, at) {
+		if got := supervisequeue.SenderOf("1", &tc.msg, tc.inDoubt); got != supervisequeue.SentBy("1", "lead", "conversation_send", tc.want, at) {
 			t.Errorf("%s: %+v, want it may be there: %v", name, got, tc.want)
 		}
 	}
@@ -636,7 +648,7 @@ func TestSenderOfAMessageThatWasTried(t *testing.T) {
 // else does so for what has to be put right, and leaves alone what passes by itself.
 func TestWhatEndsAWait(t *testing.T) {
 	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
-	for code, broad := range map[string]bool{"launcher_missing": true, "agy_not_logged_in": true, "machine_offline": false, "agy_mcp_unavailable": false, "codex_writer_busy": false} {
+	for code, broad := range map[string]bool{"launcher_missing": true, "agy_not_logged_in": true, "codex_home_mismatch": true, "machine_offline": false, "agy_mcp_unavailable": false, "codex_writer_busy": false} {
 		waits := func(h *hub) bool { return max(h.setup.Remaining("chat", now), h.offline.Remaining("chat", now)) > 0 }
 		start := func() *hub {
 			h := &hub{queues: map[string][]queuedMessage{"chat": {{from: "lead", tool: "conversation_send", queued: now}}}}
@@ -647,10 +659,10 @@ func TestWhatEndsAWait(t *testing.T) {
 		}
 		h := start()
 		h.holds().RetryNow("other")
-		if h.holds().RetryNow("chat"); waits(h) {
+		if h.holds().RetryNow("chat"); waits(h) || h.setup.Paused("chat") {
 			t.Errorf("%s: still waits after the owner wrote", code)
 		}
-		if wait, owner, senders, _ := h.fail("chat", "box", "", code, now); owner != 0 || len(senders) != 0 || wait > 10*time.Minute {
+		if wait, owner, senders, _ := h.fail("chat", "box", "", code, now); owner != 0 || len(senders) != 0 || (!supervisequeue.PausedSetupCode(code) && wait > 10*time.Minute) || (supervisequeue.PausedSetupCode(code) && wait != supervisequeue.PausedWait) {
 			t.Errorf("%s: after the owner wrote, a new failure waits %v and tells %d, %v", code, wait, owner, senders)
 		}
 		same := func(a, b string) bool { return a == b }
@@ -700,7 +712,7 @@ func TestExpiredNoticeOncePerComputer(t *testing.T) {
 func TestHeldNoticeByProblem(t *testing.T) {
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		titles := map[string]string{}
-		for _, code := range []string{"launcher_missing", "agy_not_logged_in", "spending_cap_exceeded", "node_outdated", "launcher_out_of_scope", "launcher_incompatible", "agy_mcp_unavailable", "busy"} {
+		for _, code := range []string{"launcher_missing", "agy_not_logged_in", "spending_cap_exceeded", "node_outdated", "launcher_out_of_scope", "launcher_incompatible", "codex_home_mismatch", "agy_mcp_unavailable", "busy"} {
 			n := supervisequeue.SetupHeldNotice(lang, "box", "chat", "Research", code, "gw")
 			if other, ok := titles[n.Title]; ok || !strings.Contains(n.Body, "Research") || strings.Contains(n.Title+n.Body, "relay_") || strings.Contains(n.Body, "{") {
 				t.Errorf("%s %s: %q, %q (as %s)", lang, code, n.Title, n.Body, other)
@@ -721,4 +733,181 @@ func TestHeldNoticeByProblem(t *testing.T) {
 			t.Error("another problem replaces the notice")
 		}
 	}
+}
+
+func TestOnlyChangeHelpsUntriedLookAfter(t *testing.T) {
+	now := time.Date(2026, 12, 29, 4, 37, 0, 0, time.UTC)
+	future := now.Add(41 * time.Hour)
+	past := now.Add(-time.Minute)
+	type item struct {
+		id         string
+		mayBeThere bool
+		lookAfter  time.Time
+	}
+	sentBy := func(m item) supervisequeue.Sender {
+		return supervisequeue.SentBy(m.id, "supervise", "supervise", m.mayBeThere, now).WithLookAfter(m.lookAfter)
+	}
+	h := &hub{queues: map[string][]queuedMessage{}}
+
+	// Untried future LookAfter (e.g. model quota reset) must not block switching even without a setup hold clock.
+	if !supervisequeue.OnlyChangeHelps(h.holds(), "chat", []item{{id: "1", lookAfter: future}}, sentBy, now) {
+		t.Fatal("untried future LookAfter must allow switch")
+	}
+	// If any message may already have arrived (TriedAt/DoubtedAt/DeliveryQueued), switch stays blocked.
+	if supervisequeue.OnlyChangeHelps(h.holds(), "chat", []item{{id: "1", mayBeThere: true, lookAfter: future}}, sentBy, now) {
+		t.Fatal("in-doubt LookAfter must not allow switch")
+	}
+	// If a message is due now or has no LookAfter, switch stays blocked.
+	if supervisequeue.OnlyChangeHelps(h.holds(), "chat", []item{{id: "1", lookAfter: future}, {id: "2"}}, sentBy, now) {
+		t.Fatal("mixed ready and deferred messages must not allow switch")
+	}
+	if supervisequeue.OnlyChangeHelps(h.holds(), "chat", []item{{id: "1", lookAfter: past}}, sentBy, now) {
+		t.Fatal("past LookAfter is ready to drain and must not be treated as held")
+	}
+
+	// Only a message with a time of its own that may not have arrived can lose that time when the model changes.
+	for _, m := range []item{{id: "none"}, {id: "in doubt", mayBeThere: true, lookAfter: future}} {
+		if sentBy(m).Deferred() {
+			t.Errorf("%s: deferred", m.id)
+		}
+	}
+	if !sentBy(item{id: "1", lookAfter: future}).Deferred() {
+		t.Error("an untried message that waits for its time is not deferred")
+	}
+}
+
+func TestQueueYieldsToSwitchAndSwitchYieldWait(t *testing.T) {
+	now := time.Date(2026, 12, 29, 5, 34, 0, 0, time.UTC)
+	type item struct {
+		id         string
+		mayBeThere bool
+	}
+	sentBy := func(m item) supervisequeue.Sender {
+		return supervisequeue.SentBy(m.id, "supervise", "supervise", m.mayBeThere, now)
+	}
+	h := &hub{queues: map[string][]queuedMessage{}}
+
+	untried := []item{{id: "u1"}}
+	inDoubt := []item{{id: "d1", mayBeThere: true}}
+
+	if supervisequeue.QueueYieldsToSwitch(h.holds(), "chat", untried, sentBy, now, false) {
+		t.Fatal("untried ready relay without pending switch must not yield")
+	}
+	if !supervisequeue.QueueYieldsToSwitch(h.holds(), "chat", untried, sentBy, now, true) {
+		t.Fatal("untried relay must yield when explicit switch batch is queued")
+	}
+	if supervisequeue.QueueYieldsToSwitch(h.holds(), "chat", inDoubt, sentBy, now, true) {
+		t.Fatal("in-doubt relay must never yield to a queued switch")
+	}
+	if wait, ok := supervisequeue.SwitchYieldWait(false, true, untried, sentBy, 30*time.Second, nil); ok || wait != 30*time.Second {
+		t.Fatalf("SwitchYieldWait(untried, switchQueued) = (%v, %v), want (30s, false)", wait, ok)
+	}
+	var yielded int
+	if wait, ok := supervisequeue.SwitchYieldWait(false, true, inDoubt, sentBy, 30*time.Second, func() { yielded++ }); !ok || wait != 0 || yielded != 0 {
+		t.Fatalf("SwitchYieldWait(inDoubt, switchQueued) = (%v, %v, yielded=%d), want (0, true, 0)", wait, ok, yielded)
+	}
+	if wait, ok := supervisequeue.SwitchYieldWait(true, true, untried, sentBy, 30*time.Second, func() { yielded++ }); ok || wait != time.Second || yielded != 0 {
+		t.Fatalf("SwitchYieldWait(inTurnBusy) = (%v, %v, yielded=%d), want (1s, false, 0)", wait, ok, yielded)
+	}
+	if wait, ok := supervisequeue.SwitchYieldWait(false, true, untried, sentBy, 30*time.Second, func() { yielded++ }); ok || wait != 30*time.Second || yielded != 1 {
+		t.Fatalf("SwitchYieldWait(untried, onYield) = (%v, %v, yielded=%d), want (30s, false, 1)", wait, ok, yielded)
+	}
+}
+
+func TestRelayYieldGateProperties(t *testing.T) {
+	now := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+	type msg struct {
+		id         string
+		mayBeThere bool
+		lookAfter  time.Time
+	}
+	sentBy := func(m msg) supervisequeue.Sender {
+		return supervisequeue.SentBy(m.id, "supervise", "supervise", m.mayBeThere, now).WithLookAfter(m.lookAfter)
+	}
+	codes := []string{"", "busy", "usage_limit", "launcher_missing", "supervision_model_incompatible", "machine_offline", "internal"}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		n := rapid.IntRange(0, 6).Draw(rt, "queue_len")
+		queue := make([]msg, n)
+		anyInDoubt := false
+		allFutureLookAfter := n > 0
+		for i := range n {
+			doubt := rapid.Bool().Draw(rt, "doubt")
+			laMode := rapid.IntRange(0, 2).Draw(rt, "look_after_mode")
+			var la time.Time
+			switch laMode {
+			case 1:
+				la = now.Add(-time.Duration(rapid.IntRange(1, 300).Draw(rt, "past_s")) * time.Second)
+			case 2:
+				la = now.Add(time.Duration(rapid.IntRange(1, 86400).Draw(rt, "future_s")) * time.Second)
+			}
+			queue[i] = msg{id: fmt.Sprintf("m-%d", i), mayBeThere: doubt, lookAfter: la}
+			if doubt {
+				anyInDoubt = true
+			}
+			if !la.After(now) {
+				allFutureLookAfter = false
+			}
+		}
+
+		holdCode := rapid.SampledFrom(codes).Draw(rt, "hold_code")
+		holdAgeMin := rapid.IntRange(0, 300).Draw(rt, "hold_age_min")
+		switchQueued := rapid.Bool().Draw(rt, "switch_queued")
+		inTurnBusy := rapid.Bool().Draw(rt, "in_turn_busy")
+		retryGap := time.Duration(rapid.IntRange(1, 120).Draw(rt, "retry_gap_s")) * time.Second
+
+		h := &hub{queues: map[string][]queuedMessage{"chat": {{from: "lead", tool: "conversation_send", queued: now.Add(-time.Duration(holdAgeMin) * time.Minute)}}}}
+		if holdCode != "" {
+			h.fail("chat", "box", "", holdCode, now.Add(-time.Duration(holdAgeMin)*time.Minute))
+		}
+
+		if got := supervisequeue.AnyMayBeThere(queue, sentBy); got != anyInDoubt {
+			rt.Fatalf("AnyMayBeThere = %v, want %v", got, anyInDoubt)
+		}
+
+		onlyChange := supervisequeue.OnlyChangeHelps(h.holds(), "chat", queue, sentBy, now)
+		yields := supervisequeue.QueueYieldsToSwitch(h.holds(), "chat", queue, sentBy, now, switchQueued)
+
+		// Invariant 1: any in-doubt message strictly blocks both OnlyChangeHelps and QueueYieldsToSwitch.
+		if anyInDoubt && (onlyChange || yields) {
+			rt.Fatalf("in-doubt queue must never yield: onlyChange=%v yields=%v", onlyChange, yields)
+		}
+		// Invariant 2: without in-doubt messages, all-future LookAfter always allows switch.
+		if !anyInDoubt && allFutureLookAfter && !onlyChange {
+			rt.Fatalf("all-future untried LookAfter queue must satisfy OnlyChangeHelps")
+		}
+		// Invariant 3: without pending switch, QueueYieldsToSwitch matches OnlyChangeHelps.
+		if !switchQueued && yields != onlyChange {
+			rt.Fatalf("switchQueued=false: yields=%v != onlyChange=%v", yields, onlyChange)
+		}
+		// Invariant 4: with pending switch and non-empty untried queue, QueueYieldsToSwitch is always true.
+		if switchQueued && n > 0 && !anyInDoubt && !yields {
+			rt.Fatalf("non-empty untried queue with switchQueued=true must yield")
+		}
+
+		// Invariant 5: SwitchYieldWait respects inTurnBusy > in-doubt > switchQueued, and invokes onYield iff deferring for switch.
+		onYieldCalls := 0
+		wait, ok := supervisequeue.SwitchYieldWait(inTurnBusy, switchQueued, queue, sentBy, retryGap, func() { onYieldCalls++ })
+		switch {
+		case inTurnBusy:
+			if ok || wait != time.Second || onYieldCalls != 0 {
+				rt.Fatalf("inTurnBusy=true: got (%v, %v, onYield=%d), want (1s, false, 0)", wait, ok, onYieldCalls)
+			}
+		case switchQueued && !anyInDoubt:
+			if ok || wait != retryGap || onYieldCalls != 1 {
+				rt.Fatalf("switchQueued && !anyInDoubt: got (%v, %v, onYield=%d), want (%v, false, 1)", wait, ok, onYieldCalls, retryGap)
+			}
+		default:
+			if !ok || wait != 0 || onYieldCalls != 0 {
+				rt.Fatalf("open path: got (%v, %v, onYield=%d), want (0, true, 0)", wait, ok, onYieldCalls)
+			}
+		}
+
+		// Invariant 6: a message loses its LookAfter with a switch only when it has one and is untried.
+		for i, m := range queue {
+			if got, want := sentBy(m).Deferred(), !m.mayBeThere && !m.lookAfter.IsZero(); got != want {
+				rt.Fatalf("item %d: Deferred = %v, want %v", i, got, want)
+			}
+		}
+	})
 }

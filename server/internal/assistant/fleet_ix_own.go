@@ -9,11 +9,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // ---- the interaction queue as the assistant's own (its interaction_answer tool, the channels) ----
@@ -35,7 +38,7 @@ func (s *Service) answerQuestion(ctx context.Context, machine, session, id strin
 	}
 	actor := cardreceipt.ActorAssistant
 	if self != "" {
-		if _, routed := s.routedTo(id, self, s.isMain(ctx, self)); routed {
+		if _, routed := s.fleet.cards.AnswersFrom(id, self, s.isMain(ctx, self)); routed {
 			actor = s.cardAnswerActor(ctx, ix, self)
 		}
 	}
@@ -43,9 +46,9 @@ func (s *Service) answerQuestion(ctx context.Context, machine, session, id strin
 	if self != "" {
 		cardreceipt.StampAttribution(s.lang(ctx), cardreceipt.KindQuestion, actor, &r)
 	}
-	sent, err := s.resolveAttributed(ctx, ix, r, true, self != "")
+	sent, err := s.resolveAttributed(ctx, ix, r, true, self != "", cardbook.Handed{})
 	if err != nil {
-		if errors.Is(err, errNotPending) {
+		if errors.Is(err, cardanswer.ErrNotPending) {
 			return false, false, nil
 		}
 		return false, false, err
@@ -108,15 +111,9 @@ func (s *Service) reconcilePhoneAsks(list []proto.Interaction, canWithdraw func(
 	now := map[string]bool{}
 	for _, ix := range list {
 		now[ix.ID] = true
-		f.mu.Lock()
-		p := f.interactions[ix.ID]
-		prepared := p != nil && p.prepared != nil && !p.prepared.Terminal
 		// A snapshot taken before the owner answered a prepared approval still lists its card: it was answered, not
-		// asked again, so no waiter puts it back on the phone, whether its pending is finishing or gone (#21671).
-		ended, wasPrepared := f.preparedEnded[ix.ID]
-		answered := p != nil && p.prepared != nil && p.prepared.Terminal ||
-			p == nil && wasPrepared && time.Since(ended) < askAgainAfter
-		f.mu.Unlock()
+		// asked again, so no waiter puts it back on the phone, whether it is finishing or gone (#21671).
+		answered, prepared := f.cards.PreparedEnded(ix.ID, time.Now())
 		if answered {
 			continue
 		}
@@ -134,7 +131,7 @@ func (s *Service) reconcilePhoneAsks(list []proto.Interaction, canWithdraw func(
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		q := &askedOne{cancel: cancel}
-		if ix.ToolName == sessionReviewTool {
+		if toolcaps.ForQuestion(ix.ToolName).Review() {
 			q.ready = make(chan struct{})
 		}
 		f.asked[ix.ID] = q
@@ -164,7 +161,7 @@ func (s *Service) reconcilePhoneAsks(list []proto.Interaction, canWithdraw func(
 			if r.Dismiss && ctx.Err() != nil {
 				return // withdrawn: it knows
 			}
-			if ix.ToolName == workCardTool && workResolutionSends(ix, r) {
+			if toolcaps.ForQuestion(ix.ToolName).Work() && workResolutionSends(ix, r) {
 				return // delivered in the authenticated resolve request before its outcome was recorded
 			}
 			if r.Dismiss && r.Reason == "" && r.AnsweredBy == "" && len(r.Answers) == 0 && s.ownQuestionExpired(ix) {

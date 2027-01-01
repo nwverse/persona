@@ -302,6 +302,11 @@ def check_release_manifest(assets, repository=None, expected_version=None):
         raise ConfigError("latest.json has no version or build number")
     if expected_version is not None and version != expected_version:
         raise ConfigError("latest.json reports version %s, not the Release tag's %s" % (version, expected_version))
+    if manifest.get("supersedes") is not None:
+        try:
+            release_pr.verify_manifest_supersedes(manifest, [])
+        except release_pr.ReleaseError as error:
+            raise ConfigError(str(error)) from error
     listed = [("personad", plat, item) for plat, item in (manifest.get("files") or {}).items()]
     for group in ("programs", "nodes"):
         for program, platforms in (manifest.get(group) or {}).items():
@@ -520,6 +525,10 @@ def advance_latest(repository, tag, manifest_path, plan, gh="gh"):
             or type(manifest["build"]) is not int or manifest["build"] != plan["build"]
             or not plan.get("previous_stable")):
         raise ConfigError("stable Latest requires a policy-verified manifest for this exact version, build and source")
+    try:
+        release_pr.verify_manifest_supersedes(manifest, plan.get("supersedes"))
+    except release_pr.ReleaseError as error:
+        raise ConfigError(str(error)) from error
     releases = json.loads(subprocess.check_output(
         [gh, "release", "list", "--repo", repository, "--exclude-drafts", "--exclude-pre-releases",
          "--limit", "1000", "--json", "tagName"], text=True, timeout=60))
@@ -567,10 +576,38 @@ def verify_hub_plan(config, tag, commit, assets):
     return plan
 
 
+def completed_tags(state):
+    completed = {}
+    if not isinstance(state, dict):
+        return completed
+    stored = state.get("completed")
+    if isinstance(stored, dict):
+        for tag, commit in stored.items():
+            if isinstance(tag, str) and isinstance(commit, str):
+                completed[tag] = commit
+    tag, commit = state.get("tag"), state.get("commit")
+    if state.get("phase") == "complete" and isinstance(tag, str) and isinstance(commit, str):
+        completed[tag] = commit
+    return completed
+
+
+def is_completed(state, tag, commit):
+    return isinstance(tag, str) and isinstance(commit, str) and completed_tags(state).get(tag) == commit
+
+
 def write_state(path, state):
+    completed = {}
+    if path.exists():
+        try:
+            completed = completed_tags(json.loads(path.read_text()))
+        except (OSError, ValueError):
+            completed = {}
+    completed.update(completed_tags(state))
+    record = dict(state)
+    record["completed"] = completed
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    temporary.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     temporary.chmod(0o600)
     temporary.replace(path)
 
@@ -815,11 +852,11 @@ def resume_publication(config, tag, commit):
     if not state.exists():
         return None
     previous = json.loads(state.read_text())
-    if (previous.get("tag"), previous.get("commit")) != (tag, commit):
-        return None
-    if previous.get("phase") == "complete":
+    if is_completed(previous, tag, commit):
         print("Already published " + config["platform"] + " " + tag, flush=True)
         return 0
+    if (previous.get("tag"), previous.get("commit")) != (tag, commit):
+        return None
     if previous.get("phase") == "uploaded":
         return finish_publication(config, tag, commit, config["platform"], read_receipt(state, commit))
     return None
@@ -896,9 +933,23 @@ def tick(config):
             state = config["state_dir"] / "state.json"
             if state.exists():
                 previous = json.loads(state.read_text())
-                if previous.get("tag") == tag and previous.get("commit") == commit and previous.get("phase") == "complete":
+                if is_completed(previous, tag, commit):
                     continue
             invoke_agent(config, tag, commit)
+
+
+SEMVER_TAG = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-beta\.([0-9]+))?\Z")
+
+
+def tag_sort_key(tag):
+    match = SEMVER_TAG.fullmatch(tag)
+    if not match:
+        return (1, 0, 0, 0, 0, 0, tag)
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    beta = match.group(4)
+    is_stable = 1 if beta is None else 0
+    beta_num = 0 if beta is None else int(beta)
+    return (0, major, minor, patch, is_stable, beta_num, tag)
 
 
 def latest_tags(repo, repository):
@@ -908,7 +959,7 @@ def latest_tags(repo, repository):
         object_id, ref = row.split("\t", 1)
         if COMMIT.fullmatch(object_id) and TAG.fullmatch(ref.removeprefix("refs/tags/")):
             result.add(ref.removeprefix("refs/tags/"))
-    return sorted(result)
+    return sorted(result, key=tag_sort_key)
 
 
 def main():

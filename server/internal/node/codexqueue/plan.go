@@ -1,8 +1,14 @@
 package codexqueue
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type entryInput struct {
@@ -59,7 +65,7 @@ func (e Entry) HasID() bool {
 
 // ClientMsgID returns the trimmed Persona client message id carried by the entry, if any.
 func (e Entry) ClientMsgID() string {
-	return FirstTrimmedNonEmpty(e.clientUserMessageID, e.clientUserMessageIDSnake, e.clientID)
+	return codexcache.FirstTrimmedNonEmpty(e.clientUserMessageID, e.clientUserMessageIDSnake, e.clientID)
 }
 
 // Text concatenates the entry's text input items separated by newlines.
@@ -98,7 +104,7 @@ func ExtractSnapshot(entries []Entry) (texts, clientIDs []string) {
 	texts = make([]string, 0, len(entries))
 	clientIDs = make([]string, 0, len(entries))
 	for _, e := range entries {
-		if tx := e.Text(); Listed(tx) {
+		if tx := e.Text(); Listed(tx) && !codexcache.Internal(tx) {
 			texts = append(texts, tx)
 		}
 		if cid := e.ClientMsgID(); cid != "" {
@@ -106,6 +112,35 @@ func ExtractSnapshot(entries []Entry) (texts, clientIDs []string) {
 		}
 	}
 	return texts, clientIDs
+}
+
+// ProjectSnapshot separates visible entries from real internal entries without discarding their order or ids upstream.
+func ProjectSnapshot(entries []Entry) (texts, clientIDs []string, internal int) {
+	texts, clientIDs = ExtractSnapshot(entries)
+	for _, entry := range entries {
+		if codexcache.Internal(entry.Text()) {
+			internal++
+		}
+	}
+	return texts, clientIDs, internal
+}
+
+// ListSnapshot reads every queue page and separates visible and internal submissions in one projection.
+func ListSnapshot(ctx context.Context, call QueueCall, threadID string) (texts, clientIDs []string, internal int, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	entries, err := ListAll(ctx, call, threadID)
+	if errors.Is(err, ErrQueueTooManyPages) {
+		return nil, nil, 0, &rpc.Error{Code: "send_now_unrecognized", Message: "Codex's queue has too many pages to check for a unique message.", Data: json.RawMessage(`{"delivered":"none"}`)}
+	}
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	texts, clientIDs, internal = ProjectSnapshot(entries)
+	return texts, clientIDs, internal, nil
 }
 
 // ContainsClientID reports whether ids contains target case-insensitively.

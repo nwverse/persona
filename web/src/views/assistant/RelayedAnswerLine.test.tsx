@@ -4,11 +4,14 @@
 // routed messages stay `SentLine`.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type FeedItem } from "../../lib/feed";
 import { closePanel, getPanel } from "../../lib/panel";
 import { refresh } from "../../lib/store";
+import { preloadAfterPaint } from "../after-paint";
 import { FeedLineView } from "./Tasks";
+
+beforeAll(() => preloadAfterPaint());
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

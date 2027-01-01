@@ -83,7 +83,7 @@ The image contains:
 - `persona-hub` and `persona-manager`, the same version as personad; WeChat is installed independently from the extension marketplace (`docs/extensions/wechat.md`);
 - `openssh-client`, certificates, time zone data.
 
-The personad in the image carries only Persona's own redistributable built-in skills (`persona-work`, `persona-office`, `persona-settings`, `persona-views`, `persona-machine-ops`); user skills live in `~/.persona/skills/`, and skills deployed by extensions live in `~/.persona/plugin-skills/` on the machine that runs the assistant (`docs/operations/hub-update.md` ("Skills move out of the binary"), `docs/operations/runtime-layout.md`).
+The personad in the image carries only Persona's own redistributable built-in skills (`persona-work`, `persona-settings`, `persona-views`, `persona-machine-ops`); user skills live in `~/.persona/skills/`, and skills deployed by extensions (such as the optional official `office` extension's `persona-office`) live in `~/.persona/plugin-skills/` on the machine that runs the assistant (`docs/operations/hub-update.md` ("Skills move out of the binary"), `docs/operations/runtime-layout.md`).
 The hub in the image is on the `docker` channel: it never replaces its own binary, and prompts you to pull when a new image exists (see "Upgrading"). At build time the image name (`ghcr.io/<owner>/<repo>`) is written into the binary;
 `PERSONA_IMAGE` passed in by compose takes precedence.
 
@@ -170,22 +170,98 @@ install the supplied narrower profile before enabling the optional Compose overr
 selecting `apparmor=unconfined` or enabling privileged mode. Without the needed host support, required extensions remain stopped.
 
 Check `docker info --format '{{json .SecurityOptions}}'` on a host you administer.
-When it lists AppArmor, copy `persona-hub.apparmor` and `compose.apparmor.yaml` from
-`deploy/docker/` beside the base Compose file. With AppArmor 4.x userspace installed,
-load the profile on the host with `sudo apparmor_parser -r persona-hub.apparmor`, then
-use `docker compose -f compose.yaml -f compose.apparmor.yaml up -d`. It retains Docker's
-proc/sys write denials, signal/ptrace peer restrictions and obsolete socket-family
+When it lists AppArmor, copy the profile for your AppArmor userspace and `compose.apparmor.yaml` from
+`deploy/docker/` beside the base Compose file. Both profiles define `persona-hub`, so the override is the same.
+They retain Docker's proc/sys write denials, signal/ptrace peer restrictions and obsolete socket-family
 denials, adding user namespaces, tmpfs/proc/devpts mounts, bind mounts, propagation
-changes, remounts and pivot_root. It does not permit arbitrary filesystem mounts.
+changes, remounts and pivot_root. They do not permit arbitrary filesystem mounts.
 These permissions remain gated by the non-root hub's kernel capabilities. Hosts
 without AppArmor use only the base file; an image update alone cannot alter the host's
 security configuration. An older compose file on an AppArmor host may therefore need
 the documented profile/override before required extensions can run.
 
+### Choosing the AppArmor profile
+
+`apparmor_parser --version` names the userspace generation. The kernel's version does not decide it.
+
+| Parser | Profile | Notes |
+| --- | --- | --- |
+| 4.x | `persona-hub.apparmor` | `abi <abi/4.0>` and the `userns` rule, needed where the kernel restricts unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`). |
+| 3.x (for example 3.0.8) | `persona-hub-3x.apparmor` | `abi <abi/3.0>`, the same rules without `userns`, which 3.x cannot parse. Use it only where `/proc/sys/kernel/apparmor_restrict_unprivileged_userns` is absent or `0`. |
+| 2.x or older | none | Unsupported. Required extensions remain stopped. |
+
+A 3.x parser rejects `persona-hub.apparmor` (`Could not open 'abi/4.0'`, or a syntax error at `userns`).
+That rejection does not mean the parser is missing. A host whose kernel restricts user namespaces but
+has only 3.x userspace needs 4.x userspace. Do not weaken the profile.
+
+### Loading, checking and rolling back
+
+Check the file without loading it, then install and load it (`<profile>` is the file from the table):
+
+```sh
+apparmor_parser -Q -K <profile>
+sudo install -m 0644 <profile> /etc/apparmor.d/persona-hub
+sudo apparmor_parser -r /etc/apparmor.d/persona-hub
+sudo grep '^persona-hub ' /sys/kernel/security/apparmor/profiles
+docker compose -f compose.yaml -f compose.apparmor.yaml up -d
+```
+
+A plain `up -d` leaves `hub-green` as it is. After a blue-green switch (`docker compose ps hub-green` lists it
+running), recreate it too, as `switch.sh` does: `docker compose --profile green -f compose.yaml -f compose.apparmor.yaml up -d`.
+While `hub-blue` serves and `hub-green` is stopped, leave out `--profile green`, or the idle slot starts.
+
+The copy under `/etc/apparmor.d/` is loaded again at boot. Extension details then show the sandbox
+active (`personad extension show <id>`, `sandbox.active`).
+
+To roll back, recreate the services from the base file first, then remove the profile. A loaded profile
+cannot be removed while containers still use it, so include a running `hub-green` with `--profile green`
+(as above) and check that no container is left on the profile before removing it:
+
+```sh
+docker compose -f compose.yaml up -d                  # add --profile green while hub-green runs
+docker ps -q | xargs -r docker inspect --format '{{.Name}} {{.AppArmorProfile}}' | grep -w persona-hub
+sudo apparmor_parser -R /etc/apparmor.d/persona-hub   # only once the grep printed nothing
+sudo rm /etc/apparmor.d/persona-hub
+```
+
+Under the base file, Docker's default AppArmor profile refuses the sandbox's mounts. Required
+extensions then stay stopped with a sandbox reason rather than running unconfined. The owner's
+per-extension sandbox choices are stored by the hub and do not change with the profile.
+
+### Retiring `apparmor=unconfined` and `systempaths=unconfined`
+
+Some hubs ran a temporary per-hub override with both options. `apparmor=unconfined` removes host
+AppArmor confinement. `systempaths=unconfined` removes Docker's masked and read-only `/proc` and
+`/sys` paths. Neither is needed now. The narrow profile above replaces the first. The sandbox binds
+the outer `/proc` read-only, so Docker's protected paths can stay. A fresh procfs under those paths
+is still refused (`bwrap: Can't mount proc on /proc: Operation not permitted`), and the sandbox no
+longer mounts one. To retire both options, load the matching profile, delete both lines from the
+per-hub override and recreate the services, including a running `hub-green` (`--profile green`, as above).
+Then confirm `sandbox.active` for a required extension.
+To roll back, restore the previous override and recreate the same services. Never replace them with
+privileged mode or host `SYS_ADMIN`.
+
+### What CI covers
+
 `server-other` CI runs the real extension filesystem/network isolation test as the
 non-root image user in a disposable container built from the same runtime stage,
 with all outer capabilities dropped and the supplied security options. It also requires the manager tests for refusal, `active=true` and the official
-exemption to pass inside that container. A skipped isolation test fails that check. On GitHub-hosted test VMs that advertise AppArmor, the workflow loads the checked-in host profile before starting the test container. This does not require a running hub or real state.
+exemption to pass inside that container. A skipped isolation test fails that check. On GitHub-hosted test VMs that advertise AppArmor,
+the workflow loads the profile matching the VM's parser (`scripts/ci/extension-container.py apparmor-load`). The check parses
+`persona-hub.apparmor` with AppArmor 4.x and `persona-hub-3x.apparmor` with AppArmor 3.0.8 (Debian 12). This
+stage-only result does not run a hub or real state.
+
+The release image smoke (`scripts/ci/image-smoke.sh`) also runs `extension-container.py release` against the full image,
+started through Compose, the entrypoint and `PUID`/`PGID`, with `compose.apparmor.yaml` on AppArmor hosts. It installs a real
+extension and requires `sandbox.active=true` with the extension running. It prints the kernel, Docker and runtime versions,
+the bwrap version, the image and seccomp digests, the security options, `MaskedPaths`, `ReadonlyPaths` and the `/proc` mount
+topology, and fails when a protected path is missing or an unconfined option is set. It attaches a disposable network
+fixture that the manager container reaches directly, so the sandbox's refused direct dial to it is a real denial. It also
+shows that a fresh procfs is refused under Docker's protected paths. The same container with only
+`systempaths=unconfined` added is reported as a labelled compatibility exception. To prove a fail-closed start, it
+recreates the manager under a CI-only profile that refuses `/proc` mounts. The extension must then stay stopped with a
+`/proc` reason in `personad extension show`. Restoring the configuration must make the sandbox active again. A host
+without AppArmor reports that fail-closed case as unverified.
 
 ## Environment variables (override hub.json, not written back to the file)
 
@@ -195,7 +271,7 @@ exemption to pass inside that container. A skipped isolation test fails that che
 | `PERSONA_PUBLIC_URL` | The address the phone uses to reach the hub, which is what the pairing QR code contains; when unset, `public_url` from `hub.json` is used (written empty on first start) |
 | `PERSONA_DB_PASSWORD` | Used by compose: the database password; when unset it's generated on first start, see "Install" above |
 | `PERSONA_LISTEN` | The address the hub listens on (default `:18660`; changing it also requires changing the compose port mapping and the image's health check) |
-| `PERSONA_LOCAL_NODE=0` | Don't write the "this machine" entry on first start (already set in the image) |
+| `PERSONA_LOCAL_NODE=0` | Don't write the "this machine" entry on first start or `personad hub setup` (already set in the official hub-only image; unset in a custom container with `herdr`/`claude` registers it as `kind: local`) |
 | `PERSONA_ADMIN_ACCESS`, `PERSONA_ADMIN_CIDRS` | Who can open the admin UI (`/admin`): `loopback` / `lan` / `cidrs` (comma-separated ranges) / `any`; see "Admin UI" below. When unset, the entry script prints a reminder and uses `admin.access` from hub.json (`lan` if not set) |
 | `PERSONA_NODE_BINARIES` | Where node builds of the hub's version for **Redeploy** are put (default `~/.persona/bin/nodes`, in the image `data/bin/nodes` of the data volume); see "Node builds" |
 | `PERSONA_NODE_BUNDLED` | The image's own build (`/opt/persona/nodes`, set in the image) |

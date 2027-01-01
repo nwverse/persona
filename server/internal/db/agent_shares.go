@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/devicewire"
 )
 
 // ShareTx is a bounded manager transaction over opaque prepared data. Policy and
@@ -49,15 +50,15 @@ func (t *ShareTx) PutObject(id, kind, actor string, expires time.Time, v any) er
 	if len(raw) > 16<<20 {
 		return errors.New("sharing object limit")
 	}
+	if _, err = t.tx.Exec(t.ctx, `DELETE FROM agent_share_objects WHERE expires_at<=now()`); err != nil {
+		return err
+	}
 	var bytes int64
 	if err := t.tx.QueryRow(t.ctx, `SELECT COALESCE(sum(octet_length(body::text)),0) FROM agent_share_objects WHERE actor=$1 AND id<>$2`, actor, id).Scan(&bytes); err != nil {
 		return err
 	}
 	if bytes+int64(len(raw)) > 64<<20 {
 		return errors.New("sharing object limit")
-	}
-	if _, err = t.tx.Exec(t.ctx, `DELETE FROM agent_share_objects WHERE expires_at<=now()`); err != nil {
-		return err
 	}
 	var count int
 	if err = t.tx.QueryRow(t.ctx, `SELECT count(*) FROM agent_share_objects WHERE actor=$1 AND kind=$2 AND id<>$3`, actor, kind, id).Scan(&count); err != nil {
@@ -66,8 +67,14 @@ func (t *ShareTx) PutObject(id, kind, actor string, expires time.Time, v any) er
 	if count >= 256 {
 		return errors.New("sharing object limit")
 	}
-	_, err = t.tx.Exec(t.ctx, `INSERT INTO agent_share_objects(id,kind,actor,expires_at,body) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO UPDATE SET expires_at=EXCLUDED.expires_at,body=EXCLUDED.body`, id, kind, actor, expires, raw)
-	return err
+	tag, err := t.tx.Exec(t.ctx, `INSERT INTO agent_share_objects(id,kind,actor,expires_at,body) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO UPDATE SET expires_at=EXCLUDED.expires_at,body=EXCLUDED.body WHERE agent_share_objects.actor=EXCLUDED.actor AND agent_share_objects.kind=EXCLUDED.kind`, id, kind, actor, expires, raw)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("sharing object conflict")
+	}
+	return nil
 }
 func scanShare(row pgx.Row) (ShareRow, error) {
 	var r ShareRow
@@ -164,19 +171,20 @@ func (d *DB) LiveShareIDs(ctx context.Context) ([]string, error) {
 }
 
 type ShareSubmissionReceipt struct {
+	InputTag        devicewire.ShareInputTag
 	ID, Text, State string
 	Sequence        int64
 	Created         time.Time
 }
 
 func (d *DB) ShareSubmissions(ctx context.Context, machine, session, incarnation string) ([]ShareSubmissionReceipt, error) {
-	rows, err := d.pool.Query(ctx, `SELECT submission_id,sanitized_text,delivery_state,sequence,created_at FROM share_submission_receipts WHERE machine_id=$1 AND (session_id=$2 OR session_id='') AND incarnation=$3 ORDER BY sequence LIMIT 10001`, machine, session, incarnation)
+	rows, err := d.pool.Query(ctx, `SELECT submission_id,sanitized_text,delivery_state,sequence,created_at,input_tag FROM share_submission_receipts WHERE machine_id=$1 AND (session_id=$2 OR session_id='') AND incarnation=$3 ORDER BY sequence LIMIT 10001`, machine, session, incarnation)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (ShareSubmissionReceipt, error) {
 		var s ShareSubmissionReceipt
-		err := r.Scan(&s.ID, &s.Text, &s.State, &s.Sequence, &s.Created)
+		err := r.Scan(&s.ID, &s.Text, &s.State, &s.Sequence, &s.Created, &s.InputTag)
 		return s, err
 	})
 }

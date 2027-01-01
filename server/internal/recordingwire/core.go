@@ -10,12 +10,11 @@ import (
 )
 
 // KBDocStore is the domain-neutral, coarse-grained KB document surface the
-// recording writers read through. Its eight methods match the extension port
-// server/extensions/recording/kbport.Store one-for-one (the two interfaces are
-// structurally identical; the composition root asserts the match). It names no
-// recording concept and takes only strong kbdoc ids and kinds; the Core owns
-// the locks, the undo journal and the durable writes. It is an in-process
-// contract, not a public RPC.
+// recording writers read through. Its eight methods match the standalone
+// extension port extensions/recording/internal/recording/kbport.Store
+// one-for-one. It names no recording concept and takes only strong kbdoc ids
+// and kinds; the Core owns the locks, the undo journal and the durable writes.
+// It is an in-process contract, not a public RPC.
 type KBDocStore interface {
 	Commit(ctx context.Context, c kbdoc.Commit) (kbdoc.CommitReceipt, error)
 	UpdateBook(ctx context.Context, id kbdoc.DomainID, p kbdoc.BookPatch) (int64, error)
@@ -27,6 +26,24 @@ type KBDocStore interface {
 	// ReadBook reads one structured book without touching the other books or assets.
 	ReadBook(ctx context.Context, id kbdoc.DomainID, book kbdoc.BookName) (kbdoc.BookPatch, error)
 	List(ctx context.Context, q kbdoc.ListQuery) (kbdoc.ListPage, error)
+}
+
+// SessionPort is the narrow, scalar-only meeting-session contract the Core
+// adapter satisfies and the standalone recording extension's sessionport.Port
+// mirrors one-for-one. The composition root pins *meetingsessionapp.PortAdapter
+// against this interface at compile time without importing the extension.
+type SessionPort interface {
+	SessionTurnSent(ctx context.Context, machine, session, domain string, persona bool) (time.Time, error)
+	SessionTurnUnsent(machine, session string, at time.Time)
+	SessionTurnStopped(machine, session string, stoppedAt time.Time, stoppedStatus string, restarted bool) bool
+	SessionTurnRunning(ctx context.Context, machine, session string) (bool, error)
+	SessionTurnAgentRunning(ctx context.Context, machine string) (bool, error)
+	SessionJustMeMark(machine, session string) func()
+	GuestOf(ctx context.Context, machine, session string) ([]string, bool, error)
+	RoomOf(ctx context.Context, machine, session string) (string, bool, error)
+	GuestSetRoom(ctx context.Context, machine, id, domain string, tools ...string) error
+	GuestDrop(ctx context.Context, id string) error
+	IsRoom(session string) bool
 }
 
 // Core is the storage port: what the recording module's writers ask of the knowledge base that holds the recordings

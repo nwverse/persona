@@ -50,7 +50,11 @@ import type {
   InteractionReansweredPayload,
   InteractionResolutionInfo
 } from '../core/DelegateDecisions';
+import { payloadRequiresReview, interactionOutwardCard as wireInteractionOutwardCard } from '../core/QuickApprovalGuard';
+import { parseScreenNotice } from '../core/ScreenNotice';
+import type { ScreenNotice } from '../core/ScreenNotice';
 
+export type { ScreenNotice };
 export { outboundSenderErrorKey };
 
 export const SECRET_HANDOFF_TOOL: string = 'secret_handoff';
@@ -61,6 +65,8 @@ export const SECRET_HANDOFF_REFUSED_CODE: string = 'secret_handoff_elsewhere';
 export const SECRET_RUN_ENV_REFUSED_CODE: string = 'secret_run_env_elsewhere';
 export const SESSION_REVIEW_TOOL: string = 'persona_session_review';
 export const DELEGATED_KEPT_MAX: number = 50;
+/** Internal submission value carrying the owner's explicit review of a truncated outbound preview. */
+export const TRUNCATED_REVIEW_ACK_KEY: string = 'ack_truncated_preview';
 
 export function secretResolveFeaturesHeader(
   kind: string,
@@ -417,6 +423,19 @@ export function interactionCreatedAt(request: Decision): string {
   return Wire.text(inner, 'created_at', Wire.text(outer, 'created_at'));
 }
 
+function interactionPreviewOccurrenceSignature(request: Decision): string {
+  const review = interactionOutboundBodyReview(request);
+  if (review === null) return '';
+  const normalizedBody = review.body.replace(/\r\n?/g, '\n');
+  return JSON.stringify([
+    normalizedBody,
+    review.truncated ? '1' : '0',
+    review.truncationReason,
+    String(review.originalRunes),
+    review.missingPreview ? '1' : '0'
+  ]);
+}
+
 export function interactionOccurrenceKey(request: Decision): string {
   const data = rawInteraction(request);
   const machine = request.machine || Wire.text(data, 'machine_id');
@@ -431,7 +450,8 @@ export function interactionOccurrenceKey(request: Decision): string {
     interactionHasEditableText(request),
     interactionEditableText(request),
     interactionDraftSha256(request),
-    voiceLintHardBlockSignature(interactionVoiceLintReport(request))
+    voiceLintHardBlockSignature(interactionVoiceLintReport(request)),
+    interactionPreviewOccurrenceSignature(request)
   );
 }
 
@@ -449,7 +469,26 @@ export function interactionSenderState(
   );
 }
 
-export function interactionRequiresCardInput(request: Decision): boolean {
+/** Whether either top-level `requires_review` or `card.requires_review` mandates full-card review (#44443). */
+export function interactionRequiresFullCardReview(request: Decision): boolean {
+  const outer = rawRecord(request);
+  if (payloadRequiresReview(outer)) return true;
+  const data = rawInteraction(request);
+  if (payloadRequiresReview(data)) return true;
+  const card = interactionCard(request);
+  return Boolean(card && payloadRequiresReview(card));
+}
+
+/** Whether the interaction requires filling in explicit input fields or secret credentials. */
+export function interactionRequiresFieldInput(request: Decision): boolean {
+  const data = rawInteraction(request);
+  const tool = Wire.text(data, 'tool_name');
+  if (tool === SECRET_HANDOFF_TOOL || tool === SECRET_RUN_TOOL || Wire.bool(data, 'requires_input')) return true;
+  return request.kind === 'permission' && request.fields.some((field: DecisionField) => field.required);
+}
+
+/** Whether card-only input/review rules other than `requires_review` block quick actions. */
+export function interactionRequiresNonReviewCardInput(request: Decision): boolean {
   const data = rawInteraction(request);
   const tool = Wire.text(data, 'tool_name');
   if (tool === SECRET_HANDOFF_TOOL || tool === SECRET_RUN_TOOL || Wire.bool(data, 'requires_input')) return true;
@@ -460,6 +499,11 @@ export function interactionRequiresCardInput(request: Decision): boolean {
   }
   if (request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request) || interactionHasVoiceLintHardBlocks(request))) return true;
   return request.kind === 'permission' && request.fields.some((field: DecisionField) => field.required);
+}
+
+export function interactionRequiresCardInput(request: Decision): boolean {
+  if (interactionRequiresFullCardReview(request)) return true;
+  return interactionRequiresNonReviewCardInput(request);
 }
 
 export function interactionAlwaysLabel(request: Decision): string {
@@ -484,6 +528,16 @@ export function interactionScreenSecret(request: Decision): boolean {
 
 export function interactionHasScreenDialog(request: Decision): boolean {
   return Object.keys(screenDialog(request)).length > 0;
+}
+
+/** Parsed warning/risk/deadline notice for generic screen cards (#44307); `null` when absent or invalid. */
+export function interactionScreenNotice(request: Decision): ScreenNotice | null {
+  if (request.kind !== 'screen') return null;
+  const dialog = screenDialog(request);
+  const direct = parseScreenNotice(dialog);
+  if (direct) return direct;
+  const commandAsk = Wire.object(dialog, 'command_ask');
+  return Object.keys(commandAsk).length > 0 ? parseScreenNotice(commandAsk) : null;
 }
 
 export function interactionIsDelegated(request: Decision): boolean { return Wire.bool(rawInteraction(request),'delegating'); }
@@ -544,6 +598,11 @@ export function interactionCard(request: Decision): Record<string, Object> | und
 export function interactionOutwardWrite(request: Decision): boolean {
   const data = rawInteraction(request);
   return Wire.bool(data, 'outward_write');
+}
+
+/** Shared outward-card predicate aligned with server `proto.Interaction.IsOutwardCard` (U1-V1). */
+export function interactionOutwardCard(request: Decision): boolean {
+  return wireInteractionOutwardCard(rawRecord(request));
 }
 
 /** Whether the Hub forbids handing this interaction card back to the computer terminal (#16534). */
@@ -783,6 +842,132 @@ export function interactionPermissionSubject(request:Decision):string {
   return Object.keys(input).filter((key:string) => !hidden.includes(key)).sort().map((key:string) => key+': '+(typeof input[key]==='string' ? String(input[key]) : JSON.stringify(input[key]))).join('\n');
 }
 
+// One body-completeness judgment for outward message cards, shared by the UI, submit and owner reply. The summary and
+// the command are never treated as the message body. Cards without a preview or editable draft (non-text sends,
+// unparseable commands, proposals, batches) keep their existing behavior.
+export interface OutboundBodyReview {
+  body: string;
+  subject: string;
+  attachments: string[];
+  targetName: string;
+  targetId: string;
+  targetKind: string;
+  mentions: string[];
+  replyPreview: string;
+  senderLabel: string;
+  senderIdentity: string;
+  senderKey: string;
+  truncated: boolean;
+  truncationReason: string;
+  originalRunes: number;
+  hasEditableDraft: boolean;
+  textless: boolean;
+  blocked: boolean;
+  reasonKey: string;
+  /** A truncated preview with non-empty visible text can be approved after explicit in-card review. */
+  reviewableTruncation: boolean;
+  /** The card is outward but carries neither a preview nor a non-blank editable draft. */
+  missingPreview: boolean;
+}
+
+function previewReplyDisplay(preview: Record<string, Object>): string {
+  const raw = preview['reply_preview'];
+  if (typeof raw === 'string') {
+    const text = (raw as string).trim();
+    if (text.length > 0) return text;
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const reply = raw as Record<string, Object>;
+    const sender = Wire.text(reply, 'sender').trim();
+    const text = Wire.text(reply, 'text').trim();
+    const joined = [sender, text].filter((value: string) => value.length > 0).join(': ').trim();
+    if (joined.length > 0) return joined;
+  }
+  return Wire.text(preview, 'reply_to').trim();
+}
+
+export function interactionOutboundBodyReview(request: Decision): OutboundBodyReview | null {
+  if (request.kind !== 'permission') return null;
+  const data = rawInteraction(request);
+  const previewValue = data['message_preview'];
+  const hasPreview = Wire.has(data, 'message_preview') && previewValue !== undefined && previewValue !== null;
+  const preview = Wire.object(data, 'message_preview');
+  const editable = Wire.text(data, 'editable_text').trim();
+  const hasEditable = editable.length > 0;
+
+  const targetName = Wire.text(preview, 'target_name').trim();
+  const targetId = Wire.text(preview, 'target_id').trim();
+  const targetKind = Wire.text(preview, 'target_kind').trim();
+  const mentions = Wire.strings(preview, 'mentions')
+    .map((name: string) => name.trim())
+    .filter((name: string) => name.length > 0);
+  const replyPreview = previewReplyDisplay(preview);
+  const senderLabel = Wire.text(preview, 'sender_label').trim();
+  const senderIdentity = Wire.text(preview, 'sender_identity').trim();
+  const senderKey = Wire.text(preview, 'sender_key').trim();
+
+  if (!hasPreview && !hasEditable) {
+    if (!interactionOutwardCard(request)) return null;
+    return {
+      body: '', subject: '', attachments: [],
+      targetName: '', targetId: '', targetKind: '', mentions: [], replyPreview: '', senderLabel: '', senderIdentity: '', senderKey: '',
+      truncated: false, truncationReason: '', originalRunes: 0,
+      hasEditableDraft: false, textless: false,
+      blocked: true, reasonKey: 'permission_body_missing', reviewableTruncation: false, missingPreview: true
+    };
+  }
+
+  const rawBody = Wire.text(preview, 'body');
+  const body = rawBody.trim().length > 0 ? rawBody : '';
+  const subject = Wire.text(preview, 'subject').trim();
+  const attachments = Wire.strings(preview, 'attachments')
+    .map((name: string) => name.trim())
+    .filter((name: string) => name.length > 0);
+  const truncationReason = Wire.text(preview, 'truncation_reason').trim();
+  const rawOriginal = preview['original_runes'];
+  const originalRunes = typeof rawOriginal === 'number' && Number.isFinite(rawOriginal as number) && (rawOriginal as number) > 0
+    ? Math.trunc(rawOriginal as number) : 0;
+  const truncated = Wire.bool(preview, 'truncated') || truncationReason.length > 0;
+
+  // Upstream truncation without a complete editable draft blocks quick/no-card approval. The owner may still
+  // approve on the full card after viewing the complete visible text, the metadata and the notice.
+  if (truncated && !hasEditable) {
+    return {
+      body, subject, attachments,
+      targetName, targetId, targetKind, mentions, replyPreview, senderLabel, senderIdentity, senderKey,
+      truncated: true, truncationReason, originalRunes,
+      hasEditableDraft: false, textless: false,
+      blocked: true, reasonKey: 'permission_body_incomplete',
+      reviewableTruncation: body.length > 0, missingPreview: false
+    };
+  }
+  // A complete preview with no body, subject, attachments or draft means the body is missing.
+  if (!truncated && body.length === 0 && subject.length === 0 && attachments.length === 0 && !hasEditable) {
+    return {
+      body: '', subject: '', attachments: [],
+      targetName, targetId, targetKind, mentions, replyPreview, senderLabel, senderIdentity, senderKey,
+      truncated: false, truncationReason, originalRunes,
+      hasEditableDraft: false, textless: false,
+      blocked: true, reasonKey: 'permission_body_missing', reviewableTruncation: false, missingPreview: false
+    };
+  }
+  // A complete textless preview carries its subject and/or attachments as content.
+  const textless = !truncated && body.length === 0 && !hasEditable &&
+    (subject.length > 0 || attachments.length > 0);
+  return {
+    body, subject, attachments,
+    targetName, targetId, targetKind, mentions, replyPreview, senderLabel, senderIdentity, senderKey,
+    truncated, truncationReason, originalRunes,
+    hasEditableDraft: hasEditable, textless,
+    blocked: false, reasonKey: '', reviewableTruncation: false, missingPreview: false
+  };
+}
+
+export function interactionOutboundBodyBlocked(request: Decision, truncationReviewed: boolean = false): boolean {
+  const review = interactionOutboundBodyReview(request);
+  if (review === null || !review.blocked) return false;
+  return !(truncationReviewed && review.reviewableTruncation);
+}
+
 export function interactionSessionAllowance(request:Decision):boolean {
   const data=rawInteraction(request), agent=Wire.text(data,'agent');
   if (request.kind!=='permission' || ['secret_run','secret_handoff', PROPOSE_EXTERNAL_ACTIONS_TOOL].includes(Wire.text(data,'tool_name'))) return false;
@@ -801,6 +986,7 @@ export function interactionPermissionOffersAlways(
   const hasEditable = interactionHasEditableText(request);
   const textEdited = isPermissionTextEdited(hasEditable, interactionEditableText(request), editedText);
   const hasHardBlocks = interactionHasVoiceLintHardBlocks(request);
+  if (interactionOutboundBodyBlocked(request)) return false;
   return permissionOffersAlways(
     hasSenders,
     hasEditable,
@@ -828,7 +1014,9 @@ export function interactionCanUseOwnerApprovalPhrase(
   const hasHardBlocks = interactionHasVoiceLintHardBlocks(request);
   const hardBlockSatisfied = !hasHardBlocks || ackHardBlocks;
   const state = interactionSenderState(request, selectedSender);
-  const canAllow = state.canSend && !blankEdit && denyReason.trim().length === 0 && hardBlockSatisfied;
+  const canAllow = !interactionRequiresFullCardReview(request) &&
+    state.canSend && !blankEdit && denyReason.trim().length === 0 && hardBlockSatisfied &&
+    !interactionOutboundBodyBlocked(request);
   return canUsePermissionOwnerPhrase(
     phrase,
     canAllow,
@@ -1672,6 +1860,8 @@ export function interactionResolution(request: Decision, action: string, values:
     const body = Wire.payload(['allow'], [allowed]);
     if (sessionAllowance) body['always']=true;
     if (allowed) {
+      const truncationReviewed = !sessionAllowance && values[TRUNCATED_REVIEW_ACK_KEY] === true;
+      if (interactionOutboundBodyBlocked(request, truncationReviewed)) throw new Error('outbound_body_incomplete');
       const fields = Wire.rows(data, 'fields'), filled = Wire.payload([], []);
       fields.forEach((field: Record<string, Object>) => {
         const key = Wire.text(field, 'key'), value = values[key];

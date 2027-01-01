@@ -1,0 +1,187 @@
+package channel
+
+import (
+	"cmp"
+	"crypto/sha256"
+	"fmt"
+	"maps"
+	"net/url"
+	"slices"
+	"strings"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+)
+
+const anchorsPerConversation = 64
+
+type Anchors map[string]conversationAnchors
+
+type conversationAnchors struct {
+	assistantwire.ChannelAnchor
+	Previous []assistantwire.ChannelAnchor `json:"previous,omitempty"`
+	Shared   bool                          `json:"shared,omitempty"`
+}
+
+func anchorKey(machine, session string) string {
+	return url.PathEscape(machine) + "/" + url.PathEscape(session)
+}
+
+func AnchorID(contribution, message string) string {
+	digest := sha256.Sum256(fmt.Appendf(nil, "%q:%q", contribution, message))
+	return fmt.Sprintf("%x", digest[:16])
+}
+
+// StoredAnchors returns the retained replies to one conversation, newest first.
+// A transfer must account for every topic sharing the conversation.
+func StoredAnchors(anchors Anchors, machine, session string) []assistantwire.ChannelAnchor {
+	saved, ok := anchors[anchorKey(machine, session)]
+	if !ok {
+		return nil
+	}
+	return append([]assistantwire.ChannelAnchor{saved.ChannelAnchor}, saved.Previous...)
+}
+
+func (anchors Anchors) Lookup(machine, session string) (assistantwire.ChannelAnchor, bool) {
+	anchor := anchors[anchorKey(machine, session)].ChannelAnchor
+	return anchor, machine != "" && session != "" && anchor.Contribution != "" && anchor.ReplyTo != ""
+}
+
+func sameDestination(left, right assistantwire.ChannelAnchor) bool {
+	return left.Contribution == right.Contribution && left.ChatID != "" && left.ChatID == right.ChatID &&
+		cmp.Or(string(left.TopicID), left.ReplyTo) == cmp.Or(string(right.TopicID), right.ReplyTo)
+}
+
+func (saved conversationAnchors) multipleDestinations() bool {
+	return slices.ContainsFunc(saved.Previous, func(previous assistantwire.ChannelAnchor) bool {
+		return !sameDestination(saved.ChannelAnchor, previous)
+	})
+}
+
+// ConversationForRoot finds the conversation whose delivered contribution answered root message rootID in chatID.
+// Contribution is the channel id. The latest anchor of each conversation and its previous destinations are
+// searched, matching ChatID and ReplyTo exactly. ChatID is required so an anchor from another chat cannot seed a topic.
+func (anchors Anchors) ConversationForRoot(contribution, chatID, rootID string) (machine, session string, found bool) {
+	if contribution == "" || chatID == "" || rootID == "" {
+		return "", "", false
+	}
+	var winnerKey, winnerMachine, winnerSession string
+	for key, saved := range anchors {
+		m, s, ok := splitAnchorKey(key)
+		if !ok {
+			continue
+		}
+		matches := func(anchor assistantwire.ChannelAnchor) bool {
+			return anchor.Contribution == contribution && anchor.ChatID != "" && anchor.ReplyTo != "" &&
+				anchor.ChatID == assistantwire.ChannelChatID(chatID) && anchor.ReplyTo == rootID
+		}
+		hit := matches(saved.ChannelAnchor)
+		if !hit {
+			for _, anchor := range saved.Previous {
+				if matches(anchor) {
+					hit = true
+					break
+				}
+			}
+		}
+		if !hit {
+			continue
+		}
+		if winnerKey != "" && winnerKey != key {
+			// The same root message is recorded for two conversations (an unlikely duplicate delivery). Do not guess;
+			// the topic opens its own route and the ordinary ownership checks still apply.
+			return "", "", false
+		}
+		winnerKey, winnerMachine, winnerSession = key, m, s
+	}
+	return winnerMachine, winnerSession, winnerKey != ""
+}
+
+func splitAnchorKey(key string) (machine, session string, ok bool) {
+	parts := strings.SplitN(key, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	machine, err := url.PathUnescape(parts[0])
+	if err != nil {
+		return "", "", false
+	}
+	session, err = url.PathUnescape(parts[1])
+	if err != nil {
+		return "", "", false
+	}
+	return machine, session, machine != "" && session != ""
+}
+
+func (anchors Anchors) Resolve(machine, session, id string) (assistantwire.ChannelAnchor, bool) {
+	latest, found := anchors.Lookup(machine, session)
+	saved := anchors[anchorKey(machine, session)]
+	if !found || id == "" {
+		return latest, found && !saved.Shared && !saved.multipleDestinations()
+	}
+	if AnchorID(latest.Contribution, latest.ReplyTo) == id {
+		return latest, true
+	}
+	for _, anchor := range saved.Previous {
+		if AnchorID(anchor.Contribution, anchor.ReplyTo) == id {
+			return anchor, true
+		}
+	}
+	return assistantwire.ChannelAnchor{}, false
+}
+
+func (anchors Anchors) With(machine, session string, anchor assistantwire.ChannelAnchor) Anchors {
+	if machine == "" || session == "" || anchor.Contribution == "" || anchor.ReplyTo == "" || anchor.Sequence <= 0 {
+		return anchors
+	}
+	key := anchorKey(machine, session)
+	saved, exists := anchors[key]
+	if exists {
+		latest := saved.ChannelAnchor
+		if anchor.Sequence == latest.Sequence || (anchor.Contribution == latest.Contribution && anchor.ReplyTo == latest.ReplyTo) {
+			return anchors
+		}
+		saved.Shared = saved.Shared || !sameDestination(anchor, latest)
+		if anchor.Sequence > latest.Sequence {
+			saved.ChannelAnchor, anchor = anchor, latest
+		}
+		index, duplicate := slices.BinarySearchFunc(saved.Previous, anchor, func(left, right assistantwire.ChannelAnchor) int {
+			return cmp.Compare(right.Sequence, left.Sequence)
+		})
+		if duplicate {
+			return anchors
+		}
+		if index < anchorsPerConversation-1 {
+			previous := slices.Insert(slices.Clone(saved.Previous), index, anchor)
+			saved.Previous = previous[:min(len(previous), anchorsPerConversation-1)]
+		}
+	} else {
+		saved.ChannelAnchor = anchor
+	}
+	next := make(Anchors, len(anchors)+1)
+	maps.Copy(next, anchors)
+	next[key] = saved
+	return next
+}
+
+func (anchors Anchors) Without(contribution string) Anchors {
+	next := maps.Clone(anchors)
+	for key, saved := range next {
+		removed := func(anchor assistantwire.ChannelAnchor) bool {
+			return anchor.Contribution == contribution
+		}
+		if saved.Contribution != contribution && !slices.ContainsFunc(saved.Previous, removed) {
+			continue
+		}
+		saved.Previous = slices.DeleteFunc(slices.Clone(saved.Previous), removed)
+		if saved.Contribution == contribution {
+			if len(saved.Previous) == 0 {
+				delete(next, key)
+				continue
+			}
+			saved.ChannelAnchor, saved.Previous = saved.Previous[0], saved.Previous[1:]
+		}
+		saved.Shared = saved.multipleDestinations()
+		next[key] = saved
+	}
+	return next
+}

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -206,17 +208,121 @@ const (
 	ApprovalMessageTargetTopic ApprovalMessageTargetKind = "topic"
 )
 
+// Truncation reasons carried by ApprovalMessagePreview.TruncationReason.
+const (
+	MessagePreviewTruncationTransport = "transport_cap"
+	MessagePreviewTruncationPreview   = "preview_cap"
+	MessagePreviewTruncationSummary   = "summary_cap"
+	MessagePreviewTruncationCard      = "card_cap"
+)
+
 // ApprovalMessagePreview is the human-readable content of one outward message a permission card asks to send.
 // Every field is optional; a nil preview means the call could not be parsed unambiguously and the card keeps its
 // ordinary detail rendering. The node's gate decides nothing by it. The manager does: with the setting
 // assistant.outbound_user_confirm off, a send whose whole text is here may go out with no card.
 type ApprovalMessagePreview struct {
-	TargetName string                    `json:"target_name,omitempty"` // resolved chat/group/DM name when available
-	TargetID   ApprovalMessageTargetID   `json:"target_id,omitempty"`
-	TargetKind ApprovalMessageTargetKind `json:"target_kind,omitempty"`
-	Mentions   []string                  `json:"mentions,omitempty"`  // extracted @mentions when present
-	Body       string                    `json:"body,omitempty"`      // message body preserving newlines
-	Truncated  bool                      `json:"truncated,omitempty"` // true only if body exceeded the transport cap
+	Channel          string                    `json:"channel,omitempty"`
+	Operation        string                    `json:"operation,omitempty"`
+	TargetName       string                    `json:"target_name,omitempty"` // resolved chat/group/DM name when available
+	TargetID         ApprovalMessageTargetID   `json:"target_id,omitempty"`
+	TargetKind       ApprovalMessageTargetKind `json:"target_kind,omitempty"`
+	Subject          string                    `json:"subject,omitempty"`
+	ReplyTo          string                    `json:"reply_to,omitempty"`
+	ReplyPreview     string                    `json:"reply_preview,omitempty"`
+	Mentions         []string                  `json:"mentions,omitempty"`    // extracted @mentions when present
+	Attachments      []string                  `json:"attachments,omitempty"` // attachment names when present
+	SenderKey        SenderKey                 `json:"sender_key,omitempty"`
+	SenderLabel      string                    `json:"sender_label,omitempty"`
+	SenderIdentity   string                    `json:"sender_identity,omitempty"`
+	BodyFormat       string                    `json:"body_format,omitempty"`
+	Body             string                    `json:"body,omitempty"` // message body preserving newlines
+	BodySHA256       string                    `json:"body_sha256,omitempty"`
+	Editable         bool                      `json:"editable,omitempty"`
+	Truncated        bool                      `json:"truncated,omitempty"` // true only if body exceeded the transport cap
+	TruncationReason string                    `json:"truncation_reason,omitempty"`
+	OriginalRunes    int                       `json:"original_runes,omitempty"`
+}
+
+// OutwardMessageChannel reports whether channel names one of the eight outward preview channels.
+func OutwardMessageChannel(channel string) bool {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "message_send", "larkx_send", "larkx_send_dm", "larkx_edit", "mail_send", "collab_send", "mcp_outward", "larkcli":
+		return true
+	}
+	return false
+}
+
+// IsOutwardCard reports whether ix is an outward message card by its outward flag, preview, channel or tool name.
+func (ix Interaction) IsOutwardCard() bool {
+	if ix.OutwardWrite || ix.MessagePreview != nil {
+		return true
+	}
+	return OutwardMessageChannel(ix.ToolName)
+}
+
+// messagePreviewMentionCap is how many mention labels a preview may carry before it hides one.
+const messagePreviewMentionCap = 20
+
+var everyoneMentionTag = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)<at\b[^>]*\ball\b`)
+})
+
+var everyoneMentionPlainCJK = sync.OnceValue(func() *regexp.Regexp {
+	// CJK everyone mentions can appear directly after CJK prose without spaces (e.g. "麻烦@所有人确认").
+	return regexp.MustCompile(`@(?:\x{6240}\x{6709}\x{4eba}|\x{5168}\x{4f53}\x{6210}\x{5458}|\x{5168}\x{54e1})`)
+})
+
+var everyoneMentionPlainASCII = sync.OnceValue(func() *regexp.Regexp {
+	// ASCII @all / @everyone: require a non-ASCII-word prefix so email local-parts (ops@all.example.com)
+	// do not match, allow directly after CJK prose ("请@all确认"), and allow trailing sentence punctuation
+	// such as "@all." while rejecting domain suffixes like "@all.example" or identifiers like "@allan".
+	return regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_])@(?:all|everyone)(?:$|[^A-Za-z0-9_.-]|\.(?:$|[^A-Za-z0-9_-]))`)
+})
+
+func textMentionsEveryone(s string) bool {
+	return everyoneMentionTag().MatchString(s) ||
+		everyoneMentionPlainCJK().MatchString(s) ||
+		everyoneMentionPlainASCII().MatchString(s)
+}
+
+// MessagePreviewMentionsEveryone reports whether a preview names everyone: a full mention list, an
+// everyone label in any supported locale, an ellipsis-truncated label (U+2026 or ASCII ...), a raw
+// <at ... all> tag, or a plain-text @all/@everyone/@所有人 mention in the body or subject.
+func MessagePreviewMentionsEveryone(p *ApprovalMessagePreview) bool {
+	if p == nil {
+		return false
+	}
+	if len(p.Mentions) >= messagePreviewMentionCap {
+		return true
+	}
+	if textMentionsEveryone(p.Body) || textMentionsEveryone(p.Subject) {
+		return true
+	}
+	for _, label := range p.Mentions {
+		label = strings.ToLower(strings.TrimLeft(strings.TrimSpace(label), "@"))
+		switch label {
+		case "all", "everyone", "\u6240\u6709\u4eba", "\u5168\u4f53\u6210\u5458", "\u5168\u54e1": // i18n-ignore: the node's labels (larkgate.IsAllMentionLabel)
+			return true
+		}
+		if strings.HasSuffix(label, "(all)") || strings.HasSuffix(label, "\u2026") || strings.HasSuffix(label, "...") {
+			return true
+		}
+	}
+	return false
+}
+
+// EnforceMessagePreviewReviewFloor marks an outward card for full review when its canonical preview is
+// missing, truncated or empty and the card carries no editable text. It is the additive U1-V3 fail-closed floor.
+func (ix *Interaction) EnforceMessagePreviewReviewFloor() {
+	if ix == nil || !ix.IsOutwardCard() {
+		return
+	}
+	p := ix.MessagePreview
+	if (p != nil && p.Truncated) ||
+		((p == nil || strings.TrimSpace(p.Body) == "") &&
+			(strings.TrimSpace(ix.EditableText) == "" || ix.GatedCommand != nil)) {
+		ix.RequiresReview = true
+	}
 }
 
 // GatedCommandSummary describes the command text examined by a node's command gate. References are clues from
@@ -370,7 +476,10 @@ type Interaction struct {
 	MachineID    string `json:"machine_id"`
 	SessionID    string `json:"session_id"`
 	SessionTitle string `json:"session_title,omitempty"`
-	TaskTitle    string `json:"task_title,omitempty"` // the task its agent works for (docs/assistant/unified-entry.md), set when sent to clients
+	// Bot is the bot whose chat the session is (Session.bot): the Inbox says who asks, and SessionTitle in which chat.
+	// Only the built-in bridge of the bots' engine may name it from a computer; the manager sets it from the session's row.
+	Bot       *BotRef `json:"bot,omitempty"`
+	TaskTitle string  `json:"task_title,omitempty"` // the task its agent works for (docs/assistant/unified-entry.md), set when sent to clients
 	// Titles says whose the two titles are, for the manager; it goes to the hub beside the card and to no client.
 	Titles CardTitles `json:"-"`
 	// TodoID is the manager-owned binding of this interaction's creation to a todo. It never follows a later

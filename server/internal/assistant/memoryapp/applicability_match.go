@@ -35,6 +35,23 @@ const (
 	placeDescendant
 )
 
+// Referenced to-do states. They are untyped constants so this library adds no
+// named primitive type to the assistant component ratchet. Unknown is the
+// zero value so an unstated or failed lookup hides the entry.
+const (
+	TodoStateUnknown = iota
+	TodoStateOpen
+	TodoStateClosed
+)
+
+// TodoStateOf maps a to-do's completion flag to its applicability state.
+func TodoStateOf(done bool) int {
+	if done {
+		return TodoStateClosed
+	}
+	return TodoStateOpen
+}
+
 // placeNode is one normalized position on the wide-to-narrow line. root marks
 // a system-level node (the main conversation or an explicit system ref),
 // unlocated a same-system non-main session with no known lower coordinate,
@@ -59,11 +76,12 @@ func CurrentPlace(system, space, project, task string) [4]string {
 //
 // The governing rule is that exclusion needs evidence. A proven disjoint
 // place, a listed actor role that is known and absent, a future start, an
-// elapsed end date or a closed referenced to-do hides the entry. Missing or
-// uncomparable facts fail open and carry it; "unstated" never narrows.
+// elapsed end date or a referenced to-do that is not confirmed open hides the
+// entry. Missing or uncomparable place, role and date facts fail open and
+// carry it; "unstated" never narrows.
 func Allows(where *proto.AssistantEntryWhere, who *proto.AssistantEntryWho, when *proto.AssistantEntryWhen,
-	place [4]string, main bool, role string, now time.Time, todoClosed func(string) bool) bool {
-	return whereAllows(where, place, main) && whoAllows(who, role) && whenAllows(when, now, todoClosed)
+	place [4]string, main bool, role string, now time.Time, todoState func(string) int) bool {
+	return whereAllows(where, place, main) && whoAllows(who, role) && whenAllows(when, now, todoState)
 }
 
 // whereAllows resolves excluded and reincluded by the deepest place covering
@@ -155,15 +173,16 @@ func mainExplicitlyNames(x proto.AssistantEntryPlace, place [4]string, main bool
 	return false
 }
 
-// whoAllows checks a limited actor list. An empty list, an unknown current
-// role and any/unstated modes fail open, exactly like unknown place facts.
+// whoAllows checks a limited actor list. An empty list and any/unstated modes fail open; once the list names roles,
+// an empty or unknown current role fails closed so a conversation that has not established its role cannot receive
+// entries restricted to main, leader, worker or background.
 func whoAllows(w *proto.AssistantEntryWho, role string) bool {
 	if w == nil || w.Mode != proto.AssistantEntryApplicabilityLimited || len(w.Executors) == 0 {
 		return true
 	}
 	role = placeCoord(role)
 	if !slices.Contains([]string{"main", "leader", "worker", "background"}, role) {
-		return true
+		return false
 	}
 	return slices.Contains(w.Executors, role)
 }
@@ -171,25 +190,41 @@ func whoAllows(w *proto.AssistantEntryWho, role string) bool {
 // whenAllows checks the entry's own start/end bounds. Dates may have year,
 // month or day precision: a start period begins at its first day and an end
 // period ends after its last day, so 2026-12 covers every December day.
-// An unresolved to-do ref is an open end and does not hide the entry.
-func whenAllows(w *proto.AssistantEntryWhen, now time.Time, todoClosed func(string) bool) bool {
-	if w == nil || now.IsZero() {
+// A todo_closed end event keeps the entry only when todoState confirms the
+// referenced to-do is open; an empty ref, missing callback or any other state
+// hides it.
+func whenAllows(w *proto.AssistantEntryWhen, now time.Time, todoState func(string) int) bool {
+	if w == nil {
 		return true
 	}
-	day := now.Format("2006-01-02")
-	if date := strings.TrimSpace(w.Start); date != "" && dateShapeOK(date) && day[:len(date)] < date {
-		return false
+	if !now.IsZero() {
+		day := now.Format("2006-01-02")
+		if date := strings.TrimSpace(w.Start); date != "" && dateShapeOK(date) && day[:len(date)] < date {
+			return false
+		}
+		if w.End != nil {
+			if date := strings.TrimSpace(w.End.Date); date != "" && dateShapeOK(date) && day[:len(date)] > date {
+				return false
+			}
+		}
 	}
-	if w.End == nil {
+	return todoWhenAllows(w, todoState)
+}
+
+// TodoWhenAllows reports whether w permits delivery under the tri-state to-do
+// lookup. Entries without a todo_closed end condition are unaffected; a
+// todo_closed entry is allowed only when its reference is non-empty and
+// todoState confirms TodoStateOpen.
+func TodoWhenAllows(w *proto.AssistantEntryWhen, todoState func(string) int) bool {
+	return todoWhenAllows(w, todoState)
+}
+
+func todoWhenAllows(w *proto.AssistantEntryWhen, todoState func(string) int) bool {
+	if w == nil || w.End == nil || w.End.Event != "todo_closed" {
 		return true
 	}
-	if date := strings.TrimSpace(w.End.Date); date != "" && dateShapeOK(date) && day[:len(date)] > date {
-		return false
-	}
-	if w.End.Event == "todo_closed" && todoClosed != nil && todoClosed(strings.TrimSpace(w.End.Ref)) {
-		return false
-	}
-	return true
+	ref := strings.TrimSpace(w.End.Ref)
+	return ref != "" && todoState != nil && todoState(ref) == TodoStateOpen
 }
 
 // dateShapeOK reports whether s is one of the three accepted prefix shapes.
@@ -347,7 +382,7 @@ func located(w *proto.AssistantEntryWhere, place [4]string, main bool, projects 
 }
 
 // Applicable keeps the legacy indeterminate-place policy for unscoped, on-demand reads.
-func (s Scene) Applicable(e proto.AssistantEntry, strict, check bool, place [4]string, main bool, role string, now time.Time, closed func(string) bool) bool {
+func (s Scene) Applicable(e proto.AssistantEntry, strict, check bool, place [4]string, main bool, role string, now time.Time, todoState func(string) int) bool {
 	if !strings.HasPrefix(string(e.ID), ExtensionEntryIDPrefix) {
 		return true
 	}
@@ -355,7 +390,7 @@ func (s Scene) Applicable(e proto.AssistantEntry, strict, check bool, place [4]s
 		if !located(e.Where, place, main, s.params.Projects, strict && !s.taskContext) {
 			return false
 		}
-		return !check || whoAllows(e.Who, role) && whenAllows(e.When, now, closed)
+		return !check || whoAllows(e.Who, role) && whenAllows(e.When, now, todoState)
 	}
-	return EntryApplicable(e, check, place, main, role, now, closed)
+	return EntryApplicable(e, check, place, main, role, now, todoState)
 }

@@ -30,6 +30,7 @@ import persona.core.moduleapi.visibilityTarget
 import persona.feature.chat.ChatActionPlacement
 import persona.feature.chat.ComposerModelVariant
 import persona.feature.chat.ComposerTool
+import persona.feature.chat.ComposerFixedSlot
 import persona.feature.chat.ConversationHeaderAction
 import persona.feature.chat.ConversationShell
 import persona.feature.chat.LocalSavedPromptPlacements
@@ -50,7 +51,18 @@ internal object AppConversationPlacements : ConversationPlacements {
     override fun header(state: UIPlacementEditorState, form: UIPlacementFormFactor): PlacementSection {
         val layout = remember(state, form) { ConversationShell(state, form) }.header
         val rows = ConversationHeaderAction.entries.map { action ->
-            PlacementRow(action.id, stringResource(action.label), layout.choice(action), layout.target(action))
+            val fixedMenuOnly = action == ConversationHeaderAction.Git ||
+                action == ConversationHeaderAction.BackgroundTasks ||
+                action == ConversationHeaderAction.ContextDetails
+            PlacementRow(
+                action.id, stringResource(action.label), layout.choice(action), layout.target(action),
+                choices = if (fixedMenuOnly) {
+                    listOf(UIPlacementVisibility.More, UIPlacementVisibility.Hidden)
+                } else {
+                    null
+                },
+                fixedPosition = fixedMenuOnly,
+            )
         }
         return PlacementSection(rows, layout.restore())
     }
@@ -107,7 +119,16 @@ internal object AppConversationPlacements : ConversationPlacements {
     @Composable
     override fun composer(state: UIPlacementEditorState, form: UIPlacementFormFactor) =
         tools(state, form, ConversationShell::composer) { layout ->
-            ComposerTool.entries.map { PlacementRow(it.id, stringResource(it.label), layout.choice(it)) }
+            (ComposerTool.entries + ComposerFixedSlot.entries).map {
+                val fixedSlot = it is ComposerFixedSlot
+                PlacementRow(
+                    it.id, stringResource(it.label), layout.choice(it),
+                    choices = if (fixedSlot) {
+                        listOf(UIPlacementVisibility.Pinned, UIPlacementVisibility.Hidden)
+                    } else null,
+                    fixedPosition = fixedSlot,
+                )
+            }
         }
 
     @Composable

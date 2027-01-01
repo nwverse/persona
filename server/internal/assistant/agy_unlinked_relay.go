@@ -2,6 +2,8 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"html"
 	"maps"
 	"strings"
@@ -39,14 +41,14 @@ func agyRelayWireParams(ctx context.Context, machine, method string, params any)
 
 // agyRelayBlock resolves candidate references for this recipient at delivery. The durable relay contains only
 // the short judgment and pane references. relayWords ignores the context when confirming the ordinary text.
-func (s *Service) agyRelayBlock(ctx context.Context, machine, to string, msg relayMsg) string {
-	if msg.Tool != superviseTool || msg.Signals == "" {
+func (s *Service) agyRelayBlock(ctx context.Context, machine, to string, msg relay.Message) string {
+	if msg.Tool != relay.SuperviseTool || msg.Signals == "" {
 		return ""
 	}
-	signals, _ := decodeDigestSignals(msg.Signals)
+	signals, _ := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
 	var blocks strings.Builder
 	for _, g := range signals {
-		if len(g.Unlinked) == 0 || g.Kind != sigUnjudged && g.Kind != sigNeedsUserExternalInfo {
+		if len(g.Unlinked) == 0 || g.Kind != supervisequeue.SigUnjudged && g.Kind != supervisequeue.SigNeedsUserExternalInfo {
 			continue
 		}
 		t, ok := s.todoNow(g.Todo)
@@ -68,16 +70,16 @@ func (s *Service) agyRelayBlock(ctx context.Context, machine, to string, msg rel
 }
 
 // agyRelayRecipient checks the current destination even if this relay was already in flight when a task moved.
-func (s *Service) agyRelayRecipient(ctx context.Context, t Todo, g superviseSignal, machine, to string) bool {
+func (s *Service) agyRelayRecipient(ctx context.Context, t Todo, g supervisequeue.Signal, machine, to string) bool {
 	cfg := s.settings(ctx)
 	if t.DoneAt != nil || !s.sameMachine(machine, s.conversationMachine(ctx, to, "")) {
 		return false
 	}
-	if holds, _ := s.needsUserExternalInfoStillHolds(ctx, t, g); g.Kind == sigNeedsUserExternalInfo && !holds {
+	if holds, _ := s.needsUserExternalInfoStillHolds(ctx, t, g); g.Kind == supervisequeue.SigNeedsUserExternalInfo && !holds {
 		return false
 	}
 	if s.agentSupervised(t) {
-		if g.Kind != sigNeedsUserExternalInfo {
+		if g.Kind != supervisequeue.SigNeedsUserExternalInfo {
 			return false // task leaders cannot inspect candidate conversations
 		}
 		up, _ := s.supervisorAboveTask(ctx, t)

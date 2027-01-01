@@ -4,7 +4,8 @@
 import { useEffect, useState } from "react";
 import { isUntouchedStart } from "../../lib/agent-archives";
 import { snoozeAgent, unsnoozeAgent } from "../../lib/agent-actions";
-import { isSessionSnoozed, snoozePresetUntil, toDateTimeLocalValue } from "../../lib/session-snooze";
+import { isSessionSnoozed } from "../../lib/session-snooze";
+import { snoozePresetUntil, toDateTimeLocalValue } from "../../lib/session-snooze-presets";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { PHONE, useMedia } from "../../lib/viewport";
 import { AGENT_ROW_SNOOZE, projectAgentRowMenu } from "../agents/agent-row-menu-placements";
@@ -32,6 +33,7 @@ import { cleanupReady, KEEP, runCleanup, useAgentWorktree, WorktreeCleanup, type
  *  the trimmed title when a tab id exists but its label is blank (review finding 2). */
 export function renameInitialName(session: Session, preferTab: boolean): string {
   if (session.assistant) return session.title ?? "";
+  if (session.bot?.untitled) return ""; // nobody has named it: there is no name to edit
   const hasTab = sessionHasRenameTab(session);
   const hasTitle = sessionHasRenameTitle(session);
   const tabName = herdrTabName(session);
@@ -387,7 +389,7 @@ export function SnoozeSessionDialog({ session, open, onClose }: { session: Sessi
               setChoice(e.target.value as "2h" | "tonight" | "tomorrow_morning" | "custom" | "clear");
               if (error) setError("");
             }}
-            className="rounded-control bg-surface px-3 py-2 text-meta text-ink shadow-btn outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+            className="rounded-control bg-surface px-3 py-2 text-meta text-ink shadow-btn outline-none focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent"
           >
             {snoozed && <option value="clear">{t("agentmenus.snooze_cancel")}</option>}
             <option value="2h">{t("agentmenus.snooze_2h")}</option>
@@ -405,10 +407,10 @@ export function SnoozeSessionDialog({ session, open, onClose }: { session: Sessi
               setValue(e.target.value);
               if (error) setError("");
             }}
-            className="rounded-control bg-surface px-3 py-2 text-meta text-ink shadow-btn outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+            className="rounded-control bg-surface px-3 py-2 text-meta text-ink shadow-btn outline-none focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent"
           />
         )}
-        {error && <p className="text-xs text-danger">{error}</p>}
+        {error && <p className="text-xs text-red">{error}</p>}
       </form>
     </Dialog>
   );

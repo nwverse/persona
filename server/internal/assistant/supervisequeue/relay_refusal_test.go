@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -62,6 +63,11 @@ func TestRelayFailureClassification(t *testing.T) {
 		{"the manager's pick is gone", errors.New("the picked model is gone"), FailureGone},
 		{"not_found", coded("not_found"), FailureGone},
 
+		{"ordinary answer with draft", RelaySendError(coded("input_draft"), true, false), FailureNotNow},
+		{"ordinary answer with dialog", RelaySendError(coded("dialog_open"), true, false), FailureNotNow},
+		{"assistant draft refusal", coded("input_draft"), FailureRefused},
+		{"dialog with uncertain delivery", RelaySendError(&rpc.Error{Code: "dialog_open", Data: json.RawMessage(`{"delivered":"unknown"}`)}, true, false), FailureInDoubt},
+		{"draft with confirmed delivery", RelaySendError(&rpc.Error{Code: "input_draft", Data: json.RawMessage(`{"delivered":"yes"}`)}, true, false), FailureRefused},
 		{"input identity conflict", coded("message_identity_reused"), FailureRefused},
 		{"dismissed input", coded("input_dismissed"), FailureRefused},
 		{"store conflict", db.ErrMessageIdentityReused, FailureRefused},
@@ -92,6 +98,9 @@ func TestRelayFailureClassification(t *testing.T) {
 		cases = append(cases, row{code, coded(code), FailureSetup})
 	}
 	for _, code := range RelayToolSetupCodes {
+		cases = append(cases, row{code, coded(code), FailureSetup})
+	}
+	for _, code := range RelayPausedSetupCodes {
 		cases = append(cases, row{code, coded(code), FailureSetup})
 	}
 	// Antigravity's answer when Persona's tools did not load: no prompt was taken, and it is not refused for good (#31628).
@@ -433,6 +442,84 @@ func TestRelayOriginRefusalOverRPC(t *testing.T) {
 	}
 }
 
+func TestCodexHomeMismatchWireReasonDirectCompatAndPlainStartFailed(t *testing.T) {
+	wireErr := &rpc.Error{
+		Code:    assistantwire.CodeAssistantStartFailed,
+		Message: "This Codex launcher uses a different Codex home than this conversation.",
+		Data:    json.RawMessage(`{"reason":"codex_home_mismatch","delivered":"none","retryable":false}`),
+	}
+	directErr := &rpc.Error{
+		Code:    assistantwire.CodeCodexHomeMismatch,
+		Message: "This Codex launcher uses a different Codex home than this conversation.",
+		Data:    json.RawMessage(`{"delivered":"none","retryable":false}`),
+	}
+	for name, err := range map[string]error{
+		"wire_reason":         wireErr,
+		"wire_reason_wrapped": fmt.Errorf("send: %w", wireErr),
+		"direct_code":         directErr,
+		"direct_code_wrapped": fmt.Errorf("send: %w", directErr),
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, coded := ErrorCode(err)
+			if !coded {
+				t.Fatalf("ErrorCode(%v) not coded", err)
+			}
+			failure := ClassifyRelayFailure(err, raw, coded, "switching", assistantwire.CodeMachineOffline, assistantwire.CodeNodeClosed)
+			if failure != FailureSetup {
+				t.Fatalf("ClassifyRelayFailure = %d, want FailureSetup (%d)", failure, FailureSetup)
+			}
+			if !SendNotTaken(err, failure, raw, assistantwire.CodeMachineOffline) {
+				t.Fatalf("SendNotTaken = false, want true")
+			}
+			if got := HeldCode(err); got != assistantwire.CodeCodexHomeMismatch {
+				t.Fatalf("HeldCode = %q, want %q", got, assistantwire.CodeCodexHomeMismatch)
+			}
+			if got := SetupErrorCode(err); got != assistantwire.CodeCodexHomeMismatch {
+				t.Fatalf("SetupErrorCode = %q, want %q", got, assistantwire.CodeCodexHomeMismatch)
+			}
+			if pace := PaceOf(HeldCode(err)); pace.gap != PausedWait || pace.end != never || !pace.together {
+				t.Fatalf("PaceOf(HeldCode) = %+v, want paused setup pace", pace)
+			}
+			if _, permanent := PermanentRPCError(err); permanent {
+				t.Fatal("codex_home_mismatch must not be classified as permanent RPC error")
+			}
+		})
+	}
+
+	// Plain assistant_start_failed without reason=codex_home_mismatch must keep its existing non-paused behavior.
+	for name, err := range map[string]error{
+		"plain_empty_data": &rpc.Error{Code: assistantwire.CodeAssistantStartFailed, Data: json.RawMessage(`{"delivered":"none"}`)},
+		"plain_other":      &rpc.Error{Code: assistantwire.CodeAssistantStartFailed, Data: json.RawMessage(`{"reason":"other","delivered":"none"}`)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, coded := ErrorCode(err)
+			if got := ClassifyRelayFailure(err, raw, coded, "switching", assistantwire.CodeMachineOffline, assistantwire.CodeNodeClosed); got != FailureNotNow {
+				t.Fatalf("ClassifyRelayFailure = %d, want FailureNotNow (%d)", got, FailureNotNow)
+			}
+			if got := HeldCode(err); got != assistantwire.CodeAssistantStartFailed || PausedSetupCode(got) {
+				t.Fatalf("HeldCode = %q, want non-paused %q", got, assistantwire.CodeAssistantStartFailed)
+			}
+			if got := SetupErrorCode(err); got != assistantwire.CodeAssistantStartFailed {
+				t.Fatalf("SetupErrorCode = %q, want %q", got, assistantwire.CodeAssistantStartFailed)
+			}
+		})
+	}
+
+	// Conflicting delivery evidence must fail closed to FailureInDoubt for both wire forms.
+	for _, err := range []error{
+		&rpc.Error{Code: assistantwire.CodeAssistantStartFailed, Data: json.RawMessage(`{"reason":"codex_home_mismatch","delivered":"yes"}`)},
+		&rpc.Error{Code: assistantwire.CodeAssistantStartFailed, Data: json.RawMessage(`{"reason":"codex_home_mismatch","delivered":"unknown"}`)},
+		&rpc.Error{Code: assistantwire.CodeCodexHomeMismatch, Data: json.RawMessage(`{"delivered":"yes"}`)},
+		&rpc.Error{Code: assistantwire.CodeCodexHomeMismatch, Data: json.RawMessage(`{"delivered":"unknown"}`)},
+	} {
+		raw, coded := ErrorCode(err)
+		failure := ClassifyRelayFailure(err, raw, coded, "switching", assistantwire.CodeMachineOffline, assistantwire.CodeNodeClosed)
+		if failure != FailureInDoubt || SendNotTaken(err, failure, raw, assistantwire.CodeMachineOffline) {
+			t.Fatalf("conflicting delivery evidence allowed replay: err=%v failure=%d", err, failure)
+		}
+	}
+}
+
 // A setup that works again says nothing about a refusal: the owner is not told of it a second time.
 func TestClearSetupNoticeKeepsTheRefusal(t *testing.T) {
 	notified, _ := safetyrefusal.MarkTold(map[string][]string{"conv": {"launcher_missing"}}, "conv")
@@ -441,5 +528,71 @@ func TestClearSetupNoticeKeepsTheRefusal(t *testing.T) {
 	}
 	if _, newly := safetyrefusal.MarkTold(notified, "conv"); newly || len(notified) != 1 {
 		t.Fatalf("left %v", notified)
+	}
+}
+
+func TestRelayAnswerFallbackKeepsApprovalPrivate(t *testing.T) {
+	type message = db.RelayMessage[string, string]
+	for _, approval := range []message{
+		{From: "approval-result-check"},
+		{ApprovalResultMarker: "private marker"},
+		{Continuation: true},
+		{ContinuationDigest: "private grant"},
+	} {
+		approval.Text = "private retry instruction"
+		approval.Owner = true
+		original := approval
+		action := AnswerFallback(&approval, AnswerUnconfirmed, false, "approval-result-")
+		if action != NotifyApprovalUnconfirmed || approval != original {
+			t.Fatalf("approval rewritten or forwarded: action=%d message=%+v", action, approval)
+		}
+	}
+}
+
+func TestRelayAnswerWarningAfterDoubt(t *testing.T) {
+	at := time.Unix(1, 0)
+	for _, refusal := range []error{AnswerStopped, AnswerExpired} {
+		for _, tc := range []struct {
+			name           string
+			tried, doubted time.Time
+		}{
+			{name: "tried", tried: at},
+			{name: "doubted", doubted: at},
+			{name: "never sent"},
+		} {
+			t.Run(refusal.Error()+"/"+tc.name, func(t *testing.T) {
+				const answer = "choose blue"
+				msg := db.RelayMessage[string, string]{Text: answer, Owner: true, TriedAt: tc.tried, DoubtedAt: tc.doubted}
+				action := AnswerFallback(&msg, refusal, false, "approval-result-")
+				want := answer
+				if !tc.tried.IsZero() || !tc.doubted.IsZero() {
+					want = prompts.RenderUnconfirmedAnswer(answer)
+				}
+				if action != MoveAnswer || msg.Text != want {
+					t.Fatalf("action=%d text=%q, want handoff with %q", action, msg.Text, want)
+				}
+			})
+		}
+	}
+}
+
+func TestOrdinaryAnswerRowsRejectInactiveSessions(t *testing.T) {
+	active := proto.Session{SessionID: "worker"}
+	ordinary := func(proto.Session) bool { return false }
+	if !OrdinaryAnswerRows(active.SessionID, active, active, ordinary) {
+		t.Fatal("active session rejected")
+	}
+	for _, kind := range []string{"archived", "deleted"} {
+		t.Run(kind, func(t *testing.T) {
+			row := active
+			row.Archived = kind == "archived"
+			row.SetDeleted(kind == "deleted")
+			if OrdinaryAnswerRows(active.SessionID, row, active, ordinary) {
+				t.Error("accepted inactive listing")
+			}
+			if OrdinaryAnswerRows(active.SessionID, active, row, ordinary) {
+				t.Error("accepted inactive metadata")
+			}
+		})
 	}
 }

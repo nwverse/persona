@@ -2,10 +2,9 @@ package archguard
 
 import (
 	"bufio"
-	"bytes"
-	"encoding/json"
 	"fmt"
-	"io"
+	"go/parser"
+	"go/token"
 	"maps"
 	"os"
 	"os/exec"
@@ -98,7 +97,8 @@ func listLine(line string) string {
 }
 
 // importGraph is what go list says of the packages under internal/, the listed contracts and libraries, and every
-// package they reach, by import path. It is read once per test binary, for every guard that asks who depends on what.
+// package they reach, by import path. It is the same shared go list result the type guards use (repoListOnce), read
+// once per test binary, for every guard that asks who depends on what.
 type importGraph map[string]graphPackage
 
 type graphPackage struct {
@@ -109,33 +109,20 @@ type graphPackage struct {
 }
 
 var importGraphOnce = sync.OnceValues(func() (importGraph, error) {
-	args := []string{"list", "-deps", "-json=ImportPath,Standard,Imports,ImportMap", importPath("internal/...")}
-	for _, name := range []string{"contracts.txt", "libraries.txt"} {
-		text, err := os.ReadFile(filepath.Join("testdata", name))
-		if err != nil {
-			return nil, err
-		}
-		for _, p := range listLines(string(text)) {
-			args = append(args, importPath(p))
-		}
-	}
-	var stderr bytes.Buffer
-	cmd := exec.Command("go", args...)
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	listed, err := repoListOnce()
 	if err != nil {
-		return nil, fmt.Errorf("go %s: %w %s", strings.Join(args, " "), err, stderr.String())
+		return nil, err
 	}
 	graph := importGraph{}
-	for dec := json.NewDecoder(bytes.NewReader(out)); ; {
-		var p graphPackage
-		if err := dec.Decode(&p); err == io.EOF {
-			return graph, nil
-		} else if err != nil {
-			return nil, err
+	for path, p := range listed {
+		graph[path] = graphPackage{
+			ImportPath: p.ImportPath,
+			Standard:   p.Standard,
+			Imports:    p.Imports,
+			ImportMap:  p.ImportMap,
 		}
-		graph[p.ImportPath] = p
 	}
+	return graph, nil
 })
 
 func serverImportGraph(t *testing.T) importGraph {
@@ -264,48 +251,37 @@ func TestContractsArePure(t *testing.T) {
 
 // The parts and the packages they are made of (their roots; everything those import counts too).
 //
-// Wave 10 (#33387, approved Plan C) makes internal/node the single device-plane namespace. During the
-// hybrid W10-1 (new sinks land directly under internal/node/<domain>) / W10-2 (existing top-level
-// device domains move by a quiet git mv) window the plane recognizes BOTH the legacy top-level roots
-// and their new internal/node/<domain> homes. executionDomains therefore carries paired entries;
-// nodeExecutionDomainRoots lists the new paths the W10-1 sinks create. The shared contract roots
-// internal/taskworkspace and internal/preview stay plane-neutral (the "contracts" part below); only
-// their /local executors are device-plane. internal/usagemeter is the Shared pure classifier and
-// internal/usagemeter/local is a dual-host collector (linked by both the manager and the node) that
-// W10-2 deliberately leaves at top level, so neither is added to the strict node/local sets.
+// Wave 10 (#33387, approved Plan C) makes internal/node the single device-plane namespace: every
+// execution domain and local executor was re-homed there and the former top-level roots are gone, so
+// the lists below name only internal/node paths. The shared contract roots internal/taskworkspace and
+// internal/preview stay plane-neutral (the "contracts" part below); only their /local executors are
+// device-plane. internal/usagemeter is the Shared pure classifier and internal/usagemeter/local is a
+// dual-host collector (linked by both the manager and the node) that Wave 10 deliberately leaves at
+// top level, so neither is added to the strict node/local sets.
 var (
 	hubPart     = []string{"internal/hub", "internal/hubedge"}
 	managerPart = []string{"internal/assistant", "internal/devices", "internal/extmgr", "internal/manager"}
-	// legacyExecutionDomains are the pre-Wave-10 top-level device execution roots.
-	legacyExecutionDomains = []string{"internal/agentexec", "internal/sessionexec", "internal/hooks", "internal/execpolicy"}
-	// nodeExecutionDomainRoots are the new internal/node/<domain> homes Plan C sinks
-	// to in W10-1 (new clusters land directly) and W10-2 (the rest git-move). The
-	// machineops home is recognized now even though its move lands in W10-2, so the
-	// hybrid window never loses the edge.
-	nodeExecutionDomainRoots = []string{
+	// executionDomains are the internal/node homes the execution import graph recognizes.
+	executionDomains = []string{
 		"internal/node/agentexec", "internal/node/sessionexec", "internal/node/hooks", "internal/node/execpolicy",
 		"internal/node/machineops",
 	}
-	// executionDomains recognizes BOTH the legacy top-level paths and the new node
-	// namespace during the W10-1/W10-2 hybrid window.
-	executionDomains = slices.Concat(legacyExecutionDomains, nodeExecutionDomainRoots)
 	// strictExecutionDomains is the standalone Agent-execution family whose code must
 	// stay free of node-root and manager imports and typed in its payloads. machineops
-	// is a device-plane domain home in nodeExecutionDomainRoots, but its pre-W10-2
-	// scope was not this strict whole-domain check (machineops/local was only an
-	// import-graph local executor); relocating it must not newly reject its CLI,
-	// MCP and sibling node-domain adapters.
-	strictExecutionDomains = slices.Concat(legacyExecutionDomains, []string{
+	// is a device-plane domain home in executionDomains, but its pre-move scope was not
+	// this strict whole-domain check (machineops/local was only an import-graph local
+	// executor); including its CLI, MCP and sibling node-domain adapters here would
+	// newly reject them.
+	strictExecutionDomains = []string{
 		"internal/node/agentexec", "internal/node/sessionexec", "internal/node/hooks", "internal/node/execpolicy",
-	})
-	// localExecutors keeps the W10-1a0 taskworkspace and preview paths recognized
-	// alongside their W10-2 node homes during the hybrid window; the shared contract
-	// roots stay neutral. machineops/local retains the same dual recognition after
-	// W10-2e.
+	}
+	// localExecutors are the /local executors of the plane-neutral taskworkspace and
+	// preview contract roots, plus machineops/local. The shared contract roots stay
+	// neutral.
 	localExecutors = []string{
-		"internal/taskworkspace/local", "internal/node/taskworkspace/local",
-		"internal/preview/local", "internal/node/preview/local",
-		"internal/machineops/local", "internal/node/machineops/local",
+		"internal/node/taskworkspace/local",
+		"internal/node/preview/local",
+		"internal/node/machineops/local",
 	}
 	nodePart = slices.Concat([]string{"internal/node"}, executionDomains, localExecutors)
 	// dualHostCollectors are device-local collector leaves linked by both the standalone node
@@ -316,35 +292,45 @@ var (
 )
 
 // The parts import each other only through the contract packages: the hub imports no manager or node package, a
-// manager no hub package, the node neither.
+// manager no hub package, the node neither. The assistant tree is checked as a whole for product code: its packages
+// must not reach the device-plane internal/node tree. Test utility packages are excluded by a structural marker,
+// not by a name allowlist: a package whose package comment declares //persona:layer testkit (the same layer the
+// domain rules enforce, which may be imported only by tests and other testkit packages) is test-only scaffolding.
 func TestPartsStayApart(t *testing.T) {
 	t.Parallel()
 	rules := []struct {
-		part      string
-		roots     []string
-		forbidden []string
-		instead   string
+		part           string
+		roots          []string
+		forbidden      []string
+		instead        string
+		wholeTree      bool
+		excludeTestkit bool
 	}{
 		{"hub", hubPart, append(slices.Clone(managerPart), nodePart...),
-			"the hub only relays: move the code into the manager and reach it over the bus (assistantwire, devicewire, extwire)"},
+			"the hub only relays: move the code into the manager and reach it over the bus (assistantwire, devicewire, extwire)", false, false},
 		{"manager", managerPart, slices.Concat(hubPart, localExecutors),
-			"use the shared contracts and send local operations to the node through the hub"},
+			"use the shared contracts and send local operations to the node through the hub", false, false},
 		{"contracts", []string{"internal/taskworkspace", "internal/preview"}, nodePart,
-			"keep shared workspace and frame contracts independent of local execution"},
+			"keep shared workspace and frame contracts independent of local execution", false, false},
 		{"node", nodePart, append(slices.Clone(hubPart), managerPart...),
-			"the node talks to its manager only through the node protocol (proto, nodeproto, devicewire): use those types instead"},
+			"the node talks to its manager only through the node protocol (proto, nodeproto, devicewire): use those types instead", false, false},
+		{"assistant", []string{"internal/assistant"}, []string{"internal/node"},
+			"the manager reaches the node through nodeclient and the node protocol (nodeproto, devicewire); move a shared helper into a neutral package instead", true, true},
 	}
 	allowed := readList(t, "boundary_allowed.txt")
 	used := map[string]bool{}
 	graph := serverImportGraph(t)
+	testkit := testkitPackages(t)
 	for _, r := range rules {
 		for _, root := range r.roots {
 			// Include adapters even before the composition root wires them in. Both execution
-			// domains and local executors are checked as trees; a tree also lets a legacy
-			// dual-path entry that has already moved match no packages instead of failing.
+			// domains and local executors are checked as trees.
 			pkgs := []string{importPath(root)}
-			if slices.Contains(executionDomains, root) || slices.Contains(localExecutors, root) {
+			if r.wholeTree || slices.Contains(executionDomains, root) || slices.Contains(localExecutors, root) {
 				pkgs = graph.tree(root)
+			}
+			if r.excludeTestkit {
+				pkgs = slices.DeleteFunc(pkgs, func(p string) bool { return testkit[p] })
 			}
 			deps, err := graph.deps(pkgs...)
 			if err != nil {
@@ -373,4 +359,48 @@ func TestPartsStayApart(t *testing.T) {
 			t.Errorf("testdata/boundary_allowed.txt lists %q, which no longer happens: delete the line", a)
 		}
 	}
+}
+
+// testkitPackages lists import paths of packages under internal/assistant whose package comment declares the
+// testkit layer. The marker is the same //persona:layer directive domainrules enforces (a test-only package imported
+// only by tests and other testkit packages), so the exclusion is a structural classification, not a name allowlist.
+func testkitPackages(t *testing.T) map[string]bool {
+	t.Helper()
+	root := filepath.Join(serverDir, "internal", "assistant")
+	testkit := map[string]bool{}
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == "testdata" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ParseComments)
+		if err != nil || f.Doc == nil {
+			return nil // other guards report parse failures
+		}
+		for _, comment := range f.Doc.List {
+			layer := strings.TrimSpace(strings.TrimPrefix(comment.Text, "//persona:layer"))
+			if layer != "testkit" {
+				continue
+			}
+			rel, err := filepath.Rel(serverDir, filepath.Dir(path))
+			if err != nil {
+				return err
+			}
+			testkit[importPath(filepath.ToSlash(rel))] = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return testkit
 }

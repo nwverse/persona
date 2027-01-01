@@ -28,14 +28,14 @@ func TestSessionReadersAnswerAsBefore(t *testing.T) {
 		{SessionID: "a6", ParentSessionID: "b6", Status: proto.StatusWorking},
 		{SessionID: "b6", ParentSessionID: "a6", Status: proto.StatusWorking},
 	})
-	children := func(root proto.Session) bool { return ft.s.completionChildrenRunning("mac", root) }
+	children := func(root proto.Session) bool { return childrenRunning(ft, root) }
 	for _, c := range []struct {
 		name      string
 		got, want bool
 	}{
-		{"a listed agent is not gone", larkHost{s: ft.s}.AgentGone(proto.Interaction{MachineID: "mac", SessionID: "s1"}), false},
-		{"an unlisted agent is gone", larkHost{s: ft.s}.AgentGone(proto.Interaction{MachineID: "mac", SessionID: "none"}), true},
-		{"a machine listing nothing has none gone", larkHost{s: ft.s}.AgentGone(proto.Interaction{MachineID: "idle", SessionID: "none"}), false},
+		{"a listed agent is not gone", larkHost{channelData: channelData{s: ft.s}}.AgentGone(proto.Interaction{MachineID: "mac", SessionID: "s1"}), false},
+		{"an unlisted agent is gone", larkHost{channelData: channelData{s: ft.s}}.AgentGone(proto.Interaction{MachineID: "mac", SessionID: "none"}), true},
+		{"a machine listing nothing has none gone", larkHost{channelData: channelData{s: ft.s}}.AgentGone(proto.Interaction{MachineID: "idle", SessionID: "none"}), false},
 		{"a working child", children(proto.Session{SessionID: "r1"}), true},
 		{"a blocked grandchild under a done child", children(proto.Session{SessionID: "r2"}), true},
 		{"a done child", children(proto.Session{SessionID: "r3"}), false},

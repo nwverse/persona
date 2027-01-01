@@ -47,6 +47,12 @@ type fakeHubAN1 struct {
 	sessions map[string][]proto.Session
 	items    []proto.Item
 	calls    []assistantwire.DeviceCall
+	// beforeSessionGet, when set, runs at the start of a session.get call with mu held.
+	beforeSessionGet func()
+	// renameTab, when set, judges a guarded tab rename with mu held.
+	renameTab func(params map[string]any) error
+	// unguardedRenames counts session.rename calls; start naming must never use them.
+	unguardedRenames int
 }
 
 // setSessions sets machine's sessions, as the root fake hub's setSessions does.
@@ -72,6 +78,9 @@ func (f *fakeHubAN1) deviceCall(p assistantwire.DeviceCall) (json.RawMessage, er
 	_ = json.Unmarshal(p.Params, &a)
 	switch p.Method {
 	case assistantwire.DeviceSessionGet:
+		if f.beforeSessionGet != nil {
+			f.beforeSessionGet()
+		}
 		for _, s := range list {
 			if s.SessionID == a["session_id"] {
 				return json.Marshal(map[string]any{"session": s, "ok": true})
@@ -80,6 +89,18 @@ func (f *fakeHubAN1) deviceCall(p assistantwire.DeviceCall) (json.RawMessage, er
 		return json.Marshal(map[string]any{"ok": false})
 	case assistantwire.DeviceSessionItems:
 		return json.Marshal(map[string]any{"items": f.items})
+	case assistantwire.DeviceSessionRenameTabIfCurrent:
+		if f.renameTab != nil {
+			var params map[string]any
+			_ = json.Unmarshal(p.Params, &params)
+			if err := f.renameTab(params); err != nil {
+				return nil, err
+			}
+		}
+		return json.Marshal(map[string]any{"ok": true})
+	case assistantwire.DeviceSessionRename:
+		f.unguardedRenames++
+		return json.Marshal(map[string]any{"ok": true})
 	}
 	return nil, fmt.Errorf("agentnaming test: the fake hub does not answer %s", p.Method)
 }

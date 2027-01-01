@@ -13,17 +13,21 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Cross-machine dispatch (dispatch_start / dispatch_read); off unless agents.dispatch.enabled is true.
@@ -62,7 +66,7 @@ type dispatchTask struct {
 	Cwd         string    `json:"cwd,omitempty"`
 	Title       string    `json:"title,omitempty"`
 	At          time.Time `json:"at"`
-	a2a         *a2aTask
+	a2a         *a2ahop.Task
 }
 
 // dispatchBook is the dispatched tasks, read from the settings on first use and saved on every change.
@@ -82,6 +86,22 @@ func (s *Service) dispatched(ctx context.Context) []dispatchTask {
 	return slices.Clone(b.tasks)
 }
 
+// dispatchSettingReader reads one settings row. The dispatch book is the only writer of dispatchSettingKey; the
+// read-only weekly report reads the same record through storedDispatched rather than naming the key itself.
+type dispatchSettingReader interface {
+	Setting(ctx context.Context, key string, dst any) (bool, error)
+}
+
+// storedDispatched decodes the persisted dispatch records straight from a store, without the process book's
+// in-memory additions. It is the query the weekly readout uses for the stored history.
+func storedDispatched(ctx context.Context, st dispatchSettingReader) ([]dispatchTask, error) {
+	var saved []dispatchTask
+	if _, err := st.Setting(ctx, dispatchSettingKey, &saved); err != nil {
+		return nil, err
+	}
+	return saved, nil
+}
+
 // loadDispatched reads the saved tasks once, before those this process added; the book's lock is held.
 func (s *Service) loadDispatched(ctx context.Context) {
 	b := &s.dispatch
@@ -89,8 +109,8 @@ func (s *Service) loadDispatched(ctx context.Context) {
 	if b.loaded || st == nil {
 		return
 	}
-	var saved []dispatchTask
-	if _, err := st.Setting(ctx, dispatchSettingKey, &saved); err != nil {
+	saved, err := storedDispatched(ctx, st)
+	if err != nil {
 		s.logf("dispatch: the saved tasks could not be read: %v", err)
 		return
 	}
@@ -146,8 +166,8 @@ func (s *Service) dispatchTool(ctx context.Context, machine, session, name strin
 	machine = s.canonical(machine)
 	var res string
 	var err error
-	if name == "dispatch_start" {
-		if err := s.guardRefusal(ctx, machine, session, "agent_start"); err != nil {
+	if operation := toolcaps.ForTool(name).GuardOperation(); operation != "" {
+		if err := s.guardRefusal(ctx, machine, session, operation); err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
 		res, err = s.dispatchStart(ctx, machine, session, args, time.Now())
@@ -170,34 +190,39 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	if a.Machine == "" || a.Cwd == "" || a.Prompt == "" {
 		return "", errors.New("machine, cwd and prompt are required; nothing was started")
 	}
+	normToolEnv, err := proto.SanitizeToolEnv(a.ToolEnv)
+	if err != nil {
+		return "", fmt.Errorf("tool_env: %v; nothing was started", err)
+	}
 	if strings.EqualFold(a.Machine, "auto") {
 		from, ok := s.machineByName(ctx, machine)
 		if !ok {
 			return "", errors.New("the calling computer is unknown; nothing was started")
 		}
-		task := PlanTask{Cwd: a.Cwd, Machine: from.ID, Launcher: a.Launcher, Tier: a.Tier}
+		// Keep Machine empty ("auto") so same-OS reroute checks do not pin an automatic dispatch to the caller's OS.
+		task := PlanTask{Cwd: a.Cwd, Launcher: a.Launcher, Tier: a.Tier}
 		task.Model, task.Effort, task.Runtime, task.Channel, task.Speed, task.Capability = a.Model, a.Effort, a.Runtime, a.Channel, a.Speed, a.Capability
 		task.PlacementConstraints = a.PlacementConstraints
 		if err := s.normalizePlacementConstraints(ctx, &task); err != nil {
 			return "", fmt.Errorf("placement_constraints: %v; nothing was started", err)
 		}
-		workload := []string(nil)
-		if task.PlacementConstraints != nil {
-			workload = []string{task.PlacementConstraints.Workload}
-		}
 		suitable := func(alt Device) bool {
 			return s.admissionRerouteCompatible(ctx, task, from, alt, s.models().StartLauncher(ctx, a.Launcher))
 		}
-		alt, ok := s.recommendMachine(placementrank.WithManifestConstraints(ctx, task.PlacementConstraints), machine, suitable, workload...)
+		alt, ok := s.recommendMachine(placementrank.WithManifestConstraints(ctx, task.PlacementConstraints), machine, suitable, placementrank.TaskWorkload(task.PlacementConstraints))
 		if !ok {
 			return "", errors.New("no available computer can take this task with its directory and launcher; nothing was started")
 		}
 		a.Machine = alt.ID
 		a.Cwd = proto.ExpandHome(s.rerouteCwd(ctx, task, from, alt), alt.Home)
 	}
-	am, ok := s.machineByName(ctx, a.Machine)
+	inventory, readErr := s.deviceInventoryWithErr(ctx)
+	if readErr != nil {
+		return "", startfailure.BeforeDispatch(readErr)
+	}
+	am, ok := machineNamed(inventory.Devices, a.Machine)
 	if !ok {
-		return "", fmt.Errorf("unknown computer %q (computers: %s); nothing was started", a.Machine, s.machineIDs(ctx))
+		return "", fmt.Errorf("unknown computer %q (computers: %s); nothing was started", a.Machine, assistantwire.MachineIDs(inventory.Devices))
 	}
 	if s.canonical(am.ID) == machine {
 		return "", errors.New("that is the computer you run on: use your own in-session subagents for work here; nothing was started")
@@ -206,26 +231,28 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentStartTimeout)
 	defer cancel()
 	a.Cwd = proto.ExpandHome(a.Cwd, am.Home)
-	source := a2aRef{machine, session}
-	launch := a2aLaunch{
+	source := a2ahop.Ref{machine, session}
+	launch := a2ahop.Launch{
 		CWD: a.Cwd, Launcher: a.Launcher, Runtime: a.Runtime,
 		Channel: a.Channel, Model: a.Model, Effort: a.Effort,
 		Speed: a.Speed, Capability: a.Capability,
 		Tier: a.Tier, Branch: a.Worktree.Branch, Title: clip(oneLine(a.Prompt), 100),
 	}
-	callerCeiling, callerCeilingSource := s.callerCapabilityCeiling(ctx, machine, session)
-	launch.CallerCeiling, launch.CallerCeilingSource = callerCeiling, callerCeilingSource
 	var resolved assistantwire.ResolvedLaunchWire
 	var fit models.StartAgent
 	var refused error
-	if !s.dispatchRetry(sctx, source, string(a.MessageID)) {
-		var rerr error
+	if !s.a2aHop.DispatchRetry(sctx, source, string(a.MessageID)) {
+		draft := assistantwire.LaunchDraftInput{Machine: am.ID, Workdir: a.Cwd, Branch: launch.Branch, Preset: launch.Tier, Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability}
+		caller, bc, rerr := s.deriveLaunch(ctx, machine, session, "dispatch_start", args, &draft)
+		if rerr != nil {
+			return "", fmt.Errorf("%w; nothing was started", rerr)
+		}
+		launch.CallerCeiling, launch.CallerCeilingSource = caller.Ceiling, caller.CeilingSource
 		resolved, _, rerr = s.models().ResolveLaunch(sctx, models.LaunchResolveReq{
-			Draft:   assistantwire.LaunchDraftInput{Machine: am.ID, Workdir: a.Cwd, Branch: launch.Branch, Preset: launch.Tier, Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability},
+			Draft:   draft,
 			DraftFn: launchadapt.DraftFromDispatchStart, EntryPoint: "dispatch_start", Target: &am, RequireCompatibleEffort: true,
-			OutAgent:               &fit,
-			Caller:                 assistantwire.LaunchCallerInput{Ceiling: callerCeiling, CeilingSource: callerCeilingSource, ParentMachine: machine, ParentSession: session, Outbound: "allowed"},
-			IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true, InheritFullAccessOverBareWorkspace: s.callerRestrictions(ctx, s.canonical(machine), session) == (callerRestrictions{}),
+			OutAgent: &fit,
+			Caller:   caller, IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true,
 		})
 		if rerr != nil {
 			var re *rpc.Error
@@ -235,15 +262,16 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 				refused = fmt.Errorf("%w; nothing was started", rerr)
 			}
 		} else {
+			resolved.BoundaryConstraints, resolved.PlanThen, resolved.ReadonlyMode = bc, draft.PlanThen, ""
 			launch.Resolved = &resolved
 		}
 	}
-	tracker, existing, err := s.admitDispatchA2A(sctx, source, s.canonical(am.ID), string(a.MessageID), a.Prompt, launch, now, refused, dispatchlimit.SurfaceDispatch)
+	tracker, existing, err := s.a2aHop.AdmitDispatch(sctx, source, s.canonical(am.ID), string(a.MessageID), a.Prompt, launch, now, refused, dispatchlimit.SurfaceDispatch)
 	if err != nil {
 		return "", err
 	}
 	if existing {
-		return dispatchA2AResult(tracker.Task, fmt.Sprintf("Task %s on %s: %s.", tracker.Task.TargetSession, am.Name, dispatchA2AStatus(tracker.Task))), nil
+		return s.a2aHop.DispatchResult(ctx, tracker.Task, fmt.Sprintf("Task %s on %s: %s.", tracker.Task.TargetSession, am.Name, a2ahop.DispatchStatus(tracker.Task))), nil
 	}
 	var started proto.Session
 	attempted := false
@@ -256,7 +284,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		if startErr == nil {
 			startErr = resultErr
 		}
-		s.finishDispatchA2A(sctx, tracker, started, attempted, startErr)
+		s.a2aHop.FinishDispatch(sctx, tracker, started, attempted, startErr)
 	}()
 	from := prompts.DispatchTask{Prompt: a.Prompt, Autonomous: s.autonomousOrchestration(ctx)}
 	if fm, ok := s.machineByName(ctx, machine); ok {
@@ -268,22 +296,21 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	title := localTabName(a.Prompt)
 	params := map[string]any{"cwd": a.Cwd, "tab_name": title, "title": title, "title_placeholder": true,
 		"prompt": s.withCloseoutBrief(sctx, am.ID, prompts.RenderDispatchTask(from), false)}
+	if len(normToolEnv) > 0 {
+		params["tool_env"] = maps.Clone(normToolEnv)
+	}
 	if resolved.Runtime == "" && launch.Resolved != nil {
 		resolved = *launch.Resolved
 	}
 	s.models().ApplyResolvedToParams(sctx, resolved, params, fit)
-	if resolved.Capability != "readonly" && resolved.Sources.Capability != "explicit" && dispatchcap.Covers(callerCeiling, "full") {
-		delete(params, "permission_mode")
-		dispatchAllowAll(sctx, s, am, cmp.Or(resolved.LegacyLauncher, a.Launcher), params)
-	}
 	if tracker != nil {
 		task := tracker.Task
 		first := task.Events[0]
 		first.Text = params["prompt"].(string)
-		params["prompt"] = a2aPrompt(task, &first, source, string(s.lang(sctx)), s.a2aLaunchExecutable(sctx, am, params))
+		params["prompt"] = a2ahop.Prompt(task, &first, source, string(s.lang(sctx)), s.a2aHop.A2ALaunchExecutable(sctx, am, params))
 		params["session_id"] = task.TargetSession
-		params["client_msg_id"] = a2aDeliveryID(task.ID, 1)
-		params["message_source"] = a2aMessageSource(source)
+		params["client_msg_id"] = a2ahop.DeliveryID(task.ID, 1)
+		params["message_source"] = a2ahop.MessageSource(source)
 	}
 	ct := s.autonomyEngine().PropagateTaint(ctx, s.canonical(machine), session, nil, a.Prompt, nil, "", true, now)
 	if tracker != nil && tracker.Task.ContentTaint.Active() {
@@ -332,12 +359,13 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		}
 		return "", fmt.Errorf("the start on %s failed: %w", am.Name, startErr)
 	}
+	note += " " + dispatchcap.LaunchReceipt(resolved, started.PermissionMode)
 	started.Cwd = cmp.Or(started.Cwd, a.Cwd)
 	s.autonomyEngine().SetSessionContentTaint(s.canonical(am.ID), started.SessionID, ct, now)
-	s.finishDispatchA2A(sctx, tracker, started, true, nil)
+	s.a2aHop.FinishDispatch(sctx, tracker, started, true, nil)
 	finished = true
 	title = s.nameStartedAgent(sctx, am.ID, started, title)
-	s.nameAgentTabLater(agentTabNameStart(am.ID, started, title, a.Prompt))
+	s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(am.ID, started, title, a.Prompt))
 	if tracker == nil {
 		s.addDispatched(ctx, dispatchTask{FromMachine: machine, FromSession: session, Machine: s.canonical(am.ID),
 			Session: started.SessionID, Cwd: a.Cwd, Title: title, At: now})
@@ -361,7 +389,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 // dispatchState checks the computer before its session. Only a listed done or idle session is known to have stopped.
 func (s *Service) dispatchState(ctx context.Context, t dispatchTask, now time.Time) string {
 	if t.a2a != nil {
-		return dispatchA2AStatus(t.a2a)
+		return a2ahop.DispatchStatus(t.a2a)
 	}
 	computer := s.computerState(t.Machine)
 	switch computer.state {
@@ -369,6 +397,8 @@ func (s *Service) dispatchState(ctx context.Context, t dispatchTask, now time.Ti
 		return "computer removed"
 	case standingComputerOffline:
 		return "computer offline"
+	case standingListUnknown:
+		return "not read"
 	}
 	c, found, err := s.sessionNow(ctx, t.Machine, t.Session)
 	switch {
@@ -411,7 +441,7 @@ func (s *Service) dispatchRead(ctx context.Context, machine, session string, arg
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
 	}
-	tasks, _, err := s.dispatchTasks(ctx, a2aRef{machine, session})
+	tasks, _, err := s.dispatchTasks(ctx, a2ahop.Ref{machine, session})
 	if err != nil {
 		return "", err
 	}
@@ -437,7 +467,7 @@ func (s *Service) dispatchRead(ctx context.Context, machine, session string, arg
 	t := found[0]
 	wait := min(time.Duration(max(a.WaitSeconds, 0))*time.Second, dispatchWaitMost)
 	if t.a2a != nil {
-		return s.readDispatchA2A(ctx, a2aRef{machine, session}, t.a2a, wait)
+		return s.a2aHop.ReadDispatch(ctx, a2ahop.Ref{machine, session}, t.a2a, wait, dispatchPoll)
 	}
 	state := s.dispatchState(ctx, t, time.Now())
 	for deadline := time.Now().Add(wait); state == "working" && time.Now().Before(deadline); {
@@ -485,13 +515,17 @@ func (s *Service) dispatchRead(ctx context.Context, machine, session string, arg
 func (s *Service) dispatchOverview(ctx context.Context, machine string, mine []dispatchTask) string {
 	var b strings.Builder
 	b.WriteString("Computers a task can go to:\n")
-	n := 0
-	_, durableErr := s.a2aStore()
-	cfg := s.a2aConfig(ctx)
+	inventory, readErr := s.deviceInventoryWithErr(ctx)
+	_, durableErr := s.a2aHop.A2AStore()
+	cfg := s.a2aHop.A2AConfig(ctx)
 	var targets, online []Device
-	for _, m := range s.devices(ctx) {
+	if readErr != nil {
+		b.WriteString("- computer status unavailable; retry the check later\n")
+		inventory.Devices = nil
+	}
+	for _, m := range inventory.Devices {
 		if s.canonical(m.ID) == machine ||
-			durableErr == nil && !s.a2aMachineAllowed(ctx, cfg, s.canonical(m.ID)) {
+			durableErr == nil && !s.a2aHop.A2AMachineAllowed(ctx, cfg, s.canonical(m.ID)) {
 			continue
 		}
 		targets = append(targets, m)
@@ -501,19 +535,10 @@ func (s *Service) dispatchOverview(ctx context.Context, machine string, mine []d
 	}
 	presets := s.models().PresetsOn(ctx, online)
 	for _, m := range targets {
-		state := "offline"
-		if m.Online || m.Reachable {
-			state = "online"
-		}
-		home := m.Home
-		if home == "" {
-			home = "home not reported"
-		}
-		fmt.Fprintf(&b, "- %s (id %s): %s, %s\n", m.Name, m.ID, state, home)
+		fmt.Fprintf(&b, "- %s (id %s): %s, %s\n", m.Name, m.ID, assistantwire.ConnectionState(m), cmp.Or(m.Home, "home not reported"))
 		models.WritePresets(&b, presets, m.ID)
-		n++
 	}
-	if n == 0 {
+	if readErr == nil && len(targets) == 0 {
 		b.WriteString("- none: no other computer is connected\n")
 	}
 	b.WriteString("\nTasks you dispatched:\n")
@@ -566,12 +591,7 @@ func (s *Service) superviseDispatched(ctx context.Context, am Device, c proto.Se
 	return todo.ID
 }
 
-// dispatchAllowAll starts a dispatched Agent, a supervised task's (superviseDispatched), in Allow all as agent_start
-// and a planned task start theirs (launcher_fit.go allowAll; docs/assistant/unified-entry.md "Permissions": Claude-family
-// launchers always start in bypassPermissions): without it a Claude Code child took its computer's default mode and
-// stopped at its first tool approval. A mode Model configuration's agent.new binding names stays. The launcher is only
-// looked up here: the start keeps the one it was given, and a launcher fitLauncher would refuse or replace, or one it
-// cannot tell, keeps the computer's default.
+// dispatchAllowAll applies only to task successors. The three child launch paths inherit the calling session.
 func dispatchAllowAll(ctx context.Context, s *Service, am Device, launcher string, params map[string]any) {
 	if mode, _ := params["permission_mode"].(string); mode != "" {
 		return

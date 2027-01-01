@@ -81,6 +81,149 @@ class GuestDMTest(unittest.TestCase):
         p.update(changes)
         return self.c.channel_send(p)
 
+    def progress_request(self, m=None):
+        self.c.guest_dm_progress = True
+        self.c._on_live(m or guest_message())
+        result = self.handed()
+        # The handover worker registers the message and starts its reaction under the same session lock.
+        with self.c._session_lock:
+            return result
+
+    def test_progress_off_by_default(self):
+        self.c._on_live(guest_message())
+        self.assertEqual(self.handed()["guest"]["version"], 1)
+        self.answer(ref="larkxdm:g1")
+        self.assertEqual(self.backend.reactions, [])
+
+    def test_progress_waits_for_admission_and_requires_final_delivery(self):
+        self.c.auto_react_enabled = True
+        receive = self.hub.call
+        before = []
+
+        def check(method, params):
+            before.append(list(self.backend.reactions))
+            return receive(method, params)
+
+        self.hub.call = check
+        request = self.progress_request()
+        self.assertEqual(before, [[]])
+        self.assertEqual(request["guest"]["version"], 2)
+        self.assertEqual(self.backend.reactions, [("+", "g1", "OnIt")])
+        self.c._on_live(guest_message())
+        self.answer(ref="larkxdm:g1")
+        self.answer(ref="larkxdm:g1")
+        self.assertEqual(self.backend.reactions, [("+", "g1", "OnIt"), ("-", "g1", "OnIt"), ("+", "g1", "DONE")])
+        self.assertEqual(len(self.backend.sent_calls), 1)
+
+    def test_progress_hold_then_approval(self):
+        self.progress_request()
+        self.answer(ref="larkxdm-hold:g1")
+        self.answer(ref="larkxdm-hold:g1")
+        self.assertEqual(self.backend.reactions, [("+", "g1", "OnIt"), ("-", "g1", "OnIt")])
+        self.answer(ref="larkxdm:g1")
+        self.assertEqual(self.backend.reactions[-1], ("+", "g1", "DONE"))
+        self.assertEqual(len(self.backend.reactions), 3)
+
+    def test_progress_no_receipt_after_refusal(self):
+        self.c.guest_dm_progress = self.c.auto_react_enabled = True
+        with mock.patch.object(self.hub, "call", side_effect=RpcError("not_admitted", "guest_topic_ignored")):
+            self.c.on_message(guest_message())
+            self.assertFalse(self.c._hand_over_guest(guest_message(), {"guest": {"version": 2, "trigger": "agent"}}))
+        self.assertIsNone(self.store.guest_request("g1"))
+        self.assertEqual(self.backend.reactions, [])
+
+    def test_progress_skips_shadow_and_non_commands(self):
+        self.c.guest_rules = GuestRules({"guest_dm_mode": "shadow"})
+        self.progress_request()
+        self.c.guest_rules = GuestRules({"guest_dm_mode": "auto"})
+        self.c.guest_dm_plain = True
+        self.c._on_live(guest_message("g3", text="an ordinary message"))
+        self.c._on_live(owner_mention("g4"))
+        self.c.on_message(guest_message("history"))
+        self.assertEqual(self.backend.reactions, [])
+
+    def test_progress_ignores_failed_delivery_and_does_not_mask_error(self):
+        self.progress_request()
+        with mock.patch.object(self.c, "_channel_out", side_effect=RpcError("failed")):
+            with self.assertRaisesRegex(RpcError, "failed"):
+                self.answer(ref="larkxdm:g1")
+        self.assertEqual(self.backend.reactions, [("+", "g1", "OnIt"), ("-", "g1", "OnIt")])
+
+    def test_progress_suppressed_answer_not_done(self):
+        self.seed_quote_chain()
+        self.progress_request(self.quoted_guest("g1"))
+        self.c.on_message(message("human", CHAT, 1421, sender=ME, text="Answered", root="q_root", parent="g1"))
+        self.assertTrue(self.answer(ref="larkxdm:g1")["suppressed"])
+        self.assertEqual(self.backend.reactions, [("+", "g1", "OnIt"), ("-", "g1", "OnIt")])
+
+    def test_progress_expiry_does_not_finish_or_cross_logins(self):
+        self.progress_request()
+        self.c._end_guest_progress("g1")
+        self.assertEqual(self.backend.reactions, [("+", "g1", "OnIt"), ("-", "g1", "OnIt")])
+        self.c._account_gen += 1
+        self.c._end_guest_progress("g1", True)
+        self.assertEqual(len(self.backend.reactions), 2)
+
+    def test_progress_does_not_take_over_paced_guest(self):
+        from larkx_persona.guest_pace import GuestPace
+
+        pace = GuestPace(self.c, 30)
+        self.progress_request()
+        self.assertEqual(pace._by_owner("g1", ["OnIt", "OK"]), ["OK"])
+        self.answer(ref="larkxdm:g1")
+        self.assertEqual(pace._by_owner("g1", ["DONE"]), [])
+        self.assertEqual(pace._by_owner("other", ["DONE"]), ["DONE"])
+
+    def test_progress_logout_cancels_timers_and_fences_old_expiry(self):
+        self.c.guest_rules = GuestRules({
+            "guest_dm_mode": "all_confirm", "guest_sender_rules": [{"sender_id": GUEST, "mode": "auto"}],
+        })
+        self.assertEqual(self.progress_request()["guest"]["version"], 3)
+        timer = self.c._guest_pending["g1"][2]
+        self.c.logout({})
+        self.assertTrue(timer.finished.is_set())
+        self.assertFalse(self.c._guest_pending)
+        self.assertFalse(self.c._guest_markers)
+        self.assertTrue(self.c.login_step({"step": "scan"})["done"])
+        with self.c._session_lock:
+            self.c._start_guest_progress("g1", ME, self.c._account_gen)
+        timer.function(*timer.args, **timer.kwargs)
+        self.assertIn("g1", self.c._guest_pending)
+        self.assertEqual(self.backend.reactions, [("+", "g1", "OnIt")] * 2)
+
+    @mock.patch("larkx_persona.connector.GUEST_PROGRESS_LIMIT", 1)
+    def test_progress_limit_preserves_live_cleanup_and_does_not_gate_replies(self):
+        self.progress_request()
+        with self.c._session_lock:
+            self.c._start_guest_progress("busy", ME, self.c._account_gen)
+        self.assertEqual(list(self.c._guest_pending), ["g1"])
+        self.answer(ref="larkxdm-hold:g1")
+        with self.c._session_lock:
+            self.c._start_guest_progress("new", ME, self.c._account_gen)
+        self.assertEqual(list(self.c._guest_pending), ["new"])
+        self.assertTrue(self.answer(ref="larkxdm:g1")["message_id"])
+        self.assertEqual(self.backend.reactions, [("+", "g1", "OnIt"), ("-", "g1", "OnIt"), ("+", "new", "OnIt")])
+
+    def test_progress_respects_excluded_chats(self):
+        self.c.inbox_exclude_chats = frozenset([CHAT])
+        self.progress_request()
+        self.answer(ref="larkxdm:g1")
+        self.assertEqual(self.backend.reactions, [])
+
+    def test_progress_targets_original_message_not_topic_root(self):
+        self.progress_request(guest_message(in_topic=True, root="topic", position=-1))
+        self.answer(ref="larkxdm:g1")
+        self.assertEqual(self.backend.sent_calls[-1]["root"], "topic")
+        self.assertEqual(self.backend.reactions, [("+", "g1", "OnIt"), ("-", "g1", "OnIt"), ("+", "g1", "DONE")])
+
+    def test_progress_backend_error_keeps_the_reply(self):
+        self.backend.react_error = OSError("no reactions")
+        self.progress_request()
+        self.assertTrue(self.answer(ref="larkxdm:g1")["message_id"])
+        self.assertEqual(len(self.backend.sent_calls), 1)
+        self.assertEqual(self.backend.reactions, [])
+        self.assertNotIn("g1", self.c._guest_markers)
+
     def test_personal_scope_and_group_intersection(self):
         self.c.guest_dm_allowed_senders = {GUEST, OTHER, "third"}
         self.c.guest_rules = GuestRules({
@@ -402,8 +545,9 @@ class GuestDMTest(unittest.TestCase):
         self.backend.download = lambda *args: downloads.append(args) or ("image/png", b"png")
         self.c._on_live(m)
         got = self.handed()
-        self.assertEqual(set(got), {"id", "text", "chat_id", "chat_kind", "owner", "guest"})
+        self.assertEqual(set(got), {"id", "text", "chat_id", "chat_kind", "owner", "guest", "topic_root"})
         self.assertEqual(got["text"], "what is the conclusion?")
+        self.assertEqual(got["topic_root"], "topic_root")
         self.assertEqual(got["guest"], {"version": 1, "sender_id": GUEST, "chat_id": CHAT,
                                         "trigger": "mention", "request_id": "g_topic"})
         for key in ("thread", "topic", "topic_id", "root", "parent", "forward", "quote", "context",
@@ -415,6 +559,53 @@ class GuestDMTest(unittest.TestCase):
         self.assertEqual(sent["chat"], CHAT)
         self.assertEqual(sent["root"], "topic_root")
         self.assertTrue(sent["reply_in_thread"])
+
+    def test_unverified_or_cross_chat_topic_root_is_not_reported(self):
+        # A topic root this connector never stored cannot be verified as belonging to the request chat: omit the
+        # field so the hub uses the request id instead of trusting an arbitrary root.
+        m = owner_mention("g_unknown_root")
+        m.update(position=-3, root="unknown_root", parent="unknown_root", in_topic=True)
+        self.c._on_live(m)
+        got = self.handed()
+        self.assertNotIn("topic_root", got)
+
+        # A stored root from another private chat is not a valid same-chat topic root.
+        self.c.on_message(message("other_chat_root", OTHER_CHAT, 870, sender=ME, text="other chat"))
+        self.hub.got.clear()
+        m2 = owner_mention("g_cross_chat")
+        m2.update(position=-3, root="other_chat_root", parent="other_chat_root", in_topic=True)
+        self.c._on_live(m2)
+        got2 = self.handed()
+        self.assertEqual(got2["id"], "g_cross_chat")
+        self.assertNotIn("topic_root", got2)
+
+    def test_main_stream_quote_root_is_not_reported_as_topic_root(self):
+        self.seed_quote_chain()
+        self.c._on_live(self.quoted_guest("g_quote"))
+        self.assertNotIn("topic_root", self.handed())
+        self.hub.got.clear()
+        self.c._on_live(guest_message("g_topic", position=-3, root="q_root",
+                                      parent="q_parent", in_topic=True))
+        self.assertEqual(self.handed().get("topic_root"), "q_root")
+
+    def test_guarded_dm_topic_reports_verified_root(self):
+        self.c.guest_dm_plain = True
+        self.c.on_message(message("dm_root", CHAT, 10, sender=ME))
+        self.c._on_live(guest_message("g_plain", text="Please continue", position=-3,
+                                      root="dm_root", parent="dm_root", in_topic=True))
+        got = self.handed()
+        self.assertEqual((got["guest"]["version"], got["guest"]["trigger"]), (2, "plain"))
+        self.assertEqual(got.get("topic_root"), "dm_root")
+
+    def test_sender_rule_dm_topic_keeps_guest_version_and_root(self):
+        self.c.guest_rules = GuestRules({"guest_dm_mode": "all_confirm",
+                                         "guest_sender_rules": [{"sender_id": GUEST, "mode": "auto"}]})
+        self.c.on_message(message("dm_root", CHAT, 10, sender=ME))
+        self.c._on_live(guest_message("g_rule", position=-3, root="dm_root",
+                                      parent="dm_root", in_topic=True))
+        got = self.handed()
+        self.assertEqual((got["guest"]["version"], got["guest"]["trigger"]), (3, "agent"))
+        self.assertEqual(got.get("topic_root"), "dm_root")
 
     def test_non_allowlisted_topic_and_other_chat_topic_do_not_report(self):
         topic = {"position": -3, "root": "topic_root", "parent": "topic_root", "in_topic": True}
@@ -606,7 +797,7 @@ class GuestReplySuffixTest(unittest.TestCase):
 
     def send_guest_answer(self):
         self.c.on_message(guest_message())
-        self.c.store.register_guest_request("g1", CHAT, GUEST, time.time())
+        self.c.store.register_guest_request("g1", CHAT, GUEST, time.time(), account=ME)
         self.c.channel_send({"ref": "guest", "reply_to": "g1", "text": "answer  ", "kind": "answer"})
 
     def test_only_the_guest_answer_uses_the_override(self):
@@ -624,7 +815,7 @@ class GuestReplySuffixTest(unittest.TestCase):
     def test_guest_answer_already_ending_with_guest_suffix_is_not_duplicated(self):
         self.initialize({"agent_reply_suffix": "Owner AI", "guest_dm_reply_suffix": "Guest AI"})
         self.c.on_message(guest_message())
-        self.c.store.register_guest_request("g1", CHAT, GUEST, time.time())
+        self.c.store.register_guest_request("g1", CHAT, GUEST, time.time(), account=ME)
         self.c.channel_send({"ref": "guest_dup", "reply_to": "g1", "text": "answer\n\nGuest AI", "kind": "answer"})
         self.assertEqual(self.backend.sent, [(CHAT, "answer\n\nGuest AI", "g1")])
 
@@ -680,6 +871,9 @@ class GuestSettingsAndMigrationTest(unittest.TestCase):
             def start(self):
                 pass
 
+            def set_outbound_contributions(self, contributions):
+                pass
+
         import larkx_persona.main as main
         real = main.Connector
         main.Connector = Recorder
@@ -714,6 +908,9 @@ class GuestSettingsAndMigrationTest(unittest.TestCase):
             def start(self):
                 pass
 
+            def set_outbound_contributions(self, contributions):
+                pass
+
         import larkx_persona.main as main
         real = main.Connector
         main.Connector = Recorder
@@ -743,7 +940,7 @@ class GuestSettingsAndMigrationTest(unittest.TestCase):
             store = Store(path)
             self.addCleanup(store.close)
             self.assertIsNone(store.guest_request("missing"))
-            store.register_guest_request("g1", CHAT, GUEST, 12.0)
+            store.register_guest_request("g1", CHAT, GUEST, 12.0, account=ME)
             row = store.guest_request("g1")
             self.assertEqual((row["id"], row["chat"], row["sender"], row["claimed"], row["created_at"]),
                              ("g1", CHAT, GUEST, 0, 12.0))

@@ -68,39 +68,12 @@ func TestHookAgentFindsClaudeAmongAncestors(t *testing.T) {
 		})
 	}
 	t.Setenv("CLAUDE_CONFIG_DIR", "/c")
-	if got := claudeDirOf("/h"); got != "/c" {
+	if got := nodeclient.ClaudeDir("/h"); got != "/c" {
 		t.Fatalf("CLAUDE_CONFIG_DIR: %q", got)
 	}
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
-	if got := claudeDirOf("/h"); got != filepath.Join("/h", ".claude") {
+	if got := nodeclient.ClaudeDir("/h"); got != filepath.Join("/h", ".claude") {
 		t.Fatalf("default dir: %q", got)
-	}
-}
-
-func TestSameProcess(t *testing.T) {
-	self := os.Getpid()
-	if !sameProcess(self, "") || sameProcess(0, "") || sameProcess(deadPID, "") {
-		t.Fatal("liveness by pid alone")
-	}
-	prefix := map[string]string{"linux": "linux:", "windows": "windows:"}[runtime.GOOS]
-	if prefix == "" {
-		return
-	}
-	start := procStartMark(self)
-	if !strings.HasPrefix(start, prefix) {
-		t.Fatalf("start of this process: %q", start)
-	}
-	if !sameProcess(self, start) {
-		t.Fatal("the process with its own start")
-	}
-	if sameProcess(self, start+"1") {
-		t.Fatal("a pid whose start differs was taken for the same process (pid reuse)")
-	}
-	if sameProcess(deadPID, prefix+"1") {
-		t.Fatal("a process that does not exist")
-	}
-	if claudeFileStart("123") != prefix+"123" || claudeFileStart("") != "" {
-		t.Fatal("claudeFileStart")
 	}
 }
 
@@ -190,7 +163,8 @@ func TestClaudeStatusFromHooks(t *testing.T) {
 			if err := os.Chtimes(p, now.Add(-tc.age), now.Add(-tc.age)); err != nil {
 				t.Fatal(err)
 			}
-			n := &Node{paths: map[string]string{id: p}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}, hooks: newHookTurns()}
+			n := &Node{hooks: newHookTurns()}
+			n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
 			if tc.turn != nil {
 				v := tc.turn
 				n.hooks.Agent(id, v.pid, v.start, now)
@@ -206,7 +180,7 @@ func TestClaudeStatusFromHooks(t *testing.T) {
 			}
 			t.Cleanup(swapProcessAlive(func(pid int, start string) bool { return !tc.dead }))
 			a := host.Agent{Agent: "claude", AgentStatus: tc.host, RawTitle: tc.title}
-			if got := n.claudeStatus(id, a, now); got != tc.wantSt {
+			if got := n.liveStatusIn(id, a, now, nil); got != tc.wantSt {
 				t.Fatalf("%s, want %s", got, tc.wantSt)
 			}
 			if tc.dead {

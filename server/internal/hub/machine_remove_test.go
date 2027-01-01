@@ -17,6 +17,9 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/extterminal"
+	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machineremove"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -37,6 +40,12 @@ func diskMachineIDs(t *testing.T, h *Hub) []string {
 	return out
 }
 
+type failedRevocation struct{ *memPairTrustStore }
+
+func (failedRevocation) RevokeMachineCredentials(context.Context, string) ([]string, error) {
+	return nil, context.DeadlineExceeded
+}
+
 // A signed-in full device removes a paired computer through DELETE /api/v1/machines/{id}; the hub advertises
 // machine_remove, removes the hub.json entry, reports restart.required, and rejects unknown or non-full callers.
 func TestDeviceRemovesAComputer(t *testing.T) {
@@ -44,6 +53,12 @@ func TestDeviceRemovesAComputer(t *testing.T) {
 	if !slices.Contains(h.features(), featureMachineRemove) {
 		t.Fatal("the hub does not advertise machine_remove")
 	}
+	// Ordinary removal must leave the entry for retry if credential retirement fails.
+	h.store = failedRevocation{newMemPairTrustStore()}
+	if _, err := h.machineRemoveDeps().Remove(t.Context(), "ren-b", "phone", "device"); !errors.Is(err, context.DeadlineExceeded) || !slices.Equal(diskMachineIDs(t, h), []string{"ren-a", "ren-b"}) {
+		t.Fatalf("removal with failed revocation: %v", err)
+	}
+	h.store = nil
 	code, out := call(t, h.routes(), "DELETE", "/api/v1/machines/ren-b", h.cfg.Token, "")
 	if code != http.StatusOK || out["ok"] != true {
 		t.Fatalf("DELETE /api/v1/machines/ren-b: %d %v", code, out)
@@ -148,29 +163,29 @@ func TestCenterRemovesAMembersComputer(t *testing.T) {
 
 func TestCompromisedNodeRevocationHubGuards(t *testing.T) {
 	h := renameHub(t)
-	h.devices.entries = append(h.devices.entries, MachineConfig{ID: "rev-link", Name: "Rev Link", Kind: kindLink}, MachineConfig{ID: "rev-ssh", Name: "RevSSH", Kind: kindSSH, SSHHost: "rev-ssh.local"})
+	h.reg().SetConfigEntries(append(h.reg().StagedEntries(), MachineConfig{ID: "rev-link", Name: "Rev Link", Kind: kindLink}, MachineConfig{ID: "rev-ssh", Name: "RevSSH", Kind: kindSSH, SSHHost: "rev-ssh.local"}))
 	h.trust.revocations.Add(machineremove.RevocationRecord{MachineID: "rev-link", MachineUID: "uid-rev", RevokedBy: "center"})
 	h.trust.revocations.Add(machineremove.RevocationRecord{MachineID: "rev-ssh", RevokedBy: "admin"})
 
 	// 1. [P0 #1 Bug B + Pass 2 P2] Relayed spoofed hubRecord must NOT sync, while direct duplicate from Center DOES sync.
 	h.public.id = "hub-member"
-	h.peerComponent().ResetFixture(true, meshGroup{Center: "hub-center", Term: 5},
+	h.peerComponent().ResetFixture(true, federation.Group{Center: "hub-center", Term: 5},
 		map[string]db.Peer{"hub-rogue": {HubID: "hub-rogue"}, "hub-center": {HubID: "hub-center"}}, nil, nil)
-	rogue, centerPeer := &peerLink{HubID: "hub-rogue", Ctx: t.Context()}, &peerLink{HubID: "hub-center", Ctx: t.Context()}
+	rogue, centerPeer := &federation.Link{HubID: "hub-rogue", Ctx: t.Context()}, &federation.Link{HubID: "hub-center", Ctx: t.Context()}
 	h.peerComponent().SetLink("hub-rogue", rogue)
-	triRec := &hubRecord{HubID: "hub-center", Center: "hub-center", Term: 5, Epoch: 99, Rev: 1, RevokedSync: true, RevokedMachines: []wireids.MachineID{"rev-link", "rev-ssh", "rev-tri"}}
-	h.meshRecord(rogue, triRec)
-	if h.recordOf("hub-center") == nil || h.isMachineRevoked("rev-tri", "") || !h.isMachineRevoked("rev-link", "") {
+	triRec := &federation.Record{HubID: "hub-center", Center: "hub-center", Term: 5, Epoch: 99, Rev: 1, RevokedSync: true, RevokedMachines: []wireids.MachineID{"rev-link", "rev-ssh", "rev-tri"}}
+	h.peerComponent().MeshRecord(rogue, triRec)
+	if h.peerComponent().RecordOf("hub-center") == nil || h.isMachineRevoked("rev-tri", "") || !h.isMachineRevoked("rev-link", "") {
 		t.Fatal("relayed hubRecord failed to record or unexpectedly synced revocations")
 	}
 	h.peerComponent().SetLink("hub-rogue", nil)
 	h.peerComponent().SetLink("hub-center", centerPeer)
-	h.meshRecord(centerPeer, triRec)
+	h.peerComponent().MeshRecord(centerPeer, triRec)
 	eventually(t, 3*time.Second, "direct duplicate Center hubRecord syncs rev-tri", func() bool { return h.isMachineRevoked("rev-tri", "") })
 	h.peerComponent().SetRunning(false)
 
 	// 2. [P0 #2] devicesConfigFor skips revoked machines so ShareAuthorities omits them and real PG share_machine_authorities stays retired.
-	if _, ok := h.devicesConfigFor(h.devicesOwner()).ShareAuthorities["rev-link"]; ok {
+	if _, ok := h.reg().ConfigForManager(h.devicesOwner()).ShareAuthorities["rev-link"]; ok {
 		t.Fatal("devicesConfigFor exposed ShareAuthorities for revoked machine")
 	}
 	if dsn := strings.TrimSpace(os.Getenv("PERSONA_TEST_DATABASE_URL")); dsn != "" {
@@ -184,7 +199,7 @@ func TestCompromisedNodeRevocationHubGuards(t *testing.T) {
 		h.store = pgDB
 		_, err = machineremove.RevokeMachine(t.Context(), revokePort{h}, "rev-link", "uid-rev", "compromised", "admin", "admin")
 		meshNoError(t, err)
-		if cfg2 := h.devicesConfigFor(mgrID); cfg2.ShareAuthorities["rev-link"].Generation != "" {
+		if cfg2 := h.reg().ConfigForManager(mgrID); cfg2.ShareAuthorities["rev-link"].Generation != "" {
 			t.Fatalf("devicesConfigFor exposed ShareAuthorities after PG revoke: %+v", cfg2.ShareAuthorities["rev-link"])
 		}
 		if err := pgDB.VerifyShareAuthority(t.Context(), mgrID, route.Authority); err == nil {
@@ -198,13 +213,13 @@ func TestCompromisedNodeRevocationHubGuards(t *testing.T) {
 	if _, err := h.newPairCodeAt(t.Context(), "rev-link", "https://hub.example"); err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("newPairCodeAt = %v, want revoked", err)
 	}
-	if _, _, err := h.computerForScoped(t.Context(), "rev-link", nil, false, "admin", ""); err == nil || !strings.Contains(err.Error(), "revoked") {
+	if _, _, err := h.enrollment().ComputerFor(t.Context(), "rev-link", nil, false, "admin"); err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("computerForScoped(add==nil) = %v, want revoked", err)
 	}
-	if _, _, err := h.computerForScoped(t.Context(), "", &machineAddRequest{Name: "Rev Link"}, false, "admin", ""); err == nil || !strings.Contains(err.Error(), "revoked") {
+	if _, _, err := h.enrollment().ComputerFor(t.Context(), "", &httpauth.MachineAddRequest{Name: "Rev Link"}, false, "admin"); err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("computerForScoped(reuse by name) = %v, want revoked", err)
 	}
-	if err := h.addMachine(&MachineConfig{ID: "rev-link", Kind: kindLink}, "admin"); err == nil || !strings.Contains(err.Error(), "revoked") {
+	if err := h.enrollment().Add(&MachineConfig{ID: "rev-link", Kind: kindLink}, "admin"); err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("addMachine = %v, want revoked", err)
 	}
 	if err := h.addSSHMachine(t.Context(), &MachineConfig{ID: "rev-ssh", SSHHost: "rev-ssh.local"}, "admin"); err == nil || !strings.Contains(err.Error(), "revoked") {
@@ -231,7 +246,12 @@ func TestCompromisedNodeRevocationHubGuards(t *testing.T) {
 
 	// 4. [Pass 2 P0/P1] Revoked machines excluded from Assistant listing/calls, sessions/start, start-options, and share delegation.
 	revM := newMachine(h, MachineConfig{ID: "rev-link", Kind: kindLink})
-	h.machines, h.byID["rev-link"], h.devices.absorbed = append(h.machines, revM), revM, map[string]string{"rev-abs": "rev-link"}
+	revM.online, revM.peer = true, &busNode{h: h, id: revM.cfg.ID, done: make(chan struct{})}
+	h.reg().AddMachines(revM)
+	h.reg().PutMachine("rev-link", revM)
+	_, execErr := extterminal.MachinesExec(t.Context(), "fixture", json.RawMessage(`{"machine_id":"rev-link","command":"id"}`), h.devicesOwner(), h.execMachines())
+	requireThat(t, errors.As(execErr, &rpcErr) && rpcErr.Code == "machine_revoked", "extension call to revoked computer: %v", execErr)
+	h.reg().SetAbsorbed(map[string]string{"rev-abs": "rev-link"})
 	h.trust.revocations.Add(machineremove.RevocationRecord{MachineID: "rev-abs"})
 	if ids := h.machineIDs(); slices.Contains(ids, "rev-link") || slices.Contains(ids, "rev-abs") {
 		t.Fatalf("machineIDs leaked revoked machine: %v", ids)

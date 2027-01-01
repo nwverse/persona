@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -104,8 +106,10 @@ func nonGitAutoReviewTask(t *testing.T, store Store, dir, mode string, repos []B
 		task.WorkspaceResolved = res
 	})
 	if mode == workspaceExisting {
-		s.releaseWorkspaceClaimsOnly(todo.ID)
-		failSupervisionIf(t, !s.preclaimWorkspace(t.Context(), "box", dir, todo.ID), "could not claim existing non-git workspace %q", dir)
+		s.tasks.workspaces.Release(todo.ID)
+		if id, _, _ := s.tasks.workspaces.Reserve(t.Context(), s, "box", dir, todo.ID, false); id != "" {
+			t.Fatalf("could not claim existing non-git workspace %q", dir)
+		}
 	}
 	setReviewWorkMode(t, s, todo, assistantwire.WorkModeExecute)
 	reviewConfigured(f)
@@ -153,7 +157,7 @@ func TestAutoReviewFastPathNoExtraDiscoveryCalls(t *testing.T) {
 	}
 	n.answer(f, a.SessionID, "No findings.\n<review-findings count=\"0\" blocking=\"0\"/>")
 	s.autoReviewTurnEnded(t.Context(), "box", a.SessionID)
-	if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending || v.AutoReview.State != autoClean {
+	if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending || v.AutoReview.State != autoClean {
 		t.Fatalf("fast path failed to finish cleanly: %+v", v)
 	}
 }
@@ -192,7 +196,7 @@ func TestAutoReviewNonGitOwnershipGuards(t *testing.T) {
 					task.WorkspaceInferred = false
 					task.WorkspaceResolved = &TaskWorkspaceResolved{Machine: "box", Path: nonGitWorkspace}
 				})
-				s.releaseWorkspaceClaimsOnly(todo.ID)
+				s.tasks.workspaces.Release(todo.ID)
 			},
 		},
 	} {
@@ -200,9 +204,9 @@ func TestAutoReviewNonGitOwnershipGuards(t *testing.T) {
 			s, f, todo, _ := nonGitAutoReviewTask(t, nil, nonGitWorkspace, workspaceScratch, nil)
 			tc.setup(t, s, todo)
 
-			s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
+			s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
 			v := todoNow(s, todo.ID).Supervision
-			failSupervisionIf(t, v.State != reviewPending || v.AutoReview != nil, "unowned non-git workspace entered automatic review: %+v", v)
+			failSupervisionIf(t, v.State != todobook.ReviewPending || v.AutoReview != nil, "unowned non-git workspace entered automatic review: %+v", v)
 			assertNoAutoReviewCalls(t, f)
 			waitFor(t, "no-owner skip notice without not-a-git-repo failure", func() bool {
 				return slices.ContainsFunc(f.notices(), func(msg string) bool {
@@ -250,7 +254,7 @@ func TestAutoReviewNonGitParentBoundWorkspaceRepo(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Implemented handler"}, nil)
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Implemented handler"}, nil)
 		waitFor(t, "reviewer started for bound repo", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
 
 		if got := countAutoReviewCalls(f, methodReviewFsTaskList); got != 0 {
@@ -271,7 +275,7 @@ func TestAutoReviewNonGitParentBoundWorkspaceRepo(t *testing.T) {
 		n.answer(f, a.SessionID, "1. P1 api/handler.go:2 missing validation\n<review-findings count=\"1\" blocking=\"1\"/>")
 		s.autoReviewTurnEnded(t.Context(), "box", a.SessionID)
 		v := todoNow(s, todo.ID).Supervision
-		if v.State != reviewRework || v.Round != 1 || v.AutoReview.State != autoBlocking || len(sentToAgent(f)) != 1 {
+		if v.State != todobook.ReviewRework || v.Round != 1 || v.AutoReview.State != autoBlocking || len(sentToAgent(f)) != 1 {
 			t.Fatalf("blocking finding did not trigger rework: state=%q round=%d run=%+v sends=%d", v.State, v.Round, v.AutoReview, len(sentToAgent(f)))
 		}
 	})
@@ -318,7 +322,7 @@ func TestAutoReviewNonGitParentBoundWorkspaceRepo(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Updated store"}, nil)
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Updated store"}, nil)
 		waitFor(t, "reviewer started from task_workspaces", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
 		f.mu.Lock()
 		gotProbed := slices.Clone(probed)
@@ -364,8 +368,8 @@ func TestAutoReviewNonGitParentBoundRepoCrossMachineIgnored(t *testing.T) {
 	f.nodes[methodReviewFsTaskList] = reviewDirListHandler(nonGitNotesDir, reviewDirEntry{Name: "notes.md", Dir: false})
 	f.mu.Unlock()
 
-	s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
-	waitFor(t, "skipped non-code review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
+	waitFor(t, "skipped non-code review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	f.mu.Lock()
 	gotProbed := slices.Clone(probed)
 	f.mu.Unlock()
@@ -401,8 +405,8 @@ func TestAutoReviewNonGitLinkedWorktreeAndDotGitSecurity(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
-		waitFor(t, "main checkout rejected", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
+		waitFor(t, "main checkout rejected", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 		if a := autoReviewOf(s, todo.ID); a.State != autoFailed || a.Error != whyReviewMain {
 			t.Fatalf("got %+v, want failed with %q", a, whyReviewMain)
 		}
@@ -435,8 +439,8 @@ func TestAutoReviewNonGitLinkedWorktreeAndDotGitSecurity(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
-		waitFor(t, "bound main checkout rejected", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
+		waitFor(t, "bound main checkout rejected", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 		if a := autoReviewOf(s, todo.ID); a.State != autoFailed || a.Error != whyReviewMain {
 			t.Fatalf("got %+v, want failed with %q", a, whyReviewMain)
 		}
@@ -471,8 +475,8 @@ func TestAutoReviewNonGitLinkedWorktreeAndDotGitSecurity(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
-		waitFor(t, "dot-git symlink rejected", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
+		waitFor(t, "dot-git symlink rejected", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 		f.mu.Lock()
 		gotProbed := slices.Clone(probed)
 		f.mu.Unlock()
@@ -508,8 +512,8 @@ func TestAutoReviewNonGitLinkedWorktreeAndDotGitSecurity(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
-		waitFor(t, "foreign worktree rejected", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
+		waitFor(t, "foreign worktree rejected", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 		if a := autoReviewOf(s, todo.ID); a.State != autoFailed || a.Error != whyReviewUnknown {
 			t.Fatalf("got %+v, want failed with %q", a, whyReviewUnknown)
 		}
@@ -540,8 +544,8 @@ func TestAutoReviewNonGitLinkedWorktreeAndDotGitSecurity(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
-		waitFor(t, "failed closed on worktree.status error", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
+		waitFor(t, "failed closed on worktree.status error", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 		if a := autoReviewOf(s, todo.ID); a.State != autoFailed || !strings.Contains(a.Error, "deadline exceeded") {
 			t.Fatalf("got %+v, want autoFailed with deadline exceeded", a)
 		}
@@ -561,7 +565,7 @@ func TestAutoReviewNonGitLinkedWorktreeAndDotGitSecurity(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
 		waitFor(t, "reviewer started", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
 		a := autoReviewOf(s, todo.ID)
 
@@ -579,7 +583,7 @@ func TestAutoReviewNonGitLinkedWorktreeAndDotGitSecurity(t *testing.T) {
 		n.answer(f, a.SessionID, "P1 a.go:1 issue\n<review-findings count=\"1\" blocking=\"1\"/>")
 		s.autoReviewTurnEnded(t.Context(), "box", a.SessionID)
 		v := todoNow(s, todo.ID).Supervision
-		if v.State != reviewPending || v.Round != 0 || v.AutoReview.Error != whyReviewMain || len(sentToAgent(f)) != 0 {
+		if v.State != todobook.ReviewPending || v.Round != 0 || v.AutoReview.Error != whyReviewMain || len(sentToAgent(f)) != 0 {
 			t.Fatalf("expected rework withheld with whyReviewMain, got state=%q round=%d run=%+v sends=%d",
 				v.State, v.Round, v.AutoReview, len(sentToAgent(f)))
 		}
@@ -637,7 +641,7 @@ func TestAutoReviewNonGitParentDepth1ChildRepo(t *testing.T) {
 			}
 			f.mu.Unlock()
 
-			s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Implemented feature"}, nil)
+			s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Implemented feature"}, nil)
 			waitFor(t, "reviewer started for child repo", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
 
 			f.mu.Lock()
@@ -656,7 +660,7 @@ func TestAutoReviewNonGitParentDepth1ChildRepo(t *testing.T) {
 			failSupervisionIf(t, a.RepoRoot != serviceA || len(a.OtherRepos) != 0, "auto review = %+v", a)
 			n.answer(f, a.SessionID, "No findings.\n<review-findings count=\"0\" blocking=\"0\"/>")
 			s.autoReviewTurnEnded(t.Context(), "box", a.SessionID)
-			if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending || v.AutoReview.State != autoClean {
+			if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending || v.AutoReview.State != autoClean {
 				t.Fatalf("did not finish clean: %+v", v)
 			}
 		})
@@ -705,7 +709,7 @@ func TestAutoReviewNonGitSymlinkedParentDir(t *testing.T) {
 	}
 	f.mu.Unlock()
 
-	s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Fixed under /tmp"}, nil)
+	s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Fixed under /tmp"}, nil)
 	waitFor(t, "reviewer started under symlinked /tmp parent", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
 	if len(n.snapshots) != 1 || n.snapshots[0]["cwd"] != realChild {
 		t.Fatalf("snapshot = %v, want physical root %q", n.snapshots, realChild)
@@ -716,7 +720,7 @@ func TestAutoReviewNonGitSymlinkedParentDir(t *testing.T) {
 	}
 	n.answer(f, a.SessionID, "No findings.\n<review-findings count=\"0\" blocking=\"0\"/>")
 	s.autoReviewTurnEnded(t.Context(), "box", a.SessionID)
-	if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending || v.AutoReview.State != autoClean {
+	if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending || v.AutoReview.State != autoClean {
 		t.Fatalf("expected clean finish under /tmp parent, got %+v", v)
 	}
 }
@@ -744,7 +748,7 @@ func TestAutoReviewNonGitParentMultiRepoDeterministic(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Updated services"}, nil)
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Updated services"}, nil)
 		waitFor(t, "reviewer started for primary changed repo", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
 
 		if len(n.snapshots) != 1 || n.snapshots[0]["cwd"] != serviceB {
@@ -759,7 +763,7 @@ func TestAutoReviewNonGitParentMultiRepoDeterministic(t *testing.T) {
 		n.answer(f, a.SessionID, "没有阻断问题。\n<review-findings count=\"0\" blocking=\"0\"/>")
 		s.autoReviewTurnEnded(t.Context(), "box", a.SessionID)
 		v := todoNow(s, todo.ID).Supervision
-		if v.State != reviewPending || v.AutoReview.State != autoClean || !strings.Contains(v.AutoReview.Findings, "service-a") {
+		if v.State != todobook.ReviewPending || v.AutoReview.State != autoClean || !strings.Contains(v.AutoReview.Findings, "service-a") {
 			t.Fatalf("completed findings missing sibling repo note: %+v", v.AutoReview)
 		}
 		waitFor(t, "supervisor notice carries sibling repo note", func() bool {
@@ -785,7 +789,7 @@ func TestAutoReviewNonGitParentMultiRepoDeterministic(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Updated both"}, nil)
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Updated both"}, nil)
 		waitFor(t, "reviewer started with lexical tie-break", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
 		if len(n.snapshots) != 1 || n.snapshots[0]["cwd"] != serviceA {
 			t.Fatalf("snapshot = %v, want %q", n.snapshots, serviceA)
@@ -826,7 +830,7 @@ func TestAutoReviewNonGitParentMultiRepoDeterministic(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Updated target"}, nil)
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Updated target"}, nil)
 		waitFor(t, "reviewer started for bound alias repo", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
 		if len(n.snapshots) != 1 || n.snapshots[0]["cwd"] != targetPath {
 			t.Fatalf("snapshot = %v, want %q", n.snapshots, targetPath)
@@ -851,7 +855,7 @@ func TestAutoReviewNonGitParentMultiRepoDeterministic(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Updated 10 repos"}, nil)
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Updated 10 repos"}, nil)
 		waitFor(t, "reviewer started with capped OtherRepos", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
 		a := autoReviewOf(s, todo.ID)
 		if len(a.OtherRepos) != codereview.MaxOtherRepos+1 {
@@ -889,8 +893,8 @@ func TestAutoReviewNonGitParentAllDiscoveredClean(t *testing.T) {
 	}
 	f.mu.Unlock()
 
-	s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Checked repos"}, nil)
-	waitFor(t, "pending review after zero changes", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Checked repos"}, nil)
+	waitFor(t, "pending review after zero changes", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	if a := autoReviewOf(s, todo.ID); a.State != autoSkipped || a.Error != whyNoChange {
 		t.Fatalf("expected whyNoChange skip, got %+v", a)
 	}
@@ -921,8 +925,8 @@ func TestAutoReviewNonGitParentSymlinkEscapeRejected(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
-		waitFor(t, "non-code skip after rejecting symlink", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
+		waitFor(t, "non-code skip after rejecting symlink", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 		f.mu.Lock()
 		gotProbed := slices.Clone(probed)
 		f.mu.Unlock()
@@ -951,8 +955,8 @@ func TestAutoReviewNonGitParentSymlinkEscapeRejected(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
-		waitFor(t, "failed closed after rejecting outside root", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
+		waitFor(t, "failed closed after rejecting outside root", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 		if a := autoReviewOf(s, todo.ID); a.State != autoFailed || a.Error != whyReviewUnknown {
 			t.Fatalf("expected failed with %q, got %+v", whyReviewUnknown, a)
 		}
@@ -972,8 +976,8 @@ func TestAutoReviewNonGitParentSymlinkEscapeRejected(t *testing.T) {
 				}
 				f.mu.Unlock()
 
-				s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
-				waitFor(t, "skipped without scanning protected root", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+				s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
+				waitFor(t, "skipped without scanning protected root", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 				if got := countAutoReviewCalls(f, methodReviewFsTaskList); got != 0 {
 					t.Fatalf("dir %q scanned children (%d fs.task.list calls)", dir, got)
 				}
@@ -994,8 +998,8 @@ func TestAutoReviewNonGitParentSymlinkEscapeRejected(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
-		if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending || v.AutoReview != nil {
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
+		if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending || v.AutoReview != nil {
 			t.Fatalf("main checkout with empty session git metadata entered auto review: %+v", v)
 		}
 		assertNoAutoReviewCalls(t, f)
@@ -1015,8 +1019,8 @@ func TestAutoReviewPureNonCodeTaskSkipsGracefully(t *testing.T) {
 	}
 	f.mu.Unlock()
 
-	s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Compiled investigation report"}, nil)
-	waitFor(t, "pending review after non-code skip", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Compiled investigation report"}, nil)
+	waitFor(t, "pending review after non-code skip", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 
 	cur := todoNow(s, todo.ID)
 	a := autoReviewOf(s, todo.ID)
@@ -1157,8 +1161,8 @@ func TestAutoReviewRealErrorsStillFail(t *testing.T) {
 			tc.setup(f)
 			f.mu.Unlock()
 
-			s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
-			waitFor(t, "failed review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+			s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
+			waitFor(t, "failed review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 			a := autoReviewOf(s, todo.ID)
 			if a.State != autoFailed || !strings.Contains(strings.ToLower(a.Error), tc.wantErr) {
 				t.Fatalf("got %+v, want autoFailed containing %q", a, tc.wantErr)
@@ -1195,8 +1199,8 @@ func TestAutoReviewRealErrorsStillFail(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
-		waitFor(t, "failed review on discovery timeout", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+		s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
+		waitFor(t, "failed review on discovery timeout", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 		if a := autoReviewOf(s, todo.ID); a.State != autoFailed || !strings.Contains(strings.ToLower(a.Error), "deadline exceeded") {
 			t.Fatalf("expected deadline exceeded failure, got %+v", a)
 		}
@@ -1230,7 +1234,7 @@ func TestAutoReviewNonGitParentOccupiedChildSkipped(t *testing.T) {
 	}
 	f.mu.Unlock()
 
-	s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Updated service-b"}, nil)
+	s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Updated service-b"}, nil)
 	waitFor(t, "reviewer started for unoccupied sibling", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
 	if len(n.snapshots) != 1 || n.snapshots[0]["cwd"] != serviceB {
 		t.Fatalf("snapshot = %v, want unoccupied %q", n.snapshots, serviceB)
@@ -1247,23 +1251,14 @@ func TestAutoReviewNonGitParentOccupiedChildSkipped(t *testing.T) {
 	n.answer(f, a.SessionID, "P1 b1.go:2 missing check\n<review-findings count=\"1\" blocking=\"1\"/>")
 	s.autoReviewTurnEnded(t.Context(), "box", a.SessionID)
 	v := todoNow(s, todo.ID).Supervision
-	if v.State != reviewPending || v.Round != 0 || v.AutoReview.State != autoBlocking || !strings.Contains(v.AutoReview.Error, "其他活跃会话") || len(sentToAgent(f)) != 0 {
+	if v.State != todobook.ReviewPending || v.Round != 0 || v.AutoReview.State != autoBlocking || !strings.Contains(v.AutoReview.Error, "其他活跃会话") || len(sentToAgent(f)) != 0 {
 		t.Fatalf("expected rework withheld when resolved repo became occupied: state=%q round=%d review=%+v sends=%d",
 			v.State, v.Round, v.AutoReview, len(sentToAgent(f)))
 	}
 }
 
-// Unit tests for Supervision.clone() deep copy and North Star weekly runs_started excluding autoSkipped.
-func TestAutoReviewRepoHelpersAndClone(t *testing.T) {
-	orig := &Supervision{
-		AutoReview: &AutoReview{ID: "rv_1", State: autoClean, OtherRepos: []string{"service-a", "service-b"}},
-	}
-	cloned := orig.clone()
-	cloned.AutoReview.OtherRepos[0] = "mutated"
-	if orig.AutoReview.OtherRepos[0] != "service-a" {
-		t.Fatalf("Supervision.clone() shared OtherRepos backing array: %v", orig.AutoReview.OtherRepos)
-	}
-
+// North Star weekly runs_started excludes autoSkipped.
+func TestAutoReviewRepoHelpersAndWeeklyMetrics(t *testing.T) {
 	// North Star weekly metrics exclude autoSkipped from runs_started.
 	started := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 	ended := started.Add(5 * time.Minute)

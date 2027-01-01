@@ -67,7 +67,7 @@ func TestServedChatRuleIsReadByTheNodesGate(t *testing.T) {
 		if cwd == "" {
 			cwd = t.TempDir()
 		}
-		d, _, err := n.larkCheck(context.Background(), "s1", cwd, c.cmd, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)})
+		d, _, err := n.commandGate().Check(context.Background(), "s1", cwd, c.cmd, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || (d == "allow") != c.allow || len(fh.interactions()) != c.cards {
 			t.Errorf("%s: %q, %v, %d cards; want allow=%v, %d cards", c.name, d, err, len(fh.interactions()), c.allow, c.cards)
 		}
@@ -85,7 +85,7 @@ func TestGateProxyHoldsToTheServedChatRule(t *testing.T) {
 	}
 	api := newFakeAPI(t)
 	n, _ := gateNode(t, api.URL, connector.LarkRules([]connector.Rule{user.Rule}, nil)...)
-	base, release, err := n.gates().open("ex", "")
+	base, release, err := openGate(n, "ex", "")
 	if err != nil {
 		t.Fatal(err)
 	}

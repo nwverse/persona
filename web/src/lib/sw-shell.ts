@@ -83,18 +83,124 @@ export async function broughtByPage(cache: CacheLike, url: string, patience: num
   }
 }
 
+/** How long the page may go without bringing another of the shell's files before the worker fetches the rest itself. */
+export const PAGE_QUIET_MS = 2_000;
+
+/** The page's own requests for hashed files as the worker sees them (src/sw.ts asset): the download of a file under way,
+ *  and when the page last asked for one. */
+export interface PageRequests {
+  pending(url: string): Promise<unknown> | undefined;
+  lastAsked(): number;
+}
+
+const NO_REQUESTS: PageRequests = { pending: () => undefined, lastAsked: () => 0 };
+
+/** How a shell kept on a page load gets each of its files: the page's own copy when it asks for one (it is loading its
+ *  first files at that very moment, through the worker's cache), else `fetcher`. So the worker neither downloads a file
+ *  twice nor sends the rest beside the page's first ones. A file the page is downloading is waited for however long it
+ *  takes, within `patience` ms. A file the page asks for only after its first screen (`later`, laterIn) is left to it
+ *  for up to `patience` ms; any other once the page has gone `quiet` ms without asking for a file (the files it never
+ *  asks for on this address, another language's catalog), so that a short visit still keeps the shell. With no patience
+ *  (installing, or a page asking to keep the shell), `fetcher` at once. */
+export function pageFirst(
+  cache: CacheLike,
+  patience: number,
+  fetcher: (url: string) => Promise<Response>,
+  later: readonly string[] = [],
+  page: PageRequests = NO_REQUESTS,
+  quiet = PAGE_QUIET_MS,
+): (url: string) => Promise<Response> {
+  const began = Date.now();
+  let arrived = began; // the last time one of the files reached the cache
+  return async (url) => {
+    if (patience <= 0) return fetcher(url);
+    for (let waited = 0; ; waited += 500) {
+      const kept = await cache.match(url, { ignoreVary: true });
+      if (kept) {
+        arrived = Date.now();
+        return kept;
+      }
+      if (waited >= patience) return fetcher(url);
+      const pending = page.pending(url);
+      const idle = Date.now() - Math.max(arrived, page.lastAsked()) >= quiet;
+      if (!pending && !later.includes(url) && idle) return fetcher(url);
+      const tick = new Promise((resolve) => setTimeout(resolve, 500));
+      await (pending ? Promise.race([pending.catch(() => {}), tick]) : tick);
+    }
+  };
+}
+
+/** Writes `/` to a freshly opened shell cache and confirms via a second open so a concurrent
+ *  `caches.delete(SHELL_CACHE)` that detached the first handle cannot silently drop the shell (#48590). */
+export async function putLiveShell(
+  openShell: () => Promise<CacheLike>,
+  res: Response,
+  expectedHtml?: string,
+): Promise<void> {
+  const html = expectedHtml ?? (await res.clone().text());
+  const first = await openShell();
+  await first.put("/", res.clone());
+  const live = await openShell();
+  const saved = await live.match("/", { ignoreVary: true });
+  if (!saved || (await saved.text()) !== html) {
+    await live.put("/", res.clone());
+  }
+}
+
+/** Restores `/` immediately with zero network fetches when the shell cache is empty (e.g. cleared by a stale tab)
+ *  while every startup asset required by `res` is already present in `assetCache` (#48590). */
+export async function restoreShellIfCached(
+  openShell: () => Promise<CacheLike>,
+  assetCache: CacheLike,
+  res: Response,
+  extractAssets: (html: string) => string[],
+): Promise<boolean> {
+  const existing = await (await openShell()).match("/", { ignoreVary: true });
+  if (existing) return false;
+  const html = await res.clone().text();
+  const urls = extractAssets(html);
+  if (urls.length === 0) return false;
+  const present = await Promise.all(urls.map((u) => assetCache.match(u, { ignoreVary: true })));
+  if (!present.every(Boolean)) return false;
+  await putLiveShell(openShell, res, html);
+  return true;
+}
+
+/** Ensures `/` in a freshly opened shell cache still matches `kept` (or runs `fallback` if empty) after claiming clients (#48590). */
+export async function ensureKeptShell(
+  openShell: () => Promise<CacheLike>,
+  kept: Response | undefined,
+  fallback: () => Promise<unknown>,
+): Promise<void> {
+  const existing = await (await openShell()).match("/", { ignoreVary: true });
+  if (kept) {
+    const expected = await kept.clone().text();
+    if (!existing || (await existing.text()) !== expected) {
+      await putLiveShell(openShell, kept, expected);
+    }
+    return;
+  }
+  if (!existing) await fallback();
+}
+
 /**
  * Keeps a fresh shell only after every startup asset it references is present in `assetCache`.
  * Prevents committing a half-cached shell whose dynamic startup imports would 404 or fail offline.
+ * `shellCache` may be an opener so the worker never holds a Cache handle across downloads where a concurrent
+ * `caches.delete(SHELL_CACHE)` would detach it (#48590).
+ * `extractKept`: files the shell's page asks for later, kept with a kept shell when they can be had (a failure keeps
+ * the shell all the same) and, like the startup assets, never trimmed while it is kept.
  */
 export async function keepCompleteShell(
   res: Response,
-  shellCache: CacheLike,
+  shellCache: CacheLike | (() => Promise<CacheLike>),
   assetCache: CacheLike,
   fetcher: (url: string) => Promise<Response>,
   limit: number,
   extractAssets: (html: string) => string[],
+  extractKept: (html: string) => string[] = () => [],
 ): Promise<boolean> {
+  const openShell = typeof shellCache === "function" ? shellCache : async () => shellCache;
   const html = await res.clone().text();
   const urls = extractAssets(html);
   if (urls.length === 0) return false;
@@ -111,8 +217,50 @@ export async function keepCompleteShell(
       }
     }),
   );
-  if (complete) await shellCache.put("/", res);
-  await trimAssetCache(assetCache, limit, complete ? new Set(urls) : undefined);
+  if (complete) {
+    if (typeof shellCache === "function") await putLiveShell(shellCache, res, html);
+    else await shellCache.put("/", res);
+  }
+  let keep: ReadonlySet<string> | undefined;
+  if (complete) {
+    // what the kept shell's page asks for after its first render: best effort, a file that fails is left to the page
+    const later = extractKept(html);
+    const queue = later[Symbol.iterator]();
+    await Promise.all(
+      Array.from({ length: Math.min(6, later.length) }, async () => {
+        for (const u of queue) {
+          if (await assetCache.match(u, { ignoreVary: true })) continue;
+          try {
+            const r = await fetcher(u);
+            if (isCacheableAsset(r)) await assetCache.put(u, r);
+          } catch {
+            // the shell is kept without it
+          }
+        }
+      }),
+    );
+    // Re-check a fresh handle in case a stale tab deleted the cache while after-paint files were downloading.
+    if (typeof shellCache === "function") {
+      const live = await shellCache();
+      const saved = await live.match("/", { ignoreVary: true });
+      if (!saved || (await saved.text()) !== html) {
+        await putLiveShell(shellCache, res, html);
+      }
+    }
+    keep = new Set([...urls, ...later]);
+  } else {
+    try {
+      const saved = await (await openShell()).match("/", { ignoreVary: true });
+      if (saved) {
+        const text = await saved.clone().text();
+        keep = new Set([...extractAssets(text), ...extractKept(text)]);
+      }
+    } catch {
+      // A failed read leaves the previous shell's required assets unknown.
+      return false;
+    }
+  }
+  await trimAssetCache(assetCache, limit, keep);
   return complete;
 }
 
@@ -139,7 +287,7 @@ export async function verifiedCachedShell(
   return undefined;
 }
 
-/** Drops the cached shell when a hashed asset it depends on is confirmed missing (404) on the hub. */
+/** Drops the cached shell when a hashed asset it depends on is confirmed missing (direct 404 or 410) on the hub. */
 export async function dropShellIfMissingAsset(
   shellCache: CacheLike,
   pathname: string,

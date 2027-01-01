@@ -42,7 +42,7 @@ const (
 	searchRetryAfter   = time.Minute      // a conversation whose read failed (its computer offline) waits this long
 	searchGoneAfter    = 24 * time.Hour   // a conversation absent from the list this long leaves the index
 	searchPagesPerRun  = 400              // pages of about 500 items one read takes at most before the next sweep
-	searchPageLimit    = 500              // >= 200 so devices/read_priority marks incremental after_seq reads as backfill
+	searchPageLimit    = 500              // bounded items page size; searchFetch marks calls explicitly with devicewire.WithBackfillRead
 	searchCallTimeout  = 30 * time.Second
 )
 
@@ -97,6 +97,7 @@ type searchIndex struct {
 	// set an ownership wait from its now stale refusal.
 	ownerGen      uint64
 	logicalGen    uint64
+	refusalSaveMu sync.Mutex // serializes assistant.search.refusals PutSetting writes; always acquired outside mu
 	refusalsDirty bool
 	owners        func() conversationhistory.LogicalLookup
 	// For tests: the page reader, store, clock, throttle wait, and restart-recheck batch cap.
@@ -105,6 +106,7 @@ type searchIndex struct {
 	now          func() time.Time
 	waitGap      func(ctx context.Context, d time.Duration) error
 	recheckBatch int
+	hostPressure hostPressureBackoff
 }
 
 func (x *searchIndex) init() {
@@ -248,13 +250,17 @@ func (c *Component) Loop(ctx context.Context) {
 	wake := c.search.wake
 	c.search.mu.Unlock()
 	for {
-		next := c.searchSweep(ctx)
+		next, suppressWake := c.searchSweepWait(ctx)
 		t := time.NewTimer(min(next, searchIdle))
+		wakeThisSweep := wake
+		if suppressWake && c.hostPressureActive() {
+			wakeThisSweep = nil
+		}
 		select {
 		case <-ctx.Done():
 			t.Stop()
 			return
-		case <-wake:
+		case <-wakeThisSweep:
 			t.Stop()
 		case <-t.C:
 		}
@@ -289,7 +295,13 @@ func (c *Component) searchLoad(ctx context.Context, st searchStore) bool {
 	} else if !c.searchLoadLegacy(ctx, st, reset, loaded) {
 		return false
 	}
-	c.restoreRefusals(ctx, reset)
+	if !c.restoreRefusals(ctx, reset) {
+		c.search.mu.Lock()
+		c.search.loaded = false
+		c.search.refusalsDirty = false
+		c.search.mu.Unlock()
+		return false
+	}
 	return true
 }
 
@@ -325,6 +337,8 @@ func (c *Component) searchLoadLegacy(ctx context.Context, st searchStore, reset 
 	c.search.mu.Lock()
 	defer c.search.mu.Unlock()
 	c.search.cursors, c.search.readRev, c.search.readAt, c.search.retry, c.search.refusal, c.search.gone = nil, nil, nil, nil, nil, nil
+	c.search.missingRev = nil
+	c.search.refusalsDirty = false
 	c.search.init()
 	c.search.prefix, c.search.rebuild, c.search.rebuildGen = map[searchKey]string{}, false, ""
 	c.search.clearVerifyLocked()
@@ -374,12 +388,17 @@ func (c *Component) searchRecheckLimit() int {
 
 // searchSweep reads the conversations that changed and says how soon to look again.
 func (s *Component) searchSweep(ctx context.Context) time.Duration {
-	if s.paused(ctx) {
-		return s.yieldNext()
+	next, _ := s.searchSweepWait(ctx)
+	return next
+}
+
+func (s *Component) searchSweepWait(ctx context.Context) (delay time.Duration, suppressWake bool) {
+	if err := s.pauseReason(ctx); err != nil {
+		return s.yieldNext(searchIdle, err)
 	}
 	st := s.searchDB()
 	if st == nil || !s.searchLoad(ctx, st) {
-		return searchRetryAfter
+		return searchRetryAfter, false
 	}
 	defer s.saveRefusals(ctx)
 	s.pruneRemovedWakeMachines(ctx)
@@ -416,8 +435,11 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 		}
 		// A transcript found missing at this version stays missing until the version changes; the two-value lookup
 		// keeps an unvisited conversation (version 0) from being mistaken for a missing one.
-		if rev, missing := s.search.missingRev[k]; missing && rev == ver {
-			continue
+		if rev, missing := s.search.missingRev[k]; missing {
+			if rev == ver {
+				continue
+			}
+			s.search.clearMissing(k)
 		}
 		if r, ok := s.search.refusal[k]; ok {
 			if isMachineRefusalKey(r.Key) || (r.Version == ver && r.sameOwner(owners, k)) {
@@ -447,14 +469,24 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 	for k := range s.search.cursors {
 		cursorKeys = append(cursorKeys, k)
 	}
+	var cursorlessMissing []searchKey
+	for k := range s.search.missingRev {
+		if _, hasCur := s.search.cursors[k]; !hasCur {
+			cursorlessMissing = append(cursorlessMissing, k)
+		}
+	}
 	s.search.mu.Unlock()
 
-	deletedKeys := s.deletedSearchKeys(ctx, cursorKeys)
+	checkDeleted := cursorKeys
+	if len(cursorlessMissing) > 0 {
+		checkDeleted = append(append(make([]searchKey, 0, len(cursorKeys)+len(cursorlessMissing)), cursorKeys...), cursorlessMissing...)
+	}
+	deletedKeys := s.deletedSearchKeys(ctx, checkDeleted)
 
 	// Permanent deletions leave immediately, even with an empty inventory.
 	// Ordinary missing chats keep the grace period: the computer may be offline.
 	var drop []searchKey
-	if len(cursorKeys) > 0 {
+	if len(cursorKeys) > 0 || len(cursorlessMissing) > 0 {
 		s.search.mu.Lock()
 		for _, k := range cursorKeys {
 			if _, ok := s.search.cursors[k]; !ok {
@@ -472,6 +504,29 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 				s.search.gone[k] = now
 			} else if now.Sub(since) >= searchGoneAfter {
 				drop = append(drop, k)
+			}
+		}
+		for _, k := range cursorlessMissing {
+			if _, ok := s.search.missingRev[k]; !ok {
+				continue
+			}
+			if _, hasCur := s.search.cursors[k]; hasCur {
+				continue
+			}
+			if deletedKeys[k] {
+				s.search.clearMissing(k)
+				delete(s.search.gone, k)
+				continue
+			}
+			if len(list) == 0 || listed[k] {
+				continue
+			}
+			since, ok := s.search.gone[k]
+			if !ok {
+				s.search.gone[k] = now
+			} else if now.Sub(since) >= searchGoneAfter {
+				s.search.clearMissing(k)
+				delete(s.search.gone, k)
 			}
 		}
 		s.search.mu.Unlock()
@@ -507,7 +562,7 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 	recheckDone := 0
 	for _, d := range todo {
 		if ctx.Err() != nil {
-			return next
+			return next, false
 		}
 		if time.Since(sweepStart) >= s.sweepBudgetDuration() {
 			budgetStopped = true
@@ -520,7 +575,7 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 			}
 			if recheckDone > 0 {
 				if err := s.searchWaitGap(ctx, searchBackfillGap); err != nil {
-					return next
+					return next, false
 				}
 			}
 			recheckDone++
@@ -559,7 +614,7 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 		}
 		if err == nil {
 			delete(s.search.retry, k)
-			delete(s.search.missingRev, k)
+			s.search.clearMissing(k)
 			s.search.readAt[k] = doneAt
 			if done {
 				s.search.readRev[k] = searchVersion(d.c)
@@ -575,9 +630,11 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 			switch failClass {
 			case conversationhistory.ReadFailureMissing: // no transcript: not again until it changes
 				ver := searchVersion(d.c)
-				s.search.missingRev[k] = ver
+				s.search.setMissing(k, ver)
 				if !s.search.rebuild {
-					s.search.cursors[k], s.search.readRev[k] = cur, ver
+					if _, hasCur := s.search.cursors[k]; hasCur {
+						s.search.readRev[k] = ver
+					}
 				} else {
 					// A missing transcript proves nothing about the staged generation: keep it out of the caught-up
 					// set even if an earlier page updated its cursor, so the swap discards its partial stage rows and
@@ -616,8 +673,7 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 			}
 		}
 		if yielded {
-			next = min(next, s.yieldNext())
-			break
+			return s.yieldNext(next, err)
 		}
 		if budgetStopped {
 			next = 0
@@ -627,19 +683,22 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 	if budgetStopped {
 		next = 0
 	}
-	if staging && !yielded && !budgetStopped && !hadError && ctx.Err() == nil && !s.paused(ctx) {
+	if staging && !yielded && !budgetStopped && !hadError && ctx.Err() == nil {
+		if err := s.pauseReason(ctx); err != nil {
+			return s.yieldNext(next, err)
+		}
 		if caughtUp, ok := s.caughtUpKeys(list); ok {
 			if err := s.swapStaged(ctx, st, caughtUp); err != nil {
 				s.host.Logf("assistant: search index: swap staged rebuild: %v", err)
 				if errors.Is(err, db.ErrSearchRebuildStale) {
 					next = 0 // reload the newer generation now
 				} else {
-					next = min(next, s.yieldNext())
+					next = min(next, searchYieldAfter)
 				}
 			}
 		}
 	}
-	return next
+	return next, false
 }
 
 // deletedSearchKeys resolves which snapshot cursor keys appear in the cached
@@ -812,7 +871,7 @@ func (c *Component) searchFetch(ctx context.Context, machine, session string, af
 	ctx, cancel := context.WithTimeout(ctx, searchCallTimeout)
 	defer cancel()
 	var p searchPage
-	err := c.host.Call(WithBackgroundCall(ctx), machine, assistantwire.DeviceSessionItems, map[string]any{
+	err := c.host.Call(devicewire.WithBackfillRead(WithBackgroundCall(ctx)), machine, assistantwire.DeviceSessionItems, map[string]any{
 		"session_id":  session,
 		"after_seq":   afterSeq,
 		"limit":       searchPageLimit,
@@ -837,13 +896,16 @@ func (c *Component) searchDeletedEntry(ctx context.Context, machine, id string) 
 	return struct{}{}, deleted, err
 }
 
-// searchProgress is how many of list are indexed (read at least once).
+// searchProgress is how many of list are indexed (read at least once, or known to have no transcript at this version).
 func (s *Component) searchProgress(list []proto.Session) int {
 	s.search.mu.Lock()
 	defer s.search.mu.Unlock()
 	n := 0
 	for _, c := range list {
-		if _, ok := s.search.cursors[searchKey{c.MachineID, c.SessionID}]; ok {
+		k := searchKey{c.MachineID, c.SessionID}
+		if _, ok := s.search.cursors[k]; ok {
+			n++
+		} else if rev, missing := s.search.missingRev[k]; missing && rev == searchVersion(c) {
 			n++
 		}
 	}

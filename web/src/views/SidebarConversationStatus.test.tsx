@@ -2,7 +2,7 @@
 // A Persona conversation's mark in the sidebar, under Pinned (常驻) and Recent (最近): the working arc while it works
 // (#5862), and the unread mark while it holds a reply nobody has opened, which opening the chat takes away at once and
 // which the folded headings count (#13425).
-import { act } from "react";
+import { act, useEffect } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,12 +14,15 @@ vi.hoisted(() => {
 
 import { t } from "../i18n";
 import { resetDirectionNames } from "../lib/direction-names";
+import { navigate, useRoute } from "../lib/router";
 import { refresh, reset, upsertSession, viewSession } from "../lib/store";
-import type { Session } from "../lib/types";
+import type { Interaction, Session } from "../lib/types";
+import SidebarDirectionContents from "./SidebarDirectionContents";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { PersonaRow } from "./shell/navigation/SidebarRows";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-// the page is in front, so an opened chat is seen at once (lib/store.ts viewSession)
+// the page is visible and focused, so an opened chat is seen at once (lib/store.ts viewSession)
 Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
 
 const conversation: Session = {
@@ -33,6 +36,7 @@ let others: Session[];
 let leaders: string[];
 let pinnedConversations: { conversation_id: string; machine_id: string }[];
 let directionNeedsYou: number;
+let interactions: Interaction[];
 /** The leaders the direction tree says something runs under (#6626); undefined: the hub has no tree. */
 let running: string[] | undefined;
 /** The chats a test opened (viewSession), closed after it: the registry of chats on screen lives as long as the module. */
@@ -52,17 +56,20 @@ beforeEach(() => {
   writeSidebarDerivedNav(false);
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-05-01T10:02:00Z"));
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
   listed = { ...conversation };
   others = [];
   leaders = ["review"];
   pinnedConversations = [];
   directionNeedsYou = 0;
+  interactions = [];
   running = undefined;
   vi.stubGlobal("fetch", vi.fn((url: string) => {
     const path = new URL(url, "http://example.com").pathname;
     const chats = [main, listed, ...others];
     const data = path === "/api/v1/assistant" ? { machine_id: "hub", online: true, main: "main", leaders, pinned_conversations: pinnedConversations, conversations: chats }
       : path === "/api/v1/sessions" ? { sessions: chats }
+      : path === "/api/v1/interactions" ? { interactions }
       : path === "/api/v1/machines" ? { machines: [{ id: "hub", name: "Hub", online: true }] }
       : path === "/api/v1/assistant/directions/tree" && running ? { directions: [
         ...leaders.map((id) => ({ id, name: "", counts: { working: 0, needs_you: directionNeedsYou, stuck: 0, review: 0 }, running: running!.includes(id), tasks: [] })),
@@ -83,6 +90,7 @@ afterEach(() => {
   host.remove();
   reset();
   resetDirectionNames();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -94,6 +102,59 @@ async function show(active = false) {
 }
 
 describe("a working assistant conversation's sidebar mark", () => {
+  it.each([false, true])("shows the main chat's background wait in the sidebar (expanded: %s)", async (expanded) => {
+    const background = { running: false, needs_you: 0 };
+    const waiting: Session = { ...main, status: "done", state: "working", background_working: true, background_waiting: true };
+    await act(async () => root.render(<PersonaRow active={false} main={waiting} row={expanded} background={background} go={() => () => {}} />));
+    expect(host.querySelector('[data-state="bg_waiting"][data-shape="wait"]')).not.toBeNull();
+    expect(host.querySelector('[data-shape="arc"], [data-shape="bg"], [data-persona-orbit]')).toBeNull();
+    await act(async () => root.render(<PersonaRow active={false} main={waiting} row={expanded} background={{ ...background, running: true }} go={() => () => {}} />));
+    expect(host.querySelector('[data-state="bg_waiting"]')).toBeNull();
+    expect(host.querySelector('[data-shape="bg"][data-state="bg_working"]')).not.toBeNull();
+    expect(host.querySelector('[data-shape="arc"]')).toBeNull();
+    if (expanded) {
+      expect(host.querySelector('[data-persona-orbit][data-shape="bg"][data-state="bg_working"]')).not.toBeNull();
+    }
+    const foreground: Session = { ...main, status: "working", state: "working" };
+    await act(async () => root.render(<PersonaRow active={false} main={foreground} row={expanded} background={{ ...background, running: true }} go={() => () => {}} />));
+    expect(host.querySelector('[data-shape="arc"][data-state="working"]')).not.toBeNull();
+  });
+
+  it("distinguishes foreground reply, background_working, subtaskRunning, and backgroundWaiting on PersonaRow classic and compact modes", async () => {
+    const fg: Session = { ...main, status: "working", state: "working" };
+    const bgWork: Session = { ...main, status: "done", state: "working", background_working: true };
+    const bgWait: Session = { ...main, status: "done", state: "working", background_working: true, background_waiting: true };
+    const idle: Session = { ...main, status: "idle", state: "idle" };
+
+    for (const expanded of [true, false]) {
+      // Classic mode (no conversation tree): foreground vs background_working vs backgroundWaiting.
+      await act(async () => root.render(<PersonaRow active={false} main={fg} row={expanded} go={() => () => {}} />));
+      expect(host.querySelector('[data-shape="arc"][data-state="working"]')).not.toBeNull();
+      await act(async () => root.render(<PersonaRow active={false} main={bgWork} row={expanded} go={() => () => {}} />));
+      expect(host.querySelector('[data-shape="bg"][data-state="bg_working"]')).not.toBeNull();
+      expect(host.querySelector('[data-shape="arc"]')).toBeNull();
+      await act(async () => root.render(<PersonaRow active={false} main={bgWait} row={expanded} go={() => () => {}} />));
+      expect(host.querySelector('[data-shape="wait"][data-state="bg_waiting"]')).not.toBeNull();
+
+      // Tree mode: idle main chat with running subordinate tasks shows neutral background ring/pulse, not orange arc.
+      await act(async () => root.render(<PersonaRow active={false} main={idle} row={expanded} background={{ running: true, needs_you: 0 }} go={() => () => {}} />));
+      expect(host.querySelector('[data-shape="bg"][data-state="bg_working"]')).not.toBeNull();
+      expect(host.querySelector('[data-shape="arc"]')).toBeNull();
+      expect(host.querySelector("a")?.getAttribute("aria-description")).toContain(t("lib-state-labels.background"));
+    }
+  });
+
+  it("uses the static wait mark and label on a direction's agent row", async () => {
+    const waiting: Session = { ...listed, status: "done", state: "working", background_working: true, background_waiting: true };
+    const node = {
+      id: "example", name: "Example", running: false, counts: { working: 1, needs_you: 0, stuck: 0, review: 0 },
+      sessions: [{ machine_id: waiting.machine_id, session_id: waiting.session_id, title: "Scheduled follow-up", state: "working", source: "owner" }],
+    };
+    await act(async () => root.render(<SidebarDirectionContents node={node} mode="conversation" agentSessions={[waiting]} showDetailLink={false} reg={() => () => {}} hover={() => {}} go={() => () => {}} />));
+    expect(host.querySelector('[data-state="bg_waiting"][data-shape="wait"]')?.getAttribute("aria-label")).toBe(t("lib-state-labels.bg_waiting"));
+    expect(host.textContent).toContain(t("lib-state-labels.waiting"));
+  });
+
   it.each([
     { name: "a recent conversation", pinned: false, active: false, legacy: false },
     { name: "an open pinned /agent conversation", pinned: true, active: true, legacy: false },
@@ -280,7 +341,7 @@ describe("an unread Persona chat's sidebar mark (#13425)", () => {
     expect(row().querySelector("[data-unseen-result]")).toBeNull();
   });
 
-  it.each(["review", "trip"])("opening %s clears only the finished reply beside its card", async (sid) => {
+  it.each(["review", "trip"])("opening %s clears only the finished reply beside its card and reveals the needs-you mark", async (sid) => {
     const waiting = { state: "needs_you", status: "done", pending_interactions: 2, unseen_result: true } as const;
     Object.assign(current(sid), waiting);
     await show();
@@ -289,12 +350,17 @@ describe("an unread Persona chat's sidebar mark (#13425)", () => {
     const badge = () => rowOf(sid).querySelector(".text-status-needs-ink:has([aria-hidden='true'])");
     const count = badge()!;
     expect(count.querySelector("[aria-hidden='true']")?.textContent).toBe("2");
+    expect(count.className).toContain("bg-status-needs/12");
     // Pinned and Recent rows share the urgent-count contract: the count glides left to clear the hover ⋯ overlay.
     expect(count.className).toContain("group-hover/row:mr-7");
     expect(count.classList.contains("group-hover/row:invisible")).toBe(false);
     expect(slotOf(sid).contains(cue())).toBe(true);
+    expect(emphasized(titleOf(sid))).toBe(true);
+    expect(rowOf(sid).querySelector("time")).toBeNull();
     const close = open(sid);
     expect(cue()).toBeNull();
+    expect(markOf(sid)?.getAttribute("data-state")).toBe("needs_you");
+    expect(markOf(sid)?.getAttribute("data-shape")).toBe("alert");
     await update(sid, waiting);
     expect(cue()).toBeNull();
     expect(badge()?.querySelector("[aria-hidden='true']")?.textContent).toBe("2");
@@ -303,15 +369,31 @@ describe("an unread Persona chat's sidebar mark (#13425)", () => {
     expect(cue()).not.toBeNull();
   });
 
-  it("keeps the resting dot and pending count of a chat that needs you, and the arc of one at work", async () => {
+  // Aligned with subtask needs_you (#39336), iOS RowStateMark, and DESIGN_SYSTEM.md: a conversation waiting directly
+  // on the user shows the blue alert ring-dot, emphasized title, and tinted pending badge (superseding #36642's gray dot).
+  it.each([
+    { name: "pinned", sid: "review" },
+    { name: "recent", sid: "trip" },
+  ])("marks a $name chat that needs you with the blue alert dot, emphasized title, and tinted pending badge", async ({ sid }) => {
+    Object.assign(current(sid), { state: "needs_you", status: "blocked", pending_interactions: 1 });
     others = [
-      { ...chat("trip", "Weekend trip"), state: "needs_you", status: "blocked", pending_interactions: 1 },
+      ...(sid === "trip" ? [current("trip")] : [chat("trip", "Weekend trip")]),
       { ...chat("notes", "Reading notes"), state: "working", status: "working" },
     ];
     await show();
-    expect(markOf("trip")).toBeNull();
-    expect(restOf("trip")).not.toBeNull();
-    expect(rowOf("trip").querySelector(".text-status-needs-ink [aria-hidden='true']")?.textContent).toBe("1");
+    const needs = markOf(sid)!;
+    expect(needs.getAttribute("data-state")).toBe("needs_you");
+    expect(needs.getAttribute("data-shape")).toBe("alert");
+    expect(needs.getAttribute("style")).toContain("var(--status-needs)");
+    expect(restOf(sid)).toBeNull();
+    expect(emphasized(titleOf(sid))).toBe(true);
+    const badge = rowOf(sid).querySelector<HTMLElement>(".text-status-needs-ink:has([aria-hidden='true'])")!;
+    expect(badge.querySelector("[aria-hidden='true']")?.textContent).toBe("1");
+    expect(badge.className).toContain("bg-status-needs/12");
+    expect(badge.className).toContain("group-hover/row:mr-7");
+    // Pending count takes the trailing slot so timestamps never overlap the hover ⋯ overlay.
+    expect(rowOf(sid).querySelector("time")).toBeNull();
+
     expect(markOf("notes")!.getAttribute("data-state")).toBe("working");
     expect(markOf("notes")!.getAttribute("data-shape")).toBe("arc");
     // a reply after the work: the arc gives way to the unread mark
@@ -319,19 +401,74 @@ describe("an unread Persona chat's sidebar mark (#13425)", () => {
     expect(markOf("notes")!.getAttribute("data-state")).toBe("unread");
   });
 
+  it("does not highlight a conversation whose only pending card is supervisor-held", async () => {
+    others = [
+      { ...chat("trip", "Weekend trip"), state: "needs_you", status: "blocked", pending_interactions: 1 },
+      chat("notes", "Reading notes"),
+    ];
+    interactions = [{
+      id: "ix-held",
+      machine_id: "hub",
+      session_id: "trip",
+      kind: "permission",
+      tool_name: "Read",
+      delegating: true,
+      created_at: "2026-05-01T10:00:00Z",
+    }];
+    await show();
+    expect(markOf("trip")?.getAttribute("data-state")).toBe("working");
+    expect(markOf("trip")?.getAttribute("data-shape")).toBe("arc");
+    expect(rowOf("trip").querySelector(".text-status-needs-ink")).toBeNull();
+  });
+
+  it("distinguishes foreground working, background_working, subtaskRunning, and backgroundWaiting on conversation rows", async () => {
+    running = ["review"];
+    others = [
+      { ...chat("fg", "Foreground reply"), state: "working", status: "working" },
+      { ...chat("bg-work", "Background command"), state: "working", status: "done", background_working: true },
+      { ...chat("bg-view", "Typed background reason"), state: "working", status: "done", view: { phase: "working", reason: { kind: "background" }, rank: 20 } },
+      { ...chat("bg-wait", "Pure background wait"), state: "working", status: "done", background_working: true, background_waiting: true },
+    ];
+    await show();
+
+    // 1. Foreground reply: spinning orange arc.
+    expect(markOf("fg")?.getAttribute("data-shape")).toBe("arc");
+    expect(markOf("fg")?.getAttribute("data-state")).toBe("working");
+    expect(markOf("fg")?.getAttribute("aria-label")).toBe(t("lib-state-labels.working"));
+
+    // 2. background_working (legacy flag and typed view.reason.kind === "background"): neutral breathing activity pulse.
+    for (const sid of ["bg-work", "bg-view"]) {
+      expect(markOf(sid)?.getAttribute("data-shape")).toBe("bg");
+      expect(markOf(sid)?.getAttribute("data-state")).toBe("bg_working");
+      expect(markOf(sid)?.getAttribute("style")).toContain("var(--ink-2)");
+      expect(markOf(sid)?.getAttribute("aria-label")).toBe(t("lib-state-labels.background"));
+    }
+
+    // 3. subtaskRunning (conversation itself idle, subordinate tasks running): neutral breathing activity pulse.
+    expect(markOf("review")?.getAttribute("data-shape")).toBe("bg");
+    expect(markOf("review")?.getAttribute("data-state")).toBe("bg_working");
+    expect(markOf("review")?.getAttribute("aria-label")).toBe(t("lib-state-labels.background"));
+
+    // 4. Pure backgroundWaiting: static clock icon.
+    expect(markOf("bg-wait")?.getAttribute("data-shape")).toBe("wait");
+    expect(markOf("bg-wait")?.getAttribute("data-state")).toBe("bg_waiting");
+    expect(markOf("bg-wait")?.getAttribute("aria-label")).toBe(t("lib-state-labels.bg_waiting"));
+  });
+
   it.each([
-    { name: "idle", patch: {}, state: "working" },
-    { name: "unread", patch: unread, state: "unread" },
-    { name: "just finished", patch: justFinished, state: "working" },
-    { name: "stopped on a usage limit", patch: usageLimit, state: "working" },
-  ])("on a pinned lead with Agents running under it, its own $name state draws $state", async ({ patch, state }) => {
+    { name: "idle", patch: {}, state: "bg_working", shape: "bg" },
+    { name: "needs you", patch: { state: "needs_you", status: "blocked", pending_interactions: 1 } as const, state: "needs_you", shape: "alert" },
+    { name: "unread", patch: unread, state: "unread", shape: "glow" },
+    { name: "just finished", patch: justFinished, state: "bg_working", shape: "bg" },
+    { name: "stopped on a usage limit", patch: usageLimit, state: "bg_working", shape: "bg" },
+  ])("on a pinned lead with Agents running under it, its own $name state draws $state", async ({ patch, state, shape }) => {
     running = ["review"];
     listed = { ...listed, ...patch };
     await show();
-    // as iOS's RowStateMark: its own Unread wins over the arc for what runs under it; Just finished, ranked after
-    // Working, and a turn a usage limit stopped (drawn seen) give way to it
+    // Own needs_you or Unread wins over subordinate background work; Just finished and usage-limit stops yield to the
+    // neutral background-working pulse so foreground replies remain clearly separated from background subtasks.
     expect(markOf("review")!.getAttribute("data-state")).toBe(state);
-    expect(markOf("review")!.getAttribute("data-shape")).toBe(state === "unread" ? "glow" : "arc");
+    expect(markOf("review")!.getAttribute("data-shape")).toBe(shape);
   });
 
   it("clears the mark the moment the chat is opened, keeps it cleared while a list still says Unread, and brings it back with a later reply", async () => {
@@ -417,5 +554,85 @@ describe("an unread Persona chat's sidebar mark (#13425)", () => {
     await flush();
     expect(tallyIn(recentHeading())).toBeNull();
     expect(markOf("notes")!.getAttribute("data-state")).toBe("unread");
+  });
+
+  it("keeps the outgoing chat unread when clicking another sidebar chat or a non-session page in an unfocused window", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-05-01T10:02:00Z"));
+    let focused = false;
+    vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
+    others = [
+      { ...chat("trip", "Weekend trip"), ...unread },
+      { ...chat("notes", "Reading notes"), ...unread },
+    ];
+    await act(() => refresh());
+
+    function RoutedShell() {
+      const route = useRoute();
+      const viewedSid = route.name === "persona" && route.sid ? route.sid : undefined;
+      useEffect(() => (viewedSid ? viewSession("hub", viewedSid) : undefined), [viewedSid]);
+      return <Sidebar route={route} onSearch={() => {}} onNewAgent={() => {}} />;
+    }
+
+    // Start on /persona/trip in an unfocused desktop window: trip stays unread.
+    act(() => navigate({ name: "persona", sid: "trip" }, true));
+    act(() => root.render(<RoutedShell />));
+    await flush();
+    expect(markOf("trip")!.getAttribute("data-state")).toBe("unread");
+    expect(markOf("notes")!.getAttribute("data-state")).toBe("unread");
+    const seenPosts = () =>
+      vi.mocked(fetch).mock.calls.filter(([url, init]) => String(url).endsWith("/seen") && init?.method === "POST").map(([url]) => new URL(String(url), "http://example.com").pathname);
+    expect(seenPosts()).toEqual([]);
+
+    // Click the "notes" sidebar row from the unfocused window: window focus -> pointerdown -> pointerup -> click.
+    act(() => {
+      focused = true;
+      window.dispatchEvent(new Event("focus"));
+      rowOf("notes").dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+      rowOf("notes").dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0 }));
+      rowOf("notes").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    });
+    await flush();
+    act(() => { vi.advanceTimersByTime(250); });
+    await flush();
+
+    // Outgoing chat "trip" stayed unread; only clicked "notes" became seen.
+    expect(markOf("trip")!.getAttribute("data-state")).toBe("unread");
+    expect(markOf("notes")).toBeNull();
+    expect(seenPosts()).toEqual(["/api/v1/sessions/hub/notes/seen"]);
+
+    // Blur again, make notes unread via a new reply, then click a non-session link (Settings/History/Overview).
+    act(() => {
+      focused = false;
+      window.dispatchEvent(new Event("blur"));
+    });
+    others = [
+      { ...current("trip") },
+      { ...current("notes"), ...unread, updated_at: "2026-05-01T10:05:00Z" },
+    ];
+    await update("notes", { ...unread, updated_at: "2026-05-01T10:05:00Z" });
+    expect(markOf("notes")!.getAttribute("data-state")).toBe("unread");
+    const beforeNonSession = seenPosts().length;
+
+    const nonSessionLink = [...host.querySelectorAll<HTMLAnchorElement>("a[href]")].find(
+      (a) => !a.getAttribute("href")?.startsWith("/persona/") && a.getAttribute("href") !== "/persona" && a.getAttribute("href") !== "/" && a.getAttribute("href") !== "/history",
+    ) ?? host.querySelector<HTMLButtonElement>("[data-sidebar-split-btn]")!;
+    expect(nonSessionLink).toBeTruthy();
+    const expectedPath = nonSessionLink.tagName === "A" ? nonSessionLink.getAttribute("href") : "/split";
+    act(() => {
+      focused = true;
+      window.dispatchEvent(new Event("focus"));
+      nonSessionLink.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+      nonSessionLink.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0 }));
+      nonSessionLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    });
+    await flush();
+    expect(location.pathname).toBe(expectedPath);
+    act(() => { vi.advanceTimersByTime(250); });
+    await flush();
+
+    // Navigating away to a non-session page left notes unread with no extra seen POST.
+    expect(markOf("notes")!.getAttribute("data-state")).toBe("unread");
+    expect(seenPosts().length).toBe(beforeNonSession);
   });
 });

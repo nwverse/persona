@@ -41,21 +41,35 @@ func CheckReadonlyReuse(id, continuesWhy string, askedMode *string, capability s
 	return true, nil
 }
 
-// OwnerReadonlyApproval returns the time of an explicit execute grant made after the read-only dispatch.
-// Ordinary owner engagement is not permission to widen a task: only a live decision row marked grants_execute can
-// authorize the supervisor's writable continuation. Scoped execution decisions are usable only through the matching
-// scope and target check.
+// OwnerReadonlyApproval returns the time of an explicit unscoped owner execute grant made after the read-only
+// dispatch. Ordinary owner engagement is not permission to widen a task: only a live decision row from an owner source
+// (manual, card, thread) marked grants_execute with no execution target or provenance fields may authorize the
+// supervisor's writable continuation. SourceMachine, SourceSession and SourceMessage remain allowed because owner
+// card and relayed decisions record them. Scoped execution decisions authorize only the bound continuation whose
+// scope and target are checked against that grant, never a separate writable task.
 func OwnerReadonlyApproval(rows []db.TodoDecisionRow, readonlyAt time.Time) (time.Time, bool) {
 	if readonlyAt.IsZero() {
 		return time.Time{}, false
 	}
 	for _, row := range rows {
-		if !row.GrantsExecute || row.ExecutionMode != "" || row.SupersededBy != "" || !row.CreatedAt.UTC().After(readonlyAt) {
+		if !row.GrantsExecute || row.SupersededBy != "" || !row.CreatedAt.UTC().After(readonlyAt) || !unscopedOwnerGrant(row) {
 			continue
 		}
 		return row.CreatedAt, true
 	}
 	return time.Time{}, false
+}
+
+// unscopedOwnerGrant reports whether row is an owner-authored execute grant with no execution target or source
+// fields. SourceMachine/SourceSession/SourceMessage identify where an owner answer was recorded and do not scope it.
+func unscopedOwnerGrant(row db.TodoDecisionRow) bool {
+	switch row.Source {
+	case db.DecisionManual, db.DecisionCard, db.DecisionThread:
+	default:
+		return false
+	}
+	return row.ExecutionMode == "" && row.ExecutionSource == "" && row.ExecutionRole == "" &&
+		row.ExecutionLauncher == "" && row.ExecutionHost == "" && row.ExecutionAgent == "" && row.ExecutionWorkspace == ""
 }
 
 // InternalClosedReadonlyEligible only accepts original, internally commissioned reviews.
@@ -191,52 +205,54 @@ func PermissionRank(mode string, readonly bool) int {
 	return 1
 }
 
-// CheckPlanBrief validates a task's brief and fills the defaults used in model-led planning.
-func CheckPlanBrief(title string, goal, continuesWhy *string, continues bool, doneWhen []string, readonly, modelLed bool) (string, error) {
+// CheckPlanBrief fills missing brief fields from the task title and reports non-blocking advisories. Missing
+// description fields never prevent planning or dispatch; no acceptance criteria are invented.
+func CheckPlanBrief(title string, goal, continuesWhy *string, continues bool, doneWhen []string, readonly bool) (string, error) {
 	if continues {
 		if *continuesWhy == "" {
-			if modelLed {
-				*continuesWhy = "continuation"
-				return "", nil
-			}
-			return "", errors.New("continues needs continues_why: one line on why the earlier task stopped and this one takes over")
+			*continuesWhy = "continuation"
 		}
 		return "", nil
 	}
-	if modelLed {
-		if readonly {
-			if *goal == "" {
-				*goal = textfmt.Clip(textfmt.OneLine(title), 200)
-			}
-			return "", nil
-		}
-		if len(doneWhen) == 0 {
-			return fmt.Sprintf("Task %q was planned without done_when criteria (open acceptance); verify results against the prompt before accepting.", title), nil
-		}
-		return "", nil
+	var notes []string
+	if readonly && *goal == "" {
+		*goal = textfmt.Clip(textfmt.OneLine(title), 200)
 	}
-	var missing []string
-	if readonly {
-		if *goal == "" {
-			missing = append(missing, "goal (what the owner gets from it, in one sentence)")
-		}
-	} else if len(doneWhen) == 0 {
-		missing = append(missing, "done_when (at least one result that can be checked)")
+	if *goal == "" {
+		notes = append(notes, "goal was empty; the task title is used as the goal")
 	}
-	if len(missing) == 0 {
-		return "", nil
+	if !readonly && len(doneWhen) == 0 {
+		notes = append(notes, fmt.Sprintf("Task %q was planned without done_when criteria (open acceptance); verify results against the prompt before accepting.", title))
 	}
-	kind := "a writable task"
-	if readonly {
-		kind = "a read-only task"
-	}
-	return "", fmt.Errorf("%s needs %s; nothing was planned. Add them and call task_plan again (a task that takes over from another "+
-		"gives continues and continues_why instead and keeps that task's brief)", kind, strings.Join(missing, " and "))
+	return strings.Join(notes, " "), nil
 }
 
 // ReadonlyContinuationMode applies only to fresh dispatch. A running sandbox never changes mode.
 func ReadonlyContinuationMode(stopped, independent, supervisorWithinCeiling, trusted bool) bool {
 	return stopped && independent && supervisorWithinCeiling && trusted
+}
+
+// AllowReadonlyContinuation reports whether a read-only task may transition to a fresh writable
+// continuation without an owner Start card: either under a clean autonomous supervisor (which may
+// replace an idle predecessor on the same machine within its capability ceiling), or via guided
+// ReadonlyContinuationMode after confirming the predecessor is stopped.
+func AllowReadonlyContinuation(
+	autonomousAllowed, independent, supervisorWithinCeiling, hasActiveAgent bool,
+	stopPresence func() (proto.Session, bool, bool, error),
+	trusted func() bool,
+) bool {
+	if autonomousAllowed && independent && supervisorWithinCeiling {
+		return true
+	}
+	_, stopped, listed, err := stopPresence()
+	return ReadonlyContinuationMode(listed && stopped && err == nil && !hasActiveAgent, independent, supervisorWithinCeiling, trusted())
+}
+
+// ReadonlyPlanAutoStartAllowed reports whether a task_plan containing a read-only to writable scope
+// change may proceed to audited automatic start: either through guided fleet autonomy (eligible) or
+// through a clean autonomous supervisor whose read-only continuations are all approved (!hardGate && fresh).
+func ReadonlyPlanAutoStartAllowed(readonlyChange, eligible, hardGate, fresh, autonomousAllowed bool) bool {
+	return !readonlyChange || eligible || (!hardGate && fresh && autonomousAllowed)
 }
 
 type auditedStartKey struct{}
@@ -270,6 +286,38 @@ func RecordNoReportChannel(existing []string, machine, session string, hasChanne
 		return existing
 	}
 	return append(slices.Clone(existing), key)
+}
+
+// RecordVerifiedReportChannel updates the set of worker session keys ("<machine>/<session>")
+// positively verified at dispatch to have a scoped reporting entry (MCP or a verified CLI
+// executable). When hasChannel is false, the session is removed from the positive set.
+// Omitted or unmarked sessions remain unverified (fail-closed).
+func RecordVerifiedReportChannel(existing []string, machine, session string, hasChannel bool) []string {
+	if machine == "" || session == "" {
+		return existing
+	}
+	key := machine + "/" + session
+	if !hasChannel {
+		out := slices.DeleteFunc(slices.Clone(existing), func(s string) bool { return s == key })
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+	if slices.Contains(existing, key) {
+		return existing
+	}
+	return append(slices.Clone(existing), key)
+}
+
+// HasVerifiedReportChannel reports whether (machine, session) has positive dispatch-time
+// verification of a scoped reporting channel and is not marked as lacking one.
+func HasVerifiedReportChannel(verifiedSessions, noReportSessions []string, machine, session string) bool {
+	if machine == "" || session == "" {
+		return false
+	}
+	key := machine + "/" + session
+	return slices.Contains(verifiedSessions, key) && !slices.Contains(noReportSessions, key)
 }
 
 // AllWorkersConfirmedNoReportChannel reports whether a read-only task's non-review

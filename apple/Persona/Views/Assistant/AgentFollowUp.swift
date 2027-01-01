@@ -336,29 +336,6 @@ import SwiftUI
     }
 }
 
-/// The shared new-conversation permission control. Settings › Agent and a direction's title menu use this same picker,
-/// backed by the manager's `default_permission_mode`; neither place creates a second setting.
-struct DefaultPermissionPicker: View {
-    let page: AgentFollowUpModel
-    let mode: String
-
-    var body: some View {
-        Picker(selection: Binding(get: { mode }, set: { value in
-            guard value != mode else { return }
-            Task { await page.set(.defaultPermission(value)) }
-        })) {
-            ForEach(SessionModes.listed(SessionModes.assistantModes, current: mode)) { option in
-                Text(option.title).lineLimit(1).tag(option.id)
-            }
-        } label: {
-            Label { Text("New Conversation Permissions").lineLimit(2) } icon: { ThemedIcon(Theme.Icon.permissions) }
-        }
-        .pickerStyle(.menu)
-        .disabled(page.saving.contains(.defaultPermission))
-        .accessibilityIdentifier("default-permission-mode")
-    }
-}
-
 /// Unified Settings › Permissions section backed by the manager's Agent default permission, supervisor approval
 /// routing, dispatch role exceptions, and Persona's own permissions.
 struct DefaultPermissionsSettingsSection: View {
@@ -434,10 +411,9 @@ enum AgentFollowUpText {
             }
         }
 
-        /// Under Full Autonomy a switch the hub reports on is read-only. A hub from before #29028 may let a saved `false`
-        /// win there: that switch stays editable, because on that hub what is saved is what applies.
-        func locked(in s: APIClient.AssistantState) -> Bool {
-            s.orchestrationPolicy == AgentFollowUpText.autonomousPolicy && value(in: s) == true
+        /// Prompt-slimming switches are independent of orchestration_policy and stay editable in every tier.
+        func locked(in _: APIClient.AssistantState) -> Bool {
+            false
         }
 
         var title: String {
@@ -651,7 +627,7 @@ struct AgentFollowUpView: View {
                     promptSlimRow(which, s)
                 }
             } footer: {
-                Text("Full Autonomy also turns on the prompt options above while it is on, without changing what you saved; Guided uses what you saved.")
+                Text("Prompt options are independent of Task Orchestration and always use what you saved.")
             }
         } else if let policy = s.orchestrationPolicy, !policy.isEmpty {
             let shown = AgentFollowUpText.displayedPolicy(policy)
@@ -690,7 +666,7 @@ struct AgentFollowUpView: View {
                     promptSlimRow(which, s)
                 }
             } footer: {
-                Text("Full Autonomy also turns on the prompt options above while it is on, without changing what you saved; Guided uses what you saved.")
+                Text("Prompt options are independent of Task Orchestration and always use what you saved.")
             }
         }
     }
@@ -740,7 +716,7 @@ struct AgentFollowUpView: View {
             } header: {
                 Text("Follow-up [Agent Follow-Up]")
             } footer: {
-                Text("These follow-up and waiting options are off by default. With main-chat supervision off, the background supervisor follows up tasks Persona hands out. Following every Agent also covers Agents started outside the main chat and uses extra model calls. Allowing durable waits lets an opted-in execution Agent yield on an external condition instead of polling. The reply-wake choice is Persona's default for ordinary replies of an Agent it messages on a supervised task; completion, failure, blocked and questions still wake Persona at once.")
+                Text("The main chat follows up its own tasks by default. Turn this off to have a separate chat follow up and review new tasks. Following every Agent also covers Agents started outside the main chat and uses extra model calls. Allowing durable waits lets an opted-in execution Agent yield on an external condition instead of polling. The reply-wake choice is Persona's default for ordinary replies of an Agent it messages on a supervised task; completion, failure, blocked and questions still wake Persona at once.")
             }
         }
     }

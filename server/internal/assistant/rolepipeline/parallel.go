@@ -189,8 +189,12 @@ func checkReceiptRequest(p *assistantwire.RolePipeline, in assistantwire.RolePip
 		}
 	}
 	if in.SeatStartKey != "" {
-		seat := findSeat(p, index, in.Receipt.SeatRole)
-		if seat == nil || seat.StartKey != in.SeatStartKey {
+		if in.Receipt.SeatRole != "" {
+			seat := findSeat(p, index, in.Receipt.SeatRole)
+			if seat == nil || seat.StartKey != in.SeatStartKey {
+				return ErrConflict
+			}
+		} else if findSeatByStartKey(p, index, in.SeatStartKey) == nil {
 			return ErrConflict
 		}
 	}
@@ -206,6 +210,14 @@ func applyReceiptRequest(ctx context.Context, h RouteHost, id string, in assista
 		p, err := h.Load(ctx, id)
 		if err != nil {
 			return nil, empty, err
+		}
+		if in.SeatStartKey != "" && in.Receipt.SeatRole == "" && p != nil {
+			// A REST receipt may name only its seat's unique start key and omit
+			// the optional seat_role. Bind the effective seat before replay,
+			// CAS and delivery checks so it can never claim a sibling seat.
+			if seat := findSeatByStartKey(p, in.Receipt.StageIndex, in.SeatStartKey); seat != nil {
+				in.Receipt.SeatRole = seat.Role
+			}
 		}
 		if in.SeatStartKey != "" && p != nil && p.ArchivedAt.IsZero() && matchesFinalReport(p, in.Receipt) {
 			seat := findSeat(p, in.Receipt.StageIndex, in.Receipt.SeatRole)
@@ -492,12 +504,27 @@ func decideParallel(p *assistantwire.RolePipeline, st *assistantwire.RolePipelin
 	if in.Verdict != assistantwire.RoleVerdictPass && in.Verdict != assistantwire.RoleVerdictChanges {
 		return refuse("verdict must be pass or changes")
 	}
+	fault, note := judgePass(p, in)
+	if fault != "" && in.Supervisor != "" {
+		return refuse(passWithheldPrefix + fault)
+	}
 	if seat.SessionID == "" {
 		retainSeats(p, []assistantwire.RolePipelineVerifySeat{*seat})
 	}
 	seat.Head = in.Head
 	seat.Summary = cleanSeatSummary(in.Summary)
 	seat.Findings = in.Findings
+	if fault != "" {
+		seat.State = assistantwire.RolePipelineSeatStateFailed
+		attempt.Reason = passWithheldPrefix + fault
+		p.Attempts = appendAttempt(p.Attempts, attempt)
+		decision := settleOrWait(p, st, now)
+		decision.Withheld = true
+		if decision.Waiting || decision.State == assistantwire.RolePipelineNeedsUser {
+			decision.Reason = attempt.Reason
+		}
+		return decision, nil
+	}
 	if in.Verdict == assistantwire.RoleVerdictPass {
 		seat.State = assistantwire.RolePipelineSeatStatePassed
 	} else {
@@ -506,9 +533,11 @@ func decideParallel(p *assistantwire.RolePipeline, st *assistantwire.RolePipelin
 			seat.Findings = []string{seat.Summary}
 		}
 	}
-	attempt.Accepted = true
+	attempt.Accepted, attempt.CheckoutNote = true, note
 	p.Attempts = appendAttempt(p.Attempts, attempt)
-	return settleOrWait(p, st, now), nil
+	settled := settleOrWait(p, st, now)
+	settled.CheckoutNote = note
+	return settled, nil
 }
 
 func settleOrWait(p *assistantwire.RolePipeline, st *assistantwire.RolePipelineStage, now time.Time) assistantwire.RolePipelineDecision {
@@ -602,6 +631,26 @@ func findSeat(p *assistantwire.RolePipeline, index int, role assistantwire.Colla
 	return nil
 }
 
+// findSeatByStartKey locates the one seat in the stage whose start key matches.
+// A shared or unknown key identifies no seat.
+func findSeatByStartKey(p *assistantwire.RolePipeline, index int, key proto.StartIdempotencyKey) *assistantwire.RolePipelineVerifySeat {
+	if p == nil || index < 0 || index >= len(p.Stages) || key == "" {
+		return nil
+	}
+	var found *assistantwire.RolePipelineVerifySeat
+	for i := range p.Stages[index].VerifySeats {
+		seat := &p.Stages[index].VerifySeats[i]
+		if seat.StartKey != key {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = seat
+	}
+	return found
+}
+
 func cleanSeatSummary(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -676,8 +725,12 @@ func sameParallelReceiptSeat(p, current *assistantwire.RolePipeline, role assist
 
 // ApplyReceipt applies one receipt with compare-and-set retries against the durable document. A conflict reloads
 // the document and decides again, so concurrent receipts from several seats never lose an update.
+//
+// look reads the checkout a pass vouches for. It runs between the read and the write of the document, which the write's
+// revision holds together, and never under a lock.
 func ApplyReceipt(load func() (*assistantwire.RolePipeline, error),
 	save func(p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error),
+	look func(p *assistantwire.RolePipeline) *assistantwire.RolePipelineCheckout,
 	in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
 	var initial *assistantwire.RolePipeline
 	for range casAttempts {
@@ -696,6 +749,9 @@ func ApplyReceipt(load func() (*assistantwire.RolePipeline, error),
 		}
 		if initial == nil && expected == 0 && ParallelStageActive(p, in.StageIndex) {
 			initial = Clone(p)
+		}
+		if isPass(in) && judgesCheckout(p) && ReceiptOpen(p) {
+			in.Checkout = look(p)
 		}
 		decision, err := Decide(p, in, now)
 		if err != nil {

@@ -21,13 +21,19 @@ const (
 	maxChangeNameBytes = 512
 )
 
-// ChangeQuery compares complete reporting dates. Nil means all names, while
-// an explicit empty launcher selects only sessions started in the terminal.
+// ChangeQuery compares complete reporting dates.
 type ChangeQuery struct {
-	Days     int     `json:"days"`
-	Dim      string  `json:"dim"`
-	Metric   string  `json:"metric"`
-	N        int     `json:"n"`
+	Days    int       `json:"days"`
+	Dim     string    `json:"dim"`
+	Metric  string    `json:"metric"`
+	N       int       `json:"n"`
+	Through time.Time `json:"-"` // Inclusive reporting date. Zero ends the comparison yesterday.
+	ExactFilter
+}
+
+// ExactFilter matches stored names. Nil means all names, while an explicit
+// empty launcher selects only sessions started in the terminal.
+type ExactFilter struct {
 	Model    *string `json:"model,omitempty"`
 	Machine  *string `json:"machine,omitempty"`
 	Launcher *string `json:"launcher,omitempty"`
@@ -51,6 +57,18 @@ func (q ChangeQuery) Validate() error {
 	if q.N < 1 || q.N > MaxChangeLimit {
 		return errors.New("n must be between 1 and 20")
 	}
+	return q.ExactFilter.Validate()
+}
+
+// ValidateEnd checks the local date, even if today's records are still empty.
+func (q ChangeQuery) ValidateEnd(now time.Time, loc *time.Location) error {
+	if !q.Through.IsZero() && !dateOf(q.Through, loc).Before(dateOf(now, loc)) {
+		return errors.New("end_date must be before today in the reporting time zone")
+	}
+	return nil
+}
+
+func (q ExactFilter) Validate() error {
 	for _, field := range []struct {
 		value      *string
 		allowEmpty bool
@@ -68,7 +86,7 @@ func (q ChangeQuery) Validate() error {
 	return nil
 }
 
-func (q ChangeQuery) matches(machine string, b store.Bucket) bool {
+func (q ExactFilter) keeps(machine string, b store.Bucket) bool {
 	return (q.Machine == nil || *q.Machine == machine) &&
 		(q.Model == nil || *q.Model == b.Model) &&
 		(q.Launcher == nil || *q.Launcher == b.Launcher)
@@ -170,6 +188,7 @@ func (s *ChangeSum) include(d Counts) {
 type Direction struct {
 	ChangeSum
 	Top         []Contributor `json:"top"`
+	OmittedTies int           `json:"omitted_ties,omitempty"`
 	OtherGroups int           `json:"other_groups"`
 	OtherDelta  Counts        `json:"other_delta"`
 }
@@ -184,11 +203,24 @@ func (d *Direction) include(row Contributor, n int) {
 		}
 		return cmp.Or(cmp.Compare(b.MetricDelta, a.MetricDelta), cmp.Compare(a.Name, b.Name))
 	})
-	if index < n {
-		if len(d.Top) == n {
-			d.Top = d.Top[:n-1]
-		}
+	if len(d.Top) < n {
 		d.Top = slices.Insert(d.Top, index, row)
+		return
+	}
+	cutoff := d.Top[n-1].MetricDelta
+	if index == n {
+		if row.MetricDelta == cutoff {
+			d.OmittedTies++
+		}
+		return
+	}
+	// The old last row drops out. It joins the hidden ties if the cutoff
+	// holds. A stronger cutoff leaves every previously hidden row behind.
+	d.Top = slices.Insert(d.Top[:n-1], index, row)
+	if d.Top[n-1].MetricDelta == cutoff {
+		d.OmittedTies++
+	} else {
+		d.OmittedTies = 0
 	}
 }
 
@@ -230,10 +262,10 @@ func (d *observationDate) observe(hourly bool) {
 	}
 }
 
-func changeDates(r *ChangeReport, today time.Time) map[string]*observationDate {
+func changeDates(r *ChangeReport, endExclusive time.Time) map[string]*observationDate {
 	dates := make(map[string]*observationDate, 2*r.Days)
 	for i, period := range []*ChangePeriod{&r.Previous, &r.Recent} {
-		start := today.AddDate(0, 0, (i-2)*r.Days)
+		start := endExclusive.AddDate(0, 0, (i-2)*r.Days)
 		period.StartDate = start.Format(time.DateOnly)
 		period.EndDate = start.AddDate(0, 0, r.Days-1).Format(time.DateOnly)
 		for j := 0; j < r.Days; j++ {
@@ -277,8 +309,16 @@ func Compare(st *store.State, now time.Time, loc *time.Location, q ChangeQuery) 
 	if err := q.Validate(); err != nil {
 		return ChangeReport{}, err
 	}
+	if err := q.ValidateEnd(now, loc); err != nil {
+		return ChangeReport{}, err
+	}
 	r := ChangeReport{ChangeQuery: q, TimeZone: loc.String()}
-	dates := changeDates(&r, dateOf(now, loc))
+	endExclusive := dateOf(now, loc)
+	if !q.Through.IsZero() {
+		// Advance the calendar label, not the local instant, even across a skipped date.
+		endExclusive = dateOf(q.Through, loc).AddDate(0, 0, 1)
+	}
+	dates := changeDates(&r, endExclusive)
 	groups := make(map[string]*pair)
 	for _, day := range st.Days {
 		date := dates[day.Date]
@@ -286,7 +326,7 @@ func Compare(st *store.State, now time.Time, loc *time.Location, q ChangeQuery) 
 			continue
 		}
 		for _, bucket := range day.Buckets {
-			if !q.matches(day.Machine, bucket) {
+			if !q.keeps(day.Machine, bucket) {
 				continue
 			}
 			name := q.group(day.Machine, bucket)

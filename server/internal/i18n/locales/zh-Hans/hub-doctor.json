@@ -70,6 +70,8 @@
   "proxy_protocol_idle": "只作用于 TLS 端口，但没开 public.tls_listen：现在不起作用",
   "proxy_protocol_invalid": "配置有误，Persona 服务器启动不了：{error}",
   "proxy_protocol_ok": "读 {sources} 发来的 PROXY 头；配好后 Persona 服务器日志里公网来源不应再是回环",
+  "trusted_proxy_invalid": "配置有误，Persona 服务器启动不了：{error}",
+  "trusted_proxy_ok": "接受来自 {sources} 的 {header} Ed25519 JWS 断言（已配置 {keys} 把公钥）",
   "public_plaintext_off": "已关闭",
   "public_plaintext_on": "当前已开启公网明文；请设为 false 并重启 Persona 服务器，公网连接改用 HTTPS",
   "push_bad_one": "{way}；{count} 台设备收不到或上一条没推出去，见下面",

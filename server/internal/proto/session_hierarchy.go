@@ -41,6 +41,8 @@ type SessionHierarchy struct {
 	QuotaScope string `json:"quota_scope,omitempty"` // opaque account instance of a usage-limited turn
 	// HiddenByDirectory is manager-owned visibility, not collection or archive state.
 	HiddenByDirectory bool `json:"hidden_by_directory,omitempty"`
+	// SessionHidden is manager-owned per-session visibility (hidden without archiving or closing).
+	SessionHidden bool `json:"session_hidden,omitempty"`
 	// RuntimeReadTurn is an opaque receipt target for the finished turn. The manager echoes it only to the
 	// runtime that supplied it. RuntimeMarkedUnread is an explicit user choice for that same turn.
 	RuntimeReadTurn     string `json:"runtime_read_turn,omitempty"`
@@ -124,6 +126,14 @@ type SessionHierarchy struct {
 	// QueuedUnconfirmed lists zero-based positions in Queued that may already have been delivered.
 	// These inputs are available for review and withdrawal, never for automatic replay.
 	QueuedUnconfirmed []int `json:"queued_unconfirmed,omitempty"`
+	// QueuedInternal is the number of this runtime's own waiting inputs omitted from Queued because
+	// Persona created them for internal delivery. They remain real queued work for delivery,
+	// cancellation, settlement and restart guards, but have no composer index and their text is
+	// never sent to clients. Manager-held relays are counted by QueuedRelayed instead.
+	QueuedInternal uint16 `json:"queued_internal,omitempty"`
+	// QueuedInternalUnconfirmed counts hidden entries whose delivery outcome is unknown. They remain
+	// real work for review but do not hold automatic settlement/ready guards, like visible unconfirmed entries.
+	QueuedInternalUnconfirmed uint16 `json:"queued_internal_unconfirmed,omitempty"`
 	// WithdrawnQueuedIDs lists recent client_msg_ids of messages that entered a session's native queue and were later
 	// removed without entering the transcript (for example deleted from Codex's queue outside Persona or via
 	// session.queue.edit, #32509). Stored here so ordinary Session rows stay inside their 1,536-byte allocation size
@@ -237,17 +247,36 @@ type SessionHierarchy struct {
 	// 1,536-byte allocation size class; encoded as top-level "snoozed_until" only when non-zero. Use Session.SnoozedUntil
 	// / SetSnoozedUntil.
 	SnoozedUntil time.Time `json:"snoozed_until,omitzero"`
+	// RestartGone is computed fresh by the node on each sessions.list (never persisted to node state) to prove that
+	// this StatusInterrupted session has no live pane or process remaining after the restart, verified only after the
+	// session's terminal host answered and a complete Claude process scan succeeded (#47641). The hub passes it through
+	// unchanged; non-restart-interrupted sources (such as runtimes) must keep it false. Stored here so ordinary Session
+	// rows stay inside their 1,536-byte allocation size class; encoded as top-level "restart_gone" only when true.
+	// Use Session.RestartGone / SetRestartGone.
+	RestartGone bool `json:"restart_gone,omitempty"`
+	// NativeSuggestionPending reports that the node is currently awaiting an asynchronous native next-message
+	// prediction for this completed turn (Claude headless `--prompt-suggestions` or Codex app-server `thread/sample`).
+	// While true, the Hub holds off its `suggest.next` fallback model call until either the native suggestion arrives
+	// or the node clears this flag (failed/unsupported/empty/timed out), preventing duplicate model calls and UI flicker.
+	// Stored here to preserve Session's allocation size class; encoded as top-level "native_suggestion_pending" when true.
+	NativeSuggestionPending bool `json:"native_suggestion_pending,omitempty"`
 }
 
 // BotID is the opaque identifier a host runtime gives one of its bots (SessionHierarchy.Bot).
 type BotID string
 
 // BotRef identifies the bot a session belongs to on the wire: {"id": string, "name": string, "home": bool}.
-// Home is true for the bot's open Home Chat and false for its side chats, runs, and earlier Home Chats.
+// Home is true for the bot's open Home Chat and false for its side chats, runs, and earlier Home Chats. Untitled says that
+// nobody has named the chat: the session's title is then the placeholder of the app the bot runs in ("Home" on an earlier
+// Home Chat, "<Agent> Chat" on a new one), and a client shows words of its own. A chat somebody named like that is not
+// Untitled. Blocked: a rule of the computer's blocks the bot's folder, so nothing can be read, sent or answered here
+// (CodeBotBlocked).
 type BotRef struct {
-	ID   BotID  `json:"id"`
-	Name string `json:"name"`
-	Home bool   `json:"home"`
+	ID       BotID  `json:"id"`
+	Name     string `json:"name"`
+	Home     bool   `json:"home"`
+	Untitled bool   `json:"untitled,omitempty"`
+	Blocked  bool   `json:"blocked,omitempty"`
 }
 
 // Clone returns an independent copy of b, or nil when b is nil.
@@ -277,7 +306,7 @@ func (b *BotRef) Sanitized() *BotRef {
 	if id == "" && name == "" {
 		return nil
 	}
-	return &BotRef{ID: id, Name: name, Home: b.Home}
+	return &BotRef{ID: id, Name: name, Home: b.Home, Untitled: b.Untitled, Blocked: b.Blocked}
 }
 
 // ConversationTopicSummary is the lightweight Conversation Topics rollup attached to an assistant conversation row
@@ -419,16 +448,16 @@ type SessionChildren struct {
 }
 
 func (h *SessionHierarchy) empty() bool {
-	return h.QuotaScope == "" && !h.HiddenByDirectory && h.RuntimeReadTurn == "" && !h.RuntimeMarkedUnread && h.RuntimeReadAt.IsZero() &&
+	return h.QuotaScope == "" && !h.HiddenByDirectory && !h.SessionHidden && h.RuntimeReadTurn == "" && !h.RuntimeMarkedUnread && h.RuntimeReadAt.IsZero() &&
 		h.ParentAgentID == "" && h.StartedAt.IsZero() && h.CreationID == "" && h.AskingParentSessionID == "" &&
 		h.FoldedUnder == "" && h.FoldedUnderMachineID == "" && h.FoldedAs == "" && h.FoldedSide == "" &&
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
-		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && len(h.QueuedUnconfirmed) == 0 && len(h.WithdrawnQueuedIDs) == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
+		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && len(h.QueuedUnconfirmed) == 0 && h.QueuedInternal == 0 && h.QueuedInternalUnconfirmed == 0 && len(h.WithdrawnQueuedIDs) == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
 		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && !h.ListedInAgents && !h.HiddenInAgents && !h.ScheduledRun && !h.RuntimeDispatch && !h.RuntimeFollowup && !h.QuietEnd && h.SaidAt.IsZero() && h.BackgroundUnread == BoolUnset && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
 		h.ActivitySummary == "" && h.ActivityOriginal == "" &&
 		h.CurrentCwd == "" && h.CurrentWorktree == "" && h.CurrentBranch == "" &&
-		h.Bot == nil && len(h.ReportedModels) == 0 && h.SnoozedUntil.IsZero()
+		h.Bot == nil && len(h.ReportedModels) == 0 && h.SnoozedUntil.IsZero() && !h.RestartGone && !h.NativeSuggestionPending
 }
 
 // OutputTokensValue is the cumulative generated output recorded for the row.
@@ -534,6 +563,26 @@ func (s *Session) SetHiddenByDirectory(hidden bool) {
 	s.setHierarchy(h)
 }
 
+// SessionHidden reports whether this session is individually hidden (without being archived).
+func (s *Session) SessionHidden() bool {
+	return s.Hierarchy != nil && s.Hierarchy.SessionHidden
+}
+
+// SetSessionHidden preserves sparse metadata shared by session copies.
+func (s *Session) SetSessionHidden(hidden bool) {
+	if s.SessionHidden() == hidden {
+		return
+	}
+	h := s.hierarchy()
+	h.SessionHidden = hidden
+	s.setHierarchy(h)
+}
+
+// IsHidden reports whether the session is hidden from default views (by folder rule or per-session visibility).
+func (s *Session) IsHidden() bool {
+	return s.HiddenByDirectory() || s.SessionHidden()
+}
+
 // TodoIDs are the to-dos the row names, each once: the one it is on, open or completed, and those it was started for (CreationID)
 // and archived with (ArchiveSource).
 func (s *Session) TodoIDs() []string {
@@ -597,11 +646,21 @@ func (s *Session) SetCompletedTodo(todo *TodoRef) {
 	s.setHierarchy(h)
 }
 
-// hierarchy is a copy of s's hierarchy to change, its children copied too: the one s holds is shared.
+// hierarchy is a copy of s's hierarchy to set members of. What its members point to is shared with the one s holds, and
+// so with the row's other copies: a setter replaces a member, never writes into one (deepHierarchy).
 func (s *Session) hierarchy() SessionHierarchy {
 	if s.Hierarchy == nil {
 		return SessionHierarchy{}
 	}
+	h := *s.Hierarchy
+	h.QueuedUnconfirmed = slices.Clip(h.QueuedUnconfirmed) // ApplyLegacyQueuedInternal appends to it
+	h.ArchiveSource = h.ArchiveSource.Clone()              // nil for an empty one
+	return h
+}
+
+// deepHierarchy is a copy of the hierarchy s holds (not nil) to decode into. A decoder writes into the slices and values it
+// finds, so the members below are copied too; PromptCache, View, CompletedTodo and ReportedModels are still shared.
+func (s *Session) deepHierarchy() SessionHierarchy {
 	h := *s.Hierarchy
 	if h.Children != nil {
 		c := *h.Children
@@ -641,6 +700,34 @@ func (s *Session) SetDeleted(deleted bool) {
 	}
 	h := s.hierarchy()
 	h.Deleted = deleted
+	s.setHierarchy(h)
+}
+
+// RestartGone reports whether the node explicitly proved no pane or process remains for a restart-interrupted session.
+func (s Session) RestartGone() bool { return s.Hierarchy != nil && s.Hierarchy.RestartGone }
+
+// SetRestartGone uses copy-on-write so ordinary rows allocate no lifecycle metadata and shared copies stay isolated.
+func (s *Session) SetRestartGone(gone bool) {
+	if s.RestartGone() == gone {
+		return
+	}
+	h := s.hierarchy()
+	h.RestartGone = gone
+	s.setHierarchy(h)
+}
+
+// NativeSuggestionPending reports whether the node is awaiting an asynchronous native engine prediction for this turn.
+func (s Session) NativeSuggestionPending() bool {
+	return s.Hierarchy != nil && s.Hierarchy.NativeSuggestionPending
+}
+
+// SetNativeSuggestionPending records whether a native engine prediction is currently pending for this turn.
+func (s *Session) SetNativeSuggestionPending(pending bool) {
+	if s.NativeSuggestionPending() == pending {
+		return
+	}
+	h := s.hierarchy()
+	h.NativeSuggestionPending = pending
 	s.setHierarchy(h)
 }
 
@@ -1246,6 +1333,17 @@ func (s *Session) Bot() *BotRef {
 
 // IsBot reports whether s belongs to a bot (Session.Bot() != nil).
 func (s *Session) IsBot() bool { return s.Bot() != nil }
+
+// FromOrca reports whether the row is of a session that ran in Orca.
+func (s *Session) FromOrca() bool {
+	return s.SourceKind == SourceRuntime && s.SourceInstanceID == EngineOrca
+}
+
+// NamesItsApp reports whether a source_kind is of a session that an app lists as its own. Any other is of one that is listed from what its
+// agent keeps, and says at most how it runs now.
+func NamesItsApp(sourceKind string) bool {
+	return sourceKind == SourceRuntime || sourceKind == SourceClaudeDesktop
+}
 
 // IsBotHome reports whether s is a bot's open Home Chat (Session.Bot() != nil && Session.Bot().Home).
 func (s *Session) IsBotHome() bool {

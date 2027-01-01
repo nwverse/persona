@@ -112,7 +112,6 @@ export const COPY_TARGET_OPTIONS: readonly CopyTargetOption[] = [
   { scope: uIPlacementScope("regular"), labelKey: "settings-ui-layout.scope_all_regular" },
   { scope: uIPlacementScope("compact"), labelKey: "settings-ui-layout.scope_all_compact" },
   { scope: uIPlacementScope("global"), labelKey: "settings-ui-layout.scope_global" },
-  { scope: uIPlacementScope("macos:regular"), labelKey: "settings-ui-layout.scope_macos_regular" },
   { scope: uIPlacementScope("ios:compact"), labelKey: "settings-ui-layout.scope_ios_compact" },
   { scope: uIPlacementScope("ios:regular"), labelKey: "settings-ui-layout.scope_ios_regular" },
   { scope: uIPlacementScope("android:compact"), labelKey: "settings-ui-layout.scope_android_compact" },
@@ -322,8 +321,29 @@ export function indentChoicesAt(
   );
 }
 
+/** Web regions whose controls keep their place, so an order would change nothing. */
+const FIXED_PLACE_REGIONS = new Set<string>([
+  "core/composer.attachment-preview-tools",
+  "core/message.attachment-actions",
+  "core/conversation.side-chat-actions",
+  "core/conversation.search-topics-and-pins",
+  "core/extensions.published-pages-toolbar",
+  "core/knowledge.toolbar",
+  "core/execution.pool-studio-actions",
+  "core/devices.screen-sharing-toolbar",
+  "core/shell.desktop-and-spatial-chrome",
+  "core/link-routing",
+]);
+
 export function supportsWorkbenchReorder(regionId: string): boolean {
-  return regionId !== CONVERSATION_CHROME_REGION && regionId !== "core/message.more";
+  return (
+    regionId !== CONVERSATION_CHROME_REGION &&
+    !FIXED_PLACE_REGIONS.has(regionId) &&
+    regionId !== "core/message.more" &&
+    // Fixed header slots and the overflow menu keep their native position; visibility only.
+    regionId !== "core/conversation.header-actions" &&
+    regionId !== "core/conversation.header-overflow"
+  );
 }
 
 /** A template covers a shared count with this where Web releases none (`uiplacements/template.go`). */
@@ -615,7 +635,7 @@ function workbenchOrderGroups(regionId: string, ids: string[]): string[][] {
 
 function orderWorkbenchCatalog(regionId: string, items: WorkbenchItemDef[], liveById: ReadonlyMap<string, unknown>) {
   const catalog = new Map<string, WorkbenchItemDef>();
-  for (const item of items) if (!item.hostProtected) catalog.set(item.id, item);
+  for (const item of items) if (!item.hostProtected && !item.unordered) catalog.set(item.id, item);
   const replacements = new Map<string, WorkbenchItemDef>();
   for (const slots of workbenchOrderGroups(regionId, [...catalog.keys()])) {
     const ordered = orderPlacementGroup(slots, liveById);
@@ -886,6 +906,12 @@ export function buildReorderOps(
 ): UIPlacementEdit[] {
   if (!supportsWorkbenchReorder(regionId)) return [];
   const desired = reorderedIds(currentOrder, fromId, toId, position);
+  if (!desired.length) return [];
+  // Move the selected control without rewriting its neighbors. Only a move to the end lacks an anchor.
+  const before_id = desired[desired.indexOf(fromId) + 1];
+  if (before_id !== undefined) {
+    return [{ op: "move_before", target: { region_id: regionId, id: fromId }, before_id }];
+  }
   return placementOrderEdits(regionId, currentOrder, desired);
 }
 

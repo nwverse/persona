@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Owner-only timed cards (secret_run password cards, secret_env / secret_handoff / secret_store
@@ -25,20 +26,17 @@ var (
 // ownerOnlyTimedCard reports whether ix can only be completed by the user themselves and should
 // defer its short expiry countdown until the user actually views the card in an app.
 func ownerOnlyTimedCard(ix proto.Interaction) bool {
-	return ix.ToolName == proto.SecretRunTool ||
-		ix.ToolName == proto.SecretHandoffTool ||
-		ix.Secret ||
-		hasSecretField(ix)
+	return toolcaps.ForTool(ix.ToolName).OwnerTimed() != toolcaps.OwnerTimedNone() || ix.Secret || hasSecretField(ix)
 }
 
 // ownerCardSeenTTL returns the exact post-view countdown duration for an owner-only card.
 func ownerCardSeenTTL(ix proto.Interaction) time.Duration {
-	switch ix.ToolName {
-	case proto.SecretRunTool:
+	switch toolcaps.ForTool(ix.ToolName).OwnerTimed() {
+	case toolcaps.OwnerTimedSecretRun():
 		if secretRunCardWait > 0 {
 			return secretRunCardWait
 		}
-	case proto.SecretHandoffTool:
+	case toolcaps.OwnerTimedSecretHandoff():
 		if handoffCardWait > 0 {
 			return handoffCardWait
 		}
@@ -84,41 +82,11 @@ func (s *Service) markInteractionSeen(ctx context.Context, id string) bool {
 	if id == "" {
 		return false
 	}
-	var updated proto.Interaction
-	changed := false
-	s.fleet.mu.Lock()
-	p := s.fleet.interactions[id]
-	if p == nil || p.claimed || !ownerOnlyTimedCard(p.ix) {
-		s.fleet.mu.Unlock()
-		return false
-	}
-	if p.ix.SeenAt == nil {
-		now := time.Now().UTC()
-		p.ix.SeenAt = &now
-		ttl := p.seenTTL
-		if ttl <= 0 {
-			ttl = ownerCardSeenTTL(p.ix)
-		}
-		if ttl > 0 {
-			next := now.Add(ttl)
-			if p.ix.ExpiresAt.IsZero() || next.Before(p.ix.ExpiresAt) {
-				p.ix.ExpiresAt = next
-			}
-		}
-		updated = p.ix
-		changed = true
-		if p.deadlineChanged != nil {
-			select {
-			case p.deadlineChanged <- struct{}{}:
-			default:
-			}
-		}
-	}
-	s.fleet.mu.Unlock()
+	updated, changed, found := s.fleet.cards.NoteSeen(id, ownerOnlyTimedCard, ownerCardSeenTTL, time.Now())
 	if changed {
 		s.tellCard(s.withTask(updated))
 	}
-	return true
+	return found
 }
 
 // markSessionOwnerCardsSeen marks any unseen owner-only timed cards belonging to (machine, session)
@@ -128,13 +96,11 @@ func (s *Service) markSessionOwnerCardsSeen(ctx context.Context, machine, sessio
 		return
 	}
 	var ids []string
-	s.fleet.mu.Lock()
-	for id, p := range s.fleet.interactions {
-		if !p.claimed && p.ix.MachineID == machine && p.ix.SessionID == session && ownerOnlyTimedCard(p.ix) && p.ix.SeenAt == nil {
-			ids = append(ids, id)
+	for _, v := range s.fleet.cards.ViewsOn(machine) {
+		if ix := v.Ix(); !v.Claimed() && ix.SessionID == session && ownerOnlyTimedCard(ix) && ix.SeenAt == nil {
+			ids = append(ids, ix.ID)
 		}
 	}
-	s.fleet.mu.Unlock()
 	for _, id := range ids {
 		s.markInteractionSeen(ctx, id)
 	}

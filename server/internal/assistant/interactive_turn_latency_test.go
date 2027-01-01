@@ -3,6 +3,7 @@
 package assistant
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -17,8 +18,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestInteractiveTurnLegacyHandoffWaitsForSend(t *testing.T) {
@@ -42,6 +46,12 @@ type interactiveLatencyStore struct {
 }
 
 func TestWorkspaceFirstTurnWorker(t *testing.T) {
+	t.Run("native Claude", func(t *testing.T) { testWorkspaceFirstTurnWorker(t, true) })
+	t.Run("node reconnects after admission", func(t *testing.T) { testWorkspaceFirstTurnWorker(t, false) })
+}
+
+func testWorkspaceFirstTurnWorker(t *testing.T, online bool) {
+	t.Helper()
 	ctx := t.Context()
 	store := todoTestDB(t)
 	env := newTodoEnv(t, store)
@@ -75,10 +85,29 @@ func TestWorkspaceFirstTurnWorker(t *testing.T) {
 	if err != nil || claim == nil {
 		t.Fatalf("claim: %v, %v", claim, err)
 	}
+	if !online {
+		env.f.beforeNodeCall(DeviceLaunchersList, func(context.Context, DeviceCall) error {
+			return &rpc.Error{Code: devicewire.CodeNodeReconnecting}
+		})
+		env.s.models().InvalidateLauncherListCache(reply.Target.MachineID)
+	}
 	env.s.runInteractiveTurn(ctx, store, *claim)
 	replay, err := turns.Admit(ctx, scope, "second", handoffClient, "Compare")
-	if err != nil || replay.State != "done" || len(env.f.sends) != 1 {
+	if err != nil || replay == nil {
 		t.Fatalf("after launch: %+v, %v", replay, err)
+	}
+	if online {
+		if replay.State != "done" || len(env.f.sends) != 1 {
+			t.Fatalf("native launch: %+v, sent %d", replay, len(env.f.sends))
+		}
+		return
+	}
+	response = httptest.NewRecorder()
+	writeInteractiveTurn(response, replay, http.StatusOK)
+	reply = interactiveTurnReply{}
+	if err := json.Unmarshal(response.Body.Bytes(), &reply); err != nil || reply.State != "failed" ||
+		reply.Error["start_unavailable_reason"] != string(extwire.StartNodeReconnecting) || len(env.f.sends) != 0 {
+		t.Fatalf("failed worker receipt: %s, sent %d, %v", response.Body, len(env.f.sends), err)
 	}
 }
 
@@ -196,9 +225,9 @@ func TestInteractiveInboxHandoffPersistsDeliveryBeforeRetryingRecord(t *testing.
 	}
 	// New email arrived before the Inbox record could commit. Record the turn
 	// that went in, but leave the newer item unread and open.
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.Last = "101"
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	st.imu.Lock()
 	st.down = nil
 	st.imu.Unlock()
@@ -303,8 +332,8 @@ func TestInteractiveInboxFleetRechecksConversation(t *testing.T) {
 			d := newFleetDevs()
 			n := d.add("server", "Studio")
 			h.Service.devs = d
-			m, _ := h.Service.fleetMachine("server")
-			row := proto.Session{MachineID: m.ID, SessionID: "project", Cwd: m.assistantCwd(), Agent: "codex", Status: proto.StatusOffline}
+			m, _ := h.Service.fleetMachineByID("server", false)
+			row := proto.Session{MachineID: m.ID, SessionID: "project", Cwd: m.AssistantCwd(), Agent: "codex", Status: proto.StatusOffline}
 			if test.Change != nil {
 				test.Change(&row)
 			}

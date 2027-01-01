@@ -1,17 +1,18 @@
-# Computer control (Cua Driver / LCU)
+# Computer control (Cua Driver / LCU / Persona Native)
 
 The Persona assistant controls the user's Mac: view windows and screens, click, type, take screenshots. Implemented as the hub's **built-in `cua` extension** ([extensions.md](extensions.md)), **off by default**, then enabled **per machine** after the extension is on.
-There are two backends, selected by Control Backend in extension settings:
+There are three drivers plus Auto, selected by Control Backend in extension settings (default `cua`):
 
 | Backend | What it is | When to use it |
 | --- | --- | --- |
-| **Cua Driver** (default) | `cua-driver` from [trycua/cua](https://github.com/trycua/cua) (MIT, installed externally, not vendored) | Cua Driver is installed and has Accessibility and Screen Recording permission |
-| **LCU** | [amontlabs/lcu](https://github.com/amontlabs/lcu) ([lcu.amontlabs.com](https://lcu.amontlabs.com)). It doesn't implement input and screenshots itself; it exposes the Codex computer-use runtime in the official ChatGPT desktop app as stdio MCP (command `lcu`) | The official ChatGPT desktop app and LCU are already installed locally |
-| **Auto** | Uses LCU if LCU is installed and ChatGPT (or the Node recorded by the installer) is available, otherwise Cua Driver | Let each Mac choose for itself |
+| **Cua Driver** (`cua`, default) | `cua-driver` from [trycua/cua](https://github.com/trycua/cua) (MIT, installed externally, not vendored) | Cua Driver is installed and has Accessibility and Screen Recording permission |
+| **LCU** (`lcu`) | [amontlabs/lcu](https://github.com/amontlabs/lcu) ([lcu.amontlabs.com](https://lcu.amontlabs.com)). It doesn't implement input and screenshots itself; it exposes the Codex computer-use runtime in the official ChatGPT desktop app as stdio MCP (command `lcu`) | The official ChatGPT desktop app and LCU are already installed locally |
+| **Persona Native** (`persona_native`) | Persona's own first-party control kernel through the `Persona Input` helper: trimmed AX semantic tree with stable refs and revisions, single-writer HID lease with human preemption, and the bounded typed `ControlBatch` DSL | The Persona Input helper is installed and authorized on this Mac, or the owner explicitly wants the first-party kernel only |
+| **Auto** (`auto`) | Deterministic preference: Persona Native when its helper is available and the tool is served by it, otherwise LCU when LCU and ChatGPT are installed, otherwise Cua Driver | Let each Mac choose for itself |
 
-The assistant's tools remain `computer_state` / `computer_run`. LCU translates them into the runtime's `js` (`cua.getState()`, `cua.getApp(...)`). Confirmation doesn't use LCU's Claude / Codex approval UI; see "LCU confirmation" below.
+The assistant's tools remain `computer_state` / `computer_run`. LCU translates them into the runtime's `js` (`cua.getState()`, `cua.getApp(...)`). Persona Native serves semantic-tree reads (`computer.call` tool `tree`) and the typed batch DSL (`computer.call` tool `batch`). When `persona_native` is selected, structured `computer_run` `steps` are translated and validated by the hub into a bound `ControlBatch` and executed through `open_lease` / `tree` / `batch` / `release`; `run_script` and unsupported step fields remain refused fail-closed when `persona_native` is explicitly pinned. Confirmation doesn't use LCU's Claude / Codex approval UI; see "LCU confirmation" below.
 
-Click sounds and the Agent cursor only apply to Cua Driver. LCU has no separate daemon: the node starts its process on the first call and keeps it alive during the chat, preserving the runtime's "allow for this session" decisions.
+Click sounds and the Agent cursor only apply to Cua Driver. LCU has no separate daemon: the node starts its process on the first call and keeps it alive during the chat, preserving the runtime's "allow for this session" decisions. Persona Native uses the existing Persona Input helper socket family (`--control` connection, 0600 socket plus one-time token); it never replaces the legacy scroll or Phone Screen protocols.
 
 | Area | Issue | Status |
 | --- | --- | --- |
@@ -70,6 +71,70 @@ Installation uses `scripts/install.sh --runtime-only --yes` from the release pac
 
 The Agent path doesn't pass through the hub and is outside this extension's control.
 
+## Persona Native control backend (`persona_native`)
+
+The first-party control kernel is additive and optional (PR1 protocol, PR2 typed batch DSL and backend migration). A node advertises `persona_control_v1`, `persona_control_tree_v1`, `persona_hid_arbiter_v1`, `persona_batch_v1` and `persona_native_write_v2`; the hub selects `persona_native` only when the node announces the capabilities for the requested tool **and** the latest `computer.status` reports `persona_control.available = true`. Native structured writes require `persona_native_write_v2` so older `persona_batch_v1`-only nodes fail closed instead of acting on a fallback window. On macOS the node reports `available` only when the Persona Input helper bundle is present; per-call handshake, permission and refusal checks stay authoritative on the helper connection.
+
+- **Semantic tree** (`computer.call` tool `tree`): trimmed AX tree with stable refs, `revision` and added/removed/changed diffs. Protected apps are refused on both the hub and the node; any target carrying `pid` or `window_id`, whether or not `app` is also supplied, is resolved to its real owner through bounded, shell-free macOS lookups. When both `pid` and `window_id` are supplied both must resolve and agree; a supplied `app` must match the resolved display name or bundle identifier (case and whitespace normalized); unresolved, mismatched or protected targets are refused fail-closed with the supplied app, resolved display name and bundle identifier all checked.
+- **Structured writes** (`computer.call` tool `batch`): the hub translates supported assistant `run_steps` forms (`click`, `double_click`, `right_click`, `type_text` / `set_value`, `press_key`, `hotkey`, `scroll`, `focus`) into typed `ControlBatch` steps bound to positive lease, tree and approval revisions. Window-local `x`/`y` coordinates are translated from the target window origin and display scale reported by the native tree, and coordinates whose window origin or scale cannot be resolved fail closed (`coordinate_unmapped`). Fill actions carry an explicit closed `fill_mode`: `type_text` focuses the target ref and types, `set_value` replaces the target AX value (including an empty string) and fails closed when the value is not settable, and `secret` marks a one-time ticket fill so empty plain text never enters the secret branch. Native writes run the protected-screen check before approval and after the card, and the node rechecks the native screen snapshot before every batch write step; any protected prompt, System Settings window or frontmost protected app fails closed with `protected_app`. `observe: {}` performs a follow-up semantic tree read returned as `observation` (other observe options and `observe_diff` are refused on `persona_native`). `run_script`, unsupported fields, protected apps, secret references under explicit `persona_native` and missing capabilities fail closed; stable refusal codes (`ambiguous_target`, `human_preempted`, `protected_app`) are preserved.
+- **Ambiguity is preserved.** When an app has several processes, the macOS helper answers `code: "ambiguous_target"` with the candidate list in its reason (the same ambiguity rule as the Cua Driver window path above). The node never packages that refusal as a successful tree, and the hub surfaces the `ambiguous_target` code and reason to the model as an error. An explicitly pinned `persona_native` backend never silently falls back to another process, another backend, or reading a different app's tree; `auto` only falls back to `cua`/`lcu` for tools the native kernel does not serve or when the native capability is unavailable.
+- **Single-writer arbiter**: leases carry a monotonic `lease_epoch`, a per-App `approval_revision`, a `tree_revision` and a `human_epoch`. Physical human input preempts the lease within the 50 ms path, bumps `human_epoch`, cancels queued work and safely releases every Agent-held key/button the human is not physically holding. Reconnect never revives an old epoch; a stale epoch, approval revision, tree revision or target mismatch is refused.
+- **Human preemption and protected apps halt fail-closed**: a protected app can never receive a write lease or a batch, and any step observing a stale epoch/human preemption stops immediately with no replay.
+
+### Typed batch DSL (`ControlBatch`, `persona_batch_v1`)
+
+`proto.ControlBatch` is the stable primary contract for multi-step control. It is a typed, bounded DSL with **no QuickJS or arbitrary scripting runtime**: no loops, expressions, callbacks or code evaluation. Every batch is statically validated before any primitive executes:
+
+| Field / limit | Rule |
+| --- | --- |
+| `approval_revision`, `lease_epoch`, `tree_revision` | Required and `> 0` on every batch; the request envelope must agree with the batch, and the node re-checks them against the live lease before every step |
+| `steps` | 1..32 typed steps; duplicate step IDs rejected |
+| `total_timeout_ms` | 1..120000; the sum of explicit per-step timeouts may not exceed it |
+| Per-step `timeout_ms` | 0..60000 (0 uses remaining batch budget); `wait` and `recover` require `> 0` |
+| Unknown step kind or field mismatch | Rejected fail-closed (`invalid_request`) before any step runs |
+
+Step kinds:
+
+| Kind | Fields | Behavior |
+| --- | --- | --- |
+| `find` | `ref`, `query`, `role`, `title` (at least one) | Reads a fresh semantic tree and resolves exactly one element. Zero matches -> `element_not_found`; more than one -> `ambiguous_target` (fail-closed, never guesses). An optional `id` binds the resolved ref for later steps (`$<id>`) |
+| `act` | `action` with op `click`, `double_click`, `right_click`, `fill`, `press`, `scroll` or `focus` | Runs one bounded primitive through the arbiter (`BeginAction`/`EndAction`) and the helper. Required parameters are non-empty (ref or coordinates for pointer ops, ref for fill/focus, key for press, direction and amount 1..1000 for scroll). Raw `key_down`/`button_down` and other low-level ops are not accepted in a batch |
+| `wait` | `condition`, bounded `timeout_ms`, optional target | Polls the semantic tree until `element_exists`, `element_enabled`, `element_focused` or `tree_revision_changed`, or fails with `timeout` |
+| `assert` | `assertion`, target, optional `expected` | Checks `exists`, `absent`, `enabled`, `disabled`, `focused`, `unfocused`, `title_equals` or `title_contains`; failure is `assertion_failed` |
+| `recover` | `timeout_ms`, `fallback` | A bounded deterministic fallback step (kind `find`/`act`/`wait`/`assert`, never another `recover`) that runs at most once when the immediately preceding step fails. If the fallback succeeds the batch continues; if it fails the batch halts fail-closed |
+
+Every execution returns `PersonaControlResult.Batch` (`proto.ControlBatchReceipt`): per-step receipts with the executed step `index`, `id`, `kind`, `status` (`ok` / `failed` / `skipped`), stable error `code` and non-secret `reason`, `elapsed_ms`, and the last observed `tree_revision` and `lease_epoch`, plus the terminal `executed`, `halted`, epoch/revision and elapsed fields. On human preemption (`human_preempted` / `stale_lease_epoch`), a protected app (`protected_app`), a timeout or any helper refusal the batch halts immediately and remaining steps are recorded as `skipped` (`halted`); nothing replays.
+
+### Candidate skill distillation governance
+
+A successful batch trace may be distilled into a reusable `ControlBatchCandidate` (`proto.ControlBatchCandidate`) only through the explicit read-only contract:
+
+- **Opt-in and read-only**: `NewControlBatchCandidate` produces a redacted, read-only, unapproved candidate (`approval: "none"`); distillation never mutates the source batch or system state and never auto-applies a template.
+- **No raw secrets or credentials**: candidate batches must not carry raw secret/credential text. `fill` actions in a candidate must leave `text` empty (approved secrets arrive only through the existing zero-plaintext fill ticket at runtime), and credential-like markers in step fields are rejected.
+- **No protected-app targets**: the target app is required and must pass the node's protected-app predicate.
+- **Explicit human/owner approval before saving or promoting**: `ValidateForPromotion` and `Promote(approvedBy, approvalRevision, ...)` require a non-empty approver and a positive owner approval revision. Saving or promoting a reusable batch template without explicit owner approval is refused; there is no implicit or model-driven approval path.
+
+### Backend selection, migration and rollout fallback matrix
+
+Backend selection is pure and deterministic (`nodeproto.ResolveComputerCallBackendDecision`), shared by hub status/call/inspect paths:
+
+| Configured backend | Node/tool state | Behavior |
+| --- | --- | --- |
+| `cua` (default) | any | Unchanged: Cua Driver only, as before PR2 |
+| `lcu` | any | Unchanged: LCU only, as before PR2 |
+| `persona_native` | node announces the persona capabilities for the tool and `persona_control.available = true` | First-party kernel only (`tree` / `batch`; assistant `computer_run` structured steps are translated into a bound `batch` by the hub) |
+| `persona_native` | helper unavailable, capability missing, `run_script`, or any tool/method other than `tree` / `batch` | **Fail closed** with an actionable error (`persona_native_unavailable` / `persona_native_tool_unsupported`); never silently runs Cua Driver or LCU. `computer.inspect` is likewise refused instead of running Cua Driver |
+| `auto` | `persona_native` capable for the tool and available | Uses `persona_native` |
+| `auto` | native unavailable or tool not served by native | Graceful legacy fallback: LCU when detected/usable, otherwise Cua Driver/auto node choice; existing cua/lcu Macs and legacy `run_steps`/`run_script` are unchanged |
+
+**`auto` fallback boundary.** `auto` selects and falls back only on node capability bits (`persona_control_v1`, `persona_control_tree_v1`, `persona_batch_v1`), helper availability (`persona_control.available`), and whether the requested tool/method is served by the native kernel (an unknown or unserved method). Safety refusals are never fallback triggers: `human_preempted`, `protected_app`, and `ambiguous_target` always fail closed on every backend and never retry through `lcu` or `cua`.
+
+**Native target resolution and consistency.** The production node control service wires `resolveAppByPID` and `resolveAppByWindowID` through bounded, shell-free macOS lookups (`NSRunningApplication` via a fixed JXA argv call for a pid; CoreGraphics window metadata plus `NSRunningApplication` via a fixed JXA argv call for a window id). Any request carrying `pid` or `window_id`, even when `app` is also supplied, must resolve the real owner; when both `pid` and `window_id` are present both must resolve and agree, and a supplied `app` must match the resolved display name or bundle identifier (case and whitespace normalized). Non-positive, dead, missing, unresolved, mismatched or non-darwin targets are refused fail-closed for `open_lease`, `tree`, `act` and `batch`; the supplied `app`, resolved display name and resolved bundle identifier are all checked against the protected-app predicate before any read or write step executes. The hub native path delegates authoritative owner resolution to the node so Cua Driver is not required.
+
+Status reflects the same rules: explicit `persona_native` reports `backend: "persona_native"` with `persona_control.available` and an actionable note when unavailable; `auto` reports `persona_native` only when its helper is available and otherwise reports `lcu`/`cua`. When the Persona Input helper is available, `persona_native` reports `installed: true` and `ready: true` with a `persona_native` note even if Cua Driver is not installed. The node protocol version stays 2 with min 1; `persona_batch_v1` and `persona_native_write_v2` are optional and additive, and old nodes/hubs keep working through the existing cua/lcu path. Nodes without `persona_native_write_v2` never receive hub-translated native writes.
+
+**Rollout order and Windows.** PR1 introduced the control protocol, arbiter and semantic tree; PR2 adds the typed batch DSL, candidate governance and backend selection/migration; PR3 covers the remaining platform/Skydive integration. **Replacing native control on Windows remains gated behind Authenticode code signing and is PR4**: Windows keeps its existing desktop/VNC path until the signed helper and control backend ship, and no unsigned native control replacement is enabled on Windows by this PR.
+
 ## Integration (#1182)
 
 ### Capability discovery
@@ -123,12 +188,15 @@ The assistant's two tools (descriptions in `server/internal/prompts/mcp/computer
     Window stacking does not decide between processes: the other copy's windows were stacked over the user's.
   - Still more than one: nothing runs, and the result lists the candidates (pid, window_id, title, size, on the
     current Space) for the model to call again with `pid` or `window_id`, asking the user by the titles when unsure.
+    The `persona_native` backend preserves the macOS helper's `ambiguous_target` refusal with the same candidate list
+    and never silently falls back to another process or reads a wrong app's tree.
   - `computer_run`: the call's `app` with several processes is pinned to the chosen pid (not its window, so a dialog
     over it in that process is still found). A step that names such an app itself, or a script that does
     (`cua.getApp` takes no process), is refused with the candidates: a step's own app has Cua Driver choose again.
-  - `pid` / `window_id` are checked against the Mac (`list_windows`, `list_apps`) and stand for their app in per-app
-    approval and the protected-app checks. A pid of another app than the one named is an error, never a way around
-    them. LCU takes neither.
+  - `pid` / `window_id` are checked against the Mac (`list_windows`, `list_apps` for legacy Cua Driver paths; the
+    native node control service resolves them through bounded macOS lookups) and stand for their app in per-app
+    approval and the protected-app checks. A `pid` or `window_id` of another app than the one named, an unresolved
+    target, or a mismatched `pid`/`window_id` pair is an error, never a way around them. LCU takes neither.
   - The cost: one `list_windows` (about 75 ms on the Mac) per `computer_state` with an app, and per app a run's steps
     or script name.
 
@@ -767,7 +835,7 @@ Windows desktops" below).
     (#7842), a 3 Mbit/s cap steps down once, to 1.5×30, frames read one at a time or several together, and back to 2×60
     20.5 s after the cap lifts.
   - **The app** (`ScreenVideoTiers`, `ScreenVideoStream`, `ScreenVideoLink`): when the helper's `hello` lists `tiers`
-    with the display's points and pixels and this app has them (`ScreenTiers.appSupported`), the stream starts a policy
+    with the display's points and pixels, the stream starts a policy
     and sends its first tier as an `update` (`scale`, `fps`, `min_kbps`, `max_kbps`, `target_kbps`) once the first frame
     arrives: on `hello` the helper's capture hasn't really started, and ScreenCaptureKit drops a configuration change
     made then, so capture stayed at 60 fps (#7842). Every tier change waits the same way after `hello` and after
@@ -796,9 +864,8 @@ Windows desktops" below).
   signed in, shows its pictures in a layer over RFB's on the same display (`hello.rect`, else the display shown; RFB's layer is
   hidden meanwhile, so a picture of another shape leaves black, not a stale frame), and holds RFB's update requests while
   they show; the request held goes out when video stops, so RFB's picture catches up.
-  Video is chosen by default on a Mac that offers it (⋯ › Picture, kept per Mac; ⋯ › Quality appears only once the
-  helper's `hello.features` has `tiers` and the app has its side of them too, `ScreenTiers.appSupported`, since one
-  release carries both and before #6396's iPhone policy the choice would change nothing) and runs only while one display is
+  Video is chosen by default on a Mac that offers it (⋯ › Picture, kept per Mac; ⋯ › Quality appears once the
+  helper's `hello.features` has `tiers`, `ScreenTiers.offered(helperHasTiers:)`) and runs only while one display is
   shown: the Mac's only one, or one picked from several the node numbered; all of several displays at once stay RFB.
   It pauses while Picture in Picture shows the screen or the app is in the background (RFB carries the picture then).
   When VNC shows instead, a line under the bars says why in plain words: the video stopped, the Mac is locked, the
@@ -974,8 +1041,8 @@ hub's relays and the node's direct routes; the iPhone's side comes next.
 - **The iPhone** (`apple/Modules/ScreenShare/ScreenLinkRoutes.swift`): on since the acceptance before real devices passed
   (a simulator on a real hub and a Mac on the same LAN: the direct route within a second, back on the relay 2.6 s after
   it went silent and 1.1 s after it broke, direct again 39 s after it recovered, every typed byte once). Still to check
-  on a real iPhone: the Tailscale route, the local network question, and Wi-Fi to cellular. `ScreenRoutes.releaseEnabled`
-  false turns it off in the next build; the hub's `screen_link_off` keeps every live screen on its relays at once.
+  on a real iPhone: the Tailscale route, the local network question, and Wi-Fi to cellular. The hub's `screen_link_off`
+  keeps every live screen on its relays at once.
   **Settings › This Device › Live Screen** (`LiveScreenSettingsView`, shown when a computer offers its live screen)
   has one switch, "Choose the Fastest Route Automatically", on by default; turned off, the
   phone asks for no session (everything through the hub, as before) and live sessions move back to their relays at
@@ -1032,9 +1099,8 @@ On a direct route (same network or Tailscale), the live screen's video can ride 
 connection, so a lost packet delays only the frame it belongs to, usually by no round trip, and never slows the stream
 by itself ([#7873](https://github.com/nwverse/persona/issues/7873) has the design and the shaped-link numbers it rests
 on). The node's end is `internal/modules/screen-share/screenlink` (`udp.go`, `udp_wire.go`, `rs.go`); the shared cases are
-`spec/fixtures/screen-udp`. In place: the node's side, offered in `paths` as `"udp": 1`, and the iPhone's, on in
-release builds since the live check against a real Mac (`ScreenRoutes.udpReleaseEnabled` turns it off again; a DEBUG
-build launched with -showScreenUDP has it either way). No setting of its own: the Settings switch for direct routes
+`spec/fixtures/screen-udp`. In place: the node's side, offered in `paths` as `"udp": 1`, and the iPhone's, shipped on
+for direct routes (`ScreenRoutes.udpEnabled`). No setting of its own: the Settings switch for direct routes
 covers it.
 
 - **What rides it**: only the video channel's bytes from the node to the phone, plus the phone's acknowledgements,
@@ -1147,7 +1213,7 @@ scrolling stays on RFB's notches.
   (CGMomentumScrollPhase: 0 none, 1 begin, 2 continue, 3 end), three reserved bytes, then dy and dx as `f32` Mac points
   (> 0 shows what is above or to the left, as the RFB wheel's up and CGEvent's axes). Another version is refused, never
   guessed at. The node hands the helper the same 16 bytes.
-- **The node** (`internal/modules/screen-share/nodescreen/rfbinput.go`, `node/inputhelper.go`): on a Mac every paired 5900 stream (after the login observer)
+- **The node** (`internal/modules/screen-share/nodescreen/rfbinput.go`, `node/machineops/inputhelper`): on a Mac every paired 5900 stream (after the login observer)
   is read on the phone's side.
   - **The handshake** is followed as the bytes go by. With types 1, 2 and 30, macOS's Screen Sharing speaks plain RFB
     after the login (type 30's key length comes from Screen Sharing's own bytes). With Apple's other types (33, 35, 36)

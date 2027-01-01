@@ -35,6 +35,8 @@ type UILabs struct {
 	SideWorkspace     LabChoice `json:"side_workspace"`
 	SessionInsights   LabChoice `json:"session_insights"`
 	SelectionMenu     LabChoice `json:"selection_menu"`
+	// ExtensionConversation controls the discussion entry on supported extension pages.
+	ExtensionConversation LabChoice `json:"extension_conversation"`
 	// HideLeaderViewBar hides the pinned Focused/Full log switch bar in direction (leader) conversations while
 	// keeping the default Focused view and the inline fold summary rows (#33228).
 	HideLeaderViewBar LabChoice `json:"hide_leader_view_bar"`
@@ -42,23 +44,26 @@ type UILabs struct {
 	// derived work popover. Unset and explicit true keep the historical click-to-popover behavior; explicit false
 	// navigates only and leaves the count entry as the popover's keyboard-accessible opener.
 	SidebarDerivedClickPopover LabChoice `json:"sidebar_derived_click_popover"`
+	// MainTrayExcludeDirections hides tasks owned by resident directions from the main conversation's non-Needs-you
+	// task trays (display-only; escalated Needs-you owner decisions and each direction's own tray stay intact).
+	MainTrayExcludeDirections LabChoice `json:"main_tray_exclude_directions"`
 }
 
 // LabExpectations contains the optional compare-and-swap values for a partial assistant settings update.
 type LabExpectations struct {
 	ExpectedUILabs                 map[string]*bool `json:"expected_ui_labs"`
-	ExpectedWorkGuide              *bool            `json:"expected_work_guide"`
-	ExpectedAgentsHighlights       *bool            `json:"expected_agents_highlights"`
-	ExpectedTimelineHighlights     *bool            `json:"expected_timeline_highlights"`
-	ExpectedReadableWorkRows       *bool            `json:"expected_readable_work_rows"`
-	ExpectedCheckpointRewind       *bool            `json:"expected_workspace_checkpoint_rewind"`
-	ExpectedCollaborationRoles     *bool            `json:"expected_collaboration_roles"`
-	ExpectedCoveredByTask          *bool            `json:"expected_covered_by_task"`
+	ExpectedWorkGuide              LabChoice        `json:"expected_work_guide"`
+	ExpectedAgentsHighlights       LabChoice        `json:"expected_agents_highlights"`
+	ExpectedTimelineHighlights     LabChoice        `json:"expected_timeline_highlights"`
+	ExpectedReadableWorkRows       LabChoice        `json:"expected_readable_work_rows"`
+	ExpectedCheckpointRewind       LabChoice        `json:"expected_workspace_checkpoint_rewind"`
+	ExpectedCollaborationRoles     LabChoice        `json:"expected_collaboration_roles"`
+	ExpectedCoveredByTask          LabChoice        `json:"expected_covered_by_task"`
 	ExpectedVisualAnswersDensity   *string          `json:"expected_visual_answers_density"`
-	ExpectedIntelligentUIV1        *bool            `json:"expected_intelligent_ui_v1"`
-	ExpectedVisualAnswersLane2B    *bool            `json:"expected_visual_answers_lane2b"`
-	ExpectedWorktreeBuildCache     *bool            `json:"expected_worktree_build_cache"`
-	ExpectedHealthStrengthAtlas    *bool            `json:"expected_health_strength_atlas"`
-	ExpectedSidebarDerivedNav      *bool            `json:"expected_sidebar_derived_nav"`
-	ExpectedSwitchReferenceHandoff *bool            `json:"expected_switch_reference_handoff"`
+	ExpectedIntelligentUIV1        LabChoice        `json:"expected_intelligent_ui_v1"`
+	ExpectedVisualAnswersLane2B    LabChoice        `json:"expected_visual_answers_lane2b"`
+	ExpectedWorktreeBuildCache     LabChoice        `json:"expected_worktree_build_cache"`
+	ExpectedHealthStrengthAtlas    LabChoice        `json:"expected_health_strength_atlas"`
+	ExpectedSidebarDerivedNav      LabChoice        `json:"expected_sidebar_derived_nav"`
+	ExpectedSwitchReferenceHandoff LabChoice        `json:"expected_switch_reference_handoff"`
 }

@@ -6,7 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -33,7 +36,7 @@ func TestRuntimeSupervisorHandoffWakesImmediately(t *testing.T) {
 			c.Status, c.State = proto.StatusWorking, proto.StateWorking
 			f.setSessions(c.MachineID, c)
 			s.noReportHold = false
-			s.signal(superviseSignal{Todo: task.ID, Kind: sigReport, Report: upReportBlocked,
+			s.signal(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked,
 				Key: "prior-blocker", At: now, NotBefore: now.Add(time.Minute)})
 			raw, err := json.Marshal(map[string]any{
 				"kind": "progress", "text": "The handoff is ready.", "phase": "waiting",
@@ -47,13 +50,13 @@ func TestRuntimeSupervisorHandoffWakesImmediately(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := todoNow(s, task.ID)
-			if got.WaitState != nil || got.Supervision.parking() != nil {
+			if got.WaitState != nil || got.Supervision.Parking() != nil {
 				t.Fatal("supervisor handoff was left in an external wait")
 			}
 			s.supervise.mu.Lock()
-			g := s.supervise.pending[task.ID+"|"+sigReport+":"+upReportBlocked]
+			g := s.supervise.pending[supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Machine: c.MachineID, Session: c.SessionID}.ID()]
 			s.supervise.mu.Unlock()
-			if g.Report != upReportBlocked || !g.immediate() || !g.NotBefore.IsZero() || !strings.Contains(g.Detail, tc.reason) {
+			if g.Report != supervisequeue.UpReportBlocked || !relay.SignalClass(g).AtOnce() || !g.NotBefore.IsZero() || !strings.Contains(g.Detail, tc.reason) {
 				t.Fatalf("no immediate actionable supervisor report: %+v", g)
 			}
 			to := s.routeTo(t.Context(), s.settings(t.Context()), g, func(string) bool { return true })
@@ -87,20 +90,20 @@ func TestDoneWithUnobservedExternalWaitWakesSupervisor(t *testing.T) {
 				t.Fatal(err)
 			}
 			cur := todoNow(s, task.ID)
-			if cur.Phase != assistantwire.TaskPhaseDone || cur.WaitState != nil || cur.runtimeBlock != nil {
-				t.Fatalf("done report entered a wait: phase=%s wait=%+v block=%+v", cur.Phase, cur.WaitState, cur.runtimeBlock)
+			if cur.Phase != assistantwire.TaskPhaseDone || cur.WaitState != nil || cur.RuntimeBlock != nil {
+				t.Fatalf("done report entered a wait: phase=%s wait=%+v block=%+v", cur.Phase, cur.WaitState, cur.RuntimeBlock)
 			}
 
 			f.setItems(turnPage("done-turn", result, true)...)
 			agentTurn(s, f, proto.StatusDone, result, 0)
 			waitFor(t, "review signal", func() bool { return pendingReviewSignal(s, task.ID) })
 			cur = todoNow(s, task.ID)
-			if cur.Supervision.state(cur) != reviewPending || cur.Supervision.parking() != nil {
+			if cur.Supervision.StateOf(cur) != todobook.ReviewPending || cur.Supervision.Parking() != nil {
 				t.Fatalf("expected supervisor review after stop, got %+v", cur.Supervision)
 			}
 			releaseDigest(s)
 			waitFor(t, "review with the done report", func() bool {
-				msg := strings.Join(supervisionTo(f, task.Supervision.Supervisor, sigReview), "\n")
+				msg := strings.Join(supervisionTo(f, task.Supervision.Supervisor, supervisequeue.SigReview), "\n")
 				return strings.Contains(msg, "review+report") && strings.Contains(msg, result) &&
 					strings.Contains(msg, ref) && strings.Contains(msg, reason)
 			})
@@ -150,7 +153,7 @@ func TestDoneWithUnobservedExternalWaitCannotBackfillPark(t *testing.T) {
 	if _, ok := runtimeCloseoutPark(got, now); !ok {
 		t.Fatal("expected the timer-only progress wait to qualify for parking")
 	}
-	s.noteProgress(t.Context(), task.ID, TaskProgress{Kind: upReportDone, At: now})
+	s.noteProgress(t.Context(), task.ID, TaskProgress{Kind: supervisequeue.UpReportDone, At: now})
 	got = todoNow(s, task.ID)
 	if park, ok := runtimeCloseoutPark(got, now); ok {
 		t.Fatalf("legacy done report qualified for parking: %+v", park)
@@ -216,7 +219,7 @@ func TestRuntimeExternalWaitDeliversParkedDue(t *testing.T) {
 			if tc.legacy {
 				s.todos.mu.Lock()
 				row := s.todos.todos[task.ID]
-				row.Phase, row.WaitState, row.runtimeAt = assistantwire.TaskPhaseWaiting, &wait, at
+				row.Phase, row.WaitState, row.RuntimeAt = assistantwire.TaskPhaseWaiting, &wait, at
 				s.todos.mu.Unlock()
 			} else {
 				c.UpdatedAt = now.Add(time.Minute)
@@ -236,7 +239,7 @@ func TestRuntimeExternalWaitDeliversParkedDue(t *testing.T) {
 				}
 			}
 			current, _ := s.backfillCloseout(t.Context(), todoNow(s, task.ID), machineSessions{"box": {list: []proto.Session{c}}}, now.Add(2*time.Minute))
-			p := current.Supervision.parking()
+			p := current.Supervision.Parking()
 			if p == nil || !p.Until.Equal(deadline) {
 				t.Fatalf("unobserved wait did not enter deadline supervision: %+v", p)
 			}
@@ -244,7 +247,7 @@ func TestRuntimeExternalWaitDeliversParkedDue(t *testing.T) {
 				t.Fatalf("early wake: %+v", g)
 			}
 			due := watchSignals(current, nil, deadline)
-			if len(due) != 1 || due[0].Kind != sigParkedDue {
+			if len(due) != 1 || due[0].Kind != supervisequeue.SigParkedDue {
 				t.Fatalf("missing parked_due at deadline: %+v", due)
 			}
 			entry, ok := s.digestEntry(t.Context(), due[0], "")
@@ -306,10 +309,8 @@ func TestStoppedReportedBlockReachesDirectionSupervisor(t *testing.T) {
 			if _, err := s.reportToSupervisor(ctx, c.MachineID, c.SessionID, raw, at); err != nil {
 				t.Fatal(err)
 			}
-			s.supervise.mu.Lock()
-			report := s.supervise.pending[task.ID+"|"+sigReport+":"+upReportBlocked]
-			s.supervise.mu.Unlock()
-			if report.Report != upReportBlocked || report.NotBefore.IsZero() != tc.immediate {
+			report, _ := pendingSuperviseSignal(s, task.ID, supervisequeue.SigReport+":"+supervisequeue.UpReportBlocked)
+			if report.Report != supervisequeue.UpReportBlocked || report.NotBefore.IsZero() != tc.immediate {
 				t.Fatalf("blocked report was not queued with the expected hold: %+v", report)
 			}
 			if to := s.routeTo(ctx, s.settings(ctx), report, func(string) bool { return true }); to != "direction1" {
@@ -337,7 +338,7 @@ func TestStoppedReportedBlockReachesDirectionSupervisor(t *testing.T) {
 				t.Fatalf("premature recheck: %+v", early)
 			}
 			got := watchSignals(cur, []proto.Session{c}, deadline)
-			if len(got) != 1 || got[0].Kind != sigStalled || got[0].Detail != reason || !got[0].immediate() ||
+			if len(got) != 1 || got[0].Kind != supervisequeue.SigStalled || got[0].Detail != reason || !relay.SignalClass(got[0]).AtOnce() ||
 				!supervisionSignalAllowed(supervisionModeOutcomes, got[0]) {
 				t.Fatalf("missing actionable stalled signal: %+v", got)
 			}
@@ -352,7 +353,7 @@ func TestStoppedReportedBlockReachesDirectionSupervisor(t *testing.T) {
 			if len(repeat) != 1 || repeat[0].Key != got[0].Key {
 				t.Fatalf("unstable deadline signal: %+v", repeat)
 			}
-			s.taskRuntimeWorking(ctx, cur, deadline.Add(time.Minute))
+			s.taskRuntimeWorking(ctx, cur, deadline.Add(time.Minute), time.Time{}, false)
 			if _, ok := s.digestEntry(ctx, got[0], ""); ok {
 				t.Fatal("the old block was still deliverable after work resumed")
 			}
@@ -361,7 +362,7 @@ func TestStoppedReportedBlockReachesDirectionSupervisor(t *testing.T) {
 }
 
 func TestUnobservedTicketDeadlineWakesSupervisor(t *testing.T) {
-	for _, kind := range []string{upReportProgress, upReportBlocked} {
+	for _, kind := range []string{supervisequeue.UpReportProgress, supervisequeue.UpReportBlocked} {
 		t.Run(kind, func(t *testing.T) {
 			s, f, task, c, at := runtimeWaitFixture(t)
 			deadline := at.Add(5 * time.Minute)
@@ -376,7 +377,7 @@ func TestUnobservedTicketDeadlineWakesSupervisor(t *testing.T) {
 			c.Status, c.State, c.UpdatedAt = proto.StatusDone, proto.StateIdle, at.Add(2*time.Minute)
 			f.setSessions(c.MachineID, c)
 			cur, _ := s.backfillCloseout(t.Context(), todoNow(s, task.ID), machineSessions{c.MachineID: {list: []proto.Session{c}}}, c.UpdatedAt)
-			if p := cur.Supervision.parking(); p == nil || !p.Until.Equal(deadline) || p.WaitingOn != parkExternalEvent {
+			if p := cur.Supervision.Parking(); p == nil || !p.Until.Equal(deadline) || p.WaitingOn != todobook.ParkExternalEvent {
 				t.Fatalf("unobserved ticket lost its timed recheck: %+v", p)
 			}
 			g, ok := parkedDueSignal(cur, deadline)

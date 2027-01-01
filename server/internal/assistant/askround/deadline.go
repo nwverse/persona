@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround/askroundwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 const (
@@ -137,7 +138,7 @@ func KeepDecision(ix *proto.Interaction, a DeadlineArgs, d Deadline) {
 // DeadlineOf reads back the deadline stored on an ask_user interaction.
 func DeadlineOf(ix proto.Interaction) (Deadline, bool) {
 	var a DeadlineArgs
-	if ix.ToolName != "ask_user" || json.Unmarshal(ix.ToolInput, &a) != nil || a.Deadline == "" || !a.Reversible.Known() {
+	if !toolcaps.ForQuestion(ix.ToolName).Ask() || json.Unmarshal(ix.ToolInput, &a) != nil || a.Deadline == "" || !a.Reversible.Known() {
 		return Deadline{}, false
 	}
 	at, err := time.Parse(time.RFC3339Nano, a.Deadline)
@@ -204,6 +205,33 @@ func CardDeadlineText(l i18n.Lang, loc *time.Location, deadline time.Time, rever
 		return i18n.T(l, "assistant-reports.deadline_grant", args)
 	}
 	return i18n.T(l, "assistant-reports.deadline_grant_overdue", args)
+}
+
+// DecisionDeadlineText is CardDeadlineText for a task's or an outside decision. Manual: only the owner can carry the
+// recommendation out, in the Agent's terminal. Waits: the owner keeps decisions like it waiting
+// (assistant.direction_decisions_wait), so one that would be taken at its deadline is only reminded there. Handled: when
+// its deadline was handled without a default (zero: not yet). Nothing is taken at it any more, whatever the setting is
+// now, as DecisionDeadline says of the same decision.
+func DecisionDeadlineText(l i18n.Lang, loc *time.Location, deadline, handled, now time.Time, manual, reversible, grants, waits bool) string {
+	key := "assistant-reports.deadline_waiting"
+	switch {
+	case deadline.IsZero():
+		return ""
+	case manual:
+		key = "assistant-reports.deadline_manual_resume"
+	case !reversible || grants:
+		return CardDeadlineText(l, loc, deadline, reversible, grants, now)
+	case !handled.IsZero() && handled.Before(deadline):
+		return i18n.T(l, "assistant-reports.decision_never_default")
+	case !handled.IsZero() && !waits:
+		return i18n.T(l, "assistant-reports.deadline_handled", i18n.Args{"when": deadline.In(loc).Format("01-02 15:04")})
+	case !waits:
+		return CardDeadlineText(l, loc, deadline, reversible, grants, now)
+	}
+	if !now.Before(deadline) {
+		key += "_overdue"
+	}
+	return i18n.T(l, key, i18n.Args{"when": deadline.In(loc).Format("01-02 15:04")})
 }
 
 // DeadlineText is the card/push line for a deadline; empty without one.

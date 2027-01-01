@@ -305,10 +305,10 @@ registerHooks({
           const s = globalThis.__wave28c;
           export const fileIo = {
             OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4, READ_ONLY: 8 },
-            statSync() { return { size: 0 }; },
-            mkdirSync() {},
-            listFileSync() { return []; },
-            openSync() { return { fd: 42 }; },
+            async stat() { return { size: 0 }; },
+            async mkdir() {},
+            async listFile() { return []; },
+            async open() { return { fd: 42 }; },
             writeSync(_fd, buf) { s.recWriteSyncCalls++; return buf.byteLength || buf.length || 0; },
             async write(_fd, buf) {
               if (s.recWriteGate) await s.recWriteGate;
@@ -617,6 +617,12 @@ test('TranscriptSnapshotWorker offloads boundedTranscriptCache via taskpool with
   const encoded = await packTranscriptSnapshot(snap);
   assert.equal(sdkState.taskpoolExecutions, 1);
   assert.equal(JSON.parse(encoded).history, 'h-taskpool');
+  const both = await packTranscriptSnapshot(snap, true);
+  assert.equal(both.local, encoded);
+  assert.equal(both.itemsJson, JSON.stringify(snap.items));
+  const overtaken = await packTranscriptSnapshot({...snap, covered: 0}, true);
+  assert.equal(overtaken.itemsJson, undefined);
+  assert.equal(sdkState.taskpoolExecutions, 3, 'only one task for both caches per publication');
 
   // Safe fallback if taskpool throws
   sdkState.taskpoolFail = true;

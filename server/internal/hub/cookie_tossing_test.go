@@ -13,12 +13,13 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 func TestAdminCookieTossingAndPrefixHardening(t *testing.T) {
 	t.Run("https_login_writes_only_host_prefix_cookie", func(t *testing.T) {
 		h, _, mux := adminTestHub(t)
-		setAdmin(h, AdminConfig{Access: accessAny})
+		setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 		local := &adminClient{t: t, h: mux, remote: ip4(192, 168, 1, 20) + ":5000", tls: true}
 		code, st, w := local.do("POST", "/api/v1/admin/setup", `{"password":"a good password"}`)
 		if code != http.StatusOK || st["logged_in"] != true {
@@ -36,7 +37,7 @@ func TestAdminCookieTossingAndPrefixHardening(t *testing.T) {
 
 	t.Run("https_host_session_resists_tossed_legacy_and_rejects_duplicate_host_cookies", func(t *testing.T) {
 		h, _, mux := adminTestHub(t)
-		setAdmin(h, AdminConfig{Access: accessAny})
+		setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 		local := &adminClient{t: t, h: mux, remote: ip4(192, 168, 1, 20) + ":5000", tls: true}
 		code, _, w := local.do("POST", "/api/v1/admin/setup", `{"password":"a good password"}`)
 		if code != http.StatusOK {
@@ -153,7 +154,7 @@ func TestAdminCookieTossingAndPrefixHardening(t *testing.T) {
 
 	t.Run("https_legacy_migration_and_duplicate_rejection_and_logout", func(t *testing.T) {
 		h, store, mux := adminTestHub(t)
-		setAdmin(h, AdminConfig{Access: accessAny})
+		setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 		local := &adminClient{t: t, h: mux, remote: ip4(192, 168, 1, 20) + ":5000", tls: true}
 		code, _, w := local.do("POST", "/api/v1/admin/setup", `{"password":"a good password"}`)
 		if code != http.StatusOK {
@@ -217,8 +218,8 @@ func TestAdminCookieTossingAndPrefixHardening(t *testing.T) {
 		}
 		for name, wantPath := range map[string]string{
 			"__Host-persona_admin": "/",
-			legacyTLS:              adminCookiePath,
-			oldestTLS:              adminCookiePath,
+			legacyTLS:              httpauth.AdminCookiePath,
+			oldestTLS:              httpauth.AdminCookiePath,
 		} {
 			ck := cleared[name]
 			if ck == nil || ck.MaxAge >= 0 || ck.Path != wantPath || !ck.Secure || !ck.HttpOnly || ck.SameSite != http.SameSiteStrictMode || ck.Domain != "" {
@@ -239,7 +240,7 @@ func TestAdminCookieTossingAndPrefixHardening(t *testing.T) {
 			t.Fatalf("plain HTTP setup must emit only canonical cookie, got %d: %+v", len(cookies), cookies)
 		}
 		ck := cookies[0]
-		if ck.Name != "persona_admin" || ck.Path != adminCookiePath || ck.Domain != "" || ck.Secure || !ck.HttpOnly || ck.SameSite != http.SameSiteStrictMode {
+		if ck.Name != "persona_admin" || ck.Path != httpauth.AdminCookiePath || ck.Domain != "" || ck.Secure || !ck.HttpOnly || ck.SameSite != http.SameSiteStrictMode {
 			t.Fatalf("unexpected plain HTTP admin cookie: %+v", ck)
 		}
 		validVal := ck.Value
@@ -295,7 +296,7 @@ func TestAdminCookieTossingAndPrefixHardening(t *testing.T) {
 		}
 		for _, name := range []string{"persona_admin", legacyPlain} {
 			c := cleared[name]
-			if c == nil || c.MaxAge >= 0 || c.Path != adminCookiePath || c.Secure || !c.HttpOnly || c.SameSite != http.SameSiteStrictMode {
+			if c == nil || c.MaxAge >= 0 || c.Path != httpauth.AdminCookiePath || c.Secure || !c.HttpOnly || c.SameSite != http.SameSiteStrictMode {
 				t.Fatalf("plain HTTP logout did not clear %s: %+v", name, c)
 			}
 		}
@@ -306,9 +307,9 @@ func TestWebShellCookieTossingAndPrefixHardening(t *testing.T) {
 	builtinFS := fstest.MapFS{
 		"index.html": {Data: []byte(`<html><base href="/" />BUILTIN</html>`)},
 	}
-	builtin := webFrom(t.TempDir(), builtinFS)
+	builtin := testWebApp(t.TempDir(), builtinFS)
 
-	makeShell := func(ext, id, marker string) *cachedWebShell {
+	makeShell := func(ext, id, marker string) *httpauth.CachedWebShell {
 		t.Helper()
 		bundle := extwire.WebShellBundle{
 			Extension:     ext,
@@ -320,7 +321,7 @@ func TestWebShellCookieTossingAndPrefixHardening(t *testing.T) {
 			},
 		}
 		bundle.Digest = extension.WebShellDigest(bundle.Files)
-		sh, err := buildCachedWebShell("", "assistant", bundle, bundle.Item)
+		sh, err := httpauth.BuildCachedWebShell("", "assistant", bundle, bundle.Item)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -330,7 +331,7 @@ func TestWebShellCookieTossingAndPrefixHardening(t *testing.T) {
 	focusShell := makeShell("focus-ui", "focus-4layer", "CUSTOM_FOCUS")
 	otherShell := makeShell("other-ui", "other-shell", "CUSTOM_OTHER")
 
-	h := webWithShells(builtin, func(_ context.Context, ext, id string) (*cachedWebShell, bool) {
+	h := httpauth.WebWithShells(builtin, gzipWanted, func(_ context.Context, ext, id string) (*httpauth.CachedWebShell, bool) {
 		switch ext + "/" + id {
 		case "focus-ui/focus-4layer":
 			return focusShell, true
@@ -373,8 +374,8 @@ func TestWebShellCookieTossingAndPrefixHardening(t *testing.T) {
 					"persona_web_shell=other-ui/other-shell; persona_web_shell=focus-ui/focus-4layer",
 				} {
 					w := serve(v.url, v.headers, hdr)
-					if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "BUILTIN") || w.Header().Get(webShellHeader) != "" {
-						t.Fatalf("HTTPS must ignore unprefixed cookie %q, got %d header=%q body=%q", hdr, w.Code, w.Header().Get(webShellHeader), w.Body.String())
+					if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "BUILTIN") || w.Header().Get(httpauth.WebShellHeader) != "" {
+						t.Fatalf("HTTPS must ignore unprefixed cookie %q, got %d header=%q body=%q", hdr, w.Code, w.Header().Get(httpauth.WebShellHeader), w.Body.String())
 					}
 				}
 
@@ -387,8 +388,8 @@ func TestWebShellCookieTossingAndPrefixHardening(t *testing.T) {
 					"persona_web_shell=other-ui/other-shell; persona_web_shell=other-ui/other-shell; __Host-persona_web_shell=focus-ui/focus-4layer",
 				} {
 					w := serve(v.url, v.headers, hdr)
-					if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "CUSTOM_FOCUS") || w.Header().Get(webShellHeader) != "focus-ui/focus-4layer" {
-						t.Fatalf("HTTPS __Host- shell with %q failed: %d header=%q body=%q", hdr, w.Code, w.Header().Get(webShellHeader), w.Body.String())
+					if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "CUSTOM_FOCUS") || w.Header().Get(httpauth.WebShellHeader) != "focus-ui/focus-4layer" {
+						t.Fatalf("HTTPS __Host- shell with %q failed: %d header=%q body=%q", hdr, w.Code, w.Header().Get(httpauth.WebShellHeader), w.Body.String())
 					}
 				}
 
@@ -399,8 +400,8 @@ func TestWebShellCookieTossingAndPrefixHardening(t *testing.T) {
 					"__Host-persona_web_shell=focus-ui/focus-4layer; __Host-persona_web_shell=focus-ui/focus-4layer",
 				} {
 					w := serve(v.url, v.headers, hdr)
-					if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "BUILTIN") || w.Header().Get(webShellHeader) != "" {
-						t.Fatalf("HTTPS duplicate __Host- cookie %q must fall back to builtin, got %d header=%q", hdr, w.Code, w.Header().Get(webShellHeader))
+					if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "BUILTIN") || w.Header().Get(httpauth.WebShellHeader) != "" {
+						t.Fatalf("HTTPS duplicate __Host- cookie %q must fall back to builtin, got %d header=%q", hdr, w.Code, w.Header().Get(httpauth.WebShellHeader))
 					}
 				}
 			})
@@ -420,9 +421,9 @@ func TestWebShellCookieTossingAndPrefixHardening(t *testing.T) {
 			switch {
 			case ck.Name == "__Host-persona_web_shell" && ck.Path == "/":
 				sawHost = true
-			case ck.Name == webShellCookie && ck.Path == "/persona/":
+			case ck.Name == httpauth.WebShellCookie && ck.Path == "/persona/":
 				sawLegacyPrefixed = true
-			case ck.Name == webShellCookie && ck.Path == "/":
+			case ck.Name == httpauth.WebShellCookie && ck.Path == "/":
 				sawLegacyRoot = true
 			}
 		}
@@ -435,8 +436,8 @@ func TestWebShellCookieTossingAndPrefixHardening(t *testing.T) {
 	t.Run("plain_http_works_and_rejects_duplicate_cookies_in_either_order", func(t *testing.T) {
 		// Single cookie works over plain HTTP (LAN / localhost).
 		w := serve("http://127.0.0.1:18660/overview", nil, "persona_web_shell=focus-ui/focus-4layer")
-		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "CUSTOM_FOCUS") || w.Header().Get(webShellHeader) != "focus-ui/focus-4layer" {
-			t.Fatalf("plain HTTP single cookie failed: %d header=%q", w.Code, w.Header().Get(webShellHeader))
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "CUSTOM_FOCUS") || w.Header().Get(httpauth.WebShellHeader) != "focus-ui/focus-4layer" {
+			t.Fatalf("plain HTTP single cookie failed: %d header=%q", w.Code, w.Header().Get(httpauth.WebShellHeader))
 		}
 
 		// Duplicate same-name cookies in either order (same header or separate Cookie headers) fall back to built-in UI.
@@ -446,8 +447,8 @@ func TestWebShellCookieTossingAndPrefixHardening(t *testing.T) {
 			"persona_web_shell=focus-ui/focus-4layer; persona_web_shell=focus-ui/focus-4layer",
 		} {
 			w := serve("http://127.0.0.1:18660/overview", nil, hdr)
-			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "BUILTIN") || w.Header().Get(webShellHeader) != "" {
-				t.Fatalf("plain HTTP duplicate cookie %q must fall back to builtin, got %d header=%q", hdr, w.Code, w.Header().Get(webShellHeader))
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "BUILTIN") || w.Header().Get(httpauth.WebShellHeader) != "" {
+				t.Fatalf("plain HTTP duplicate cookie %q must fall back to builtin, got %d header=%q", hdr, w.Code, w.Header().Get(httpauth.WebShellHeader))
 			}
 		}
 		multiReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18660/overview", nil)
@@ -455,14 +456,14 @@ func TestWebShellCookieTossingAndPrefixHardening(t *testing.T) {
 		multiReq.Header.Add("Cookie", "persona_web_shell=other-ui/other-shell")
 		multiRec := httptest.NewRecorder()
 		h.ServeHTTP(multiRec, multiReq)
-		if multiRec.Code != http.StatusOK || !strings.Contains(multiRec.Body.String(), "BUILTIN") || multiRec.Header().Get(webShellHeader) != "" {
-			t.Fatalf("plain HTTP duplicate across Cookie headers must fall back to builtin, got %d header=%q", multiRec.Code, multiRec.Header().Get(webShellHeader))
+		if multiRec.Code != http.StatusOK || !strings.Contains(multiRec.Body.String(), "BUILTIN") || multiRec.Header().Get(httpauth.WebShellHeader) != "" {
+			t.Fatalf("plain HTTP duplicate across Cookie headers must fall back to builtin, got %d header=%q", multiRec.Code, multiRec.Header().Get(httpauth.WebShellHeader))
 		}
 
 		// Plain HTTP escape hatch clears only the scoped plain cookie without Secure.
 		w = serve("http://127.0.0.1:18660/overview?shell=builtin", map[string]string{"X-Forwarded-Prefix": "/persona"}, "persona_web_shell=focus-ui/focus-4layer")
 		cookies := w.Result().Cookies()
-		if len(cookies) != 1 || cookies[0].Name != webShellCookie || cookies[0].Path != "/persona/" || cookies[0].Secure || cookies[0].MaxAge >= 0 {
+		if len(cookies) != 1 || cookies[0].Name != httpauth.WebShellCookie || cookies[0].Path != "/persona/" || cookies[0].Secure || cookies[0].MaxAge >= 0 {
 			t.Fatalf("plain HTTP escape hatch unexpected cookies: %+v", cookies)
 		}
 	})

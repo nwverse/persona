@@ -11,6 +11,7 @@ import (
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const (
@@ -91,16 +92,16 @@ func earliestTime(a, b time.Time) time.Time {
 	return b
 }
 
-func pendingWatchesFlag(v bool) *bool {
-	return &v
+func pendingWatchesFlag(v bool) proto.OptionalBool {
+	return proto.BoolOf(v)
 }
 
 func hasPendingWatches(plan *w.ExternalInboxPlan, tier string) bool {
 	if plan == nil {
 		return false
 	}
-	if plan.PendingWatches != nil {
-		return *plan.PendingWatches
+	if plan.PendingWatches != proto.BoolUnset {
+		return plan.PendingWatches == proto.BoolTrue
 	}
 	// Pre-upgrade resumable plans omit pending_watches; treat them as potentially
 	// having deferred watches unless the gate downgraded the event to FYI, so
@@ -109,7 +110,7 @@ func hasPendingWatches(plan *w.ExternalInboxPlan, tier string) bool {
 }
 
 func pendingWatchesPlan(existing *w.ExternalInboxPlan, deferredAt time.Time, force bool) *w.ExternalInboxPlan {
-	needPending := force || !deferredAt.IsZero() || (existing != nil && existing.PendingWatches != nil && *existing.PendingWatches)
+	needPending := force || !deferredAt.IsZero() || (existing != nil && existing.PendingWatches == proto.BoolTrue)
 	if existing == nil {
 		if !needPending {
 			return nil
@@ -156,6 +157,7 @@ func (s *externalDispatcher) routeReadyExternalInbox(ctx context.Context, store 
 	groups := map[string][]externalInboxReady{}
 	var groupOrder []string
 	var failures []error
+	debounceState := newDebounceSweepState()
 	for i, ev := range work {
 		if i > 0 && lease != nil {
 			if err := store.RenewExternalInboxSweepLease(ctx, lease, ExternalInboxSweepLeaseTTL); err != nil {
@@ -172,6 +174,7 @@ func (s *externalDispatcher) routeReadyExternalInbox(ctx context.Context, store 
 			failures = append(failures, err)
 			continue
 		}
+		debounceState.noteGate(ev.Key, tier)
 		if tier == tierNoise {
 			failures = append(failures, store.SaveExternalInboxProgress(ctx, ev.Key, now, nil, true))
 			continue
@@ -186,18 +189,17 @@ func (s *externalDispatcher) routeReadyExternalInbox(ctx context.Context, store 
 			failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.Key, retry, ev.Plan, false))
 			continue
 		}
+		debounceState.noteSelection(ev.Key, selection)
 		if tier == ImmediateAction {
 			tier = tierAction
 			selection.expedite(ev.ReceivedAt)
 		}
 		ready.selection = selection
 		if len(selection.Watches()) > 0 && (watchOnly || tier == tierAction || ev.EntityState.IsTerminal() || hasPendingWatches(ev.Plan, tier)) {
-			readyWatches, nextWatchAt := splitWatchesByDelay(now, ev.ReceivedAt, selection.Watches())
-			if len(readyWatches) > 0 {
-				if retry, err := s.pace.Route(ev.Key, "watch", s.Watches(ctx, now, ev, readyWatches), now); err != nil {
-					failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.Key, retry, pendingWatchesPlan(ev.Plan, time.Time{}, true), false))
-					continue
-				}
+			nextWatchAt, retryAt, werr := s.runEventWatches(ctx, store, cfg, debounceState, work, now, ev, selection.Watches(), "watch")
+			if werr != nil {
+				failures = append(failures, werr, store.SaveExternalInboxProgress(ctx, ev.Key, retryAt, pendingWatchesPlan(ev.Plan, time.Time{}, true), false))
+				continue
 			}
 			ready.watchDeferredAt = nextWatchAt
 		}
@@ -253,7 +255,7 @@ func (s *externalDispatcher) routeReadyExternalInbox(ctx context.Context, store 
 					return errors.Join(failures...)
 				}
 			}
-			failures = append(failures, s.triageExternalInboxBatch(ctx, store, now, group))
+			failures = append(failures, s.triageExternalInboxBatch(ctx, store, debounceState, work, now, group))
 		}
 	}
 	return errors.Join(failures...)
@@ -275,7 +277,7 @@ func ExternalUpdateText(work w.ExternalInboxEvent) string {
 	return work.Title + "\n" + work.Summary
 }
 
-func (s *externalDispatcher) triageExternalInboxBatch(ctx context.Context, store ExternalDispatchStore, now time.Time, group []externalInboxReady) error {
+func (s *externalDispatcher) triageExternalInboxBatch(ctx context.Context, store ExternalDispatchStore, debounceState *debounceSweepState, readyBatch []w.ExternalInboxWork, now time.Time, group []externalInboxReady) error {
 	input := w.ExternalTriageInput{Candidates: externalBriefs(group[0].selection)}
 	for _, ev := range group {
 		input.Summaries = append(input.Summaries, ExternalUpdateText(ev.work.ExternalInboxEvent))
@@ -392,12 +394,12 @@ func (s *externalDispatcher) triageExternalInboxBatch(ctx context.Context, store
 			}
 		}
 		if (tier == tierAction || plan.Owner != nil || ev.work.EntityState.IsTerminal()) && len(ev.selection.Watches()) > 0 {
-			readyWatches, nextWatchAt := splitWatchesByDelay(now, ev.work.ReceivedAt, ev.selection.Watches())
-			if len(readyWatches) > 0 {
-				if retry, err := s.pace.Route(ev.work.Key, "action watch", s.Watches(ctx, now, ev.work, readyWatches), now); err != nil {
-					failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.work.Key, retry, pendingWatchesPlan(ev.work.Plan, earliestTime(ev.watchDeferredAt, nextWatchAt), true), false))
-					continue
-				}
+			debounceState.noteGate(ev.work.Key, tier)
+			debounceState.noteSelection(ev.work.Key, ev.selection)
+			nextWatchAt, retryAt, werr := s.runEventWatches(ctx, store, cfg, debounceState, readyBatch, now, ev.work, ev.selection.Watches(), "action watch")
+			if werr != nil {
+				failures = append(failures, werr, store.SaveExternalInboxProgress(ctx, ev.work.Key, retryAt, pendingWatchesPlan(ev.work.Plan, earliestTime(ev.watchDeferredAt, nextWatchAt), true), false))
+				continue
 			}
 			ev.watchDeferredAt = earliestTime(ev.watchDeferredAt, nextWatchAt)
 		}

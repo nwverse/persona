@@ -348,15 +348,13 @@ func (svc *Service) sessionHasPendingInteraction(machineID string, candidateIDs 
 }
 
 func (svc *Service) isOutsideDirectionLead(ctx context.Context, mid string, candidates []string) (bool, error) {
-	b := &svc.directions
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !svc.directionsLocked(ctx) {
+	records, loaded := svc.directions().All(ctx)
+	if !loaded {
 		return false, errors.New("could not load directions to verify session safety")
 	}
 	targetMachine := svc.canonical(mid)
-	for _, d := range b.m {
-		if d == nil || d.EndedAt != nil || d.Outside == nil || d.Outside.SessionID == "" {
+	for _, d := range records {
+		if d.EndedAt != nil || d.Outside == nil || d.Outside.SessionID == "" {
 			continue
 		}
 		if d.Outside.MachineID != "" && svc.canonical(d.Outside.MachineID) != targetMachine {
@@ -371,23 +369,10 @@ func (svc *Service) isOutsideDirectionLead(ctx context.Context, mid string, cand
 
 func (svc *Service) sessionHasOpenResponsibleTodo(mid string, candidates []string) bool {
 	targetMachine := svc.canonical(mid)
-	svc.todos.mu.RLock()
-	defer svc.todos.mu.RUnlock()
-	for _, t := range svc.todos.todos {
-		if t == nil || t.DoneAt != nil || t.Responsible == nil {
-			continue
-		}
-		if t.Responsible.Kind != db.ResponsibleSession || t.Responsible.SessionID == "" {
-			continue
-		}
-		if t.Responsible.MachineID != "" && svc.canonical(t.Responsible.MachineID) != targetMachine {
-			continue
-		}
-		if slices.Contains(candidates, t.Responsible.SessionID) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(svc.todos.responsibleSessions(), func(r SessionRef) bool {
+		return r.SessionID != "" && slices.Contains(candidates, r.SessionID) &&
+			(r.MachineID == "" || svc.canonical(r.MachineID) == targetMachine)
+	})
 }
 
 // machineLiveVerified returns true only when mid is currently reachable with a fresh
@@ -975,7 +960,7 @@ func (svc *Service) stageIdleArchiveRecord(ctx context.Context, row proto.Sessio
 		b.unlock()
 		return idleArchiveStage{}, err
 	}
-	snapshot := archiveSnapshot(row)
+	snapshot := archiveread.KeepSession(archiveread.Snapshot(row))
 	snapshot.SessionID = archiveread.SessionIDOf(row)
 	key := runtimeListID(row.MachineID, snapshot.SessionID)
 	prev, hadPrev := b.records[key]
@@ -989,7 +974,7 @@ func (svc *Service) stageIdleArchiveRecord(ctx context.Context, row proto.Sessio
 		rec.ClosedAt = time.Now().UTC().Add(agentArchiveCloseTimeout + agentArchiveTimeout)
 	}
 	next := maps.Clone(b.records)
-	next[key] = rec
+	next[key] = rec.Continues(row.MachineID, row, b.records)
 	if err := svc.saveAgentArchivesLocked(ctx, next); err != nil {
 		b.unlock()
 		return idleArchiveStage{}, err
@@ -1001,7 +986,7 @@ func (svc *Service) stageIdleArchiveRecord(ctx context.Context, row proto.Sessio
 		hadPrev:   hadPrev,
 		prev:      prev,
 		changedAt: changedAt,
-		snapshot:  snapshot,
+		snapshot:  snapshot.Expand(),
 	}, nil
 }
 
@@ -1375,7 +1360,7 @@ func (svc *Service) handleAgentIdleArchive(w http.ResponseWriter, r *http.Reques
 
 	mid := r.PathValue("mid")
 	sid := strings.TrimSpace(r.PathValue("sid"))
-	m, ok := svc.fleetMachine(mid)
+	m, ok := svc.fleetMachineByID(mid, false)
 	if !ok {
 		apierr.Write(w, http.StatusNotFound, i18n.Err("devices-api.unknown_machine"))
 		return
@@ -1514,7 +1499,7 @@ func (svc *Service) handleAgentIdleArchive(w http.ResponseWriter, r *http.Reques
 			if reEv.row.UpdatedAt.After(row.UpdatedAt) {
 				row.UpdatedAt = reEv.row.UpdatedAt
 			}
-			markArchivedSessionRead(svc, ctx, row)
+			svc.fleet.list.MarkArchiveRead(ctx, activityHost{svc}, row)
 			svc.nativeArchiveWanted(st.snapshot, true)
 			svc.publishList(row.MachineID)
 			apierr.WriteJSON(w, assistantwire.IdleArchiveResponse{
@@ -1779,7 +1764,7 @@ func (svc *Service) handleAgentIdleArchive(w http.ResponseWriter, r *http.Reques
 	if reEv.row.UpdatedAt.After(row.UpdatedAt) {
 		row.UpdatedAt = reEv.row.UpdatedAt
 	}
-	markArchivedSessionRead(svc, ctx, row)
+	svc.fleet.list.MarkArchiveRead(ctx, activityHost{svc}, row)
 	svc.nativeArchiveWanted(st.snapshot, true)
 	svc.publishList(row.MachineID)
 	apierr.WriteJSON(w, assistantwire.IdleArchiveResponse{
@@ -1808,7 +1793,7 @@ func (svc *Service) handleAgentIdleArchiveAudit(w http.ResponseWriter, r *http.R
 	}
 	filterMachine := strings.TrimSpace(r.URL.Query().Get("machine_id"))
 	if filterMachine != "" {
-		if m, ok := svc.fleetMachine(filterMachine); ok {
+		if m, ok := svc.fleetMachineByID(filterMachine, false); ok {
 			filterMachine = m.ID
 		}
 	}

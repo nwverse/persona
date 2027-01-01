@@ -17,15 +17,6 @@ type refusalData struct {
 	Retryable *bool  `json:"retryable,omitempty"`
 	Mode      string `json:"mode,omitempty"`
 	Reason    string `json:"reason,omitempty"`
-}
-
-type procControlRequest struct {
-	Subtype  string        `json:"subtype"`
-	Mode     string        `json:"mode,omitempty"`
-	Settings *flagSettings `json:"settings,omitempty"`
-}
-
-// flagSettings.EffortLevel nil serializes as null (auto).
-type flagSettings struct {
-	EffortLevel any `json:"effortLevel"`
+	// DispatchReadonly tells the hub that the session was dispatched read-only (apierr.reasonKey, #46122).
+	DispatchReadonly bool `json:"dispatch_readonly,omitempty"`
 }

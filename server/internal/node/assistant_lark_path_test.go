@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,12 +37,12 @@ func TestClaudeAssistantPathRespectsShellStartup(t *testing.T) {
 			n.home, n.dir = home, t.TempDir()
 			writeFile(t, filepath.Join(home, ".claude", "skills", "example", "scripts", "ex.sh"), "echo gated")
 			n.setPolicy(proto.AssistantLark{CLI: &proto.LarkCLI{Bin: configured}, Gates: olGate("example.com")}, time.Now())
-			env, release := n.assistantLarkEnv(home, testThread)
+			env, release := n.commandLaunch().Process(home, testThread)
 			defer release()
 			env = append(env, "HOME="+home, "ZDOTDIR="+home, "PERSONA_ASSISTANT=1")
 			cmd := n.assistantCLICommand(shell, "claude", home, false, []string{"--permission-mode", proto.ModeBypass}, env)
 			out, err := cmd.CombinedOutput()
-			want := filepath.Join(n.assistantBin(home), "ex") + "\n" + filepath.Join(raw, "lark-cli") + "\n"
+			want := filepath.Join(toolgate.AssistantBin(n.dir, n.home, home), "ex") + "\n" + filepath.Join(raw, "lark-cli") + "\n"
 			if err != nil || !strings.HasSuffix(string(out), want) {
 				t.Fatalf("shell commands = %q, want suffix %q, err=%v", out, want, err)
 			}

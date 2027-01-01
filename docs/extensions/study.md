@@ -11,6 +11,163 @@ how many new ones you started today.
 
 [How Study orders the review queue](../../extensions/study/sched.go)
 
+## Compare review history
+
+Ask Assistant “How often did I remember a card on the first try this week?
+When I missed it, did I remember it by the end of the day?” Use
+`study_review_history` with an empty object to compare the last 14 complete
+local dates with the preceding 14. For example, to see each day of two
+consecutive weeks, use
+
+```json
+{
+  "days": 7,
+  "through": "2028-03-05",
+  "section": "days",
+  "language": "en"
+}
+```
+
+The newer period runs from February 28 through March 5. The previous one
+runs from February 21 through February 27. Both include all seven dates.
+The report uses the Study time zone. This example spans February 29.
+
+- Choose 1–90 days per period. `through` includes the specified date.
+  It defaults to yesterday. If it is today, `includes_today` indicates an
+  unfinished last day. Future dates are rejected and future timestamps
+  do not count. Dates skipped by local clock changes are marked separately.
+- A day is active if a review or practice answer was recorded. Distinct
+  reviewed cards count once in a period even when reviewed on several
+  dates. Pausing a card preserves its history.
+- `first_per_card_day` counts the first retained grade for a card on each
+  date. `later_same_day` counts all subsequent grades for that card on
+  that date. Again is a miss. Hard, Good and Easy count as recalled.
+  `first_marked_new` counts first grades recorded as new.
+- `first_misses_retried` counts failed first attempts followed by another
+  grade that day. `first_misses_recalled_by_last` counts the subset whose
+  final grade indicates recall. A later miss after an earlier recovery
+  still ends the day as a miss.
+- `standalone_practice` counts correct, partial and wrong practice answers.
+  Only correct answers count as successful. `excluded_rated_practice`
+  counts practice already recorded as a grade, excluded here to avoid
+  counting it twice. A retained practice item never creates a missing grade.
+- Percentages include the numerator and denominator. With no observations
+  the rate is `null`. Changes in rates use percentage points computed from
+  the underlying counts, with no comparison when either sample is empty.
+
+### Review timing and coverage
+
+For each first grade on a date, the report compares that local date with
+the **previous** saved grade's next due date for the same card. The earlier
+grade can fall outside both periods. The groups distinguish new cards,
+unknown prior due dates, early reviews, reviews on the due date and reviews
+1–3, 4–7 or at least 8 calendar days late. A grade earlier in the day than
+its due time still counts as on the due date. These records describe what
+happened and cannot establish why recall changed.
+
+The two retained logs have separate limits of 20,000 grades and 5,000
+practice answers. The report flags each log at capacity. Older records may
+be missing, including earlier grades on a date. Timing can be unknown even
+when the card has a current due date. The report never infers old due dates
+from the current schedule.
+
+### Read daily or topic details
+
+- `section` defaults to `summary`. Choose `days` for dates in order, including
+  quiet ones. Each row pairs the same position in the two periods. Choose
+  `topics` to show names, including topics active only in the previous
+  period. Topic rows sort by the number of grades and standalone answers
+  in the newer period, then the previous period, then by name.
+- Set `topic` to one exact effective name to filter any section. A linked
+  card uses its current knowledge point, including the source title fallback.
+  A practice answer without a saved card uses its recorded topic when
+  available. An unattributed row keeps the remaining history visible.
+- Detail pages hold up to 10 rows. Pass `next_offset` as `offset` with the
+  same `revision`, dates, filter, section and language. Start again after a
+  changed result or extension restart. The default report omits topic names.
+  Neither detail mode returns card IDs, questions, answers or links to notes.
+
+The tool reads only saved metadata. It never opens source notes, invokes a
+model, changes the queue, writes grades or prepares a deck action.
+
+## Review a deck
+
+Ask Assistant “Are any of my cards repeated?” or “Which biology cards
+have I forgotten more than once?” The review uses your saved Study cards
+and recorded grades. It does not open the original notes, call a model,
+grade a card or change a review date. Drafts are excluded.
+
+Start with `study_deck_review` and an empty object for counts only.
+Add an exact `topic` to work on one knowledge point. A card uses its
+own topic, otherwise its source title, otherwise Study's unclassified
+topic. The summary includes paused cards. Counts can overlap. A repeated
+card can also be one you often forget.
+
+### Inspect a group
+
+For example, to look for exact copies in a topic and see short question
+excerpts, use
+
+```json
+{
+  "topic": "Biology",
+  "section": "copies",
+  "include_questions": true,
+  "language": "en"
+}
+```
+
+- `copies` lists extra **active** cards with the same saved question,
+  answer and effective topic. Case, punctuation and internal spaces matter.
+  By default, keep the card with the most recorded repetitions. Ties
+  favor earlier creation and then the smaller card ID. To keep another
+  active copy instead, pass its `keep_id` in a fresh query. This narrows
+  the rows to its group. Counts still describe the chosen topic or deck.
+- `conflicts` shows every card in a question group with different answers,
+  even a paused card. Cards with the same `answer_variant` within that
+  group have the same answer. The number expresses no preference. The
+  tool never selects a correct answer or proposes to pause a conflicting
+  group. Inspect any particular answer separately with `study_card`.
+- `difficult` lists active cards with at least two Again grades among up
+  to five recent retained grades. Practice attempts already recorded as
+  grades count once. This is a prompt for review, independent of the
+  lifetime lapse count or mastery score.
+- `paused` lists all paused cards, including ones paused on the Study page.
+
+Details omit answers, source references and links. Question excerpts and
+topic names are off by default. Each page has at most eight cards. Use
+`next_offset` as `offset` with the same `revision`, section and options.
+A change affecting the reviewed cards requires a new page.
+
+### Pause and resume
+
+The `copies` and `paused` pages can issue a temporary `preview`. Check the
+card IDs and which copy stays active. The owner can confirm a subset of
+one page using `study_change_review_status`. For example
+
+```json
+{
+  "operation": "pause",
+  "preview": "<preview from copies>",
+  "card_ids": ["<card_id from a reviewed row>"]
+}
+```
+
+Use `resume` with the preview from `paused` to put selected cards back
+into rotation. Each card retains its own ID, answers, source, review
+history and scheduled date. A resumed card that is due may reappear
+immediately. The action never merges grades or deletes cards.
+
+Previews last 15 minutes, with at most eight held in memory. A restart
+or successful batch clears them. A saved card edit on the Study page
+or through Assistant also retires affected previews, even if you later
+undo the edit. Moving a card affects both its old and new topic and
+any whole-deck preview. A draft that has not been kept yet does not
+change a card review. An expired or changed selection leaves the
+whole batch untouched. After an uncertain result, read the deck
+again before deciding what to do. Choose `en`, `zh-Hans` or `ja` for
+the confirmation and receipt.
+
 ## Import a table of flashcards
 
 Ask Assistant to check a CSV or tab-separated table before adding questions to Study.

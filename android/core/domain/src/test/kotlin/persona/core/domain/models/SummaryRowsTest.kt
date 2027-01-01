@@ -15,6 +15,7 @@ import persona.core.contracts.ModelPick
 import persona.core.contracts.ModelRefusal
 import persona.core.contracts.ModelRestore
 import persona.core.contracts.PendingSwitch
+import persona.core.contracts.QueuedModel
 import persona.core.contracts.ServiceTier
 import persona.core.contracts.Session
 import persona.core.contracts.SessionCompaction
@@ -86,12 +87,68 @@ class SummaryRowsTest {
         assertEquals("high", summary.keepingDetails(full).effort)
     }
 
+    /**
+     * A summary that reports no blocking background work drops the ended blocking entries the held row still lists, so
+     * no stale background wait stays pinned; services and what the counts still cover stay (#33727, iOS
+     * `aSummaryReportingNoBlockingTasksPrunesTheEndedOnes`).
+     */
+    @Test fun aSummaryReportingNoBlockingTasksPrunesTheEndedOnes() {
+        val held = full.copy(state = "working", backgroundWorking = true, background = listOf(
+            BackgroundTask(id = "b1", kind = "shell"),
+            BackgroundTask(id = "m1", kind = "monitor"),
+            BackgroundTask(id = "a1", kind = "agent"),
+            BackgroundTask(id = "w1", kind = "workflow", runId = "wf-1"),
+            BackgroundTask(id = "dev", kind = "shell", daemon = true),
+        ))
+        fun ids(summary: Session) = summary.keepingDetails(held).background?.map { it.id }
+        val summary = Session(machineId = "mac", sessionId = "c1", assistant = true, waiting = false)
+        // Nothing blocking runs: only the service stays.
+        assertEquals(listOf("dev"), ids(summary.copy(state = "idle", backgroundTasksCount = 0)))
+        assertEquals(listOf("dev"), ids(summary.copy(state = "idle", backgroundCountHint = 0)))
+        // No command or monitor runs, but delegated work still does: the agent and the workflow stay.
+        assertEquals(listOf("a1", "w1", "dev"),
+            ids(summary.copy(state = "working", backgroundWorking = true, backgroundCountHint = 2, backgroundTasksCount = 0)))
+        // Commands still run, or the row carries no counts: the list stays as it was.
+        val all = listOf("b1", "m1", "a1", "w1", "dev")
+        assertEquals(all, ids(summary.copy(state = "working", backgroundWorking = true, backgroundCountHint = 5, backgroundTasksCount = 2)))
+        assertEquals(all, ids(summary))
+        // Only blocking entries ended: the row keeps none.
+        val blockingOnly = held.copy(background = held.background?.filter { it.isBlocking })
+        assertNull(summary.copy(state = "idle", backgroundTasksCount = 0).keepingDetails(blockingOnly).background)
+        // A summary's own background list, or a complete row, is taken as it is.
+        val own = listOf(BackgroundTask(id = "b2", kind = "shell"))
+        assertEquals(own, summary.copy(backgroundTasksCount = 0, background = own).keepingDetails(held).background)
+        assertSame(held.background, held.summaryPrunedBackground(held.background))
+    }
+
+    @Test fun theDaemonFlagDecodesAndOnlyItIsNotBlocking() {
+        val tasks = JsonCodec.decodeFromString(
+            Session.serializer(),
+            """{"machine_id":"mac","session_id":"c1","background":[{"id":"dev","kind":"shell","daemon":true},""" +
+                """{"id":"b1","kind":"shell"},{"id":"b2","kind":"shell","daemon":false}]}""",
+        ).background.orEmpty()
+        assertEquals(listOf(false, true, true), tasks.map { it.isBlocking })
+    }
+
     @Test fun aCompleteRowOrNoneHeldIsTakenAsItIs() {
         val complete = Session(machineId = "mac", sessionId = "c1", assistant = true)
         assertSame(complete, complete.keepingDetails(full))
         val summary = complete.copy(waiting = true)
         assertSame(summary, summary.keepingDetails(null))
         assertSame(summary, summary.keepingDetails(full.copy(sessionId = "other")))
+    }
+
+    @Test fun aSummaryKeepsTheQueuedModelAndItsErrorButANewPickOverridesIt() {
+        val old = full.copy(pendingModel = QueuedModel("sonnet", "low", "2026-12-29T10:00:00Z", error = "model unavailable"))
+        val summary = Session(machineId = "mac", sessionId = "c1", assistant = true, waiting = false)
+        assertEquals(old.pendingModel, summary.keepingDetails(old).pendingModel)
+
+        val replacement = QueuedModel("haiku", "high", "2026-12-29T10:01:00Z")
+        val updated = summary.copy(pendingModel = replacement).keepingDetails(old)
+        assertEquals(replacement, updated.pendingModel)
+
+        val complete = Session(machineId = "mac", sessionId = "c1", assistant = true)
+        assertNull(complete.keepingDetails(old).pendingModel)
     }
 
     @Test fun aSummaryKeepsUndeliveredButACompleteEmptyListClearsIt() {
@@ -315,6 +372,7 @@ class SummaryRowsTest {
             "compaction",
             "asks",
             "pendingSwitch",
+            "pendingModel",
             "startErrorCode",
             "startErrorArgs",
             "undelivered",
@@ -326,7 +384,7 @@ class SummaryRowsTest {
             // Identity, ownership, host, and capabilities
             "machineId", "sessionId", "manager", "executionMachineId", "host", "driver", "bot",
             "capabilities", "attached", "canFork", "startedByPersona", "assistant",
-            "hiddenByDirectory", "hiddenInAgents", "unlisted", "archived", "archiveChangedAt", "archiveSource", "deleted",
+            "hiddenByDirectory", "sessionHidden", "hiddenInAgents", "unlisted", "archived", "archiveChangedAt", "archiveSource", "deleted",
             "space", "origin", "originRef", "openedBy", "readOnlyReason",
             // Display, workspace, and grouping
             "title", "cwd", "workspaceCwd", "repoRoot", "worktree", "branch",
@@ -407,6 +465,7 @@ class SummaryRowsTest {
             compaction = SessionCompaction(state = "done"),
             asks = "Proceed?",
             pendingSwitch = PendingSwitch(launcher = "work"),
+            pendingModel = QueuedModel("sonnet", "low", "2026-12-29T10:00:00Z", error = "model unavailable"),
             startError = "Launcher missing",
             startErrorCode = "launcher_missing",
             startErrorArgs = mapOf("launcher" to "team"),

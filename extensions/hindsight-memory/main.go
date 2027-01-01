@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -64,10 +65,16 @@ func main() {
 func program(client *http.Client) ext.Program {
 	var about struct{ Version string }
 	_ = json.Unmarshal(manifest, &about)
-	e := &engine{}
+	e := &engine{mu: &sync.RWMutex{}, recalls: &heldRecalls{}}
 	return ext.Program{
 		ID: extensionID, Version: about.Version, Manifest: manifest,
 		Init: func(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
+			if in == nil {
+				return nil, invalid("Missing Hindsight initialization parameters.")
+			}
+			if ctx == nil {
+				ctx = context.Background()
+			}
 			var cfg config
 			if err := in.Config(&cfg); err != nil {
 				return nil, invalid("Invalid Hindsight configuration.")
@@ -80,18 +87,40 @@ func program(client *http.Client) ext.Program {
 			if !in.On("memory_sources", contributionID) || !grantedEndpoint(cfg.Endpoint, in.Granted.Network) {
 				cfg.Enabled, cfg.AllowWrites = false, false
 			}
+			var (
+				nextDir     string
+				nextClient  *hindsightClient
+				nextChanged func(string)
+			)
+			if cfg.Enabled {
+				if !filepath.IsAbs(in.Info().DataDir) {
+					return nil, invalid("Hindsight requires the host's extension data directory.")
+				}
+				nextDir = in.Info().DataDir
+				nextClient = newClient(ctx, cfg, key, client)
+				var generation atomic.Uint64
+				nextChanged = func(reason string) {
+					if hub == nil {
+						return
+					}
+					_ = hub.Notify("memory.changed", map[string]any{"contribution": contributionID, "data_generation": generation.Add(1), "reason": reason})
+				}
+			}
+			e.mu.Lock()
+			prevClient := e.client
+			if e.cfg.conversations != nil {
+				e.cfg.conversations.cancel()
+			}
+			if nextClient != nil && slices.Contains(in.Granted.Hub, "assistant.read") && key == "" {
+				cfg.conversations = startConversations(ctx, cfg, nextClient.base, nextDir, hub)
+			}
 			e.cfg = cfg
-			if !cfg.Enabled {
-				return nil, nil
-			}
-			if !filepath.IsAbs(in.Info().DataDir) {
-				return nil, invalid("Hindsight requires the host's extension data directory.")
-			}
-			e.dir = in.Info().DataDir
-			e.client = newClient(ctx, cfg, key, client)
-			var generation atomic.Uint64
-			e.changed = func(reason string) {
-				_ = hub.Notify("memory.changed", map[string]any{"contribution": contributionID, "data_generation": generation.Add(1), "reason": reason})
+			e.dir = nextDir
+			e.client = nextClient
+			e.changed = nextChanged
+			e.mu.Unlock()
+			if prevClient != nil && prevClient.http != nil && prevClient != nextClient {
+				prevClient.http.CloseIdleConnections()
 			}
 			return nil, nil
 		},
@@ -127,9 +156,13 @@ func settingsCheck(ctx context.Context, method string, raw json.RawMessage) (any
 	if !cfg.Enabled {
 		return wire.SettingsCheckResult{Ok: true}, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	c := newClient(ctx, cfg, key, ext.SettingsCheckClient(p))
+	defer c.http.CloseIdleConnections()
 	// The bank list is authenticated, unlike the public health probe. The
 	// check does not create a bank or retain/query any memory.
 	var probe struct {
@@ -159,8 +192,15 @@ func (e *engine) operationReceipt(ctx context.Context, p receiptRequest) (receip
 	if p.SpaceID == "" {
 		p.SpaceID = "main"
 	}
+	if (p.Project != "" && !validCoordinate(p.Project)) || (p.Topic != "" && !validCoordinate(p.Topic)) {
+		return receipt{}, errDenied
+	}
 	for i, v := range p.Visibility {
-		p.Visibility[i] = canonicalVisibility(v)
+		// Normalize legacy worker sharing without widening assistant_only to
+		// owner_only via canonical "private".
+		if v == "shared_with_workers" {
+			p.Visibility[i] = "shared"
+		}
 	}
 	if err := p.access.validate(); err != nil {
 		return receipt{}, err
@@ -227,7 +267,8 @@ func (e *engine) handleMemory(ctx context.Context, method string, raw json.RawMe
 	}
 	methods := ext.Methods{
 		"forget": safeMethod(e.forgetRPC), "retain": e.retainRPC, "recall": e.recallRPC,
-		"purge": safeMethod(e.purge), "receipt": safeMethod(e.operationReceipt),
+		"experimental_supersede": safeMethod(e.supersedeSummary),
+		"purge":                  safeMethod(e.purge), "receipt": safeMethod(e.operationReceipt),
 	}
 	return methods.For(contributionID)(ctx, method, raw)
 }
@@ -262,19 +303,18 @@ func (e *engine) forgetRPC(ctx context.Context, p forgetEnvelope) (ext.MemoryFor
 	return e.forgetScoped(ctx, p.MemoryForgetParams, p.Project, p.Topic)
 }
 
-func (e *engine) forget(ctx context.Context, p ext.MemoryForgetParams) (ext.MemoryForgetResult, error) {
-	return e.forgetScoped(ctx, p, "", "")
-}
-
 // forget translates a portable source coordinate into provider-specific
 // lineage checks. Never report a missing count as zero.
 func (e *engine) forgetScoped(ctx context.Context, p ext.MemoryForgetParams, project, topic string) (ext.MemoryForgetResult, error) {
 	part := partition{p.OwnerID, p.SpaceID, p.DatasetID}
 	src := sourceRef(p.Source)
 	sc := scope(p.Scope)
-	if !validCoordinate(p.PurgeID) || !src.valid() || !sc.valid() || !validVisibility(p.Visibility) {
+	if !validCoordinate(p.PurgeID) || !src.valid() || !sc.valid() || !validVisibility(p.Visibility) ||
+		(project != "" && !validCoordinate(project)) || (topic != "" && !validCoordinate(topic)) {
 		return ext.MemoryForgetResult{}, errDenied
 	}
+	ctx, cancel := e.deadline(ctx)
+	defer cancel()
 	remaining := 1
 	result := ext.MemoryForgetResult{ID: p.PurgeID, Remaining: &remaining}
 	b, err := e.openBank(ctx, part, true)
@@ -298,7 +338,7 @@ func (e *engine) forgetScoped(ctx context.Context, p ext.MemoryForgetParams, pro
 		if b.state.Rebuild {
 			return result, errBusy
 		}
-		if b.state.Created && !b.absent(ctx, b.path+"/documents/"+id) {
+		if b.state.Created && !b.absent(ctx, "/documents/"+id) {
 			return result, nil
 		}
 		if !b.state.Created {

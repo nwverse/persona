@@ -13,7 +13,6 @@ import (
 // file retains only the thin constants and wrappers still referenced by sibling
 // root files outside the W13-3H slice.
 const (
-	peerLineMax       = peer.LineMax
 	peerSender        = peer.Sender
 	peerModeBypass    = peer.ModeBypass
 	peerModePrompting = peer.ModePrompting
@@ -32,13 +31,11 @@ const (
 	peerUnconfirmedMsg = peer.MsgUnconfirmed
 	peerHeldMsg        = peer.MsgHeld
 	peerCommandMsg     = peer.MsgCommand
-
-	peerAuthRequired = peer.AuthRequired
 )
 
 // peerConfirmWait is how long a send waits for the session to write that it
 // took the message. It stays in node so shared testkit_shard_claude_test.go
-// can shorten it.
+// can doctor.Shorten it.
 var peerConfirmWait = 6 * time.Second
 
 func withRelayFrom(ctx context.Context, from dialogwire.HeldSend, machine string) context.Context {
@@ -54,22 +51,4 @@ func peerSendAt(ctx context.Context, p peer.Peer, sessionID, text, priority stri
 	return peer.SendAt(ctx, p, sessionID, text, priority, agentPromptLanguage(ctx))
 }
 
-func peerMessage(sessionID, text string) ([]byte, error) {
-	return peer.Message(sessionID, text)
-}
-
-func peerMessageAt(sessionID, text, priority, fromMode string) ([]byte, error) {
-	return peer.MessageAt(sessionID, text, priority, fromMode)
-}
-
-func peerKeyName(pid int, socket string) string { return peer.KeyName(pid, socket) }
-
 func peerReachable(p peer.Peer) bool { return peer.Reachable(p) }
-
-func peerNeedle(text string) string { return peer.Needle(text) }
-
-func peerSeen(path string, offset int64, needle string) bool { return peer.Seen(path, offset, needle) }
-
-func peerHeldNotice(path string, offset int64) (dialogwire.HeldCause, bool) {
-	return peer.HeldNotice(path, offset)
-}

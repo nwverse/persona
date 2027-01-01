@@ -54,9 +54,9 @@ func TestAlwaysHonoredIsTheManagersWord(t *testing.T) {
 
 	// An assistant conversation's card with no keys (a gated command confirmed whole, #9075): nothing keeps Always there,
 	// so false, and an Always answered anyway allows once. By the node's directory, else by the conversation listed.
-	m, _ := s.fleetMachine("mac")
-	ft.sessions("mac", proto.Session{SessionID: "listed", Agent: "claude", Cwd: m.assistantCwd(), Status: proto.StatusWorking})
-	for _, c := range []struct{ id, session, cwd string }{{"ix_whole", "conv", m.assistantCwd()}, {"ix_listed", "listed", ""}} {
+	m, _ := s.fleetMachineByID("mac", false)
+	ft.sessions("mac", proto.Session{SessionID: "listed", Agent: "claude", Cwd: m.AssistantCwd(), Status: proto.StatusWorking})
+	for _, c := range []struct{ id, session, cwd string }{{"ix_whole", "conv", m.AssistantCwd()}, {"ix_listed", "listed", ""}} {
 		whole := alwaysIx(c.id, c.session)
 		whole.Cwd = c.cwd
 		heard := make(chan proto.Resolution, 1)
@@ -143,7 +143,7 @@ func TestAlwaysHonoredIsTheManagersWord(t *testing.T) {
 		t.Fatalf("a card naming what it keeps: always_honored %s, tool_title %q", honored(got), got.ToolTitle)
 	}
 	// Not a permission card: nothing to say.
-	if got := s.ownCard(ctx, proto.Interaction{Kind: proto.IxQuestion, ToolName: "iphone_do"}); honored(got) != "absent" || got.ToolTitle != "" {
+	if got := s.OwnCard(ctx, proto.Interaction{Kind: proto.IxQuestion, ToolName: "iphone_do"}); honored(got) != "absent" || got.ToolTitle != "" {
 		t.Fatalf("a question: always_honored %s, tool_title %q", honored(got), got.ToolTitle)
 	}
 
@@ -151,7 +151,7 @@ func TestAlwaysHonoredIsTheManagersWord(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = s.ask(ctx, proto.Interaction{ID: "ix_todo", MachineID: "mac", SessionID: "conv", Kind: proto.IxPermission, OutwardWrite: true,
+		_, _ = s.Ask(ctx, proto.Interaction{ID: "ix_todo", MachineID: "mac", SessionID: "conv", Kind: proto.IxPermission, OutwardWrite: true,
 			ToolName: "todo_delete", ExpiresAt: time.Now().Add(time.Hour)})
 	}()
 	deadline := time.Now().Add(5 * time.Second)

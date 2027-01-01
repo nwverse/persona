@@ -19,7 +19,7 @@ struct SendRefusal: Identifiable {
 }
 
 /// The same operation can have a check-only Retry first and a send-anyway Retry later.
-nonisolated struct HeldActionTarget: Hashable, Codable {
+nonisolated struct HeldActionTarget: Hashable, Codable, Sendable {
     let session: SessionKey
     let id: String
     let manager: String?
@@ -27,7 +27,7 @@ nonisolated struct HeldActionTarget: Hashable, Codable {
     let credential: String
 }
 
-nonisolated struct HeldRetryOffer: Hashable, Codable {
+nonisolated struct HeldRetryOffer: Hashable, Codable, Sendable {
     let target: HeldActionTarget
     let instruction: String
 
@@ -38,24 +38,50 @@ nonisolated struct HeldRetryOffer: Hashable, Codable {
         self.instruction = DeviceCredentialTrade.fingerprint(message.error ?? "")
     }
 
-    private static let name = "held-retry-receipts"
+    static let name = "held-retry-receipts"
 
-    static func read(in folder: URL?) -> Set<Self> {
-        let data: Data?
-        if let folder { data = try? Data(contentsOf: folder.appending(path: name)) }
-        else { data = UserDefaults.standard.data(forKey: name) }
-        return data.flatMap { try? JSONDecoder().decode(Set<Self>.self, from: $0) } ?? []
+    static func read(
+        in folder: URL?,
+        defaults: UserDefaults = .standard,
+        legacyCacheFolder: URL? = nil
+    ) -> Set<Self> {
+        LocalStateStore.loadOrMigrate(
+            name: name,
+            as: Set<Self>.self,
+            legacyKeys: folder == nil ? [name] : [],
+            defaults: defaults,
+            folder: folder,
+            legacyCacheFolder: legacyCacheFolder,
+            legacyDecoder: JSON.plainDecoder
+        ) ?? []
     }
 
-    static func save(_ receipts: Set<Self>, in folder: URL?) {
-        guard let data = try? JSONEncoder().encode(receipts) else { return }
-        if let folder {
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try? data.write(to: folder.appending(path: name), options: .atomic)
-        } else if receipts.isEmpty {
-            UserDefaults.standard.removeObject(forKey: name)
+    static func save(
+        _ receipts: Set<Self>,
+        in folder: URL?,
+        defaults: UserDefaults = .standard,
+        legacyCacheFolder: URL? = nil
+    ) {
+        let legacy = folder == nil ? [name] : []
+        if receipts.isEmpty {
+            LocalStateStore.remove(
+                name: name,
+                legacyKeys: legacy,
+                defaults: defaults,
+                folder: folder,
+                legacyCacheFolder: legacyCacheFolder,
+                synchronous: folder != nil
+            )
         } else {
-            UserDefaults.standard.set(data, forKey: name)
+            LocalStateStore.save(
+                receipts,
+                name: name,
+                legacyKeys: legacy,
+                defaults: defaults,
+                folder: folder,
+                legacyCacheFolder: legacyCacheFolder,
+                synchronous: folder != nil
+            )
         }
     }
 }
@@ -195,6 +221,10 @@ extension AppModel {
     /// the same id makes safe too.
     func sendPending(_ key: SessionKey, _ msg: PendingMessage, clearDraft: String? = nil) async -> SendOutcome {
         noteFailure(key, msg.id, nil)
+        guard !botBlocks.shuts(chat: key) else {
+            changeSending(key, msg.id) { $0.stopForBlockedBot() }
+            return .failed
+        }
         // Restored outbox entries wait for metadata; opaque IDs do not identify a writable source.
         guard let session = latest(key), !session.unlisted else { return .waiting }
         if let effort = effortRequests[key] ?? session.pendingEffort {
@@ -286,6 +316,15 @@ extension AppModel {
             return .failed
         } catch where error.isOffline || error.isTimeout || error.isGap {
             return .waiting
+        } catch where BotBlocked.refused(error) {
+            // It refuses this try alone: one that left before without an answer may have arrived (docs/protocol/protocol.md).
+            let unknown = tries > 1
+            if !unknown { markRefused(key, msg.id, code: BotBlocked.code) }
+            changeSending(key, msg.id) { $0.stopForBlockedBot(unknown: unknown) }
+            botBlocks.refuse(.chat(key))
+            if unknown { Task { await askAboutFailed(key, msg.id) } } // the hub may know by now that the first arrived
+            toast = Toast(unknown ? Self.mayHaveArrived : BotBlocked.words, style: .error)
+            return .failed
         } catch let e as APIError where e.code == "dialog_open" {
             // A dialog holds the computer's terminal (#3752): nothing was typed. Say which one, and open the terminal
             // from here: answering at the computer is no way out for someone away from it.
@@ -486,20 +525,30 @@ extension AppModel {
         retry(r.key, msg, clearDraft: r.clearable)
     }
 
-    private static let draftsName = "drafts"
+    nonisolated private static let draftsName = "drafts"
 
-    static func savedDrafts(in folder: URL? = nil) -> [SessionKey: String] {
+    nonisolated static func savedDrafts(in folder: URL? = nil) -> [SessionKey: String] {
         let list = StateCache.load(draftsName, as: [SavedDraft].self, in: folder) ?? []
         return Dictionary(list.map { ($0.key, $0.text) }, uniquingKeysWith: { a, _ in a })
     }
 
+    /// Writes drafts synchronously on the caller's background queue (`CacheWrites` only; never call on `@MainActor`).
+    nonisolated static func saveDraftsNow(_ drafts: [SessionKey: String], in folder: URL? = nil) {
+        let list = drafts.filter { !$0.value.isEmpty }.map { SavedDraft(key: $0.key, text: $0.value) }
+        StateCache.saveNow(draftsName, list, in: folder)
+    }
+
     func saveDrafts() {
+        if !bootDraftsLoaded {
+            pendingBootDraftsSave = true
+            return
+        }
         draftWriter.run { [weak self] in
             guard let self else { return }
             let name = Self.draftsName
             let list = self.drafts.filter { !$0.value.isEmpty }.map { SavedDraft(key: $0.key, text: $0.value) }
             let folder = self.stateFolder
-            CacheWrites.enqueue { StateCache.saveNow(name, list, in: folder) }
+            StateCache.saveIfChanged(name, list, in: folder)
         }
     }
 }
@@ -560,42 +609,72 @@ extension AppModel {
 }
 
 extension AppModel {
-    private static let contextsName = "composer-contexts"
+    nonisolated private static let contextsName = "composer-contexts"
 
-    static func savedContexts(in folder: URL? = nil) -> [SessionKey: [ContextRef]] {
+    nonisolated static func savedContexts(in folder: URL? = nil) -> [SessionKey: [ContextRef]] {
         let list = StateCache.load(contextsName, as: [SavedContexts].self, in: folder) ?? []
         return Dictionary(list.map { ($0.key, $0.refs) }, uniquingKeysWith: { a, _ in a })
     }
 
+    /// Writes contexts synchronously on the caller's background queue (`CacheWrites` only; never call on `@MainActor`).
+    nonisolated static func saveContextsNow(_ contexts: [SessionKey: [ContextRef]], in folder: URL? = nil) {
+        let list = contexts.filter { !$0.value.isEmpty }.map { SavedContexts(key: $0.key, refs: $0.value) }
+        StateCache.saveNow(contextsName, list, in: folder)
+    }
+
     func saveContexts() {
+        if !bootDraftsLoaded {
+            pendingBootContextsSave = true
+            return
+        }
         contextWriter.run { [weak self] in
             guard let self else { return }
             let name = Self.contextsName
             let list = self.composerContexts.filter { !$0.value.isEmpty }.map { SavedContexts(key: $0.key, refs: $0.value) }
             let folder = self.stateFolder
-            CacheWrites.enqueue { StateCache.saveNow(name, list, in: folder) }
+            StateCache.saveIfChanged(name, list, in: folder)
         }
     }
 
-    private static let commentsName = "composer-comments"
+    nonisolated private static let commentsName = "composer-comments"
 
-    static func savedComments(in folder: URL? = nil) -> [SessionKey: [MessageComment]] {
+    nonisolated static func savedComments(in folder: URL? = nil) -> [SessionKey: [MessageComment]] {
         let list = StateCache.load(commentsName, as: [SavedComments].self, in: folder) ?? []
         return Dictionary(list.map { ($0.key, $0.comments) }, uniquingKeysWith: { a, _ in a })
     }
 
+    /// Writes comments synchronously on the caller's background queue (`CacheWrites` only; never call on `@MainActor`).
+    nonisolated static func saveCommentsNow(_ comments: [SessionKey: [MessageComment]], in folder: URL? = nil) {
+        let list = comments.filter { !$0.value.isEmpty }.map { SavedComments(key: $0.key, comments: $0.value) }
+        StateCache.saveNow(commentsName, list, in: folder)
+    }
+
     func saveComments() {
+        if !bootDraftsLoaded {
+            pendingBootCommentsSave = true
+            return
+        }
         commentWriter.run { [weak self] in
             guard let self else { return }
             let name = Self.commentsName
             let list = self.composerComments.filter { !$0.value.isEmpty }.map { SavedComments(key: $0.key, comments: $0.value) }
             let folder = self.stateFolder
-            CacheWrites.enqueue { StateCache.saveNow(name, list, in: folder) }
+            StateCache.saveIfChanged(name, list, in: folder)
         }
     }
 
     /// Flushes any coalesced draft, quote, or comment persistence before leaving the foreground or terminating.
+    /// If early edits/clears occurred before async boot draft load completed, snapshots the dirty state and dispatches
+    /// the disk read, merge, and atomic write onto the serial `CacheWrites` queue (zero `@MainActor` disk I/O).
     func flushDraftCaches() {
+        #if os(iOS)
+        phoneChats.starterWriter.flush()
+        #endif
+        if !bootDraftsLoaded {
+            guard pendingBootDraftsSave || pendingBootContextsSave || pendingBootCommentsSave else { return }
+            enqueueEarlyBootComposerFlush()
+            return
+        }
         draftWriter.flush()
         contextWriter.flush()
         commentWriter.flush()

@@ -1,4 +1,5 @@
 import PersonaModuleAPI
+import PersonaWire
 import SwiftUI
 
 // Review an Agent's changes (#151, docs/web/review.md「Web: the Review panel」, the approved iOS plan): every changed file's

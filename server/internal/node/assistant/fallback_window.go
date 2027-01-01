@@ -13,12 +13,20 @@ import (
 // as long so a Codex without `debug models` is not re-invoked on every step.
 const CodexWindowsTTL = 10 * time.Minute
 
-var defaultCodexWindowCatalog = W122NewWindowCatalog()
+var defaultCodexWindowCatalog = NewWindowCatalog()
 
-// CachedCodexWindows returns key's cached Codex model windows while fresh;
-// otherwise it loads and parses `codex debug models` output through load.
-func CachedCodexWindows(key string, now time.Time, load func() ([]byte, error)) (map[string]int, error) {
-	return defaultCodexWindowCatalog.Windows(key, now, CodexWindowsTTL, load)
+// FallbackFit interprets the request size against the original model's window.
+// Only Codex has a separate catalog. A failed lookup uses the transcript's
+// window and stays cached just like a successful one.
+func (a *Attempt) FallbackFit(home string, list proto.LauncherModels, tokens, recorded int, load func() ([]byte, error)) (assistantrecovery.Fit, error) {
+	var windows map[string]int
+	var err error
+	if list.Agent == "codex" {
+		windows, err = defaultCodexWindowCatalog.Windows(home+"\x00"+a.launcher, time.Now(), CodexWindowsTTL, load)
+	}
+	current, configured := a.Failed()
+	need, prefer := FallbackFitValues(list, windows, tokens, recorded, configured, current)
+	return assistantrecovery.NewFit(need, prefer, windows), err
 }
 
 // FallbackFitValues computes the conversation's required context window (need)
@@ -26,7 +34,7 @@ func CachedCodexWindows(key string, now time.Time, load func() ([]byte, error)) 
 // windows, last request token count, transcript-recorded window, configured
 // model, and failed current model.
 func FallbackFitValues(list proto.LauncherModels, windows map[string]int, tokens, recorded int, configured, current string) (need, prefer int) {
-	return W122WindowFitValues(windows, tokens, recorded, configured,
+	return WindowFitValues(windows, tokens, recorded, configured,
 		assistantrecovery.ResolvedDefault(list, configured), current)
 }
 

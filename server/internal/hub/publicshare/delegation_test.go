@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,8 +13,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
+	"pgregory.net/rapid"
 )
 
 type fakeMachineView struct{ id string }
@@ -113,7 +116,7 @@ type delegationHost struct {
 	untrusted     map[string]bool
 	revoked       map[string]bool
 	localMachines map[string]bool
-	verifyOwnerFn func(ctx context.Context, issuer, tokenHash string, caller devicewire.Caller) bool
+	ownerAuth     httpauth.ShareOwnerAuthStore
 	delStore      ShareDelegationStore
 	routeStore    ShareRoutingStore
 }
@@ -133,11 +136,27 @@ func (h *delegationHost) LocalMachine(id string) MachineView {
 	}
 	return nil
 }
-func (h *delegationHost) VerifyDelegationOwner(ctx context.Context, issuer, tokenHash string, caller devicewire.Caller) bool {
-	if h.verifyOwnerFn != nil {
-		return h.verifyOwnerFn(ctx, issuer, tokenHash, caller)
+func (h *delegationHost) OwnerAuthStore() httpauth.ShareOwnerAuthStore { return h.ownerAuth }
+
+type fakeDelegationOwnerAuth struct {
+	caller devicewire.Caller
+	allow  func(issuer, tokenHash string) bool
+}
+
+func (f *fakeDelegationOwnerAuth) OwnerSubjects(context.Context, string) ([]db.OwnerSubject, error) {
+	return nil, nil
+}
+
+func (f *fakeDelegationOwnerAuth) AdmitOwner(_ context.Context, issuer, tokenHash string) (db.OwnerBinding, func(), error) {
+	if f.allow != nil && !f.allow(issuer, tokenHash) {
+		return db.OwnerBinding{}, func() {}, db.ErrOwnerAdmission
 	}
-	return false
+	subject := f.caller.OwnerSubject
+	return db.OwnerBinding{
+		CredentialID: string(f.caller.CredentialID),
+		Subject:      &subject,
+		Revision:     f.caller.BindingRevision,
+	}, func() {}, nil
 }
 func (h *delegationHost) ShareDelegation() ShareDelegationStore { return h.delStore }
 func (h *delegationHost) ShareRouting() ShareRoutingStore       { return h.routeStore }
@@ -150,6 +169,38 @@ func testDelegationCaller(issuer, subject string) devicewire.Caller {
 		OwnerSubject:    subject,
 		BindingRevision: 1,
 		AdmissionID:     "adm-1",
+	}
+}
+
+func TestVerifyDelegationOwnerRequiresSameBinding(t *testing.T) {
+	caller := testDelegationCaller("hub-1", "sub-a")
+	auth := &fakeDelegationOwnerAuth{caller: caller}
+	s := NewSharing(&delegationHost{hubID: "hub-1", ownerAuth: auth})
+	ctx := context.Background()
+	if !s.verifyDelegationOwner(ctx, "hub-1", "hash-a", caller) {
+		t.Fatal("unchanged owner binding was rejected")
+	}
+	changed := caller
+	changed.OwnerSubject = "sub-b"
+	if s.verifyDelegationOwner(ctx, "hub-1", "hash-a", changed) {
+		t.Fatal("different owner subject passed the live owner check")
+	}
+	changed = caller
+	changed.CredentialID = "cred-2"
+	if s.verifyDelegationOwner(ctx, "hub-1", "hash-a", changed) {
+		t.Fatal("different credential passed the live owner check")
+	}
+	changed = caller
+	changed.BindingRevision++
+	if s.verifyDelegationOwner(ctx, "hub-1", "hash-a", changed) {
+		t.Fatal("different binding revision passed the live owner check")
+	}
+	if s.verifyDelegationOwner(ctx, "", "hash-a", caller) {
+		t.Fatal("empty issuer passed the live owner check")
+	}
+	s.host.(*delegationHost).ownerAuth = nil
+	if s.verifyDelegationOwner(ctx, "hub-1", "hash-a", caller) {
+		t.Fatal("missing owner authority failed open")
 	}
 }
 
@@ -510,8 +561,11 @@ func TestSharingBindTurnAndIssuePlanGrants(t *testing.T) {
 		host := &delegationHost{
 			hubID:    "hub-1",
 			delStore: delStore,
-			verifyOwnerFn: func(_ context.Context, issuer, tokenHash string, caller devicewire.Caller) bool {
-				return ownerOK.Load() && issuer == "hub-1" && tokenHash == "hash-a" && caller == callerA
+			ownerAuth: &fakeDelegationOwnerAuth{
+				caller: callerA,
+				allow: func(issuer, tokenHash string) bool {
+					return ownerOK.Load() && issuer == "hub-1" && tokenHash == "hash-a"
+				},
 			},
 		}
 		s := NewSharing(host)
@@ -576,8 +630,11 @@ func TestSharingBindTurnAndIssuePlanGrants(t *testing.T) {
 		host := &delegationHost{
 			hubID:    "hub-1",
 			delStore: delStore,
-			verifyOwnerFn: func(_ context.Context, issuer, tokenHash string, caller devicewire.Caller) bool {
-				return issuer == "hub-1" && tokenHash == "hash-a" && caller == callerA
+			ownerAuth: &fakeDelegationOwnerAuth{
+				caller: callerA,
+				allow: func(issuer, tokenHash string) bool {
+					return issuer == "hub-1" && tokenHash == "hash-a"
+				},
 			},
 		}
 		s := NewSharing(host)
@@ -664,6 +721,14 @@ func TestRawParamsHaveResume(t *testing.T) {
 		{name: "non-string resume fails closed", raw: json.RawMessage(`{"resume_session_id":123}`), want: true},
 		{name: "non-object fails closed", raw: json.RawMessage(`["a"]`), want: true},
 		{name: "malformed json fails closed", raw: json.RawMessage(`{"cwd":`), want: true},
+		{name: "unclosed object fails closed", raw: json.RawMessage(`{"cwd":"/w"`), want: true},
+		{name: "missing comma before resume fails closed", raw: json.RawMessage(`{"cwd":"/w" "resume_session_id":"sess-1"}`), want: true},
+		{name: "trailing object fails closed", raw: json.RawMessage(`{"cwd":"/w"} {"resume_session_id":"sess-1"}`), want: true},
+		{name: "trailing garbage fails closed", raw: json.RawMessage(`{"cwd":"/w"} trailing`), want: true},
+		{name: "trailing comma fails closed", raw: json.RawMessage(`{"cwd":"/w",}`), want: true},
+		{name: "wrong closing delimiter fails closed", raw: json.RawMessage(`{"cwd":"/w"]`), want: true},
+		{name: "duplicate resume key fails closed", raw: json.RawMessage(`{"resume_session_id":"sess-1","resume_session_id":""}`), want: true},
+		{name: "nested resume key ignored", raw: json.RawMessage(`{"meta":{"resume_session_id":"sess-1"}}`), want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -672,4 +737,67 @@ func TestRawParamsHaveResume(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRawParamsHaveResumeStrictJSONRapid(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		keyGen := rapid.SampledFrom([]string{"cwd", "prompt", "model", "resume_session_id", "Resume_Session_Id", "RESUME_SESSION_ID"})
+		n := rapid.IntRange(0, 6).Draw(t, "fields")
+
+		var b strings.Builder
+		b.WriteByte('{')
+		wantResume := false
+		for i := range n {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			k := keyGen.Draw(t, "k")
+			kb, _ := json.Marshal(k)
+			b.Write(kb)
+			b.WriteByte(':')
+			isResume := strings.EqualFold(k, "resume_session_id")
+			switch rapid.IntRange(0, 4).Draw(t, "vkind") {
+			case 0: // empty string
+				b.WriteString(`""`)
+			case 1: // non-empty string
+				v := rapid.StringMatching(`[a-z0-9_-]{1,8}`).Draw(t, "s")
+				vb, _ := json.Marshal(v)
+				b.Write(vb)
+				if isResume {
+					wantResume = true
+				}
+			case 2: // integer
+				b.WriteString(`42`)
+				if isResume {
+					wantResume = true
+				}
+			case 3: // nested object containing resume_session_id
+				b.WriteString(`{"resume_session_id":"nested"}`)
+				if isResume {
+					wantResume = true
+				}
+			case 4: // boolean
+				b.WriteString(`true`)
+				if isResume {
+					wantResume = true
+				}
+			}
+		}
+		b.WriteByte('}')
+		validObj := b.String()
+
+		if got := RawParamsHaveResume(json.RawMessage(validObj)); got != wantResume {
+			t.Fatalf("valid object %s: got %v, want %v", validObj, got, wantResume)
+		}
+		// Removing the closing brace must always fail closed.
+		unclosed := validObj[:len(validObj)-1]
+		if !RawParamsHaveResume(json.RawMessage(unclosed)) {
+			t.Fatalf("unclosed object %s failed open", unclosed)
+		}
+		// Appending any trailing JSON value or garbage must always fail closed.
+		suffix := rapid.SampledFrom([]string{` {}`, ` {"resume_session_id":"s"}`, ` 123`, ` ,`, ` x`}).Draw(t, "suffix")
+		if !RawParamsHaveResume(json.RawMessage(validObj + suffix)) {
+			t.Fatalf("object with trailing %q failed open: %s", suffix, validObj+suffix)
+		}
+	})
 }

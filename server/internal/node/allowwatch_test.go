@@ -52,7 +52,7 @@ func TestAnAllowClaudeDoesNotTakeListsItsDialog(t *testing.T) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n) // its answer: allow
 	n.hosts = herdrHosts(f.serve(t))
-	n.agents = map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}}
+	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}})
 
 	raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: id, ToolName: "Bash",
 		ToolInput: hookwire.Payload(`{"command":"rm -f $LAB_SCRATCH/*","description":"Delete all files directly inside the lab scratch directory"}`)})
@@ -69,8 +69,8 @@ func TestAnAllowClaudeDoesNotTakeListsItsDialog(t *testing.T) {
 	waitSession(t, n, id, proto.StatusBlocked, "Bash command")
 
 	// Keys went into the pane (the screen card's Yes): what was read is dropped at once, the pane still followed.
-	n.forgetDialog("w1:p1")
-	if got := n.allowDialog(id); got != "" {
+	n.ForgetDialog("w1:p1")
+	if got := n.AllowDialog(id); got != "" {
 		t.Fatalf("kept %q after keys went in", got)
 	}
 	f.mu.Lock()
@@ -91,7 +91,7 @@ func TestAnAllowClaudeTakesChangesNothing(t *testing.T) {
 	f := &fakePane{screens: []string{screenFixture(t, "claude-2.1.312-empty-162.txt")}}
 	n, _ := testNode(t)
 	n.hosts = herdrHosts(f.serve(t))
-	n.agents = map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}}
+	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}})
 	n.watchAllow(id, "w1:p1")
 	waitFor(t, "the watch to end", func() bool {
 		n.allowed.mu.Lock()
@@ -117,7 +117,7 @@ func TestAllowWatchFindsDialogAfterReadFailureAndBlankScreen(t *testing.T) {
 	}}
 	n, _ := testNode(t)
 	n.hosts = herdrHosts(f.serve(t))
-	n.agents = map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}}
+	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}})
 	n.watchAllow(id, "w1:p1")
 	waitSession(t, n, id, proto.StatusBlocked, "Bash command")
 	f.mu.Lock()
@@ -134,11 +134,11 @@ func TestAllowWatchEnds(t *testing.T) {
 	f := &fakePane{screens: []string{screenFixture(t, "claude-2.1.316-danger-rm-120.txt")}} // stays on screen
 	n, _ := testNode(t)
 	n.hosts = herdrHosts(f.serve(t))
-	n.agents = map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}}
+	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}})
 	n.watchAllow(id, "w1:p1")
 	n.watchAllow(id, "w1:p1")
 	waitSession(t, n, id, proto.StatusBlocked, "Bash command")
-	waitFor(t, "the watch to end", func() bool { return n.allowDialog(id) == "" })
+	waitFor(t, "the watch to end", func() bool { return n.AllowDialog(id) == "" })
 	if s := sessionRow(t, n, id); s.Status != proto.StatusWorking {
 		t.Fatalf("still %s after the watch", s.Status)
 	}

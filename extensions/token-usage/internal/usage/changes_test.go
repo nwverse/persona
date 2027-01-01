@@ -25,6 +25,26 @@ func compareFixture(t *testing.T, st *store.State, q ChangeQuery) ChangeReport {
 	return got
 }
 
+func TestCompareThroughLastDayBeforeSkippedDate(t *testing.T) {
+	zone, err := time.LoadLocation("Pacific/Apia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// December 30 did not exist here. Adding a local day to the 29th
+	// would give the wrong exclusive boundary for the stored date labels.
+	now := time.Date(2011, time.December, 31, 1, 0, 0, 0, zone)
+	q := ChangeQuery{Days: 1, Dim: "model", Metric: "tokens", N: 1,
+		Through: time.Date(2011, time.December, 29, 12, 0, 0, 0, zone)}
+	r, err := Compare(&store.State{}, now, zone, q)
+	if err != nil || r.Previous.EndDate != "2011-12-28" || r.Recent.EndDate != "2011-12-29" {
+		t.Fatalf("wrong calendar dates: %+v, %v", r, err)
+	}
+	q.Through = now
+	if _, err := Compare(&store.State{}, now, zone, q); err == nil {
+		t.Fatal("accepted a partial day")
+	}
+}
+
 func TestCompareRetainsBothSidesOfAnOffsettingChange(t *testing.T) {
 	st := &store.State{Days: []store.Day{
 		comparisonDay("2026-11-11", "a",
@@ -73,6 +93,7 @@ func TestCompareRanksBothTailsAndAccountsForTies(t *testing.T) {
 	up, down := got.Increases, got.Decreases
 	if len(up.Top) != 2 || len(down.Top) != 2 || up.Top[0].Name != "z" || up.Top[1].Name != "a" ||
 		down.Top[0].Name != "e" || down.Top[1].Name != "c" || up.OtherGroups != 2 || down.OtherGroups != 2 ||
+		up.OmittedTies != 1 || down.OmittedTies != 1 ||
 		up.OtherDelta.Input != 15 || down.OtherDelta.Input != -17 || down.OtherDelta.Requests != 2 ||
 		up.Delta.Input != 55 || down.Delta.Input != -69 || got.Delta.Input != -14 || got.Delta.Requests != 8 {
 		t.Fatalf("bounded report: %+v", got)
@@ -84,9 +105,32 @@ func TestCompareRanksBothTailsAndAccountsForTies(t *testing.T) {
 	q.N = 1
 	small := compareFixture(t, st, q)
 	if small.Increases.OtherDelta.Input != 25 || small.Decreases.OtherDelta.Input != -29 ||
+		small.Increases.OmittedTies != 0 || small.Decreases.OmittedTies != 0 ||
 		small.Increases.Top[0] != up.Top[0] || small.Decreases.Top[0] != down.Top[0] ||
 		small.Increases.Delta != up.Delta || small.Decreases.Delta != down.Delta || small.Delta != got.Delta {
 		t.Fatalf("changing the limit changed the accounting: %+v", small)
+	}
+}
+
+func TestDirectionTracksTiesAsTheCutoffMoves(t *testing.T) {
+	// A map can yield equal changes in any name order. Exercise both a new
+	// row falling outside the limit and a visible row becoming hidden.
+	steps := []struct {
+		name   string
+		change int64
+		hidden int
+	}{
+		{"b", 5, 0}, {"c", 5, 0}, {"d", 5, 1}, {"a", 5, 2},
+		{"e", 8, 3}, {"f", 1, 3}, {"g", 9, 0}, {"h", 8, 1},
+	}
+	for _, sign := range []int64{1, -1} {
+		var side Direction
+		for _, step := range steps {
+			side.include(Contributor{Name: step.name, MetricDelta: sign * step.change}, 2)
+			if side.OmittedTies != step.hidden || len(side.Top) > 2 {
+				t.Fatalf("after %s (sign %d): got %d hidden, want %d, top %v", step.name, sign, side.OmittedTies, step.hidden, side.Top)
+			}
+		}
 	}
 }
 
@@ -152,7 +196,7 @@ func TestCompareFiltersCountOnlyMatchingDaysAndPreserveTerminal(t *testing.T) {
 		comparisonDay("2026-10-29", "a", store.Bucket{Model: "m", Input: 1000}),
 	}}
 	st.Days[0].Hourly, st.Days[1].Hourly = true, true
-	q := ChangeQuery{Days: 7, Dim: "launcher", Metric: "tokens", N: 3, Machine: &machine, Model: &model, Launcher: &terminal}
+	q := ChangeQuery{Days: 7, Dim: "launcher", Metric: "tokens", N: 3, ExactFilter: ExactFilter{Machine: &machine, Model: &model, Launcher: &terminal}}
 	r := compareFixture(t, st, q)
 	if r.Previous.RecordedDays != 1 || r.Previous.HourlyDays != 1 || r.Recent.RecordedDays != 1 || r.Recent.HourlyDays != 0 ||
 		r.Delta.TokenCount != -50 || r.TotalGroups != 1 || len(r.Decreases.Top) != 1 || r.Decreases.Top[0].Name != "" {

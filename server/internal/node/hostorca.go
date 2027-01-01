@@ -18,14 +18,13 @@ import (
 type orcaHost struct {
 	*orcahost.Host
 	c                 *orcahost.Runtime
-	scan              func() (map[string][]orcaProc, error)
-	inspectCloseShell func(context.Context, orcaTerminalOwner, int) (orcaShell, bool)
+	scan              func() (map[string][]orca.Proc, error)
+	inspectCloseShell func(context.Context, orca.TerminalOwner, int) (orca.Shell, bool)
 	termSize          func(context.Context, int) (int, int, error)
 	mu                sync.Mutex
 	agentTabs         map[string]orcaStartTerminal
-	procs             map[string][]orcahost.Process
+	procsCache        orcahost.ProcessCache
 	procsAt           time.Time
-	procsErr          error
 }
 
 type orcaLocal struct{ *orcaHost }
@@ -35,7 +34,7 @@ func newOrcaEngineHost(logf engineLog) host.Host {
 }
 
 func newOrcaHost(client *orcahost.Runtime) *orcaHost {
-	h := &orcaHost{c: client, scan: orcaScan, inspectCloseShell: inspectOrcaCloseShell}
+	h := &orcaHost{c: client, scan: orcaScan, inspectCloseShell: orcaCloseInspector().Inspect}
 	h.Host = orcahost.New(client, orcaLocal{h})
 	return h
 }
@@ -98,28 +97,24 @@ func (n *Node) orcaAgentWorktreeRemove(ctx context.Context, h *orcaHost, tree *o
 	return h.RemoveAgentWorktree(ctx, tree, deleteBranch, force, func() { _ = n.refreshHosts(ctx, h) })
 }
 
-func orcaUnreachable(err error) bool { return orcahost.Unreachable(err) }
-func orcaErr(err error) error        { return orcahost.RuntimeError(err) }
-
 // Processes is a scan of the agent processes no older than maxAge.
 func (h *orcaHost) Processes(maxAge time.Duration) (map[string][]orcahost.Process, error) {
-	h.mu.Lock()
-	if maxAge == 0 || h.procsAt.IsZero() || time.Since(h.procsAt) > maxAge {
-		h.mu.Unlock()
+	return h.ProcessesIf(maxAge, nil)
+}
+
+func (h *orcaHost) ProcessesIf(maxAge time.Duration, commitGuard func(func())) (map[string][]orcahost.Process, error) {
+	return h.procsCache.Read(&h.mu, maxAge, &h.procsAt, func() (map[string][]orcahost.Process, error) {
 		scan, err := h.scan()
 		procs := make(map[string][]orcahost.Process, len(scan))
 		for key, list := range scan {
 			rows := make([]orcahost.Process, len(list))
-			for index, process := range list {
-				rows[index] = orcahost.NewProcess(process.pid, process.agent, process.cwd, process.start, process.birth)
+			for i, p := range list {
+				rows[i] = orcahost.NewProcess(p.Pid(), p.Agent(), p.Cwd(), p.Start(), p.Birth())
 			}
 			procs[key] = rows
 		}
-		h.mu.Lock()
-		h.procs, h.procsErr, h.procsAt = procs, err, time.Now()
-	}
-	defer h.mu.Unlock()
-	return h.procs, h.procsErr
+		return procs, err
+	}, commitGuard)
 }
 
 // ShellName names a terminal's shell from its process (Orca's evidence fence): its argv[0], "-zsh" for a login
@@ -137,9 +132,8 @@ func (orcaLocal) ShellName(pid int) string {
 // Bracketed paste markers, and what an ESC inside the text becomes (Orca's own sanitizeAgentPromptText): an ESC in the
 // text could end the paste early and turn the rest into keys.
 const (
-	pasteStart  = "\x1b[200~"
-	pasteEnd    = "\x1b[201~"
-	inertEscape = "<ESC>"
+	pasteStart = "\x1b[200~"
+	pasteEnd   = "\x1b[201~"
 )
 
 // orcaPasteGap is how long the agent gets to take a paste before the enter that submits it: a base, a little more per

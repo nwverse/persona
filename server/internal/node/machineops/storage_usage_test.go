@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -31,9 +32,9 @@ func (h stubUsageHost) OffLimitsResolved(r string) error {
 func (h stubUsageHost) ToTrash(string, string) (string, error) {
 	return "", errors.New("not implemented")
 }
-func (h stubUsageHost) TrashDirs() (string, string, error)       { return h.trashFiles, h.trashInfo, nil }
-func (h stubUsageHost) RestoreOne(string, string, TrashID) error { return nil }
-func (h stubUsageHost) VerifyTrashDirs() error                   { return nil }
+func (h stubUsageHost) TrashDirs() (string, string, error)                   { return h.trashFiles, h.trashInfo, nil }
+func (h stubUsageHost) RestoreOne(string, string, machinefile.TrashID) error { return nil }
+func (h stubUsageHost) VerifyTrashDirs() error                               { return nil }
 
 func usageRPCCode(err error) string {
 	var re *rpc.Error
@@ -96,5 +97,26 @@ func TestUsageServiceInputValidationAndGuardrails(t *testing.T) {
 	})
 	if err != nil || len(check.Items) != 2 || !check.Items[0].OK || check.Items[1].OK {
 		t.Fatalf("Check = %+v %v", check, err)
+	}
+}
+
+func TestUsageServiceHolderConcurrentOnce(t *testing.T) {
+	h := &UsageServiceHolder{}
+	host := stubUsageHost{
+		home:       t.TempDir(),
+		dataDir:    t.TempDir(),
+		trashFiles: t.TempDir(),
+	}
+	start := make(chan struct{})
+	got := make(chan any, 32)
+	for range 32 {
+		go func() { <-start; got <- h.Get(host) }()
+	}
+	close(start)
+	first := <-got
+	for range 31 {
+		if svc := <-got; svc != first {
+			t.Fatal("concurrent first calls built distinct usage services")
+		}
 	}
 }

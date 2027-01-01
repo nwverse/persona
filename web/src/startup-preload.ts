@@ -13,7 +13,7 @@ import { brotliCompress, constants, gzip as gzipCompress } from "node:zlib";
 import { startupMatcher } from "./i18n/startup-keys";
 import { MODULE_SWITCH_KEY } from "./core/module-switch";
 import { MODULE_HUB_KEY_PREFIX } from "./core/module-hub-storage";
-import { CLIENT_FEATURES, CLIENT_HEADERS, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_PROTOCOL_HEADER, CLIENT_VERSION, DEV_MODE_KEY, MANAGER_CHOICE_KEY, MANAGER_HEADER, MIN_HUB_PROTOCOL, MIN_HUB_PROTOCOL_HEADER, READ_TIMEOUT_MS } from "./lib/early-contract";
+import { CLIENT_FEATURES, CLIENT_HEADER, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_PROTOCOL_HEADER, CLIENT_VERSION, DEV_MODE_KEY, MANAGER_CHOICE_KEY, MANAGER_HEADER, MIN_HUB_PROTOCOL, MIN_HUB_PROTOCOL_HEADER, READ_TIMEOUT_MS } from "./lib/early-contract";
 
 /** The languages under `dir` (src/i18n/locales): code → the language subtags its _meta.json matches. Build time only. */
 export function localeDirs(dir: string): Record<string, string[]> {
@@ -30,6 +30,8 @@ export function localeDirs(dir: string): Record<string, string[]> {
 }
 
 export interface PreloadFiles {
+  /** Fetch the React shell before other work on a connection with few available streams. */
+  entry?: string[];
   shared: string[];
   app: string[];
   /** The modules' pages of their own (core/module-host.ts `standalonePages`), by their address' first segment: the
@@ -56,18 +58,118 @@ export function standalonePages(dir = fileURLToPath(new URL("./modules/", import
     });
 }
 
+/** Lazy entries mounted or imported automatically on `/` startup (sidebar, main conversation, post-render hook) so a
+ *  kept shell opens `/` offline or with static assets unreachable (#48635). Paths are relative to `web/src/`. */
+export const STARTUP_AFTER_PAINT: readonly string[] = [
+  "app-after-render.ts",
+  "lib/feed-cache-idb.ts",
+  "ui/toast-lift.tsx",
+  "views/SidebarSpaces.tsx",
+  "views/SidebarTagGroups.tsx",
+  "views/UsageBars.tsx",
+  "views/agents/AgentIntroducedUnreadControl.tsx",
+  "views/agents/ClearSeenButton.tsx",
+  "views/agents/HerdrNotices.tsx",
+  "views/agents/PinnedQuickChip.tsx",
+  "views/agents/bot-parts.ts",
+  "views/assistant/AssistantLoadFailed.tsx",
+  "views/assistant/MainChatAgentNotice.tsx",
+  "views/assistant/MainRuntimeBadge.tsx",
+  "views/assistant/urgent-calls.ts",
+  "views/chat/ChatEmptyState.tsx",
+  "views/chat/ChatNavRail.tsx",
+  "views/chat/CommentMarks.tsx",
+  "views/chat/ConversationTopicsBar.tsx",
+  "views/shell/navigation/PhoneTabBar.tsx",
+];
+
+/** Feature modules (src/modules/<id>/module.ts) that declare `chatSlots`, loaded when a chat page mounts. */
+export function chatSlotModules(dir = fileURLToPath(new URL("./modules/", import.meta.url))): string[] {
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && existsSync(join(dir, e.name, "module.ts")))
+    .filter((e) => {
+      const list = /\bchatSlots:\s*\[([^\]]*)\]/.exec(readFileSync(join(dir, e.name, "module.ts"), "utf8"))?.[1];
+      return Boolean(list && /["'][^"']+["']/.test(list));
+    })
+    .map((e) => e.name)
+    .sort();
+}
+
+export interface BundleChunk {
+  readonly fileName: string;
+  readonly facadeModuleId?: string | null;
+  readonly moduleIds: readonly string[];
+  readonly imports: readonly string[];
+  readonly viteMetadata?: { readonly importedCss: ReadonlySet<string> };
+}
+
+/** The /assets/ files kept with the shell beyond its boot files (src/lib/sw-routes.ts afterPaintTag): each root
+ *  module's facade and body chunks plus their transitive static JS/CSS dependencies, skipping files already in
+ *  `loaded`. Capturing facade chunks explicitly matters when a lazy entry coalesces into a shared bucket such as
+ *  `chat-early`, because `import()` fetches the small re-export facade first. */
+export function afterPaintFiles(
+  roots: Iterable<string>,
+  chunks: readonly BundleChunk[],
+  loaded: ReadonlySet<string>,
+): string[] {
+  const byName = new Map(chunks.map((c) => [c.fileName, c]));
+  const seen = new Set(loaded);
+  const files: string[] = [];
+  const visit = (chunk: BundleChunk) => {
+    if (seen.has(chunk.fileName)) return;
+    seen.add(chunk.fileName);
+    files.push(chunk.fileName);
+    for (const css of chunk.viteMetadata?.importedCss ?? []) {
+      if (!seen.has(css)) {
+        seen.add(css);
+        files.push(css);
+      }
+    }
+    for (const name of chunk.imports) {
+      const dep = byName.get(name);
+      if (dep) visit(dep);
+    }
+  };
+  for (const root of roots) {
+    const matched = chunks.filter(
+      (c) => (c.facadeModuleId != null && (c.facadeModuleId === root || c.facadeModuleId.endsWith(root)))
+        || c.moduleIds.some((id) => id === root || id.endsWith(root)),
+    );
+    if (!matched.length) throw new Error(`startup-preload: no chunk holds after-paint root ${root}`);
+    for (const chunk of matched) visit(chunk);
+  }
+  return files;
+}
+
+/** The files main.tsx loads before it draws that no tag or preload list names, for the service worker to keep with the
+ *  shell (src/lib/sw-routes.ts bootTag): its lazy imports that bring nothing beyond the files already started (Rolldown's
+ *  small chunks that only re-export a startup chunk: react, the client, the PWA helper, App…), and the early part of each
+ *  language's catalog, which the main conversation waits for (src/i18n/index.ts loadEarly). */
+export function bootFiles(
+  main: { dynamicImports: readonly string[] },
+  chunks: readonly { fileName: string; imports: readonly string[] }[],
+  started: ReadonlySet<string>,
+  earlyCatalogs: readonly string[],
+): string[] {
+  const lazy = main.dynamicImports.flatMap((file) => chunks.find((c) => c.fileName === file) ?? []);
+  const reexports = lazy.filter((c) => !started.has(c.fileName) && c.imports.every((name) => started.has(name)));
+  return [...new Set([...reexports.map((c) => c.fileName), ...earlyCatalogs])];
+}
+
 /** Keep the hub's <base> verbatim and run the classic script before any stylesheet can block it. */
 export function preloadAfterBase(html: string, script: string): string {
   const base = /<base(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/i.exec(html);
   if (!base) throw new Error("startup-preload: index.html is missing a <base> tag");
-  const end = base.index + base[0].length;
+  const marker = "<!-- boot-guard-ready -->";
+  const guard = html.indexOf(marker, base.index);
+  const end = guard < 0 ? base.index + base[0].length : guard + marker.length;
   return `${html.slice(0, end)}\n    <script>${script}</script>${html.slice(end)}`;
 }
 
 /** Start the main conversation's read while the document is still being parsed. The module checks the inputs again. */
 export function earlyAssistantScript(): string {
   const client = JSON.stringify(CLIENT_PLATFORM + "/" + CLIENT_VERSION);
-  const clients = CLIENT_HEADERS.map((header) => JSON.stringify(header) + ": " + client).join(", ");
+  const clients = JSON.stringify(CLIENT_HEADER) + ": " + client;
   return `(function () {
     if (own) return;
     var apiBase = base.replace(/\\/+$/, "");
@@ -88,13 +190,13 @@ export function earlyAssistantScript(): string {
         "Authorization": "Bearer " + token,
         "Accept-Language": lang,
         ${clients},
-        ${JSON.stringify(CLIENT_HEADERS[0] + "-Instance")}: instance,
+        ${JSON.stringify(CLIENT_HEADER + "-Instance")}: instance,
         ${JSON.stringify(CLIENT_PROTOCOL_HEADER)}: ${JSON.stringify(String(CLIENT_PROTOCOL))},
         ${JSON.stringify(MIN_HUB_PROTOCOL_HEADER)}: ${JSON.stringify(String(MIN_HUB_PROTOCOL))},
         "X-Persona-Features": ${JSON.stringify(CLIENT_FEATURES.join(","))}
       };
       if (manager) headers[${JSON.stringify(MANAGER_HEADER)}] = manager;
-      var url = apiBase + "/api/v1/assistant?startup=1";
+      var url = apiBase + "/api/v1/assistant?startup=1&view=main-route";
       var controller = new AbortController();
       var abort = function () { controller.abort(); };
       var at = Date.now();
@@ -128,12 +230,13 @@ export function earlyAssistantScript(): string {
  *  files from its HTML. */
 export function stylesheetScript({ part, whole }: { part: string; whole: string }): string {
   const link = (file: string, more = "") => JSON.stringify(`<link rel="stylesheet" crossorigin href="./${file}"${more}>`).replace(/\\"/g, "\"").replace(/^"|"$/g, "'");
-  return `document.write(window.__personaFirstPart ? ${link(part, ` data-whole-href="./${whole}"`)} : ${link(whole)});`;
+  return `if (!window.__personaRecovery) document.write(window.__personaFirstPart ? ${link(part, ` data-whole-href="./${whole}"`)} : ${link(whole)});`;
 }
 
 /** Add a modulepreload (or style preload) link for the preferred language's catalog and the page's files. */
 export function preloadScript(files: PreloadFiles, { earlyAssistant = false } = {}): string {
   return `(function () {
+  if (window.__personaRecovery) return;
   var files = ${JSON.stringify(files)};
   function add(href) {
     var l = document.createElement("link");
@@ -175,15 +278,17 @@ export function preloadScript(files: PreloadFiles, { earlyAssistant = false } = 
     add(window.__personaFirstPart ? files.sheet.part : files.sheet.whole);
   }
   ${earlyAssistant ? earlyAssistantScript() : ""}
-  [files.catalogs[lang]].concat(files.shared, own ? own.files : files.app).forEach(add);
+  (files.entry || []).concat(files.catalogs[lang], files.shared, own ? own.files : files.app).forEach(add);
 })();`;
 }
 
-/** Font registration and the Hub read are deferred until after the app commits and the browser has painted it. */
-export function fontStartupScript(module: string): string {
+/** Font registration, the Hub read, and optional post-paint idle chunk prefetch are deferred until after the app
+ *  commits and the browser has painted it. */
+export function fontStartupScript(module: string, prefetch: readonly string[] = []): string {
+  const warmSet = prefetch.length ? `\n  window.__personaWarm = ${JSON.stringify(prefetch)};` : "";
   return `(function () {
-  var root = document.getElementById("root");
-  if (/^screen\\/[^/]/.test(location.pathname.slice(new URL(document.baseURI).pathname.length))) return;
+  if (window.__personaRecovery) return;
+  if (/^screen\\/[^/]/.test(location.pathname.slice(new URL(document.baseURI).pathname.length))) return;${warmSet}
   function start() {
     requestAnimationFrame(function () {
       requestAnimationFrame(function () {
@@ -191,15 +296,8 @@ export function fontStartupScript(module: string): string {
       });
     });
   }
-  if (root.childElementCount) start();
-  else {
-    var observer = new MutationObserver(function () {
-      if (!root.childElementCount) return;
-      observer.disconnect();
-      start();
-    });
-    observer.observe(root, { childList: true });
-  }
+  if (window.__personaAppMounted) start();
+  else window.addEventListener("persona-app-commit", start, { once: true });
 })();`;
 }
 
@@ -856,7 +954,24 @@ export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Pr
 //   - branch: en 483,912 B, ja 485,710 B, zh-Hans 484,517 B (-7,461 B ja)
 // Restore FIRST_SCREEN_BUDGET to 488,583 B (493,350 -> 488,583, -4,767 B),
 // leaving 2,873 B of headroom.
-export const FIRST_SCREEN_BUDGET = 488_583;
+// 2026-12-28 hub-restart list recovery (#45541): the merged main base measures
+// ja 488,448 B with only 135 B room. The first-screen snapshot flag, gap
+// classification and the calm recheck add en 486,964 / ja 488,778 / zh-Hans
+// 487,580 B (+330 B ja); timers, probes and i18n stay in lazy/prefetched
+// modules. Move the ceiling to measured ja + the standard 10 B room:
+// 488,583 -> 488,788 (+205). Accounting only; the counting rule is unchanged.
+// 2026-12-29 readiness probe convergence (live test showed the bare limit=1
+// probes answering 200 before the federated session query and assistant tasks):
+// the probe module grows slightly and hash/alias normalization shifts the
+// first screen +21 B (en 487,114 / ja 488,928 / zh-Hans 487,730). Ceiling moves
+// to measured ja + 10 B room: 488,917 -> 488,938 (+21).
+// 2026-12-29 in-app Back / Forward navigation (bounded NavStack in lib/nav-stack.ts, the sidebar and macOS bay
+// arrows with their history menu, platform history shortcuts and mouse side buttons, and their trilingual copy;
+// wide-screen sidebars keep a two-row head so the assistant name and status never truncate):
+// clean Linux Node v22.16.0 build measures en 488,880 B, ja 490,621 B, zh-Hans 489,509 B. Move the ceiling to
+// measured ja plus the standard 10 B room: 488,938 -> 490,631 (+1,693). Accounting only; the counting rule is
+// unchanged.
+export const FIRST_SCREEN_BUDGET = 490_631;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;

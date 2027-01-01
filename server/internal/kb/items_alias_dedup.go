@@ -615,6 +615,9 @@ func (e *Engine) convergeHollowPair(kind, canonicalID, hollowID string, extra ..
 			st.invalidateItemAliases(next.Kind)
 		}
 		restoreWrittenEntity(after, &next)
+		if err := st.publishPrivateSummaryLocked(next.Kind, next.ID); err != nil {
+			return commit{}, err
+		}
 		removed := false
 		if hollow != nil {
 			pathHollow := st.entityPath(hollow.Kind, hollow.ID)
@@ -622,7 +625,14 @@ func (e *Engine) convergeHollowPair(kind, canonicalID, hollowID string, extra ..
 				return commit{}, err
 			}
 			st.itemMeta.drop(pathHollow)
+			if err := st.withdrawPrivateSummaryLocked(hollow.Kind, hollow.ID); err != nil {
+				return commit{}, err
+			}
 			st.bumpCountsVersion()
+			// Always invalidate after removing the hollow file, even when wrote is true:
+			// a concurrent canonicalAliasTargets scan runs without metaMu and may have
+			// observed both files between writeJSON and os.Remove at the post-write generation.
+			st.invalidateItemAliases(next.Kind)
 			removed = true
 		}
 		return commit{next: &next, wrote: wrote, removed: removed || hollow != nil}, nil
@@ -924,7 +934,7 @@ func (e *Engine) ensureProjectItemLinks(it *Item) {
 		if taggingExcludes(&it.Tagging, "projects", slug) {
 			continue
 		}
-		p, ok := e.Store.Project(slug)
+		p, ok := e.liveProject(slug)
 		if !ok || slices.Contains(p.Items, key) || taggingExcludes(&p.Tagging, "items", key) {
 			continue
 		}

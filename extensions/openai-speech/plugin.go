@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -116,13 +117,19 @@ func (f settingsForm) validate() error {
 			return err
 		}
 	}
-	if !validBoundedText(strings.TrimSpace(f.STTModel), maxModelRunes, false) {
+	// The manifest bounds these free-form identifiers by rune count only and
+	// the hub schema adds no pattern, so ordinary internal spaces are accepted
+	// (for example a local model id such as "local whisper model"). Unlike the
+	// spoken text they are single-line values sent upstream: tabs and line
+	// breaks are rejected along with control/BiDi marks, which could otherwise
+	// split a request field or spoof display and log output.
+	if !validSingleLineSetting(strings.TrimSpace(f.STTModel), maxModelRunes) {
 		return errInvalidConfig
 	}
-	if !validBoundedText(strings.TrimSpace(f.TTSModel), maxModelRunes, false) {
+	if !validSingleLineSetting(strings.TrimSpace(f.TTSModel), maxModelRunes) {
 		return errInvalidConfig
 	}
-	if v := strings.TrimSpace(f.TTSVoice); v != "" && !voicePattern.MatchString(v) {
+	if v := strings.TrimSpace(f.TTSVoice); v != "" && !validSingleLineSetting(v, maxVoiceRunes) {
 		return errInvalidConfig
 	}
 	if lang := strings.TrimSpace(f.Advanced.Language); lang != "" {
@@ -131,6 +138,20 @@ func (f settingsForm) validate() error {
 		}
 	}
 	return nil
+}
+
+// validSingleLineSetting bounds a saved model/voice identifier. Ordinary
+// spaces are allowed, while line breaks, tabs and other control/BiDi marks
+// are rejected. validBoundedText's free-text mode deliberately exempts line
+// breaks for spoken content, so that exemption must not apply here.
+func validSingleLineSetting(s string, maxRunes int) bool {
+	if !validBoundedText(s, maxRunes, true) {
+		return false
+	}
+	if strings.ContainsAny(s, "\t\n\r") {
+		return false
+	}
+	return !strings.ContainsFunc(s, func(r rune) bool { return unicode.Is(unicode.Cf, r) })
 }
 
 func (f settingsForm) readAnswers() bool { return f.ReadAnswers == nil || *f.ReadAnswers }
@@ -268,40 +289,74 @@ func resolveTTSURL(ttsRaw, sttRaw string) (endpoint string, explicit bool, err e
 
 // Plugin is one run of the extension with fixed settings and optional API key.
 type Plugin struct {
-	cfgMu  sync.RWMutex
-	form   settingsForm
-	key    string
-	lang   string
-	logger *log.Logger
-	client *http.Client
-	active map[string][]string
-	board  board
-	jobs   atomic.Int64
-	speaks atomic.Int64
-	tests  atomic.Int64
+	initMu  sync.Mutex // serializes initialization generations and board commits
+	cfgMu   sync.RWMutex
+	form    settingsForm
+	key     string
+	lang    string
+	gen     uint64
+	lifeCtx context.Context
+	logger  *log.Logger
+	client  *http.Client
+	active  map[string][]string
+	board   board
+	jobs    atomic.Int64
+	speaks  atomic.Int64
+	tests   atomic.Int64
 }
 
 // pluginConfig is the consistent view of one generation of runtime settings.
 // Every request reads it once so a re-initialization cannot mix old and new
 // fields or credentials within a single call.
 type pluginConfig struct {
-	form   settingsForm
-	key    string
-	lang   string
-	active map[string][]string
-	client *http.Client
+	form    settingsForm
+	key     string
+	lang    string
+	gen     uint64
+	lifeCtx context.Context
+	active  map[string][]string
+	client  *http.Client
 }
 
 func (pl *Plugin) snapshot() pluginConfig {
 	pl.cfgMu.RLock()
 	defer pl.cfgMu.RUnlock()
 	return pluginConfig{
-		form:   pl.form,
-		key:    pl.key,
-		lang:   pl.lang,
-		active: pl.active,
-		client: pl.client,
+		form:    pl.form,
+		key:     pl.key,
+		lang:    pl.lang,
+		gen:     pl.gen,
+		lifeCtx: pl.lifeCtx,
+		active:  pl.active,
+		client:  pl.client,
 	}
+}
+
+// recordIfCurrent serializes an in-flight outcome with initialization
+// generations: a result from an earlier generation is dropped once a newer
+// initialization has installed its settings and status board, even if a later
+// generation reuses the same fingerprint.
+func (pl *Plugin) recordIfCurrent(gen uint64, print, service string, err error, latency time.Duration, source string) {
+	pl.initMu.Lock()
+	defer pl.initMu.Unlock()
+	pl.cfgMu.RLock()
+	curGen := pl.gen
+	pl.cfgMu.RUnlock()
+	if curGen != gen {
+		return
+	}
+	pl.board.recordIfCurrent(print, service, err, latency, source)
+}
+
+// snapshotBoard reads the active configuration and its status board as one
+// generation, so a concurrent initialization cannot pair old settings with the
+// new generation's state.
+func (pl *Plugin) snapshotBoard() (pluginConfig, *serviceState, *serviceState) {
+	pl.initMu.Lock()
+	defer pl.initMu.Unlock()
+	cfg := pl.snapshot()
+	asr, tts := pl.board.get()
+	return cfg, asr, tts
 }
 
 // rejectRedirects is the CheckRedirect policy for speech upstream calls: the
@@ -338,12 +393,15 @@ func newPlugin(form settingsForm, key string, lang string, logger *log.Logger) *
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
+	key = strings.TrimSpace(key)
 	return &Plugin{
-		form:   form,
-		key:    strings.TrimSpace(key),
-		lang:   language(lang, "en"),
-		logger: logger,
-		client: newAPIClient(),
+		form:    form,
+		key:     key,
+		lang:    language(lang, "en"),
+		lifeCtx: context.Background(),
+		logger:  logger,
+		client:  newAPIClient(),
+		board:   board{print: fingerprint(key, form)},
 	}
 }
 
@@ -407,8 +465,8 @@ func Program() ext.Program {
 	pl := newPlugin(settingsForm{}, "", "en", log.New(io.Discard, "", 0))
 	return ext.Program{
 		ID: ExtensionID, Version: version, Manifest: manifest,
-		Init: func(_ context.Context, init *ext.Init, _ *ext.Hub) (map[string]any, error) {
-			if err := pl.initialize(init); err != nil {
+		Init: func(ctx context.Context, init *ext.Init, _ *ext.Hub) (map[string]any, error) {
+			if err := pl.initializeWithContext(ctx, init); err != nil {
 				return nil, err
 			}
 			return nil, nil
@@ -425,18 +483,24 @@ func Program() ext.Program {
 // dereferenced: the locale and parameters arrive on the value Init embeds, so a
 // typed-nil *ext.Hub cannot panic here.
 func (pl *Plugin) initialize(init *ext.Init) error {
+	return pl.initializeWithContext(nil, init)
+}
+
+func (pl *Plugin) initializeWithContext(ctx context.Context, init *ext.Init) error {
+	pl.initMu.Lock()
+	defer pl.initMu.Unlock()
 	if init == nil {
-		pl.clearRuntime()
+		pl.clearRuntimeLocked()
 		return &ext.Error{Code: "invalid_params", Message: "missing initialization parameters"}
 	}
 	form, err := decodeForm(init.InitializeParams.Config)
 	if err != nil {
-		pl.clearRuntime()
+		pl.clearRuntimeLocked()
 		return &ext.Error{Code: "invalid_params", Message: "invalid openai-speech settings"}
 	}
 	key := strings.TrimSpace(init.InitializeParams.Secrets[SecretKey])
 	if err := validSecret(key); err != nil {
-		pl.clearRuntime()
+		pl.clearRuntimeLocked()
 		return &ext.Error{Code: "invalid_params", Message: "invalid API key"}
 	}
 
@@ -444,37 +508,55 @@ func (pl *Plugin) initialize(init *ext.Init) error {
 	prevLang := pl.lang
 	pl.cfgMu.RUnlock()
 	lang := language(init.Hub.Locale, prevLang)
-	dataDir := ext.Env().Data
+	dataDir := init.Info().DataDir
+	if dataDir == "" {
+		dataDir = ext.Env().Data
+	}
+	print := fingerprint(key, form)
+	// Read the status file before taking the configuration lock; initMu keeps
+	// the read and install order aligned with the initialization generation.
+	path, asr, tts := pl.board.prepare(dataDir, print)
 
 	pl.cfgMu.Lock()
 	old := pl.client
 	pl.form = form
 	pl.key = key
 	pl.lang = lang
+	if ctx != nil {
+		pl.lifeCtx = ctx
+	}
 	pl.active = init.InitializeParams.Active
 	pl.client = newAPIClient()
+	pl.gen++
+	pl.board.install(print, path, asr, tts)
 	pl.cfgMu.Unlock()
 	if old != nil {
 		old.CloseIdleConnections()
 	}
-	pl.board.load(dataDir, fingerprint(key, form))
 	return nil
 }
 
 // clearRuntime removes credentials, settings, the HTTP client and cached status
 // for a rejected initialization so a previous generation cannot linger.
 func (pl *Plugin) clearRuntime() {
+	pl.initMu.Lock()
+	defer pl.initMu.Unlock()
+	pl.clearRuntimeLocked()
+}
+
+func (pl *Plugin) clearRuntimeLocked() {
 	pl.cfgMu.Lock()
 	old := pl.client
 	pl.form = settingsForm{}
 	pl.key = ""
 	pl.active = nil
 	pl.client = newAPIClient()
+	pl.gen++
+	pl.board.reset()
 	pl.cfgMu.Unlock()
 	if old != nil {
 		old.CloseIdleConnections()
 	}
-	pl.board.reset()
 }
 
 func Run(_ context.Context, _ string) error {
@@ -508,8 +590,6 @@ func (pl *Plugin) settings(ctx context.Context, method string, raw json.RawMessa
 	if err != nil {
 		return nil, &ext.Error{Code: "invalid_params", Message: "invalid openai-speech settings"}
 	}
-	ctx, cancel := context.WithTimeout(ctx, checkMost)
-	defer cancel()
 	client := pl.snapshot().client
 	if p.Proxy != "" {
 		proxyClient := ext.SettingsCheckClient(p)

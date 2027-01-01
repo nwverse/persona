@@ -18,34 +18,31 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Helpers for the tests that drive the assistant through the hub, the way the apps and nodes do.
-
-// shown is what the hub shows of an assistant conversation: the assistant's last snapshot.
 func shown(h *Hub, id string) assistant.SessionView {
-	settleAssistant(h) // what the hub told it so far is in
+	settleAssistant(h)
+	if v, ok := testAssistants.Load(h); ok {
+		if sv, ok := v.(*testAssistant).svc.FleetSessionView(id); ok {
+			return sv
+		}
+	}
 	a := &h.assistant
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.sessions[id]
 }
-
-// assistantSetting reads one of the assistant's settings as its store has it.
 func assistantSetting(t *testing.T, h *Hub, key string, out any) {
 	t.Helper()
 	if _, err := assistantStoreOf(t, h).Setting(context.Background(), key, out); err != nil {
 		t.Fatal(err)
 	}
 }
-
-// titleBy is who named a conversation, as the assistant saved it.
 func titleBy(t *testing.T, h *Hub, id string) string {
 	t.Helper()
-	var m map[string]struct {
-		By string `json:"by"`
-	}
+	var m map[string]struct{ By string }
 	assistantSetting(t, h, "assistant.titles", &m)
 	return m[id].By
 }
@@ -166,7 +163,7 @@ func TestAssistantPartialSnapshotPreservesExtensionMode(t *testing.T) {
 	p := principal{Extension: "calendar", Manager: assistantwire.AssistantID, Scopes: []string{extwire.ScopeAgentsPermissionMode}}
 	checkMode := func(sid, want string) {
 		t.Helper()
-		if got := h.extensionModeRefused(p, "server", sid, map[string]any{"permission_mode": "default"}); got != want {
+		if got := h.modeAccess().ExtensionModeRefused(p.facts(), "server", sid, map[string]any{"permission_mode": "default"}); got != want {
 			t.Fatalf("permission mode for %s: got refusal %q, want %q", sid, got, want)
 		}
 	}
@@ -180,7 +177,7 @@ func TestAssistantPartialSnapshotPreservesExtensionMode(t *testing.T) {
 		Profile:  &assistantwire.Profile{Main: main.SessionID, MachineID: "server"},
 	})
 	checkMode(opened.SessionID, "")
-	checkMode(main.SessionID, modeRefusedNotOpened)
+	checkMode(main.SessionID, httpauth.ModeRefusedNotOpened)
 	if _, err := link.keepSnapshot(c, assistantwire.Snapshot{Epoch: "test-epoch", Seq: 2}); !errors.Is(err, assistantwire.ErrStaleSnapshot) {
 		t.Fatalf("stale snapshot: %v", err)
 	}
@@ -191,10 +188,10 @@ func TestAssistantPartialSnapshotPreservesExtensionMode(t *testing.T) {
 	if !h.mainOf("server", opened.SessionID) || h.mainOf("server", main.SessionID) {
 		t.Fatal("the partial snapshot did not switch main conversations")
 	}
-	checkMode(main.SessionID, modeRefusedNotOpened)
-	checkMode(opened.SessionID, modeRefusedNotOpened)
+	checkMode(main.SessionID, httpauth.ModeRefusedNotOpened)
+	checkMode(opened.SessionID, httpauth.ModeRefusedNotOpened)
 	send(assistantwire.Snapshot{Seq: 5})
-	checkMode(opened.SessionID, modeRefusedNotOpened)
+	checkMode(opened.SessionID, httpauth.ModeRefusedNotOpened)
 }
 
 func TestAssistantPartialSnapshotRevokesPreviouslyRestoredMain(t *testing.T) {
@@ -222,8 +219,8 @@ func TestAssistantPartialSnapshotRevokesPreviouslyRestoredMain(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := h.extensionModeRefused(p, "server", "prior-main", map[string]any{"permission_mode": "default"}); got != modeRefusedNotOpened {
-		t.Fatalf("permission mode for prior main: got refusal %q, want %q", got, modeRefusedNotOpened)
+	if got := h.modeAccess().ExtensionModeRefused(p.facts(), "server", "prior-main", map[string]any{"permission_mode": "default"}); got != httpauth.ModeRefusedNotOpened {
+		t.Fatalf("permission mode for prior main: got refusal %q, want %q", got, httpauth.ModeRefusedNotOpened)
 	}
 }
 

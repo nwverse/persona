@@ -32,8 +32,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -57,6 +59,13 @@ type heldStore interface {
 	RenewHeldOperation(ctx context.Context, seq int64, at time.Time) (bool, error)
 	DeleteHeldOperation(ctx context.Context, seq int64, states ...string) (bool, error)
 	DeleteUnsureHeld(ctx context.Context, kind, machine, session, opID string) (bool, error)
+}
+
+// heldLogicalStore resolves a public conversation root to its physical segments. db.DB implements it; stores without
+// logical conversations keep the exact machine/session lookup.
+type heldLogicalStore interface {
+	LogicalConversation(ctx context.Context, machine, session string) (*db.LogicalConversation, error)
+	LogicalConversationsForSession(ctx context.Context, session string) ([]db.LogicalConversation, error)
 }
 
 // Vars so tests change them.
@@ -105,11 +114,61 @@ const codeHeldAhead = "held_ahead"
 // app gets the failure as before.
 const heldMaxBytes = 16 << 20
 
+// heldRoute is the current active physical segment of the logical conversation a stored held row belongs to. It is
+// ephemeral: the row's MachineID, SessionID and Seq stay its identity for the store and for settlement.
+type heldRoute struct {
+	MachineID    string
+	SessionID    string
+	WakeMachines []string // the root and every segment machine: a later switch can wake the source group promptly
+}
+
+func (r heldRoute) wakeIDs() []string {
+	if len(r.WakeMachines) > 0 {
+		return r.WakeMachines
+	}
+	if r.MachineID == "" {
+		return nil
+	}
+	return []string{r.MachineID}
+}
+
+func sameHeldRoute(a, b *heldRoute) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.MachineID == b.MachineID && a.SessionID == b.SessionID && slices.Equal(a.WakeMachines, b.WakeMachines)
+}
+
+func heldActiveRoute(conv *db.LogicalConversation) (heldRoute, bool) {
+	active, ok := conv.Active()
+	if !ok || active.MachineID == "" || active.SessionID == "" {
+		return heldRoute{}, false
+	}
+	wake := []string{conv.MachineID}
+	for _, seg := range conv.Segments {
+		if seg.MachineID != "" {
+			wake = append(wake, seg.MachineID)
+		}
+	}
+	slices.Sort(wake)
+	wake = slices.Compact(wake)
+	return heldRoute{MachineID: active.MachineID, SessionID: active.SessionID, WakeMachines: wake}, true
+}
+
+// heldSessionKey identifies a stored session group independently of where its next attempt is delivered.
+type heldSessionKey struct {
+	machine string
+	session string
+}
+
 // heldRow is one held message as the manager has it.
 type heldRow struct {
 	db.HeldOperation
 	text   string
 	images int
+	// route is the resolved active segment, when the row belongs to a logical conversation. A nil route sends to the
+	// stored machine and session.
+	route *heldRoute
 	// busy: the owner's Retry or Delete, or its expiry, is writing it now; it and the later ones of its session wait
 	// until that is done.
 	busy bool
@@ -156,13 +215,16 @@ func (r *heldRow) expired(now time.Time) bool { return now.Sub(r.HeldAt) >= held
 
 // heldBook is the held messages, read from the store once and kept in step with it.
 type heldBook struct {
-	loadMu  sync.Mutex // one load at a time
-	mu      sync.Mutex
-	loaded  bool
-	failed  time.Time             // when the last load failed (heldLoadBackoff)
-	ctx     context.Context       // the deliveries' (heldLoop's); nil before it runs
-	rows    map[string][]*heldRow // by machine, in the order they were held
-	revoked map[string]bool       // credentials this manager was told were signed out
+	loadMu sync.Mutex // one load at a time
+	mu     sync.Mutex
+	loaded bool
+	failed time.Time             // when the last load failed (heldLoadBackoff)
+	ctx    context.Context       // the deliveries' (heldLoop's); nil before it runs
+	rows   map[string][]*heldRow // by machine, in the order they were held
+	// routed counts stored session groups whose active delivery target is each machine. It lets a node-list wake on
+	// the active computer find rows still stored under a retired segment without scanning every held row.
+	routed  map[string]map[heldSessionKey]int
+	revoked map[string]bool // credentials this manager was told were signed out
 	// sending: the sessions (machine + "/" + session) a delivery runs in: one at a time each.
 	sending map[string]bool
 	// gone: messages sent whose row the store kept (its delete failed), by seq, with the attempts of that try:
@@ -247,6 +309,7 @@ func (d *Devices) heldLoad(ctx context.Context) bool {
 	}
 	h.mu.Lock()
 	h.rows, h.sending, h.gone, h.unsure, h.loaded = rows, map[string]bool{}, map[int64]int{}, map[heldKey]bool{}, true
+	h.routed = map[string]map[heldSessionKey]int{}
 	h.holding, h.repairing = map[heldKey]int{}, map[heldKey]chan struct{}{}
 	h.mu.Unlock()
 	for machine := range rows { // rows drawn before the load showed none
@@ -347,11 +410,7 @@ func (d *Devices) heldCallOf(ctx context.Context, m *Machine, p devicewire.NodeC
 // lost ErrDropped's identity would make a possible delivery look unwritten), and rpc.ErrNotWritten alone, which a
 // writer's own context error after part of a frame went out (websocket.NetConn) also yields.
 func heldNotWritten(err error) bool {
-	if errors.Is(err, errOffline) || errors.Is(err, errLaneNotDispatched) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrSuspended) {
-		return true
-	}
-	var re *rpc.Error
-	return errors.As(err, &re) && (re.Code == devicewire.CodeMachineOffline || re.Code == devicewire.CodeNodeReconnecting)
+	return apierr.IsHeldNotWritten(err) || errors.Is(err, errLaneNotDispatched) && !apierr.HasInDoubtEvidence(err)
 }
 
 // heldMayHold: a call that failed with err is held. Not when its caller went away (cancelled): nobody waits for the
@@ -529,6 +588,22 @@ func (d *Devices) heldComputer(machine string) string {
 	return machine
 }
 
+// HeldMachines lists the computers with at least one held row, for projection merges that must not scan every
+// logical segment. Empty before the held book's first load; loading publishes the rows it finds.
+func (d *Devices) HeldMachines() []string {
+	h := &d.held
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, 0, len(h.rows))
+	for machine, rows := range h.rows {
+		if len(rows) > 0 {
+			out = append(out, machine)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // HeldMessages is assistant.Devices': the messages held for machine's Agents, by session, oldest first, each with the
 // line under it in lang; nil when there are none. It runs on every decoration of the rows: from memory.
 func (d *Devices) HeldMessages(machine string, lang i18n.Lang) map[string][]proto.UndeliveredMessage {
@@ -603,7 +678,7 @@ func localizeHeldReason(lang i18n.Lang, reason string) string {
 	case i18n.T(i18n.Default, "rpc-errors.not_delivered_finished"):
 		return i18n.T(lang, "rpc-errors.not_delivered_finished")
 	}
-	for _, key := range []string{"rpc-errors.not_delivered_botmux_owner_unresolved", "rpc-errors.not_delivered_botmux_owner_mismatch",
+	for _, key := range []string{"rpc-errors.bot_blocked", "rpc-errors.not_delivered_botmux_owner_unresolved", "rpc-errors.not_delivered_botmux_owner_mismatch",
 		"rpc-errors.not_delivered_botmux_owner_refused"} {
 		if reason == i18n.T(i18n.Default, key) {
 			return i18n.T(lang, key)
@@ -617,7 +692,7 @@ func localizeHeldReason(lang i18n.Lang, reason string) string {
 		dialogPrefix = "电脑上的终端正开着一个对话框（「"                                      // i18n-ignore: matches node dialog_open refusal
 		dialogMid    = "」），这条消息没有发出去："                                         // i18n-ignore: matches node dialog_open refusal
 		dialogNotice = "它只是一条通知，按回车就关掉，可以让发送先关掉它再发。"                           // i18n-ignore: matches node dialog_open refusal
-		dialogEffort = "它是 Claude Code 的思考强度选择框，按 Esc 关掉不会改动任何设置，可以让发送先关掉它再发。" // i18n-ignore: matches node dialog_open refusal (effort_picker.go)
+		dialogEffort = "它是 Claude Code 的思考强度选择框，按 Esc 关掉不会改动任何设置，可以让发送先关掉它再发。" // i18n-ignore: matches node dialog_open refusal (claude_modes.go)
 	)
 	if reason == dialogBare {
 		return i18n.T(lang, "rpc-errors.dialog_open")
@@ -669,66 +744,112 @@ func (h *heldBook) headLocked(machine, session string) (*heldRow, heldHead) {
 	return nil, heldHeadNone
 }
 
-// heldWake starts on machine what its held messages can do now: per session, sending the next one (heldOn says the
-// node takes it), or reading the transcript once on this connection for one that may have arrived (heldCheck); one
-// at a time per session, the sessions apart. Called when its node's session list changes (a new connection's first
-// list once its node is configured: what was held while it was away goes then), on a Retry, a new held message, and
-// every heldTick.
+// heldTargetForRow resolves where r's next attempt must go. ok false is fail-closed: the mapping is unreadable,
+// ambiguous, deleted, or its conversation has no active segment, so nothing may be sent to the stored segment.
+func (d *Devices) heldTargetForRow(ctx context.Context, r *heldRow) (target heldRoute, ok bool) {
+	target = heldRoute{MachineID: r.MachineID, SessionID: r.SessionID}
+	store, capable := d.opts.Store.(heldLogicalStore)
+	if !capable {
+		return target, true
+	}
+	conv, matched, err := d.heldLogicalRoot(ctx, store, r.MachineID, r.SessionID)
+	if err != nil {
+		return heldRoute{}, false
+	}
+	if conv == nil {
+		if matched > 0 {
+			return heldRoute{}, false // ambiguous or a segment outside the unique root: never guess
+		}
+		return target, true // an ordinary Agent session with no logical conversation keeps its stored route
+	}
+	active, live := heldActiveRoute(conv)
+	if !live {
+		return heldRoute{}, false
+	}
+	return active, true
+}
+
+// heldWake starts what the held rows reachable from machine can do now. Rows stored on this machine and rows already
+// routed to it from a retired segment are considered; each candidate resolves its current active segment before
+// readiness is judged. source coordinates continue to key ordering, the store and settlement.
 func (d *Devices) heldWake(machine string) {
 	h := &d.held
+	aliases := d.heldMachineIDs(machine)
 	h.mu.Lock()
 	ctx := h.ctx
-	if !h.loaded || ctx == nil || ctx.Err() != nil || len(h.rows[machine]) == 0 {
+	if !h.loaded || ctx == nil || ctx.Err() != nil {
+		h.mu.Unlock()
+		return
+	}
+	groups := map[heldSessionKey]bool{}
+	for _, id := range aliases {
+		for _, r := range h.rows[id] {
+			groups[heldSessionKey{machine: id, session: r.SessionID}] = true
+		}
+		for source := range h.routed[id] {
+			groups[source] = true
+		}
+	}
+	if len(groups) == 0 {
 		h.mu.Unlock()
 		return
 	}
 	type due struct {
-		session string
-		head    heldHead
-		row     heldRow
-	}
-	var sessions []string
-	for _, r := range h.rows[machine] {
-		if !slices.Contains(sessions, r.SessionID) {
-			sessions = append(sessions, r.SessionID)
-		}
+		source heldSessionKey
+		head   heldHead
+		row    heldRow
 	}
 	now := h.clock()
 	var dues []due
-	for _, session := range sessions {
-		if h.sending[machine+"/"+session] {
+	for source := range groups {
+		if h.sending[source.machine+"/"+source.session] {
 			continue
 		}
-		if r, head := h.headLocked(machine, session); head != heldHeadNone {
-			dues = append(dues, due{session, head, *r})
+		if r, head := h.headLocked(source.machine, source.session); head != heldHeadNone {
+			dues = append(dues, due{source, head, *r})
 		}
 	}
 	h.mu.Unlock()
 	if len(dues) == 0 { // only failed ones, or every session's delivery runs: nothing to look up
 		return
 	}
-	m := d.machineByID(machine)
-	if m == nil {
-		return
-	}
-	dues = slices.DeleteFunc(dues, func(e due) bool { // not under h.mu
-		listed, ready := m.heldOn(e.session)
-		return heldActOn(&e.row, e.head, listed, ready, now) == heldDoNothing
-	})
-	var start []string
-	h.mu.Lock()
+	type readyDue struct{ source heldSessionKey }
+	var ready []readyDue
 	for _, e := range dues {
-		if key := machine + "/" + e.session; !h.sending[key] {
+		target, ok := d.heldTargetForRow(ctx, &e.row)
+		if !ok {
+			continue
+		}
+		h.mu.Lock()
+		if row := h.rowLocked(e.source.machine, e.row.Seq); row != nil {
+			h.setRouteLocked(row, target)
+		}
+		h.mu.Unlock()
+		m := d.machineByID(target.MachineID)
+		if m == nil {
+			continue
+		}
+		listed, isReady := m.heldOn(target.SessionID)
+		if heldActOn(&e.row, e.head, listed, isReady, now) == heldDoNothing {
+			continue
+		}
+		ready = append(ready, readyDue{e.source})
+	}
+	var start []heldSessionKey
+	h.mu.Lock()
+	for _, e := range ready {
+		key := e.source.machine + "/" + e.source.session
+		if !h.sending[key] {
 			h.sending[key] = true
-			start = append(start, e.session)
+			start = append(start, e.source)
 		}
 	}
 	h.mu.Unlock()
-	for _, session := range start {
+	for _, source := range start {
 		d.workers.Add(1)
 		go func() {
 			defer d.workers.Done()
-			d.heldSend(ctx, machine, session)
+			d.heldSend(ctx, source.machine, source.session)
 		}()
 	}
 }
@@ -799,7 +920,67 @@ func (h *heldBook) rowLocked(machine string, seq int64) *heldRow {
 	return nil
 }
 
+func (h *heldBook) unindexRouteLocked(target heldRoute, source heldSessionKey) {
+	for _, machine := range target.wakeIDs() {
+		groups := h.routed[machine]
+		if groups == nil {
+			continue
+		}
+		if groups[source] <= 1 {
+			delete(groups, source)
+		} else {
+			groups[source]--
+		}
+		if len(groups) == 0 {
+			delete(h.routed, machine)
+		}
+	}
+}
+
+// setRouteLocked records where r's next attempt must go. Counts make several rows of one stored session group safe.
+func (h *heldBook) setRouteLocked(r *heldRow, target heldRoute) {
+	if r == nil {
+		return
+	}
+	source := heldSessionKey{r.MachineID, r.SessionID}
+	if sameHeldRoute(r.route, &target) {
+		return
+	}
+	if r.route != nil {
+		h.unindexRouteLocked(*r.route, source)
+	}
+	if target.MachineID == r.MachineID && target.SessionID == r.SessionID && len(target.WakeMachines) == 0 {
+		r.route = nil
+		return
+	}
+	copy := target
+	copy.WakeMachines = slices.Clone(target.WakeMachines)
+	r.route = &copy
+	if h.routed == nil {
+		h.routed = map[string]map[heldSessionKey]int{}
+	}
+	for _, machine := range copy.wakeIDs() {
+		groups := h.routed[machine]
+		if groups == nil {
+			groups = map[heldSessionKey]int{}
+			h.routed[machine] = groups
+		}
+		groups[source]++
+	}
+}
+
 func (h *heldBook) dropLocked(machine string, seq int64) {
+	if h.rows == nil {
+		return
+	}
+	for _, r := range h.rows[machine] {
+		if r.Seq == seq {
+			if r.route != nil {
+				h.unindexRouteLocked(*r.route, heldSessionKey{r.MachineID, r.SessionID})
+			}
+			break
+		}
+	}
 	h.rows[machine] = slices.DeleteFunc(h.rows[machine], func(r *heldRow) bool { return r.Seq == seq })
 	if len(h.rows[machine]) == 0 {
 		delete(h.rows, machine)
@@ -815,15 +996,40 @@ func (d *Devices) heldSend(ctx context.Context, machine, session string) {
 	key := machine + "/" + session
 	var checkedUnseen int64
 	for {
-		m := d.machineByID(machine)
+		now := h.clock()
+		// Resolve the active segment from the stored head before judging connectivity or reading its transcript. The
+		// source machine/session still identify the row in h.rows and the database.
+		h.mu.Lock()
+		probe, head := h.headLocked(machine, session)
+		var rowCopy heldRow
+		if probe != nil {
+			rowCopy = *probe
+		}
+		h.mu.Unlock()
+		targetMachine, targetSession := machine, session
+		if probe != nil && head != heldHeadNone && ctx.Err() == nil {
+			target, ok := d.heldTargetForRow(ctx, &rowCopy)
+			if !ok {
+				h.mu.Lock()
+				delete(h.sending, key)
+				h.mu.Unlock()
+				return
+			}
+			targetMachine, targetSession = target.MachineID, target.SessionID
+			h.mu.Lock()
+			if row := h.rowLocked(machine, rowCopy.Seq); row != nil {
+				h.setRouteLocked(row, target)
+			}
+			h.mu.Unlock()
+		}
+		m := d.machineByID(targetMachine)
 		var listed time.Time
 		ready := false
 		if m != nil {
-			listed, ready = m.heldOn(session)
+			listed, ready = m.heldOn(targetSession)
 		}
 		// Evaluate stop-loss target outside h.mu to preserve strict lock ordering (never hold h.mu over m.mu/store).
-		slDec := d.stopLossDecision(ctx, d.heldMessageStopLossTarget(m, machine, session))
-		now := h.clock()
+		slDec := d.stopLossDecision(ctx, d.heldMessageStopLossTarget(m, targetMachine, targetSession))
 		h.mu.Lock()
 		r, head := h.headLocked(machine, session)
 		act := heldDoNothing
@@ -837,7 +1043,7 @@ func (d *Devices) heldSend(ctx context.Context, machine, session string) {
 			delete(h.sending, key) // decided with the rows locked: what comes after this goes with the next wake
 			h.mu.Unlock()
 			if m != nil && head != heldHeadNone && ctx.Err() == nil {
-				if l, ok := m.heldOn(session); ok != ready || !l.Equal(listed) {
+				if l, ok := m.heldOn(targetSession); ok != ready || !l.Equal(listed) {
 					d.heldWake(machine) // its node changed meanwhile: its wake found this delivery still running
 				}
 			}
@@ -851,7 +1057,7 @@ func (d *Devices) heldSend(ctx context.Context, machine, session string) {
 				r.checked = listed // a failed one: read once on this connection, whatever comes of it
 			}
 			h.mu.Unlock()
-			read, resend := d.heldCheck(ctx, m, machine, session, seq, id, retried)
+			read, resend := d.heldCheck(ctx, m, machine, session, targetSession, seq, id, retried)
 			if !read { // the next wake reads again
 				h.mu.Lock()
 				delete(h.sending, key)
@@ -925,7 +1131,32 @@ func (d *Devices) heldSend(ctx context.Context, machine, session string) {
 		h.mu.Unlock()
 		d.heldChanged(machine)
 		checkUnseen := claim.Failure == db.HeldUnclear
-		outcome, reason := d.heldDeliver(ctx, claim.Call, lang, checkUnseen)
+		// Resolve once more after the durable claim: a switch during the claim must not replay the pre-claim target.
+		// If ownership is now ambiguous, settle this try back to waiting instead of asking a retired node to send.
+		h.mu.Lock()
+		current := h.rowLocked(machine, seq)
+		var currentCopy heldRow
+		if current != nil {
+			currentCopy = *current
+		}
+		h.mu.Unlock()
+		if current != nil {
+			route, routeOK := d.heldTargetForRow(ctx, &currentCopy)
+			if !routeOK {
+				d.heldSettle(ctx, machine, session, seq, heldNotSent, "", checkUnseen)
+				h.mu.Lock()
+				delete(h.sending, key)
+				h.mu.Unlock()
+				return
+			}
+			targetMachine, targetSession = route.MachineID, route.SessionID
+			h.mu.Lock()
+			if row := h.rowLocked(machine, seq); row != nil {
+				h.setRouteLocked(row, route)
+			}
+			h.mu.Unlock()
+		}
+		outcome, reason := d.heldDeliver(ctx, claim.Call, lang, checkUnseen, targetMachine, targetSession)
 		if !d.heldSettle(ctx, machine, session, seq, outcome, reason, checkUnseen) {
 			h.mu.Lock()
 			delete(h.sending, key)
@@ -937,7 +1168,7 @@ func (d *Devices) heldSend(ctx context.Context, machine, session string) {
 
 // heldCheck drops a message seen by the node. An explicit retry may send again only after a known-unseen answer.
 // Unknown leaves an explicit retry unconfirmed. A failed read is retried up to heldCheckTries times.
-func (d *Devices) heldCheck(ctx context.Context, m *Machine, machine, session string, seq int64, id string, retried bool) (read, resend bool) {
+func (d *Devices) heldCheck(ctx context.Context, m *Machine, machine, session, echoSession string, seq int64, id string, retried bool) (read, resend bool) {
 	h := &d.held
 	defer func() {
 		h.mu.Lock()
@@ -953,7 +1184,7 @@ func (d *Devices) heldCheck(ctx context.Context, m *Machine, machine, session st
 		d.heldChanged(machine)
 	}()
 	cctx, cancel := context.WithTimeout(ctx, heldCheckWait)
-	state, err := heldEchoState(cctx, m, session, id)
+	state, err := heldEchoState(cctx, m, echoSession, id)
 	cancel()
 	if err != nil {
 		d.logf("[%s] %s: a held message that may have arrived: its transcript could not be read: %v", machine, session, err)
@@ -1076,11 +1307,36 @@ type heldDeliveryKey struct{}
 // heldDeliver sends held call raw as the hub sent it (its caller, submission and share authority with it), and says
 // what came of it, judged on the node's call alone: stopped before the node was asked (its preparation here failed),
 // nothing was written and it is refused, with why; the node took it, it was delivered whatever came after.
-func (d *Devices) heldDeliver(ctx context.Context, raw json.RawMessage, lang string, checkUnseen bool) (heldOutcome, string) {
+func (d *Devices) heldDeliver(ctx context.Context, raw json.RawMessage, lang string, checkUnseen bool, target ...string) (heldOutcome, string) {
+	targetMachine, targetSession := "", ""
+	if len(target) > 0 {
+		targetMachine = target[0]
+	}
+	if len(target) > 1 {
+		targetSession = target[1]
+	}
 	l := i18n.Lang(lang)
 	var p devicewire.NodeCall
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return heldRefused, heldReason(l, err)
+	}
+	if targetMachine != "" && p.MachineID != targetMachine {
+		p.MachineID = targetMachine
+	}
+	if targetSession != "" {
+		var current struct {
+			SessionID string `json:"session_id"`
+		}
+		if json.Unmarshal(p.Params, &current) == nil && current.SessionID != targetSession {
+			var params map[string]json.RawMessage
+			if json.Unmarshal(p.Params, &params) == nil {
+				encodedSession, _ := json.Marshal(targetSession)
+				params["session_id"] = encodedSession
+				if encoded, err := json.Marshal(params); err == nil {
+					p.Params = encoded
+				}
+			}
+		}
 	}
 	p.Hold, p.Ordered = nil, false // never held or refused again by its own delivery (rows kept before this said ordered)
 	cctx, cancel := context.WithTimeout(ctx, heldSendTimeout)
@@ -1174,12 +1430,14 @@ func heldOutcomeOf(err error) (heldOutcome, string) {
 	switch {
 	case re.Code == proto.CodeEchoUnconfirmed:
 		return heldEchoUnknown, ""
+	case apierr.HasInDoubtEvidence(err):
+		return heldUnclear, ""
 	case re.Code == devicewire.CodeDeadline && data.Delivered == "none":
 		if data.Retryable {
 			return heldNotSent, ""
 		}
 		return heldRefused, textfmt.Clip(textfmt.OneLine(cmp.Or(re.Message, re.Code)), 300)
-	case data.Delivered == "unknown", re.Code == devicewire.CodeNodeClosed, re.Code == devicewire.CodeDeadline:
+	case re.Code == devicewire.CodeNodeClosed, re.Code == devicewire.CodeDeadline:
 		return heldUnclear, ""
 	case re.Code == "" && (re.Message == rpc.ErrClosed.Error() || re.Message == context.DeadlineExceeded.Error() ||
 		re.Message == context.Canceled.Error()):
@@ -1314,6 +1572,10 @@ func (d *Devices) heldExpire(ctx context.Context) {
 			ok, err = d.heldStore().SettleHeldOperation(sctx, e.seq, db.HeldWaiting, db.HeldFailed, db.HeldExpired, "")
 		}
 		cancel()
+		if err == nil && !ok {
+			d.heldSync(ctx, e.machine, e.seq)
+			changed[e.machine] = true
+		}
 		h.mu.Lock()
 		if r := h.rowLocked(e.machine, e.seq); r != nil {
 			r.busy = false
@@ -1323,9 +1585,6 @@ func (d *Devices) heldExpire(ctx context.Context) {
 				r.HeldAt = now
 			case ok:
 				r.State, r.Failure, r.Error = db.HeldFailed, db.HeldExpired, ""
-				changed[e.machine] = true
-			case !e.renew: // the store has it otherwise: left to the owner
-				r.State, r.Failure, r.Error = db.HeldFailed, db.HeldUnclear, ""
 				changed[e.machine] = true
 			}
 		}
@@ -1353,30 +1612,281 @@ var (
 	// errHeldStore: the store did not take the change.
 	errHeldStore     = i18n.Err("devices-held.store_failed")
 	errHeldSignedOut = i18n.Err("undelivered.signed_out")
+	// errHeldBotBlocked: its bot is handled in Orca alone now (bot_blocked.go).
+	errHeldBotBlocked = i18n.Err("rpc-errors.bot_blocked")
 )
 
-// heldFind finds held message msg of session sid of machine ("": any machine) and marks it busy for the owner's
-// change; nil when there is none. err: it is being sent now (or, but for a Delete, its transcript is being read).
-func (h *heldBook) heldFind(machine, sid, msg string, deleting bool) (*heldRow, error) {
+// heldMachineSet is the allowed stored machine ids for one session id. A nil set accepts any machine and is used only
+// for a legacy non-logical session, after logical-root disambiguation found no conversation with that session id.
+type heldMachineSet map[string]bool
+
+// heldFindAllowed finds message msg in the exact (session, machine-alias) pairs allowed, and marks the single match
+// busy. It validates uniqueness before taking h.mu or changing anything: two roots that reuse a session/op id, or two
+// physical copies within one root, are ambiguous and fail closed without touching either row.
+func (h *heldBook) heldFindAllowed(allowed map[string]heldMachineSet, msg string, deleting bool) (*heldRow, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for m, rows := range h.rows {
-		if machine != "" && m != machine {
-			continue
-		}
+	var found *heldRow
+	for _, rows := range h.rows {
 		for _, r := range rows {
-			if r.SessionID != sid || r.OpID != msg {
+			machines, ok := allowed[r.SessionID]
+			if !ok || r.OpID != msg {
 				continue
 			}
-			if r.State == db.HeldSending || r.busy || r.checking && !deleting {
-				return nil, errHeldSendingNow
+			if machines != nil && !machines[r.MachineID] {
+				continue
 			}
-			r.busy = true
-			c := *r
-			return &c, nil
+			if found != nil && found != r {
+				return nil, nil
+			}
+			found = r
 		}
 	}
-	return nil, nil
+	if found == nil {
+		return nil, nil
+	}
+	if found.State == db.HeldSending || found.busy || found.checking && !deleting {
+		return nil, errHeldSendingNow
+	}
+	found.busy = true
+	c := *found
+	return &c, nil
+}
+
+// heldFind finds held message msg of session sid of machine ("": any machine) for a legacy non-logical session.
+func (h *heldBook) heldFind(machine, sid, msg string, deleting bool) (*heldRow, error) {
+	var machines heldMachineSet
+	if machine != "" {
+		machines = heldMachineSet{machine: true}
+	}
+	return h.heldFindAllowed(map[string]heldMachineSet{sid: machines}, msg, deleting)
+}
+
+// heldLogicalLister reads every live logical conversation when the store supports it. The production DB does; narrow
+// test stores can implement only the two methods on heldLogicalStore.
+type heldLogicalLister interface {
+	LogicalConversations(context.Context) ([]db.LogicalConversation, error)
+}
+
+// errHeldLogicalDeleted carries the deleted root so Delete can still clean up its stored rows; Retry and delivery stop.
+var errHeldLogicalDeleted = errors.New("held logical conversation is deleted")
+
+// heldMachineIDs includes the configured and fleet aliases of id in both directions. Logical segment rows may have
+// been written under any of these authenticated physical identities.
+func (d *Devices) heldMachineIDs(id string) []string {
+	if id == "" {
+		return nil
+	}
+	resolved := d.aliasMachineID(id)
+	ids := []string{id, resolved, d.Canonical(id), d.Canonical(resolved)}
+	ids = append(ids, d.PhysicalAliases(id)...)
+	ids = append(ids, d.PhysicalAliases(resolved)...)
+	for from := range d.opts.MachineAliases {
+		if d.aliasMachineID(from) == resolved {
+			ids = append(ids, from)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+func heldRootHasSession(c *db.LogicalConversation, session string) bool {
+	if c.SessionID == session {
+		return true
+	}
+	return slices.ContainsFunc(c.Segments, func(seg logwire.Segment) bool { return seg.SessionID == session })
+}
+
+func heldRootHasMachine(c *db.LogicalConversation, ids []string) bool {
+	if slices.Contains(ids, c.MachineID) {
+		return true
+	}
+	return slices.ContainsFunc(c.Segments, func(seg logwire.Segment) bool {
+		return seg.MachineID != "" && slices.Contains(ids, seg.MachineID)
+	})
+}
+
+func heldRootMatchesMachineSession(c *db.LogicalConversation, ids []string, session string) bool {
+	if c.SessionID == session && heldRootHasMachine(c, ids) {
+		return true
+	}
+	return slices.ContainsFunc(c.Segments, func(seg logwire.Segment) bool {
+		return seg.SessionID == session && seg.MachineID != "" && slices.Contains(ids, seg.MachineID)
+	})
+}
+
+// heldLogicalRoot resolves the unique live logical conversation named by sid. A non-empty machine is a hint from the
+// request or from the stored row, never permission to scan another root. Machine-scoped lookup reads the exact physical
+// keys and the public-session roots; only an unscoped request needs the full live index to find a segment id. matched
+// counts the distinct candidate roots; matched > 0 with conv nil means fail closed instead of an unscoped row lookup.
+func (d *Devices) heldLogicalRoot(ctx context.Context, store heldLogicalStore, machine, sid string) (conv *db.LogicalConversation, matched int, err error) {
+	if sid == "" {
+		return nil, 0, nil
+	}
+	var matches []*db.LogicalConversation
+	seen := map[[2]string]bool{}
+	add := func(c *db.LogicalConversation) {
+		if c == nil || c.Deleted || !heldRootHasSession(c, sid) {
+			return
+		}
+		key := [2]string{c.MachineID, c.SessionID}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		matches = append(matches, c)
+	}
+	ids := d.heldMachineIDs(machine)
+	if machine != "" {
+		for _, id := range ids {
+			c, err := store.LogicalConversation(ctx, id, sid)
+			if err != nil {
+				return nil, 0, err
+			}
+			if c != nil && c.Deleted {
+				return c, 1, errHeldLogicalDeleted
+			}
+			add(c)
+		}
+	}
+	if lister, ok := store.(heldLogicalLister); ok {
+		// The full live index is the only way to see two roots sharing the same exact physical pair; a point lookup
+		// returns just one arbitrary row. Owner actions and held wake candidates are rare enough for this read.
+		convs, err := lister.LogicalConversations(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		for i := range convs {
+			add(&convs[i])
+		}
+	} else {
+		public, err := store.LogicalConversationsForSession(ctx, sid)
+		if err != nil {
+			return nil, 0, err
+		}
+		for i := range public {
+			add(&public[i])
+		}
+	}
+	if machine == "" {
+		switch len(matches) {
+		case 1:
+			return matches[0], 1, nil
+		default:
+			return nil, len(matches), nil
+		}
+	}
+
+	var related []*db.LogicalConversation
+	for _, c := range matches {
+		if heldRootMatchesMachineSession(c, ids, sid) {
+			related = append(related, c)
+		}
+	}
+	if len(related) == 1 {
+		return related[0], len(matches), nil
+	}
+	if len(related) > 1 {
+		return nil, len(matches), nil
+	}
+	// A public id on an unrelated machine is not evidence of ownership. The caller may still run its exact
+	// machine/session lookup for an ordinary Agent session, but must not inherit this root's active route.
+	return nil, 0, nil
+}
+
+// heldFindForOwner finds a held row named by the public logical conversation, including one stored under a retired
+// segment. It loads and disambiguates the root before scanning rows, and only the root's exact machine/session pairs
+// are eligible. The returned copy carries the active delivery route for Retry.
+func (d *Devices) heldFindForOwner(ctx context.Context, machine, sid, msg string, deleting bool) (*heldRow, error) {
+	h := &d.held
+	store, ok := d.opts.Store.(heldLogicalStore)
+	if !ok {
+		return h.heldFind(machine, sid, msg, deleting)
+	}
+	conv, matched, err := d.heldLogicalRoot(ctx, store, machine, sid)
+	deletedRoot := false
+	if errors.Is(err, errHeldLogicalDeleted) {
+		if !deleting {
+			return nil, nil // Retry and wake must not mark or send a deleted root's row
+		}
+		deletedRoot = true // Delete may still clean up the stored row through the deleted root's segment list
+	} else if err != nil {
+		return nil, err
+	}
+	if conv == nil {
+		if matched > 0 {
+			return nil, nil // ambiguous, deleted, or a segment outside the requested machine's unique root
+		}
+		if machine != "" {
+			return h.heldFind(machine, sid, msg, deleting)
+		}
+		// No logical conversation uses this id: preserve ordinary Agent-session behavior. Multiple same-named rows
+		// still fail closed inside heldFind rather than depending on map order.
+		return h.heldFind("", sid, msg, deleting)
+	}
+
+	allowed := map[string]heldMachineSet{}
+	addPair := func(m, s string) {
+		if m == "" || s == "" {
+			return
+		}
+		machines := allowed[s]
+		if machines == nil {
+			machines = heldMachineSet{}
+			allowed[s] = machines
+		}
+		for _, id := range d.heldMachineIDs(m) {
+			machines[id] = true
+		}
+	}
+	addPair(conv.MachineID, conv.SessionID)
+	for _, seg := range conv.Segments {
+		addPair(seg.MachineID, seg.SessionID)
+	}
+	if machine != "" && conv.SessionID == sid {
+		// A legacy row may still be stored under the requested computer even when that computer vanished from the
+		// durable segment list. Its pair must survive the same cross-root preflight as every alias below.
+		addPair(machine, sid)
+	}
+	rootKey := [2]string{conv.MachineID, conv.SessionID}
+	for session, machines := range allowed {
+		for id := range machines {
+			other, lookupErr := store.LogicalConversation(ctx, id, session)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			if other != nil {
+				key := [2]string{other.MachineID, other.SessionID}
+				if key != rootKey {
+					// An alias-expanded pair is also an exact pair of another live root. Acting on it could mutate
+					// that other root's same-id row, so the whole owner action is ambiguous.
+					return nil, nil
+				}
+			}
+		}
+	}
+	r, err := h.heldFindAllowed(allowed, msg, deleting)
+	if r != nil && err == nil {
+		h.mu.Lock()
+		row := h.rowLocked(r.MachineID, r.Seq)
+		route, live := heldActiveRoute(conv)
+		live = live && !deletedRoot
+		if row != nil {
+			if live {
+				h.setRouteLocked(row, route)
+			} else if row.route != nil {
+				h.unindexRouteLocked(*row.route, heldSessionKey{row.MachineID, row.SessionID})
+				row.route = nil
+			}
+		}
+		h.mu.Unlock()
+		if live {
+			r.route = &route
+		} else {
+			r.route = nil
+		}
+	}
+	return r, err
 }
 
 // heldRetry is the owner's Retry: a message that failed waits again, a new day from now, and goes at once when its
@@ -1386,7 +1896,7 @@ func (d *Devices) heldRetry(ctx context.Context, machine, sid, msg string) (bool
 		return false, nil
 	}
 	h := &d.held
-	r, err := h.heldFind(machine, sid, msg, false)
+	r, err := d.heldFindForOwner(ctx, machine, sid, msg, false)
 	if r == nil {
 		return err != nil, err
 	}
@@ -1398,6 +1908,18 @@ func (d *Devices) heldRetry(ctx context.Context, machine, sid, msg string) (bool
 	h.mu.Unlock()
 	if signedOut {
 		return true, errHeldSignedOut
+	}
+	targetMachine, targetSession := r.MachineID, r.SessionID
+	if r.route != nil {
+		targetMachine, targetSession = r.route.MachineID, r.route.SessionID
+	}
+	if m := d.machineByID(targetMachine); m != nil && m.blockedBotChat(ctx, targetSession) {
+		h.mu.Lock()
+		if row := h.rowLocked(r.MachineID, r.Seq); row != nil {
+			row.busy = false
+		}
+		h.mu.Unlock()
+		return true, errHeldBotBlocked
 	}
 	now := h.clock()
 	held, wrote, check := true, false, false
@@ -1476,7 +1998,7 @@ func (d *Devices) heldDelete(ctx context.Context, machine, sid, msg string) (boo
 		return false, nil
 	}
 	h := &d.held
-	r, err := h.heldFind(machine, sid, msg, true)
+	r, err := d.heldFindForOwner(ctx, machine, sid, msg, true)
 	if r == nil {
 		return err != nil, err
 	}
@@ -1730,6 +2252,9 @@ func heldRPCError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, errHeldBotBlocked) {
+		return proto.BotBlockedRefusal(i18n.Localize(err, i18n.From(ctx).Or(i18n.Default)))
+	}
 	code := "internal"
 	if errors.Is(err, errHeldSendingNow) || errors.Is(err, errHeldSignedOut) {
 		code = "conflict"
@@ -1743,9 +2268,22 @@ func (d *Devices) HeldRetry(ctx context.Context, sid, msg string) (bool, error) 
 	return found, heldRPCError(ctx, err)
 }
 
+// HeldRetryForMachine is HeldRetry with the conversation's requested machine (or resolved logical root machine) as
+// the ownership hint. An empty machine preserves the legacy non-logical session lookup.
+func (d *Devices) HeldRetryForMachine(ctx context.Context, machine, sid, msg string) (bool, error) {
+	found, err := d.heldRetry(ctx, machine, sid, msg)
+	return found, heldRPCError(ctx, err)
+}
+
 // HeldDelete is assistant.Devices'.
 func (d *Devices) HeldDelete(ctx context.Context, sid, msg string) (bool, error) {
 	found, err := d.heldDelete(ctx, "", sid, msg)
+	return found, heldRPCError(ctx, err)
+}
+
+// HeldDeleteForMachine is HeldDelete with the same ownership hint as HeldRetryForMachine.
+func (d *Devices) HeldDeleteForMachine(ctx context.Context, machine, sid, msg string) (bool, error) {
+	found, err := d.heldDelete(ctx, machine, sid, msg)
 	return found, heldRPCError(ctx, err)
 }
 
@@ -1773,6 +2311,8 @@ func (d *Devices) heldRoute(w http.ResponseWriter, r *http.Request, m *Machine,
 	switch {
 	case errors.Is(err, errHeldSendingNow), errors.Is(err, errHeldSignedOut):
 		writeErrCode(w, http.StatusConflict, "conflict", err)
+	case errors.Is(err, errHeldBotBlocked):
+		writeErrCode(w, http.StatusForbidden, proto.CodeBotBlocked, err)
 	case err != nil:
 		writeErr(w, http.StatusServiceUnavailable, err)
 	case !found:

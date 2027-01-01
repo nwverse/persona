@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
+	"github.com/nwverse/persona/server/internal/assistant/loadadmit"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -28,11 +29,11 @@ func NormalizePlacementRecommendRequest(req assistantwire.PlacementRecommendRequ
 	if req.TaskIndex < 0 {
 		return req, fmt.Errorf("task_index must not be negative")
 	}
-	osName, _, capabilities, err := admissionline.NormalizePlatformConstraints(req.OS, "", req.Capabilities, dispatchMaxCapabilities, dispatchMaxTagRunes)
+	osName, workload, capabilities, err := admissionline.NormalizePlatformConstraints(req.OS, req.Workload, req.Capabilities, dispatchMaxCapabilities, dispatchMaxTagRunes)
 	if err != nil {
 		return req, err
 	}
-	req.OS, req.Capabilities = osName, capabilities
+	req.OS, req.Workload, req.Capabilities = osName, workload, capabilities
 	req.PlanID = assistantwire.PlanID(strings.TrimSpace(string(req.PlanID)))
 	req.Launcher = strings.TrimSpace(req.Launcher)
 	req.Tier = strings.TrimSpace(req.Tier)
@@ -81,6 +82,8 @@ type DispatchHooks struct {
 	directoryStatus    func(context.Context, string, string) string
 	manifestMode       assistantwire.ManifestPlacementMode
 	onManifestObserve  func(machineID string, hits []Hit)
+	adaptivePlacement  assistantwire.AdaptivePlacementConfig
+	dynamicSlotsMode   string
 }
 
 // NewDispatchHooks constructs the operations shared with automatic dispatch. directoryStatus must use the assistant's
@@ -107,6 +110,29 @@ func (h DispatchHooks) WithManifestMode(mode assistantwire.ManifestPlacementMode
 func (h DispatchHooks) WithManifestObserve(fn func(machineID string, hits []Hit)) DispatchHooks {
 	h.onManifestObserve = fn
 	return h
+}
+
+// WithAdaptivePlacement configures optional cluster-relative adaptive workload matching and optional
+// heavy total-memory gating for dispatch recommendations.
+func (h DispatchHooks) WithAdaptivePlacement(cfg assistantwire.AdaptivePlacementConfig) DispatchHooks {
+	h.adaptivePlacement = cfg
+	return h
+}
+
+// WithDynamicSlotsMode aligns BuildDispatchRecommendations ranking with the live dynamic_slots setting.
+func (h DispatchHooks) WithDynamicSlotsMode(mode string) DispatchHooks {
+	h.dynamicSlotsMode = mode
+	return h
+}
+
+func candidateTotalMemory(in RecommendationInput, snap ResourceSnapshot) (int64, bool) {
+	if in.headroom != nil && in.headroom.MemoryTotalBytes != nil && *in.headroom.MemoryTotalBytes > 0 {
+		return *in.headroom.MemoryTotalBytes, true
+	}
+	if snap.summary.MemoryTotalBytes != nil && *snap.summary.MemoryTotalBytes > 0 {
+		return *snap.summary.MemoryTotalBytes, true
+	}
+	return 0, false
 }
 
 func manifestConstraintsFromRecommend(req assistantwire.PlacementRecommendRequest) *assistantwire.PlacementConstraints {
@@ -240,6 +266,14 @@ func dispatchEligible(inputs []RecommendationInput) int {
 	return count
 }
 
+func mergePass2Recommendations(inputs, pass2 []RecommendationInput, retryPass2 map[string]bool) {
+	for i, in := range pass2 {
+		if retryPass2[in.machineID] {
+			inputs[i] = in
+		}
+	}
+}
+
 // BuildDispatchRecommendations applies task constraints to the common resource review across all online computers
 // (including the hub computer), then delegates ranking and scoped-count redaction to BuildScopedRecommendations.
 func BuildDispatchRecommendations(ctx context.Context, snaps []ResourceSnapshot, req assistantwire.PlacementRecommendRequest, lang i18n.Lang, excludeSpaces bool, review ResourceReviewFunc, hooks DispatchHooks) assistantwire.PlacementRecommendResponse {
@@ -255,12 +289,18 @@ func BuildDispatchRecommendations(ctx context.Context, snaps []ResourceSnapshot,
 		}
 	}
 	base := BuildRecommendationInputs(snaps, excludeSpaces, review)
-	apply := func(checkPresence bool) ([]RecommendationInput, int) {
+	heavyAdaptive := hooks.adaptivePlacement.Enabled && ResolveWorkload(req.Workload) == loadadmit.WorkloadHeavy
+	apply := func(checkPresence bool, onlyMachines map[string]bool) ([]RecommendationInput, int, map[string]bool) {
 		next := make([]RecommendationInput, len(base))
+		missingLaunchers := make(map[string]bool)
 		for i, in := range base {
 			next[i] = in
 			next[i].exclusions = slices.Clone(in.exclusions)
 			if !recommendationOnline(in) {
+				continue
+			}
+			if onlyMachines != nil && !onlyMachines[in.machineID] {
+				next[i].score = nil
 				continue
 			}
 			hits, eligible := filterDispatchCandidate(ctx, req, snaps[i], in, checkPresence, hooks)
@@ -268,7 +308,24 @@ func BuildDispatchRecommendations(ctx context.Context, snaps []ResourceSnapshot,
 			if !eligible && len(hits) == 0 {
 				next[i].exclusions = append(next[i].exclusions, NewHit("directory_unknown", nil))
 			}
-			if eligible && next[i].score != nil {
+			if checkPresence && !eligible && len(hits) == 1 && hits[0].key == "launcher_missing" {
+				missingLaunchers[in.machineID] = true
+			}
+			if heavyAdaptive {
+				memTotal, hasTotal := candidateTotalMemory(in, snaps[i])
+				if hasTotal {
+					if v := loadadmit.HeavyTotalMemoryViolation(memTotal, req.Workload, hooks.adaptivePlacement); v != nil {
+						next[i].exclusions = append(next[i].exclusions, NewHit(v.Key(), v.Args()))
+						next[i].score = nil
+						eligible = false
+					}
+				} else if hooks.adaptivePlacement.HeavyMinTotalBytes > 0 && len(next[i].exclusions) == 0 {
+					next[i].exclusions = append(next[i].exclusions, NewHit("assistant-tasks.admission_memory_ambiguous", nil))
+					next[i].score = nil
+					eligible = false
+				}
+			}
+			if eligible && len(next[i].exclusions) == 0 && next[i].score != nil {
 				if mc := manifestConstraintsFromRecommend(req); mc != nil {
 					mode := hooks.manifestMode
 					if !mode.Valid() {
@@ -281,17 +338,21 @@ func BuildDispatchRecommendations(ctx context.Context, snaps []ResourceSnapshot,
 				}
 			}
 		}
-		return next, dispatchEligible(next)
+		return next, dispatchEligible(next), missingLaunchers
 	}
 
-	inputs, eligible := apply(true)
+	inputs, eligible, retryPass2 := apply(true, nil)
 	allowLauncherSwap := req.Launcher == "" && req.Tier == ""
-	if eligible == 0 && allowLauncherSwap {
-		inputs, _ = apply(false)
+	if eligible == 0 && allowLauncherSwap && len(retryPass2) > 0 {
+		pass2, pass2Eligible, _ := apply(false, retryPass2)
+		if pass2Eligible > 0 {
+			mergePass2Recommendations(inputs, pass2, retryPass2)
+		}
 	}
+	ApplyAdaptiveRecommendationInputs(inputs, req.Workload, hooks.adaptivePlacement)
 	response := assistantwire.PlacementRecommendResponse{
 		PinnedLocal:     req.RequireHub,
-		Recommendations: BuildScopedRecommendations(inputs, lang, excludeSpaces),
+		Recommendations: BuildScopedRecommendationsWithMode(inputs, lang, excludeSpaces, hooks.dynamicSlotsMode),
 	}
 	if req.RequireHub {
 		response.PinnedReason = "require_hub"

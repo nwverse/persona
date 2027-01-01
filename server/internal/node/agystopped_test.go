@@ -12,6 +12,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,11 +38,10 @@ func TestAgyCloseListsItsConversationStopped(t *testing.T) {
 				otherRow   = "agy-" + agyOtherTestID
 				secondPane = "w1:p2"
 			)
-			n.runtimes = newRuntimeRegistry()
-			runtime := n.runtimes.add(nil)
-			runtime.ready, runtime.hello.Runtime = true, agyAgent
+			n.runtimes = newRuntimeDir()
+			runtime := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
 			caps := &proto.SessionCapabilities{Read: true, Send: true}
-			n.runtimes.setSessions(runtime, []proto.Session{
+			n.runtimes.SetSessions(runtime, []proto.Session{
 				{SessionID: convRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone, Title: "Release notes", Capabilities: caps},
 				{SessionID: otherRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone, Title: "Login page", Capabilities: caps},
 			})
@@ -159,8 +161,8 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 			// Wait on the RPC goroutine without calling testing.T helpers off the test goroutine.
 			deadline := time.Now().Add(5 * time.Second)
 			for {
-				if owner := n.runtimes.ownerOf(convRow); owner != nil {
-					if row, ok := owner.row(convRow); ok && row.Status == proto.StatusWorking {
+				if owner := n.runtimes.OwnerOf(convRow); owner != nil {
+					if row, ok := owner.Row(convRow); ok && row.Status == proto.StatusWorking {
 						break
 					}
 				}
@@ -238,7 +240,7 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 			"session_id":       convRow,
 			"text":             "a2a ping",
 			"a2a_wake_on_send": true,
-		}); rpcCode(err) != "a2a_session_busy" {
+		}); runtimeextras.RPCCode(err) != "a2a_session_busy" {
 			t.Fatalf("expected a2a_session_busy, got %v", err)
 		}
 		if got := len(host.got("session.send")); got != sendsBeforeA2A {
@@ -305,12 +307,12 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 		})
 	})
 
-	t.Run("assistantSendRuntime and assistantCompactRuntime clear agyStopped on accepted prompt and keep it on error", func(t *testing.T) {
+	t.Run("sendRuntimeInput and assistantCompactRuntime clear agyStopped on accepted prompt and keep it on error", func(t *testing.T) {
 		n, hub := runtimeNode(t)
 		assistantHub(hub)
 		closedAt := time.Now()
 		cwd := filepath.Join(n.home, ".persona", "assistant")
-		n.state.put(convRow, sessionState{Launcher: agyAgent, Cwd: cwd})
+		recordtest.Put(n.state, convRow, recordtest.Row{Launcher: agyAgent, Cwd: cwd})
 		n.mu.Lock()
 		n.agyStopped = map[string]agyStop{agyTestID: agy.NewStopMark(agyTestRow, closedAt)}
 		n.mu.Unlock()
@@ -322,21 +324,21 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 		})
 
 		// Empty input (!hasInput) must not clear agyStopped.
-		if _, err := n.assistantSendRuntime(context.Background(), n.runtimes.ownerOf(convRow), convRow, cwd, agyAgent, "", nil, "", false, false, false, "", false, nil, 0); err != nil {
-			t.Fatalf("empty assistantSendRuntime: %v", err)
+		if _, err := n.sendRuntimeInput(context.Background(), bound(n, convRow), n.runtimes.OwnerOf(convRow), convRow, cwd, agyAgent, "", nil, "", false, false, false, "", false, nil, 0); err != nil {
+			t.Fatalf("empty sendRuntimeInput: %v", err)
 		}
 		if row, ok := agyCompanionStoppedRow(listSessions(t, n), convRow); !ok || !isUserStoppedRow(row) {
-			t.Fatalf("empty assistantSendRuntime cleared agyStopped: %+v", row)
+			t.Fatalf("empty sendRuntimeInput cleared agyStopped: %+v", row)
 		}
 
 		// Real prompt clears agyStopped and unmasks StatusWorking immediately.
 		setRuntimeAnswer(host, func(method string, _ json.RawMessage) (any, error) {
 			return map[string]any{"ok": true}, nil
 		})
-		if _, err := n.assistantSendRuntime(context.Background(), n.runtimes.ownerOf(convRow), convRow, cwd, agyAgent, "follow up", nil, "", false, false, false, "", false, nil, 0); err != nil {
-			t.Fatalf("assistantSendRuntime: %v", err)
+		if _, err := n.sendRuntimeInput(context.Background(), bound(n, convRow), n.runtimes.OwnerOf(convRow), convRow, cwd, agyAgent, "follow up", nil, "", false, false, false, "", false, nil, 0); err != nil {
+			t.Fatalf("sendRuntimeInput: %v", err)
 		}
-		waitFor(t, "hub observes unmasked StatusWorking after assistantSendRuntime", func() bool {
+		waitFor(t, "hub observes unmasked StatusWorking after sendRuntimeInput", func() bool {
 			row, ok := agyCompanionStoppedRow(hub.lastList(), convRow)
 			return ok && row.Status == proto.StatusWorking && (row.Capabilities == nil || row.Capabilities.StopCause == "")
 		})

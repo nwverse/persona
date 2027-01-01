@@ -374,3 +374,47 @@ func TestMessageThatMayHaveArrivedKeepsItsConversationInPlace(t *testing.T) {
 		})
 	}
 }
+
+// A Codex conversation whose resume fails the CODEX_HOME check pauses background relay retries
+// without repeatedly spawning the incompatible launcher, still allows switching to a fresh segment
+// even hours later, and delivers the held message once on the new segment.
+func TestCodexHomeMismatchPauseAllowsFreshSegmentSwitchAndDeliversOnce(t *testing.T) {
+	r := newRelayRig(t, "codex", "codex", nil, "")
+	r.hub.engines["gw-key"] = "codex"
+	r.hub.refuses("active", "codex_home_mismatch")
+	if res := r.relay(t, "supervision update for codex"); res.IsError {
+		t.Fatalf("conversation_send: %+v", res)
+	}
+	refused := func() int { return r.hub.refused("active") }
+	r.again(t, time.Minute, refused)
+	r.settle(t, "the owner is notified once", func() bool {
+		_, told := r.hub.sentTo("chat")
+		return told == 1
+	})
+
+	// Advancing past 5 hours (> unbroken 3h) with repeated idle drains must NOT spawn again.
+	for range 5 {
+		r.later(t, time.Hour)
+	}
+	if got := refused(); got != 1 {
+		t.Fatalf("paused codex_home_mismatch retried in background: %d tries, want 1", got)
+	}
+
+	// Switching to a fresh segment succeeds even hours after the pause and delivers once on the new segment.
+	ctx, stop := context.WithCancel(t.Context())
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); r.Run(ctx) }()
+	t.Cleanup(func() { stop(); <-stopped })
+	if code, body := r.call(t, http.MethodPost, "assistant/conversations/chat/switch",
+		`{"operation_id":"op-fresh-home","expected_epoch":2,"source_machine_id":"server","machine_id":"server","launcher":"gw-key","fresh_segment":true}`); code != http.StatusOK {
+		t.Fatalf("fresh_segment switch while paused on codex_home_mismatch failed: %d %s", code, body)
+	}
+	r.settle(t, "held message delivers once on fresh segment", func() bool {
+		sent, _ := r.hub.sentTo("fresh")
+		return len(sent) == 1
+	})
+	sent, _ := r.hub.sentTo("fresh")
+	if old, _ := r.hub.sentTo("active"); len(old) != 0 || refused() != 1 || sent[0].Launcher != "gw-key" || !strings.Contains(sent[0].Text, "supervision update for codex") {
+		t.Fatalf("old=%+v refused=%d fresh=%+v", old, refused(), sent)
+	}
+}

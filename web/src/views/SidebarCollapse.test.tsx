@@ -7,7 +7,7 @@ import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // the feature modules (the health page is one: docs/web/web.md "Modules")
-import { MODULES } from "../modules";
+import { moduleListed } from "../modules";
 // jsdom has no matchMedia (the sidebar's modules read it when they load) and no ResizeObserver (its highlight)
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -67,6 +67,7 @@ const withAgent = async () => {
 beforeEach(() => {
   optInModules("health");
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   setSidebarCollapsed(false);
   vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response("{}", { headers: { "Content-Type": "application/json" } }))));
@@ -101,8 +102,6 @@ describe("folding the whole sidebar", () => {
     setPageShown("home", true);
     setPageShown("inbox", true);
     setPageShown("todos", true);
-    // #45073 keeps the everyday pages in the list by default; tuck the pages used now and then under More explicitly
-    for (const k of ["routines", "kb", "machines", "settings"]) setPageShown(k, false);
     act(() => root.render(<SidebarRail route={{ name: "settings" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     const links = [...host.querySelectorAll("nav a")].map((a) => a.getAttribute("aria-label"));
@@ -113,7 +112,10 @@ describe("folding the whole sidebar", () => {
     const main = host.querySelector<HTMLAnchorElement>('a[aria-label="主对话"]')!;
     expect(main.closest("nav")).toBeNull();
     expect(main.compareDocumentPosition(host.querySelector("nav")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(host.textContent).toBe(""); // icons only: no labels, no numbers
+    // icons only: no labels, no numbers (screen-reader-only names of icon buttons are not visible text)
+    const visible = host.cloneNode(true) as HTMLElement;
+    visible.querySelectorAll(".sr-only").forEach((node) => node.remove());
+    expect(visible.textContent).toBe("");
     // the rail's More lists them
     const more = host.querySelector<HTMLButtonElement>('nav button[aria-haspopup="menu"]')!;
     act(() => more.click());
@@ -192,7 +194,7 @@ describe("the focus across a fold (web usability audit item 23)", () => {
 
 describe("localized page names in the drawer and desktop sidebar (#3579)", { timeout: 30_000 }, () => {
 // the health module, when this run has it (the core-only lane, #13932, runs with no module)
-  const HEALTH = MODULES.some((m) => m.id === "health");
+  const HEALTH = moduleListed("health");
   // without it the same pages less Health
   const withHealth = <T,>(xs: readonly T[]) => (HEALTH ? [...xs] : xs.filter((_, i) => i !== 2));
   const locales = [
@@ -638,6 +640,7 @@ describe("the main conversation: Persona chats' first row, pinned (the owner, 20
   });
 
   it("stays on show however「Persona 对话」and Agents are folded", async () => {
+    await withAgent();
     await load();
     act(() => button("Persona 对话")!.click());
     act(() => button("Agents")!.click());

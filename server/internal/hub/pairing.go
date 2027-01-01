@@ -16,10 +16,11 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
+	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
@@ -80,7 +81,7 @@ type qrImage struct {
 }
 
 func newQRImage(text string) (*qrImage, error) {
-	rows, size, err := qrRows(text)
+	rows, size, err := httpauth.QRRows(text)
 	if err != nil {
 		return nil, err
 	}
@@ -101,20 +102,16 @@ func (h *Hub) pairCodeDeps() httpauth.PairCodeDeps {
 			return httpauth.PairCaller{
 				ID:       who.ID,
 				Name:     who.Name,
-				Trusted:  mayTrust(who),
+				Trusted:  who.machineCaller().Allowed,
 				Loopback: h.sourceOf(r) == sourceLoopback,
 			}
 		},
 		StoreAvailable: func() bool { return h.store != nil },
 		ServeComputerCode: func(w http.ResponseWriter, r *http.Request, fromDevice bool, machine string, add *httpauth.MachineAddRequest) {
 			who := principalOf(r.Context())
-			var rootAdd *machineAddRequest
-			if add != nil {
-				rootAdd = &machineAddRequest{ID: add.ID, Name: add.Name, OS: add.OS, Icon: add.Icon, Manager: add.Manager}
-			}
-			h.serveComputerCode(w, r, who, fromDevice, machine, rootAdd)
+			h.serveComputerCode(w, r, who, fromDevice, machine, add)
 		},
-		IsMember:     h.isMember,
+		IsMember:     h.peerComponent().IsMember,
 		MeshPairCode: h.meshPairCode,
 		NewAppPairCode: func(ctx context.Context, primary string) (*httpauth.PairCode, error) {
 			p, err := h.newPairCodeAt(ctx, "", primary)
@@ -132,7 +129,7 @@ func (h *Hub) pairCodeDeps() httpauth.PairCodeDeps {
 // meshPairCode asks the center for the app pairing code on a member hub.
 func (h *Hub) meshPairCode(ctx context.Context) (*httpauth.PairCode, error) {
 	p := &pairCode{}
-	if err := h.peerComponent().MeshCall(ctx, h.centerID(), "pair.code", map[string]any{}, p); err != nil {
+	if err := h.peerComponent().MeshCall(ctx, h.peerComponent().CenterID(), "pair.code", map[string]any{}, p); err != nil {
 		return nil, err
 	}
 	return pairCodeToHTTP(p), nil
@@ -188,8 +185,8 @@ func (h *Hub) newPairCode(ctx context.Context, machine string) (*pairCode, error
 }
 
 func (h *Hub) newPairCodeAt(ctx context.Context, machine, primary string) (*pairCode, error) {
-	if machine != "" && h.isMachineRevoked(wireids.MachineID(machine), "") {
-		return nil, refuseAdd(http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
+	if err := h.machineAccess().CheckPair(machine, nil); err != nil {
+		return nil, err
 	}
 	if h.store == nil {
 		return nil, errors.New("no database")
@@ -227,7 +224,7 @@ func (h *Hub) newPairCodeAt(ctx context.Context, machine, primary string) (*pair
 		p.Alt = append(p.Alt, h.pairCandidates()...)
 	}
 	if machine != "" && p.FP != "" && h.peerComponent().HasMeshMembers() {
-		if tunnelURL := h.linkTunnelURL(); tunnelURL != "" {
+		if tunnelURL := h.peerComponent().LinkTunnelURL(); tunnelURL != "" {
 			if tunnelURL != p.URL && !slices.Contains(p.Alt, tunnelURL) {
 				p.Alt = append(p.Alt, tunnelURL)
 			}
@@ -265,7 +262,7 @@ func (h *Hub) appPairCandidates(primary string) []string {
 }
 
 func appPairAlternateKey(raw string) string {
-	endpoint, ok := configuredEndpoint(raw, "", 0, time.Time{})
+	endpoint, ok := httpauth.ParseEndpoint(raw, "", 0, time.Time{})
 	if !ok {
 		return ""
 	}
@@ -300,14 +297,14 @@ func (h *Hub) appPairLANCandidate(seen map[string]bool) string {
 
 // macOS publishes LocalHostName over Bonjour. A bare OS hostname does not imply an mDNS record.
 func localPairMDNSHost(ctx context.Context) string {
-	return httpauth.LocalPairMDNSHost(ctx, isValidDNSLabel)
+	return httpauth.LocalPairMDNSHost(ctx, previeworigin.ValidDNSLabel)
 }
 
 // pairViaCandidates collects public HTTPS endpoints and aligned per-member SPKI pins from online mesh members
 // that recognize this hub as center.
 func (h *Hub) pairViaCandidates() ([]string, []string, []string) {
 	v := h.topologyView()
-	if v == nil || !h.isCenter() {
+	if v == nil || !h.peerComponent().IsCenter() {
 		return nil, nil, nil
 	}
 	self := h.hubID()
@@ -320,7 +317,7 @@ func (h *Hub) pairViaCandidates() ([]string, []string, []string) {
 		if vh == nil || !vh.Reachable || vh.Rec == nil || vh.Rec.Center != self {
 			continue
 		}
-		p, paired := h.pairedWith(id)
+		p, paired := h.peerComponent().PairedWith(id)
 		fp, fpNext := federation.ResolvedMemberPins(p, paired, vh.Rec.FP, vh.Rec.FPNext)
 		members = append(members, httpauth.NewPairViaMember(vh.Rec.Endpoints, vh.Rec.TLSPort, fp).WithFPNext(fpNext))
 	}
@@ -376,47 +373,32 @@ func (h *Hub) pairContext(parent context.Context, p principal) (context.Context,
 
 // notifyPairing tells the devices a new credential was made; credential is its id (what "Revoke" revokes).
 func (h *Hub) notifyPairing(name, credential string) {
-	if !h.push.ready() {
+	if !h.push.Ready() {
 		h.logf("new device paired: %q (push unavailable)", name)
 		return
 	}
-	h.push.sendLocalized(func(l i18n.Lang) map[string]any {
+	h.push.SendLocalized(func(l i18n.Lang) map[string]any {
 		return pushburst.DevicePairedPayload(l, name, credential)
 	}, "", nil)
 }
 
 // serveComputerCode answers pair-codes for a computer: machine (one there is) or add (one to add, or to use again).
-func (h *Hub) serveComputerCode(w http.ResponseWriter, r *http.Request, who principal, fromDevice bool, machine string, add *machineAddRequest) {
-	if machine != "" && h.isMachineRevoked(wireids.MachineID(machine), "") {
-		writeErrCode(w, http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
+func (h *Hub) serveComputerCode(w http.ResponseWriter, r *http.Request, who principal, fromDevice bool, machine string, add *httpauth.MachineAddRequest) {
+	if err := h.machineAccess().CheckPair(machine, add); err != nil {
+		writeErrCode(w, err.Status(), err.Code(), err.Unwrap())
 		return
 	}
-	if add != nil {
-		if addID := strings.TrimSpace(add.ID); addID != "" && h.isMachineRevoked(wireids.MachineID(addID), "") {
-			writeErrCode(w, http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
-			return
-		}
-	}
-	if fromDevice && h.isMember() {
+	if fromDevice && h.peerComponent().IsMember() {
 		// The center's devices and computers: what a member does with a computer a device adds is not settled.
 		writeErrCode(w, http.StatusConflict, "mesh_member", i18n.Err("hub-pairing.mesh_member"))
 		return
 	}
 	if !h.linkPairable() {
-		writeAddMachineErr(w, &addMachineError{status: http.StatusConflict, code: "tls_required",
-			err: i18n.Err("hub-pairing.tls_required"), extra: map[string]any{"action": "enable_tls"}})
+		writeAddMachineErr(w, trust.Refuse(http.StatusConflict, "tls_required", i18n.Err("hub-pairing.tls_required")))
 		return
 	}
-	if add != nil {
-		if err := h.addTarget(r.Context(), strings.TrimSpace(add.Manager)); err != nil {
-			writeAddMachineErr(w, err) // nothing written
-			return
-		}
-	}
-	actor := trustActor(who)
-	h.machineAdd.Lock()
-	id, added, err := h.computerFor(r.Context(), machine, add, fromDevice, actor)
-	h.machineAdd.Unlock()
+	actor := who.machineCaller().Actor
+	id, added, err := h.enrollment().ComputerFor(r.Context(), machine, add, fromDevice, actor)
 	if err != nil {
 		writeAddMachineErr(w, err)
 		return
@@ -426,15 +408,15 @@ func (h *Hub) serveComputerCode(w http.ResponseWriter, r *http.Request, who prin
 		writeAddMachineErr(w, err)
 		return
 	}
-	reply := pairCodeReply{pairCode: p, Trust: db.TrustConfirmed, Added: added, Manager: h.entryOwner(id),
+	reply := pairCodeReply{pairCode: p, Trust: db.TrustConfirmed, Added: added, Manager: h.reg().EntryOwner(id),
 		Command: "persona-link pair '" + p.PairURL + "'", Install: h.computerInstall(p.PairURL)}
-	if h.machinePending(id) {
-		reply.Trust = trustPending
+	if h.trust.Pending(id) {
+		reply.Trust = db.TrustPending
 	}
 	if mc := h.knownEntry(id); mc != nil {
 		reply.Name = mc.Name
 	}
-	h.machineAudit(r.Context(), id, "code", actor, nil)
+	h.machineTrust().Audit(r.Context(), id, "code", actor, nil)
 	if fromDevice {
 		h.logf("[%s] pairing code for its Persona Link made by device %q (%s)", id, who.Name, who.ID)
 		h.notifyComputerCode(who, id)

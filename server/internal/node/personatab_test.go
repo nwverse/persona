@@ -6,14 +6,62 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// TestHerdrTabRecordOnMove pins the named tab mark: the same window's first move writes once, re-entry writes nothing,
+// another pane and a missing record write nothing.
+func TestHerdrTabRecordOnMove(t *testing.T) {
+	pane := herdr.QualifyID("work", "w1:p1")
+
+	s := newRecords()
+	var calls int
+	recordtest.OnSave(s, func(string, recordtest.Row) { calls++ })
+	recordtest.Set(s, sidA, recordtest.Row{Launcher: "claude", Pane: pane})
+	s.MarkHerdrTab(sidA, pane)
+	if calls != 1 {
+		t.Fatalf("first mark wrote %d times, want 1", calls)
+	}
+	s.MarkHerdrTab(sidA, pane)
+	if calls != 1 {
+		t.Fatalf("re-entry wrote %d times, want 0 more", calls-1)
+	}
+	s.MarkHerdrTab(sidA, "w1:p2")
+	s.MarkHerdrTab(sidB, pane)
+	if calls != 1 {
+		t.Fatalf("other pane or missing row wrote %d times, want 0 more", calls-1)
+	}
+
+	n, _, home := herdrNode(t)
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: home, PersonaTab: true, Pane: pane})
+	recordtest.Put(n.state, sidB, recordtest.Row{Launcher: "claude", Cwd: home, Pane: pane})
+	var moved int
+	recordtest.OnSave(n.state, func(id string, v recordtest.Row) {
+		if id == sidB && v.PersonaTab {
+			moved++
+		}
+	})
+	hh := n.hosts.Get(host.Herdr).(*herdrHost)
+	n.reclaimer().MoveTab(t.Context(), hh, pane, sidA, sidB)
+	if moved != 1 {
+		t.Fatalf("the move wrote the new id %d times, want 1", moved)
+	}
+	n.reclaimer().MoveTab(t.Context(), hh, pane, sidA, sidB)
+	if moved != 1 {
+		t.Fatalf("the re-entrant move wrote %d times, want 0 more", moved-1)
+	}
+}
 
 // shellPane is a herdr pane entry with no agent in it, marked as Persona's for session (none when "").
 func shellPane(pane, tab, ws, cwd, session string) map[string]any {
 	p := map[string]any{"pane_id": pane, "tab_id": tab, "workspace_id": ws, "cwd": cwd}
 	if session != "" {
-		p["tokens"] = map[string]any{personaTabToken: session}
+		p["tokens"] = map[string]any{reclaim.TabToken: session}
 	}
 	return p
 }
@@ -62,7 +110,7 @@ func TestHerdrStopKeepsTheTerminal(t *testing.T) {
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), `{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`)
-	n.state.put(sidA, sessionState{Launcher: "cc", Cwd: cwd})
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "cc", Cwd: cwd})
 	working := claudeAgent(sidA, proto.StatusWorking, "w1:p1", "w1:t1", "w1", cwd, "")
 	f.reply("session.snapshot", snapshot(nil, nil, []any{working}, nil))
 	listSessions(t, n)
@@ -70,7 +118,7 @@ func TestHerdrStopKeepsTheTerminal(t *testing.T) {
 	f.reset()
 
 	_, err := request(t, n, "session.stop", map[string]any{"session_id": sidA, "retire": true})
-	if code, _ := refusalOf(t, err); code != notRetirable {
+	if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
 		t.Fatalf("retire stopped a working agent: %v", err)
 	}
 	quitsOn(f, "w1:p1", sidA, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidA))
@@ -82,7 +130,7 @@ func TestHerdrStopKeepsTheTerminal(t *testing.T) {
 		t.Errorf("keys %q", got)
 	}
 	closesNothing(t, f)
-	if st, _ := n.state.get(sidA); st.Launcher != "cc" || st.Cwd != cwd {
+	if st, _ := recordtest.Get(n.state, sidA); st.Launcher != "cc" || st.Cwd != cwd {
 		t.Errorf("state after stop = %+v", st)
 	}
 
@@ -104,7 +152,7 @@ func TestHerdrStopNeverClosesAnAgentThatStays(t *testing.T) {
 	f.reset()
 
 	_, err := request(t, n, "session.stop", map[string]any{"session_id": sidA})
-	if code, _ := refusalOf(t, err); code != notStopped {
+	if code, _ := refusalOf(t, err); code != termflow.NotStopped {
 		t.Fatalf("stop = %v", err)
 	}
 	if got := f.trace("pane.send_keys"); len(got) != 4 {
@@ -120,8 +168,8 @@ func TestHerdrSendExitStopsTheAgent(t *testing.T) {
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), `{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`)
 	writeTranscript(t, home, cwd, sidB, time.Now().Add(-time.Hour), `{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`)
-	n.state.put(sidA, sessionState{Launcher: "cc", Cwd: cwd})
-	n.state.put(sidB, sessionState{Launcher: "cc", Cwd: cwd})
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "cc", Cwd: cwd})
+	recordtest.Put(n.state, sidB, recordtest.Row{Launcher: "cc", Cwd: cwd})
 	f.reply("session.snapshot", snapshot(nil, nil, []any{
 		claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, ""),
 	}, nil))
@@ -151,7 +199,7 @@ func TestHerdrSendExitStopsTheAgent(t *testing.T) {
 func TestPersonaTabsLeftWithAShellStay(t *testing.T) {
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
-	n.state.put(sidA, sessionState{Launcher: "cc", Cwd: cwd})
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "cc", Cwd: cwd})
 	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p1", "w1:t1", "w1", cwd, sidA)}))
 	f.setScreen("w1:p1", "$ \nResume this session with: claude --resume "+sidA+"\n$ ")
 	listSessions(t, n)
@@ -176,7 +224,7 @@ func TestHerdrArchiveAndCloseClosesTheTerminal(t *testing.T) {
 	f.reset()
 
 	_, err := request(t, n, "session.retire", map[string]any{"session_id": sidB, "close_terminal": true})
-	if code, _ := refusalOf(t, err); code != notRetirable {
+	if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
 		t.Fatalf("closed a working agent: %v", err)
 	}
 	res, err := request(t, n, "session.retire", map[string]any{"session_id": sidA, "close_terminal": true})

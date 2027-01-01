@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import Persona
 import PersonaWire
+import PersonaExtensionWire
 
 /// The chat's lines (`ChatLines`) from items, without the chat: one exchange per message, open work lines unfolded,
 /// several messages of a finished turn merged, BeautifulUI's runs of tool calls.
@@ -57,6 +58,18 @@ struct ChatLinesTests {
         let message = ChatLines(openWork: []).build(blocks([item(1, .text, role: "user", text: "示例消息")]), live: nil)
         #expect(ChatLines.placeholder(lines: message, hasTranscript: true, hasPending: false,
                                       hasLiveText: false, loadedOnce: loaded) == .none)
+    }
+
+    @Test(arguments: [false, true]) func historyNotFoundPlaceholderShowsHintOnlyWhenEmpty(loaded: Bool) {
+        #expect(ChatLines.placeholder(lines: [], hasTranscript: false, hasPending: false,
+                                      hasLiveText: false, loadedOnce: loaded, historyNotFound: true) == .historyNotFound)
+        for (transcript, pending, live) in [(true, false, false), (false, true, false), (false, false, true)] {
+            #expect(ChatLines.placeholder(lines: [], hasTranscript: transcript, hasPending: pending,
+                                          hasLiveText: live, loadedOnce: loaded, historyNotFound: true) == .none)
+        }
+        let message = ChatLines(openWork: []).build(blocks([item(1, .text, role: "user", text: "示例消息")]), live: nil)
+        #expect(ChatLines.placeholder(lines: message, hasTranscript: false, hasPending: false,
+                                      hasLiveText: false, loadedOnce: loaded, historyNotFound: true) == .none)
     }
 
     @Test func aMessageItsWorkAndItsAnswer() {
@@ -1670,6 +1683,34 @@ struct ChatLinesTests {
         ) == "newest")
     }
 
+    @Test func startMisplacedMatchesChatViewRowSpacingAndEmptyToolViewsDoNotFalseTriggerHole() {
+        // Healthy layout using ChatView.rowSpacing (12 pt after #45018): must never trigger misplaced-start rebuilds.
+        #expect(ChatView.rowSpacing == Theme.Space.m)
+        #expect(!ChatLines.isStartMisplaced(
+            startY: 0,
+            newestLine: ChatRowSpan(id: "newest", minY: ChatView.rowSpacing, maxY: 220),
+            newestLineID: "newest",
+            beforeNewest: nil,
+            beforeNewestID: nil,
+            beforeNewestIsFirst: false,
+            newestAlone: true,
+            newestDrawn: true,
+            newestExpectedVisible: true,
+            spacing: ChatView.rowSpacing,
+            slack: ChatView.startSlack
+        ))
+
+        // Empty/non-drawable toolViews row must not false-trigger missingVisibleRowID when surrounded by drawn rows.
+        let emptyView = ExtensionView(title: "Empty", sections: [ExtensionSection(items: [])])
+        let rows: [ChatStackRow] = [
+            .line(.row(.assistant(item(3, .text, text: "Reply")))),
+            .line(.toolViews(id: "tv-empty", views: [emptyView])),
+            .line(.row(.user(item(1, .text, role: "user", text: "Prompt")))),
+        ]
+        #expect(!rows[1].expectsVisibleBox(assistantStyle: true))
+        #expect(ChatLines.missingVisibleRowID(in: rows, drawn: ["3#0", "1#0"], assistantStyle: true) == nil)
+    }
+
     @Test(arguments: [false, true])
     func onlyTheLatestPlanCallHasACardInOpenWork(chipRuns: Bool) {
         let items = [item(1, .text, role: "user", text: "Check the layout"),
@@ -1699,5 +1740,100 @@ struct ChatLinesTests {
         let historical = cards.first?.prefixed(by: "history/")
         #expect(historical?.plan?.callID == "history/4#0")
         #expect(historical?.plan?.todos == cards.first?.plan?.todos)
+    }
+
+    @Test func blankNewestRowIDDetectsMissingRowZeroWithoutPendingBubble() {
+        let replyID = "2#0"
+        let rows: [ChatStackRow] = [
+            .line(.row(.assistant(item(2, .text, text: "Multi-screen newest reply")))),
+            .line(.row(.user(item(1, .text, role: "user", text: "Prompt")))),
+        ]
+        let span = ChatRowSpan(id: replyID, minY: 12, maxY: 720)
+
+        // Healthy: newest row is drawn -> nil.
+        #expect(ChatLines.blankNewestRowID(
+            in: rows, drawn: [replyID], newestID: replyID, newestSpan: span,
+            startY: 0, gap: 180, visibleHeight: 680, spacing: 12, hasLaidOut: true, assistantStyle: true
+        ) == nil)
+
+        // Bug: newest row vanished from drawn while viewport [180, 860] heavily overlaps [12, 720].
+        #expect(ChatLines.blankNewestRowID(
+            in: rows, drawn: [], newestID: replyID, newestSpan: span,
+            startY: 0, gap: 180, visibleHeight: 680, spacing: 12, hasLaidOut: true, assistantStyle: true
+        ) == replyID)
+
+        // Older history scrolled past newest row (gap 740 > maxY 720): must not false-positive.
+        #expect(ChatLines.blankNewestRowID(
+            in: rows, drawn: ["1#0"], newestID: replyID, newestSpan: span,
+            startY: 0, gap: 740, visibleHeight: 680, spacing: 12, hasLaidOut: true, assistantStyle: true
+        ) == nil)
+
+        // Empty drawn set at the newest end after initial layout -> triggers recovery even without span.
+        #expect(ChatLines.blankNewestRowID(
+            in: rows, drawn: [], newestID: replyID, newestSpan: nil,
+            startY: 0, gap: 0, visibleHeight: 680, spacing: 12, hasLaidOut: true, assistantStyle: true
+        ) == replyID)
+
+        // Before initial layout completes -> must not false-positive.
+        #expect(ChatLines.blankNewestRowID(
+            in: rows, drawn: [], newestID: replyID, newestSpan: nil,
+            startY: 0, gap: 0, visibleHeight: 680, spacing: 12, hasLaidOut: false, assistantStyle: true
+        ) == nil)
+    }
+
+    @Test func blankRowAboveAnchorDetectsMissingReplyAboveCompletedWorkRowInMinimalReplies() {
+        // Minimal Replies (#29194): collapsed work row sits at stack index 0 (`newestID`), reply sits at index 1.
+        let workLine = ChatLine.work(id: "w-1#0", items: [], live: false, start: nil, end: nil)
+        let replyLine = ChatLine.row(.assistant(item(2, .text, text: "Long final answer")))
+        let userLine = ChatLine.row(.user(item(1, .text, role: "user", text: "Prompt")))
+        let rows: [ChatStackRow] = [.line(workLine), .line(replyLine), .line(userLine)]
+
+        // Only work row is drawn while viewport extends well past work.maxY (60 + 12 + 48 < 700).
+        #expect(ChatLines.blankRowAboveAnchorID(
+            in: rows,
+            drawn: ["w-1#0"],
+            anchorID: "w-1#0",
+            anchorMaxY: 60,
+            visibleMaxY: 700,
+            spacing: 12,
+            assistantStyle: true
+        ) == "2#0")
+
+        // Healthy when the reply above work row is drawn.
+        #expect(ChatLines.blankRowAboveAnchorID(
+            in: rows,
+            drawn: ["w-1#0", "2#0"],
+            anchorID: "w-1#0",
+            anchorMaxY: 60,
+            visibleMaxY: 700,
+            spacing: 12,
+            assistantStyle: true
+        ) == nil)
+    }
+
+    @Test func oldestPrefetchIDsExcludesNewestReplyUntilOlderRowsOrTopPartAreReached() {
+        let older = [
+            ChatLine.row(.user(item(1, .text, role: "user", text: "Earlier prompt"))),
+            ChatLine.row(.assistant(item(2, .text, text: "Earlier reply"))),
+            ChatLine.row(.user(item(3, .text, role: "user", text: "Latest prompt"))),
+        ]
+        let longItem = item(20, .text, text: ChatAnswerPartsTests.denseBulletedCJKReply)
+        let parts = ChatAnswerParts.split(longItem.text ?? "")
+        let splitReply = parts.enumerated().map { ChatLine.answerPart(item: longItem, part: $1, index: $0, count: parts.count) }
+        let workBelow = ChatLine.work(id: "w-3#0", items: [], live: false, start: nil, end: nil)
+
+        // Short transcript (<= 12 lines) with older lines + split newest reply + trailing work row:
+        // prefetch window excludes the newest reply parts and trailing work row.
+        let withOlder = older + splitReply + [workBelow]
+        let eligible = ChatLines.oldestPrefetchIDs(in: withOlder)
+        #expect(eligible == ["1#0", "2#0", "3#0"])
+
+        // When ONLY the split newest reply is loaded locally: only its topmost (oldest) part triggers prefetch.
+        let onlyNewest = splitReply + [workBelow]
+        #expect(ChatLines.oldestPrefetchIDs(in: onlyNewest) == [splitReply[0].id])
+
+        // Long transcript (> 12 lines): oldest 12 lines are all before the newest reply and stay intact.
+        let manyOlder = (1...15).map { ChatLine.row(.assistant(item($0, .text, text: "Turn \($0)"))) }
+        #expect(ChatLines.oldestPrefetchIDs(in: manyOlder + splitReply).count == 12)
     }
 }

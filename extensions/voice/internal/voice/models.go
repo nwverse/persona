@@ -307,8 +307,10 @@ func (c *catalog) voices(ctx context.Context, id string) (voiceList, error) {
 		var err error
 		p, model, err = c.resolve(ctx, id)
 		if err != nil {
-			if tts := c.cfg.TTS(); tts.Configured() {
-				return c.ttsVoices(ctx, tts), nil
+			if len(c.cfg.Providers) > 0 {
+				if tts, terr := c.cfg.TTSFor(ctx, &c.cfg.Providers[0]); terr == nil && tts.Configured() {
+					return c.ttsVoices(ctx, tts), nil
+				}
 			}
 			if id != "" || errors.Is(err, errNoUpstream) || errors.Is(err, errNoProvider) {
 				return voiceList{}, err
@@ -457,7 +459,8 @@ func getTTSVoices(ctx context.Context, tts TTSEndpoint) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if key := tts.Key(); key != "" {
+	key := tts.Key()
+	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	res, err := directClient.Do(req)
@@ -470,7 +473,7 @@ func getTTSVoices(ctx context.Context, tts TTSEndpoint) ([]byte, error) {
 		return nil, err
 	}
 	if res.StatusCode != http.StatusOK {
-		return nil, &httpStatusError{path: u.Path, status: res.StatusCode, body: clipRunes(string(raw), 200)}
+		return nil, &httpStatusError{path: u.Path, status: res.StatusCode, body: clipRunes(redactSecret(string(raw), key), 200)}
 	}
 	return raw, nil
 }
@@ -617,7 +620,7 @@ func getJSON(ctx context.Context, p *Provider, path string, q url.Values, out an
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 4<<20))
 	if res.StatusCode != http.StatusOK {
-		return &httpStatusError{path: u.Path, status: res.StatusCode, body: clipRunes(string(raw), 200)}
+		return &httpStatusError{path: u.Path, status: res.StatusCode, body: clipRunes(redactSecret(string(raw), key), 200)}
 	}
 	return json.Unmarshal(raw, out)
 }
@@ -652,7 +655,7 @@ func fetchPipelineModels(ctx context.Context, p *Provider) (providerModels, erro
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 4<<20))
 	if res.StatusCode != http.StatusOK {
-		return providerModels{}, &httpStatusError{path: u.Path, status: res.StatusCode, body: clipRunes(string(raw), 200)}
+		return providerModels{}, &httpStatusError{path: u.Path, status: res.StatusCode, body: clipRunes(redactSecret(string(raw), key), 200)}
 	}
 	var parsed struct {
 		Data []struct {

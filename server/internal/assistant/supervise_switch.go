@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -15,9 +16,9 @@ import (
 // The switch for automatic supervision messages (Settings.AutoSupervisionMode, docs/assistant/unified-entry.md).
 //
 // It stops only the messages the assistant sends on its own, the ones that wake the main, a leader or the background
-// supervisor conversation (Tool == superviseTool, and a task leader Agent's supervision message). What it never
-// touches: the task ledger and every task's state, the owner's own questions and acceptance (task_review and the
-// owner's cards), permission cards and the answers to them, and the safety checks.
+// supervisor conversation (Tool == superviseTool, and a task leader Agent's supervision message). While off, ordinary
+// Agents' cards route straight to the owner (releasing held ones) instead of stalling on unwoken supervision queues;
+// stored agent_card_supervision settings, the task ledger, task_review, and internal safety reviews stay intact.
 //
 // It has three modes. all (the default) sends every supervision message. off sends none: nothing is sent, queued or
 // scheduled, and what was gathered or queued is withdrawn once. outcomes sends only the one-shot wake-ups a supervisor
@@ -56,65 +57,34 @@ func autoSupervisionOf(v Settings) bool {
 	return settings.AutoSupervisionOf(v.AutoSupervisionMode, v.AutoSupervisionMessages)
 }
 
-// supervisionSignalAllowed reports whether mode sends g. all sends every signal and off none. outcomes sends a task's
-// terminal handoff, stop, failure, an explicit report of done, blocked or a question, and every signal that waits on a
-// decision or the owner's attention; it drops the periodic and routine checks made while a task runs (stalled, no
-// progress, estimates, review nudges, the retry that started it, schedule checks, the parked summary, PR and Inbox side
-// signals). A kind this switch does not list is sent: a new wake-up is never lost to a mode that predates it.
-func supervisionSignalAllowed(mode string, g superviseSignal) bool {
-	switch mode {
-	case supervisionModeOff:
-		return false
-	case supervisionModeOutcomes:
-	default:
-		return true
-	}
-	switch g.Kind {
-	case sigReport:
-		return g.Report == upReportDone || g.Report == upReportBlocked || g.Report == upReportQuestion
-	case sigCheck:
-		return g.Report == checkDecidedReport
-	case sigInbox:
-		return g.inboxForwardFailed()
-	case sigStalled:
-		return g.reportedBlock()
-	case sigForegroundStalled, sigNoProgress, sigLeaderStuck, sigDirectionIdle, sigEstimateDue, sigOverdue, sigReviewNudge, sigStarted,
-		sigParkedSummary, sigPRConflict, sigDraftPR, sigPREvent, sigStaleTodo:
-		return false
-	}
-	return g.Kind != sigCoveredByDone || g.CoveredByDone == nil || g.CoveredByDone.HealthReason == "" // outcomes keeps only the terminal look-back
+// Filtering happens before either Main or the independent reviewer can be woken.
+func supervisionSignalAllowed(mode string, g supervisequeue.Signal) bool {
+	return mode != supervisionModeOff && (mode != supervisionModeOutcomes ||
+		g.Outcome())
 }
 
 // supervisionSignalsAllowed reports whether mode sends a message made of list: off none, all every one, outcomes one
 // with at least one signal it sends. A message with no signals to judge (an empty list) is sent unless off.
-func supervisionSignalsAllowed(mode string, list []superviseSignal) bool {
-	switch mode {
-	case supervisionModeOff:
-		return false
-	case supervisionModeOutcomes:
-		return len(list) == 0 || slices.ContainsFunc(list, func(g superviseSignal) bool { return supervisionSignalAllowed(mode, g) })
-	}
-	return true
+func supervisionSignalsAllowed(mode string, list []supervisequeue.Signal) bool {
+	return mode != supervisionModeOff && (mode != supervisionModeOutcomes || len(list) == 0 ||
+		slices.ContainsFunc(list, func(g supervisequeue.Signal) bool { return supervisionSignalAllowed(mode, g) }))
 }
 
 // supervisionRelayAllowed reports whether mode sends msg. A message that is not a supervision message is always sent;
 // a supervision message is judged by the signals it carries, and one queued before messages carried them (legacy text
 // only) is dropped only by off.
-func supervisionRelayAllowed(mode string, msg relayMsg) bool {
+func supervisionRelayAllowed(mode string, msg relay.Message) bool {
 	if msg.Tool == "compact_audit" {
 		return mode != supervisionModeOff
 	}
-	if msg.Tool != superviseTool {
+	if msg.Tool != relay.SuperviseTool {
 		return true
 	}
 	if mode == supervisionModeOff {
 		return false
 	}
-	signals, structured := decodeDigestSignals(msg.Signals)
-	if !structured {
-		return true
-	}
-	return supervisionSignalsAllowed(mode, signals)
+	signals, structured := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
+	return !structured || supervisionSignalsAllowed(mode, signals)
 }
 
 // supervisionMode is the assistant's mode. A settings read that fails serves the last good ones (settings), and a
@@ -132,7 +102,7 @@ func (s *Service) autoSupervisionOn(ctx context.Context) bool {
 }
 
 // supervisionAllowed reports whether the assistant's mode sends g now.
-func (s *Service) supervisionAllowed(ctx context.Context, g superviseSignal) bool {
+func (s *Service) supervisionAllowed(ctx context.Context, g supervisequeue.Signal) bool {
 	return supervisionSignalAllowed(s.supervisionMode(ctx), g)
 }
 
@@ -154,7 +124,6 @@ type supervisionOff struct {
 	mu      sync.Mutex
 	was     bool                 // the last sync found it off
 	routine bool                 // the last sync found it in outcomes: its first withdrawal is logged
-	unsave  bool                 // a withdrawal changed the relay queue but its write failed: write again (the relay's lock guards it)
 	cancel  map[string]time.Time // machine|session → when the node was last asked to cancel its waiting supervision input
 }
 
@@ -211,23 +180,20 @@ func (s *Service) syncAutoSupervision(ctx context.Context) bool {
 // are not asked to cancel anything: what they hold may be an outcome.
 func (s *Service) withdrawRoutineSupervision(ctx context.Context) supervisionWithdrawn {
 	var out supervisionWithdrawn
-	routine := func(g superviseSignal) bool { return !supervisionSignalAllowed(supervisionModeOutcomes, g) }
 	b := &s.supervise
 	b.mu.Lock()
 	b.init()
 	for id, g := range b.pending {
-		if routine(g) {
+		if !g.Outcome() {
 			delete(b.pending, id)
 			out.Pending++
 		}
 	}
 	b.mu.Unlock()
 
-	w := supervisequeue.NewOutcomesOnly(superviseMail{}, routine)
-	s.superviseOutbox().WithdrawAll(ctx, w, &s.supervise.off.unsave)
-	queued, pending := w.Taken()
+	queued, pending, emptied := s.relays.WithdrawAllSignals(ctx, true)
 	out.Queued, out.Pending = queued, out.Pending+pending
-	if emptied := w.Emptied(); len(emptied) > 0 {
+	if len(emptied) > 0 {
 		b.mu.Lock()
 		for _, to := range emptied {
 			b.setQueuedLocked(to, nil)
@@ -257,9 +223,7 @@ func (s *Service) withdrawSupervision(ctx context.Context, deferred bool) superv
 	b.noMainSince, b.noMainLogged = time.Time{}, time.Time{}
 	b.mu.Unlock()
 
-	w := supervisequeue.NewSwitchedOff(superviseMail{})
-	s.superviseOutbox().WithdrawAll(ctx, w, &s.supervise.off.unsave)
-	queued, pending := w.Taken()
+	queued, pending, _ := s.relays.WithdrawAllSignals(ctx, false)
 	out.Queued, out.Pending = queued, out.Pending+pending
 
 	// Failed starts held for a cooldown would come back on the first digest after the switch is turned on again. Only
@@ -311,7 +275,7 @@ func (s *Service) cancelNodeSupervisionOn(ctx context.Context, machine string, l
 	off := &s.supervise.off
 	now := time.Now()
 	for _, c := range list {
-		if !c.Assistant || len(c.Queued) == 0 && s.queuedFor(c.SessionID) == 0 {
+		if !c.Assistant || !proto.HasQueuedInput(c) && s.relays.QueueCount(c.SessionID) == 0 {
 			continue
 		}
 		key := machine + "|" + c.SessionID

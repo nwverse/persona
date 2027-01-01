@@ -95,17 +95,17 @@ func (c *conversation) readApp() {
 			}
 			c.count(func(l *callLog) { l.typed++ })
 			c.mu.Lock()
-			c.closeUser()
-			c.userText(text, true, true, time.Now())
-			c.gate.user = time.Now()
-			c.gate.typed = c.gate.user
+			now := clock()
+			c.closeUserAt(now)
+			c.userTextTyped(text, now)
+			c.gate.user, c.gate.typed = now, now
 			w := c.w
 			held := c.holdText(text) // paused or waking: it wakes the upstream, and goes to the next session (suspend.go)
 			if !held && c.ready && c.up != nil {
 				c.owe(c.gate.user, owedTyped, false) // the model owes it an answer (nudge.go); a held one, once it is sent
 			}
 			c.mu.Unlock()
-			if !held && !c.sendUp(-1, w.text(text)) {
+			if !held && !c.sendUp(-1, typedFrames(w, text)...) {
 				c.failCode(codeTextNotSent, i18n.T(c.language(), "voice-session.text_not_sent"), false)
 			}
 		case "audio_capabilities":
@@ -135,7 +135,16 @@ func (c *conversation) updateEchoCancellation(on bool) {
 	defer c.mu.Unlock()
 	c.aec = on
 	if c.gate.echoes != !on {
+		now := clock()
 		c.gate.echoes = !on
+		if c.gate.echoes {
+			c.gate.echoesEndedAt = time.Time{}
+			if c.user != nil && !c.user.typed {
+				c.user.echoed = true // an open caption across a no-AEC stretch can carry the model's echo
+			}
+		} else {
+			c.gate.echoesEndedAt = now // delayed captions of the no-AEC audio may still arrive after this
+		}
 		c.gate.caption = time.Time{}
 		c.gate.user = c.gate.typed
 		c.barge, c.bargeHeld = barge{}, time.Time{}

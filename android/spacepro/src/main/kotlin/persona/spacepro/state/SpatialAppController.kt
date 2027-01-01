@@ -3,6 +3,7 @@ package persona.spacepro.state
 import android.content.Context
 import android.net.Network
 import android.view.View
+import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -44,11 +45,11 @@ import persona.core.contracts.api.KnowledgeKind
 import persona.core.contracts.api.MessageTransport
 import persona.core.contracts.api.ResolveOutcome
 import persona.core.contracts.api.ReviewApi
-import persona.core.contracts.api.SshHostKey
-import persona.core.contracts.api.TasksApi
 import persona.core.contracts.api.SessionGitMergeMethod
 import persona.core.contracts.api.SessionGitStashEntry
 import persona.core.contracts.api.SessionGitStashOp
+import persona.core.contracts.api.SshHostKey
+import persona.core.contracts.api.TasksApi
 import persona.core.contracts.api.TerminalSize
 import persona.core.contracts.api.TerminalTransport
 import persona.core.contracts.api.UsageDay
@@ -56,18 +57,25 @@ import persona.core.domain.answer.AnswerAction
 import persona.core.domain.answer.AnswerDraft
 import persona.core.hub.HubWebViewAuth
 import persona.core.hub.PairedHub
+import persona.spacepro.headset.AndroidHeadsetLocalActionBackend
+import persona.spacepro.headset.HeadsetLocalActionRegistry
 import persona.spacepro.hooks.PicoOsHooks
+import persona.spacepro.hooks.SpatialResidentWindowHooks
 import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.pairing.ParsedPairingInput
 import persona.spacepro.pairing.QrPairingScanActivity
 import persona.spacepro.photo.PhotoCaptureActivity
 import persona.spacepro.photo.PhotoFailure
+import persona.spacepro.remote.DemoWebAssetServer
 import persona.spacepro.remote.ScreenPhase
 import persona.spacepro.tunnel.SpaceProSshTunnel
 import persona.spacepro.tunnel.SpaceProTunnelStore
 import persona.spacepro.tunnel.SshTunnelForm
 import persona.spacepro.ui.NativeSpatialWorkbenchDestinations
-import java.io.File
+import persona.spacepro.ui.PopupItem
+import persona.spacepro.voice.ResidentCuePlayer
+import persona.spacepro.voice.VoiceCues
+import persona.spacepro.voice.androidResidentWakeDevice
 
 /**
  * Facade state holder coordinating Persona's native PICO Space Pro multi-window cockpit.
@@ -257,6 +265,15 @@ class SpatialAppController(
         onConcreteParityObservedLocked = { hubGen ->
             extensionMarketsCoordinator.onOwnerlessDetailInvalidatedLocked(hubGen)
         },
+        onSnapshotTodoMutationSeqsLocked = { todosCoordinator.snapshotTodoMutationSeqsLocked() },
+        onCurrentTodoMutationSeqLocked = { todoId -> todosCoordinator.currentTodoMutationSeqLocked(todoId) },
+        onSnapshotTodoHydrationSeqsLocked = { todosCoordinator.snapshotTodoHydrationSeqsLocked() },
+        onCurrentTodoHydrationSeqLocked = { todoId -> todosCoordinator.currentTodoHydrationSeqLocked(todoId) },
+        onCurrentTodoHydratedCacheVersionLocked = { todoId -> todosCoordinator.currentTodoHydratedCacheVersionLocked(todoId) },
+        onNoteTodoMutatedLocked = { todoId -> todosCoordinator.noteExternalTodoMutationLocked(todoId) },
+        onCurrentTodoInvalidationGenLocked = { todoId -> todosCoordinator.currentTodoInvalidationGenLocked(todoId) },
+        onInvalidateTodoDetailReadLocked = { todoId -> todosCoordinator.invalidateTodoDetailReadLocked(todoId) },
+        onCancelSupersededDetailReadLocked = { todoId -> todosCoordinator.cancelSupersededDetailReadLocked(todoId) },
         defaultManagerDiscovery = assistantDefaultManagerDiscovery,
     )
 
@@ -614,6 +631,9 @@ class SpatialAppController(
         activeTasksApiLocked = { runtime.activeTasksApi },
         onTodosChanged = { hubGen ->
             if (runtime.isCurrentHubGen(hubGen)) refreshHubParity()
+        },
+        onRelinquishOptimisticDoneLocked = { todoId ->
+            parityCoordinator.relinquishOptimisticDoneLocked(todoId)
         },
     )
 
@@ -1090,6 +1110,41 @@ class SpatialAppController(
         activeScopeLocked = { runtime.hubCoroutineScope },
     )
 
+    /** The resident headset assistant: side anchor, pop-up cards, command bar, wear state and headset tools. */
+    internal val residentAssistant: SpatialResidentAssistantCoordinator = SpatialResidentAssistantCoordinator(
+        scope = CoroutineScope(scope.coroutineContext + Dispatchers.IO.limitedParallelism(1)),
+        uiState = _state,
+        host = ResidentHost(),
+        windows = SpatialResidentWindowHooks,
+    )
+
+    private inner class ResidentHost : SpatialResidentHost {
+        override fun hubGen(): Long = synchronized(runtime.hubStorageLock) { runtime.lifecycleGen }
+        override fun startVoice(context: Context, handsFreeAutoStop: Boolean): Boolean =
+            dictationCoordinator.tryStartVoiceListening(context, handsFreeAutoStop)
+        override fun stopVoiceAndSend() = dictationCoordinator.stopVoiceListening(autoSend = true)
+        override fun cancelVoice() = dictationCoordinator.cancelOrbVoiceListeningOnly()
+        override fun dispatchPrompt(text: String, hubGen: Long?): Boolean = dispatchVoicePrompt(text, hubGen)
+        override fun resolve(
+            interaction: Interaction,
+            action: AnswerAction,
+            hubGen: Long,
+            spoken: Boolean,
+            entry: persona.core.domain.answer.AnswerEntry,
+        ) = approvalCoordinator.resolveInteraction(interaction, action, AnswerDraft(), hubGen, spoken, entry)
+        override suspend fun fetchPending(hubGen: Long): List<Interaction>? =
+            connectionCoordinator.fetchPendingInteractions(hubGen)
+        override fun reconnectHub() = connectionCoordinator.reconnectHub()
+        override fun openOverview(context: Context) = openOrRecallOverviewWindow(context)
+        override fun openPendingWork(context: Context, item: PopupItem?) {
+            if (item == null || item.sessionId.isBlank()) {
+                reviewNextNeedsYou()
+            } else {
+                openAgentInSubwindow(SessionKey(item.machineId, item.sessionId))
+            }
+        }
+    }
+
     private val dictationCoordinator: SpatialDictationCoordinator = SpatialDictationCoordinator(
         scope = scope,
         state = _state,
@@ -1113,6 +1168,9 @@ class SpatialAppController(
             messageSendCoordinator.sendMessage(key, text, expectedHubGen, allowedPhotoIds)
         },
         onDispatchVoicePrompt = { prompt, expectedHubGen -> dispatchVoicePrompt(prompt, expectedHubGen) },
+        onVoiceUtterance = { sentence, expectedHubGen -> residentAssistant.onVoiceUtterance(sentence, expectedHubGen) },
+        micSituationProvider = { context -> residentAssistant.micSituation(context) },
+        bargeIn = residentAssistant.bargeIn,
         onInterruptSession = ::interruptSession,
         onDictationReleasedLocked = { key -> messageSendCoordinator.flushDeferredRestoresLocked(key) },
         onComposerDraftMutatedLocked = { key, draft -> messageSendCoordinator.onComposerEditedLocked(key, draft) },
@@ -1399,6 +1457,7 @@ class SpatialAppController(
             messageSendCoordinator.onMessageDeliveredOrKeptLocked(key, clientMsgId)
         },
         currentLayoutVersionLocked = { runtime.presetLayoutVersion },
+        popupRouter = residentAssistant.router,
     )
 
     internal val companionWindowsCoordinator: SpatialCompanionWindowsCoordinator = SpatialCompanionWindowsCoordinator(
@@ -1504,9 +1563,39 @@ class SpatialAppController(
             )
         },
         onRefreshSessionReview = ::refreshSessionReview,
+        residentLink = residentAssistant,
     )
 
     // ---- Bootstrap & Cockpit Navigation ----
+
+    /**
+     * Gives the resident assistant the device. Nothing here opens the microphone or a window by itself: the wake word
+     * starts listening only once the headset is worn and the side anchor is visible.
+     */
+    fun attachResidentAssistant(context: Context) {
+        val app = context.applicationContext
+        val cues = ResidentCuePlayer(scope, residentAssistant.bargeIn)
+        residentAssistant.cueStopper = cues::stop
+        residentAssistant.attachDevice(
+            SpatialResidentDevice(
+                context = app,
+                registry = HeadsetLocalActionRegistry(AndroidHeadsetLocalActionBackend(app)),
+                supportedTools = AndroidHeadsetLocalActionBackend.SUPPORTED_TOOLS,
+                prefs = SpatialResidentPrefsStore(app),
+                playCue = cues::play,
+                wake = androidResidentWakeDevice(
+                    context = app,
+                    scope = scope,
+                    bargeIn = residentAssistant.bargeIn,
+                    hub = { runtime.currentHubDictationConfig { true } },
+                    fallbackCue = { cues.play(VoiceCues.LOCAL_CONFIRM) },
+                ),
+                text = { id, args ->
+                    SpatialLocale.wrapBaseContext(app, _state.value.selectedLanguageTag).getString(id, *args)
+                },
+            ),
+        )
+    }
 
     fun bootstrap(context: Context) {
         val app = context.applicationContext
@@ -1920,7 +2009,9 @@ class SpatialAppController(
 
     fun dismissTodosFeedback(expectedHubGen: Long? = null) =
         todosCoordinator.dismissFeedback(expectedHubGen)
-    fun updateTodoDetails(todoId: String, title: String, notes: String, expectedHubGen: Long? = null) =
+    fun loadTodoDetail(todoId: String, force: Boolean = false, expectedHubGen: Long? = null) =
+        todosCoordinator.loadTodoDetail(todoId, force, expectedHubGen)
+    fun updateTodoDetails(todoId: String, title: String?, notes: String?, expectedHubGen: Long? = null) =
         todosCoordinator.updateTodoDetails(todoId, title, notes, expectedHubGen)
     fun setTodoPriority(todoId: String, priority: String, expectedHubGen: Long? = null) =
         todosCoordinator.setTodoPriority(todoId, priority, expectedHubGen)
@@ -1971,8 +2062,35 @@ class SpatialAppController(
         inboxCoordinator.moveItemFolder(itemId, move, expectedHubGen)
     fun draftInboxReply(itemId: String, instruction: String = "", expectedHubGen: Long? = null) =
         inboxCoordinator.draftReply(itemId, instruction, expectedHubGen)
+    fun draftInboxReplyWithRevision(
+        itemId: String,
+        instruction: String = "",
+        expectedHubGen: Long? = null,
+        baseEditRevision: Long,
+        workbenchInstanceId: Long,
+    ): Boolean = inboxCoordinator.draftReplyWithRevision(
+        itemId = itemId,
+        instruction = instruction,
+        expectedHubGen = expectedHubGen,
+        baseEditRevision = baseEditRevision,
+        workbenchInstanceId = workbenchInstanceId,
+    )
+    fun invalidateInboxDraft(itemId: String, expectedHubGen: Long? = null) =
+        inboxCoordinator.invalidateDraft(itemId, expectedHubGen)
     fun clearInboxGeneratedDraft(itemId: String, expectedHubGen: Long? = null) =
         inboxCoordinator.clearGeneratedDraft(itemId, expectedHubGen)
+    fun clearInboxGeneratedDraftForEpoch(itemId: String, expectedHubGen: Long? = null, expectedDraftEpoch: Long) =
+        inboxCoordinator.clearGeneratedDraftForEpoch(itemId, expectedHubGen, expectedDraftEpoch)
+    fun clearInboxGeneratedDraftsForEpochs(expectedEpochsByItemId: Map<String, Long>, expectedHubGen: Long? = null) =
+        inboxCoordinator.clearGeneratedDraftsForEpochs(expectedEpochsByItemId, expectedHubGen)
+    fun markInboxDraftsAppliedForEpochs(appliedEpochsByItemId: Map<String, Long>, expectedHubGen: Long? = null) =
+        inboxCoordinator.markDraftsAppliedForEpochs(appliedEpochsByItemId, expectedHubGen)
+    fun changedInboxDraftIdsForSnapshot(
+        afterSeq: Long,
+        snapshot: Map<String, SpatialInboxItemDraftState>,
+        expectedHubGen: Long? = null,
+    ): Pair<Long, Set<String>?> =
+        inboxCoordinator.changedDraftIdsForSnapshot(afterSeq, snapshot, expectedHubGen)
     fun actOnInboxSuggestion(
         itemId: String,
         version: Long,
@@ -2234,6 +2352,22 @@ class SpatialAppController(
         serverSettingsCoordinator.stopActiveUpdateCheck()
         swarmBoardCoordinator.reconcileVisibility()
         connectionCoordinator.resumeDeferredStartupRestoreIfIdle()
+    }
+
+    fun setPreferMacDesktopWebShell(enabled: Boolean) {
+        _state.update { it.copy(preferMacDesktopWebShell = enabled) }
+    }
+
+    fun switchToNativeSpatialUi() = setPreferMacDesktopWebShell(false)
+
+    fun navigateDesktopWebRoute(route: String) {
+        val normalized = DemoWebAssetServer.normalizeSpaRoute(route) ?: return
+        _state.update {
+            it.copy(
+                webShellRoute = normalized,
+                webShellRouteEpoch = it.webShellRouteEpoch + 1L,
+            )
+        }
     }
 
     // ---- Native Agent Mode Controls (Wave 15, strictly Agents surfaces) ----
@@ -4410,8 +4544,10 @@ class SpatialAppController(
     // ---- Connection, Pairing, Demo, SSH Tunnel & WebView Auth ----
 
     fun reconnectHub() = connectionCoordinator.reconnectHub()
-    fun onAppForegroundChanged(foreground: Boolean, wake: Boolean) =
+    fun onAppForegroundChanged(foreground: Boolean, wake: Boolean) {
         connectionCoordinator.onAppForegroundChanged(foreground, wake)
+        residentAssistant.onForegroundChanged(foreground)
+    }
     fun refreshSystemNetwork(lostNetwork: Network? = null) =
         connectionCoordinator.refreshSystemNetwork(lostNetwork)
     fun setSystemNetworkCallbackRegistered(registered: Boolean) =
@@ -4610,9 +4746,18 @@ class SpatialAppController(
 
     fun handleIncomingCommand(context: Context, command: PicoOsHooks.ResolvedIntentCommand) {
         when (command) {
-            PicoOsHooks.ResolvedIntentCommand.OpenAssistant -> selectPrimaryDestination(PrimaryDestination.Assistant)
-            PicoOsHooks.ResolvedIntentCommand.OpenAgents -> selectPrimaryDestination(PrimaryDestination.Agents)
-            PicoOsHooks.ResolvedIntentCommand.ReviewNeedsYou -> reviewNextNeedsYou()
+            PicoOsHooks.ResolvedIntentCommand.OpenAssistant -> {
+                if (_state.value.preferMacDesktopWebShell) navigateDesktopWebRoute("/")
+                else selectPrimaryDestination(PrimaryDestination.Assistant)
+            }
+            PicoOsHooks.ResolvedIntentCommand.OpenAgents -> {
+                if (_state.value.preferMacDesktopWebShell) navigateDesktopWebRoute("/agents")
+                else selectPrimaryDestination(PrimaryDestination.Agents)
+            }
+            PicoOsHooks.ResolvedIntentCommand.ReviewNeedsYou -> {
+                if (_state.value.preferMacDesktopWebShell) navigateDesktopWebRoute("/todos")
+                else reviewNextNeedsYou()
+            }
             PicoOsHooks.ResolvedIntentCommand.StartQrPairing -> QrPairingScanActivity.launch(context)
             PicoOsHooks.ResolvedIntentCommand.StartVoiceInput -> {
                 PicoOsHooks.openVoiceOrbWindow(context)
@@ -4623,14 +4768,17 @@ class SpatialAppController(
                     startVoiceListening(context)
                 }
             }
-            PicoOsHooks.ResolvedIntentCommand.EnterDemo -> enterDemo(context)
+            PicoOsHooks.ResolvedIntentCommand.EnterDemo -> {
+                if (_state.value.preferMacDesktopWebShell) navigateDesktopWebRoute("/")
+                enterDemo(context)
+            }
             is PicoOsHooks.ResolvedIntentCommand.PairLink -> onQrPairingScanned(context, command.link)
             is PicoOsHooks.ResolvedIntentCommand.OpenAgentWindow -> {
-                val target = if (!command.machineId.isNullOrBlank() && !command.sessionId.isNullOrBlank()) {
-                    SessionKey(command.machineId, command.sessionId)
-                } else {
-                    _state.value.agentSessions.firstOrNull()?.key
-                }
+                val target = DemoWindowTargets.resolveAgentSession(
+                    state = _state.value,
+                    requestedMachineId = command.machineId,
+                    requestedSessionId = command.sessionId,
+                )
                 if (target != null) popOutAgentWindow(context, target)
             }
             is PicoOsHooks.ResolvedIntentCommand.OpenRemoteScreen -> {
@@ -4984,14 +5132,18 @@ class SpatialAppController(
     internal fun simulateHubRouteChangeForTest(newUrl: String) {
         synchronized(runtime.hubStorageLock) {
             agentModesCoordinator.onHubRouteChangedLocked(runtime.lifecycleGen, newUrl)
+            runtime.activeHubUrl = newUrl
             _state.update { current ->
                 val mode = current.workspaceMode as? WorkspaceMode.Live ?: return@update current
                 val existingCreds = current.remoteScreenCredentials
-                val updatedCreds = if (existingCreds != null) {
-                    existingCreds.copy(hubUrl = newUrl)
-                } else {
-                    RemoteScreenCredentials(hubUrl = newUrl)
-                }
+                val refreshedWebAccess = runtime.resolveHubWebAccessLocked()
+                val updatedCreds = RemoteScreenTargets.credentialsFor(
+                    webAccess = refreshedWebAccess,
+                    fallbackUrl = refreshedWebAccess?.hubUrl ?: newUrl,
+                    token = runtime.activeToken,
+                    fingerprint = runtime.activeFingerprint,
+                    systemOrigins = runtime.activeSystemOrigins,
+                )
                 val updatedTargets = RemoteScreenTargets.rehydrateForRoute(
                     targets = current.remoteScreenTargets,
                     credentials = updatedCreds,
@@ -5004,6 +5156,7 @@ class SpatialAppController(
                 )
                 current.copy(
                     workspaceMode = mode.copy(hubAddress = newUrl),
+                    hubWebAccess = refreshedWebAccess,
                     remoteScreenCredentials = updatedCreds,
                     remoteScreenTargets = updatedTargets,
                     remoteScreenRouteEpoch = runtime.remoteScreenRouteEpoch,
@@ -5059,6 +5212,8 @@ class SpatialAppController(
         ): HubWebAccess? = SpatialHubEndpoints.resolveHubWebAccess(liveUrl, allAllowedUrls, token, fingerprint, systemOrigins)
         fun buildAuthenticatedWebUrl(access: HubWebAccess, path: String): String? =
             SpatialHubEndpoints.buildAuthenticatedWebUrl(access, path)
+        fun buildDesktopShellWebUrl(access: HubWebAccess, route: String): String? =
+            SpatialHubEndpoints.buildDesktopShellWebUrl(access, route)
         internal fun parseLocalHealthPayload(endpoint: String, bodyText: String): LocalHubProbeState =
             SpatialHubEndpoints.parseLocalHealthPayload(endpoint, bodyText)
         internal fun parseInboxItems(root: JsonObject): List<InboxItemSummary> =

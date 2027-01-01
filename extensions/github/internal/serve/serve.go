@@ -9,18 +9,23 @@
 package serve
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/github/internal/connector"
+	"github.com/nwverse/persona-extensions/extensions/github/internal/github"
 	"github.com/nwverse/persona-extensions/extensions/github/internal/kb"
 	"github.com/nwverse/persona-extensions/extensions/github/internal/proto"
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -268,19 +273,25 @@ var (
 
 // Program is build's connector as an extension program; id, version and manifest are the extension's
 // (persona-extension.json), answered to initialize and manifest.
-func Program(id, version string, manifest json.RawMessage, build BuildWith) ext.Program {
-	s := &server{build: build}
-	return ext.Program{ID: id, Version: version, Manifest: manifest, Init: s.initialize, Namespaces: map[string]ext.Handler{Namespace: s.handle}}
+func Program(id, version string, manifest json.RawMessage, build BuildWith, drain *ext.DrainGate) ext.Program {
+	if drain == nil {
+		drain = &ext.DrainGate{}
+	}
+	s := &server{build: build, drain: drain}
+	return ext.Program{ID: id, Version: version, Manifest: manifest, Drain: drain.Handler(),
+		Init: s.initialize, Namespaces: map[string]ext.Handler{Namespace: s.handle}}
 }
 
 // MainWith serves build's connector on in / out until the hub closes them (the program then exits) or ctx ends. What
 // the connector logs goes to the standard logger (the program's stderr, which the hub keeps).
 func MainWith(ctx context.Context, in io.Reader, out io.Writer, id, version string, manifest json.RawMessage, build BuildWith) error {
-	return ext.Serve(ctx, in, out, Program(id, version, manifest, build))
+	return ext.Serve(ctx, in, out, Program(id, version, manifest, build, nil))
 }
 
 type server struct {
 	build BuildWith
+	// drain is the program-wide admission gate shared with main's page actions and the connector's background loops.
+	drain *ext.DrainGate
 	// ctx is the program's (the connector's Run and Watch end with it), hub the SDK's: both set by initialize, which
 	// the SDK runs before any other call.
 	ctx context.Context
@@ -296,8 +307,22 @@ type server struct {
 	recallOnce writes[wire.ConnectorRecallDoResult]
 }
 
+// admit takes one unit of connector work. Tests build a server without Program, where no gate is wired: the
+// zero gate admits everything, exactly as an old host does.
+func (s *server) admit() (func(), bool) {
+	if s.drain == nil {
+		return func() {}, true
+	}
+	return s.drain.Begin()
+}
+
 // handle answers the connector namespace's calls (method without it: "status" for connector.status).
 func (s *server) handle(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	finish, ok := s.admit()
+	if !ok {
+		return nil, errors.New("github is draining for package replacement")
+	}
+	defer finish()
 	s.mu.Lock()
 	c := s.c
 	s.mu.Unlock()
@@ -372,6 +397,16 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, err
 		}
 		text, err := t.Call(ctx, p.Name, p.Args)
+		// Only the hidden CI snapshot carries a machine-readable retry window; the other tools keep their raw
+		// errors. The remaining time comes from the same state Status shows, never a second rate-limit store.
+		if err != nil && p.Name == github.SnapshotTool {
+			if rl, ok := c.(interface{ RateLimit() (time.Time, string) }); ok {
+				if until, message := rl.RateLimit(); until.After(time.Now()) {
+					data, _ := json.Marshal(map[string]float64{"retry_after": time.Until(until).Seconds()})
+					return CallResult{}, &ext.Error{Code: wire.ConnectorErrorCodeRateLimited, Message: message, Data: data}
+				}
+			}
+		}
 		return CallResult{Text: text}, err
 	case MCatalog:
 		catalog, ok := connector.As[connector.Catalog](c)
@@ -422,10 +457,10 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
-		if p.RequestID == "" {
+		if strings.TrimSpace(p.RequestID) == "" {
 			return nil, errors.New("recall.do without a request_id")
 		}
-		return s.recallOnce.doContextKeep(ctx, p.RequestID, func() (wire.ConnectorRecallDoResult, error) {
+		return s.recallOnce.doContextKeepFingerprint(ctx, p.RequestID, recallFingerprint(p.Action, p.MessageRef, p.Target), func() (wire.ConnectorRecallDoResult, error) {
 			return recallDo(ctx, recall, p), nil
 		}, cacheRecallResult)
 	case MActions:
@@ -581,10 +616,10 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
-		if p.RequestID == "" {
+		if strings.TrimSpace(p.RequestID) == "" {
 			return nil, errors.New("actions.do without a request_id")
 		}
-		return s.once.doContext(ctx, p.RequestID, func() (CallResult, error) {
+		return s.once.doContextFingerprint(ctx, p.RequestID, actionFingerprint(p.Name, p.Args), func() (CallResult, error) {
 			out, err := a.Do(ctx, p.Name, p.Args)
 			return CallResult{Text: out.Text, MessageRef: out.MessageRef}, err
 		})
@@ -623,6 +658,9 @@ func recallDo(ctx context.Context, recall connector.Recall, p wire.ConnectorReca
 // initialize builds the connector (the SDK's Init: once, before any other call) and contributes it.
 func (s *server) initialize(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
 	s.ctx, s.hub = ctx, hub
+	if s.drain != nil {
+		s.drain.Enable(in != nil && slices.Contains(in.Hub.Capabilities, wire.HubCapabilityExtensionDrain))
+	}
 	if ids := in.Active["connectors"]; len(ids) == 1 {
 		s.cid.Store(&ids[0])
 	}
@@ -659,6 +697,16 @@ func (s *server) init(init Init) (Manifest, error) {
 	s.c = c
 	id := c.ID()
 	s.cid.Store(&id)
+	// Share the program-wide drain gate with the connector's own loops (poll, cursor migration) before starting
+	// them; the connector implements the small internal seam, so no SDK type crosses into its package.
+	if g, ok := c.(interface{ WithWorkGate(connector.WorkGate) }); ok {
+		g.WithWorkGate(s.drain)
+	}
+	// A scope change (for example a downgraded token) hides or restores write
+	// actions; wake the hub's refresh so the approval gate follows it.
+	if h, ok := c.(interface{ SetScopeChangedHook(func()) }); ok {
+		h.SetScopeChangedHook(func() { s.notifyChanged(connector.ScopeInbox) })
+	}
 	if r, ok := c.(connector.Runner); ok {
 		go r.Run(s.ctx)
 	}
@@ -705,9 +753,10 @@ type writes[T any] struct {
 }
 
 type write[T any] struct {
-	done chan struct{}
-	res  T
-	err  error
+	fingerprint string
+	done        chan struct{}
+	res         T
+	err         error
 }
 
 func (w *writes[T]) do(id string, run func() (T, error)) (T, error) {
@@ -715,15 +764,30 @@ func (w *writes[T]) do(id string, run func() (T, error)) (T, error) {
 }
 
 func (w *writes[T]) doContext(ctx context.Context, id string, run func() (T, error)) (T, error) {
-	return w.doContextKeep(ctx, id, run, func(T, error) bool { return true })
+	return w.doContextKeepFingerprint(ctx, id, "", run, func(T, error) bool { return true })
+}
+
+func (w *writes[T]) doContextFingerprint(ctx context.Context, id, fingerprint string, run func() (T, error)) (T, error) {
+	return w.doContextKeepFingerprint(ctx, id, fingerprint, run, func(T, error) bool { return true })
 }
 
 // doContextKeep also chooses whether a completed result enters the replay cache. Concurrent callers still share the
 // running operation; a result that is not kept can be tried again under the same id after it finishes.
 func (w *writes[T]) doContextKeep(ctx context.Context, id string, run func() (T, error), keep func(T, error) bool) (T, error) {
+	return w.doContextKeepFingerprint(ctx, id, "", run, keep)
+}
+
+func (w *writes[T]) doContextKeepFingerprint(ctx context.Context, id, fingerprint string, run func() (T, error), keep func(T, error) bool) (T, error) {
 	var zero T
+	if strings.TrimSpace(id) == "" {
+		return zero, ext.Unsupported("request_id required")
+	}
 	w.mu.Lock()
 	if prev, ok := w.running[id]; ok {
+		if prev.fingerprint != fingerprint {
+			w.mu.Unlock()
+			return zero, &ext.Error{Code: "conflict", Message: "request_id already used with a different action or arguments"}
+		}
 		w.mu.Unlock()
 		select {
 		case <-prev.done:
@@ -733,6 +797,10 @@ func (w *writes[T]) doContextKeep(ctx context.Context, id string, run func() (T,
 		}
 	}
 	if prev, ok := w.done[id]; ok {
+		if prev.fingerprint != fingerprint {
+			w.mu.Unlock()
+			return zero, &ext.Error{Code: "conflict", Message: "request_id already used with a different action or arguments"}
+		}
 		for i, cached := range w.order {
 			if cached == id {
 				copy(w.order[i:], w.order[i+1:])
@@ -746,13 +814,31 @@ func (w *writes[T]) doContextKeep(ctx context.Context, id string, run func() (T,
 	if w.running == nil {
 		w.running = map[string]*write[T]{}
 	}
-	cur := &write[T]{done: make(chan struct{})}
+	cur := &write[T]{fingerprint: fingerprint, done: make(chan struct{})}
 	w.running[id] = cur
 	w.mu.Unlock()
+
+	finished := false
+	defer func() {
+		if finished {
+			return
+		}
+		w.mu.Lock()
+		if w.running[id] == cur {
+			delete(w.running, id)
+		}
+		cur.err = errors.New("write aborted")
+		close(cur.done)
+		w.mu.Unlock()
+	}()
+
 	res, err := run()
+	finished = true
 	w.mu.Lock()
 	cur.res, cur.err = res, err
-	delete(w.running, id)
+	if w.running[id] == cur {
+		delete(w.running, id)
+	}
 	if keep(res, err) {
 		if w.done == nil {
 			w.done = map[string]*write[T]{}
@@ -763,11 +849,53 @@ func (w *writes[T]) doContextKeep(ctx context.Context, id string, run func() (T,
 			delete(w.done, w.order[0])
 			w.order[0] = ""
 			w.order = w.order[1:]
+			if cap(w.order) > doneMost*2 && len(w.order) <= doneMost {
+				w.order = append([]string(nil), w.order...)
+			}
 		}
 	}
 	close(cur.done)
 	w.mu.Unlock()
 	return res, err
+}
+
+func actionFingerprint(name string, args json.RawMessage) string {
+	return writeFingerprint("action", name, canonicalJSON(args))
+}
+
+func recallFingerprint(action, messageRef string, target map[string]json.RawMessage) string {
+	raw, _ := json.Marshal(target)
+	return writeFingerprint("recall", action, messageRef, canonicalJSON(raw))
+}
+
+func canonicalJSON(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return string(trimmed)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return string(trimmed)
+	}
+	canon, err := json.Marshal(v)
+	if err != nil {
+		return string(trimmed)
+	}
+	return string(canon)
+}
+
+func writeFingerprint(parts ...string) string {
+	h := sha256.New()
+	for _, p := range parts {
+		_, _ = fmt.Fprintf(h, "%d:%s|", len(p), p)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // ManifestOf is c's manifest on the wire.

@@ -250,7 +250,18 @@ func TestSensitiveContentAuditCodesAndBoundaries(t *testing.T) {
 				fmt.Sprintf("feishu update card (%d): rejected", code),
 				fmt.Sprintf("feishu send: %d: rejected", code),
 				fmt.Sprintf("lark reply: %d: rejected", code),
+				fmt.Sprintf("upstream error: %d rejected", code),
+				fmt.Sprintf("audit failed (%d)", code),
+				fmt.Sprintf("content audit: %d", code),
+				fmt.Sprintf("audit check failed: %d", code),
+				fmt.Sprintf("audit check failed (%d)", code),
+				fmt.Sprintf("upstream error: (%d) rejected", code),
+				fmt.Sprintf("err: %d rejected", code),
+				fmt.Sprintf("upstream err %d", code),
+				fmt.Sprintf("upstream error=%d", code),
+				fmt.Sprintf(`{"error":%d,"msg":"rejected"}`, code),
 				fmt.Sprintf(`Post "https://feishu.example:11312/open-apis/im/v1/messages": upstream rejected code=%d`, code),
+				fmt.Sprintf(`Post "http://[::1]:%d/callback?code=%d": upstream error: %d rejected`, code, code, code),
 			} {
 				err := errors.New(msg)
 				if !SensitiveContentRejected(err) {
@@ -259,9 +270,31 @@ func TestSensitiveContentAuditCodesAndBoundaries(t *testing.T) {
 				if !Refused(err) {
 					t.Fatalf("Refused(%q) = false, want true", msg)
 				}
+				if Transient(err) {
+					t.Fatalf("Transient(%q) = true, want false", msg)
+				}
 			}
 		})
 	}
+
+	t.Run("explicit_wrapper_regressions", func(t *testing.T) {
+		for _, msg := range []string{
+			"upstream error: 11312 rejected",
+			"audit failed (11312)",
+			"content audit: 18054",
+		} {
+			err := errors.New(msg)
+			if !SensitiveContentRejected(err) {
+				t.Fatalf("SensitiveContentRejected(%q) = false, want true", msg)
+			}
+			if !Refused(err) {
+				t.Fatalf("Refused(%q) = false, want true", msg)
+			}
+			if Transient(err) {
+				t.Fatalf("Transient(%q) = true, want false", msg)
+			}
+		}
+	})
 
 	falsePositives := []struct {
 		name string
@@ -275,7 +308,13 @@ func TestSensitiveContentAuditCodesAndBoundaries(t *testing.T) {
 		{"hyphenated trailing id", errors.New("request req-230022-abc rejected")},
 		{"longer number", errors.New("trace 113129 failed")},
 		{"bare unrelated token", errors.New("item 11312 failed")},
+		{"error wrapper with opaque message id", errors.New("upstream error: om_11312_abc rejected")},
+		{"audit wrapper with hyphenated request id", errors.New("audit failed (req-11312)")},
+		{"error wrapper with unrelated intervening word", errors.New("error: item 11312 failed")},
+		{"single-label error host port", errors.New("connect to error:11312 failed")},
+		{"single-label audit host port", errors.New("connect to audit:11312 failed")},
 		{"structured non-audit code overrides msg digits", &APIError{Op: "send", Code: 503, Msg: "upstream port 11312 failed"}},
+		{"structured non-audit code overrides error wrapper", &APIError{Op: "send", Code: 503, Msg: "upstream error: 11312 rejected"}},
 		{"structured invalid param with id", &APIError{Op: "send", Code: 230001, Msg: "bad message om_11312_abc"}},
 	}
 	for _, tc := range falsePositives {
@@ -364,6 +403,46 @@ func TestSensitiveContentAuditCodesAndBoundaries(t *testing.T) {
 				name string
 				err  error
 			}{name: "url_query_code", err: errors.New(`Get "https://feishu.example/open-apis/im/v1/messages?code=11312": context deadline exceeded`)},
+			struct {
+				name string
+				err  error
+			}{name: "ipv6_url_port_and_query_code", err: errors.New(`Get "http://[::1]:11312/callback?code=11312": context deadline exceeded`)},
+			struct {
+				name string
+				err  error
+			}{name: "ipv6_doc_url_port_and_query_err", err: errors.New(`Get "https://[2001:db8::1]:11248/v1?err=18054": i/o timeout`)},
+			struct {
+				name string
+				err  error
+			}{name: "ipv6_uppercase_url_multi_query", err: errors.New(`Get "https://[2001:DB8::1]:11248/v1?code=230028&err=18054": EOF`)},
+			struct {
+				name string
+				err  error
+			}{name: "ipv6_zone_url_query_code", err: errors.New(`Get "http://[fe80::1%25en0]:11312/callback?code=11312": context deadline exceeded`)},
+			struct {
+				name string
+				err  error
+			}{name: "ipv6_mapped_ipv4_url_query", err: errors.New(`Get "http://[::ffff:192.0.2.1]:18054/v1?code=11248": connection reset by peer`)},
+			struct {
+				name string
+				err  error
+			}{name: "ipv6_url_without_port_query_code", err: errors.New(`Get "http://[::1]/callback?code=11312": context deadline exceeded`)},
+			struct {
+				name string
+				err  error
+			}{name: "ipv6_url_with_userinfo_query_code", err: errors.New(`Get "http://user:pass@[::1]:11312/callback?code=11312": context deadline exceeded`)},
+			struct {
+				name string
+				err  error
+			}{name: "ipv6_url_and_tcp_pair", err: errors.New(`Post "http://[::1]:11312/callback?code=11312": read tcp [::1]:54321->[::1]:11312: i/o timeout`)},
+			struct {
+				name string
+				err  error
+			}{name: "schemeless_ipv6_port_path_query", err: errors.New("connect to [::1]:11312/callback?code=11312 failed")},
+			struct {
+				name string
+				err  error
+			}{name: "schemeless_ipv4_port_path_query", err: errors.New("connect to 192.0.2.1:11312/callback?code=11312 failed")},
 		)
 
 		for _, tc := range cases {
@@ -383,7 +462,7 @@ func TestSensitiveContentAuditCodesAndBoundaries(t *testing.T) {
 }
 
 func TestPermanentRefusalCodesExcludedFromFallback(t *testing.T) {
-	codes := []int{230019, 230022, 230029, 230038, 230054, 230075, 230111, 232009, 11312, 11248, 18054}
+	codes := []int{230018, 230019, 230022, 230029, 230034, 230038, 230054, 230070, 230075, 230111, 232009, 11312, 11248, 18054, 99992361}
 	for _, code := range codes {
 		t.Run(strconv.Itoa(code), func(t *testing.T) {
 			apiErr := &APIError{Op: "reply", Code: code, Msg: "card post markdown rejected"}
@@ -402,6 +481,121 @@ func TestPermanentRefusalCodesExcludedFromFallback(t *testing.T) {
 			textErr := fmt.Errorf("feishu send: %d refused", code)
 			if !Refused(textErr) {
 				t.Fatalf("Refused(%v) = false, want true", textErr)
+			}
+		})
+	}
+}
+
+func TestNonContentRefusalAndInFlightCodes(t *testing.T) {
+	cases := []struct {
+		name          string
+		code          int
+		wantRefused   bool
+		wantTransient bool
+		wantInvalidUR bool
+	}{
+		{name: "230018_chat_muted", code: 230018, wantRefused: true, wantTransient: false},
+		{name: "230031_past_edit_window", code: 230031, wantRefused: false, wantTransient: false},
+		{name: "230034_invalid_receive_id", code: 230034, wantRefused: true, wantTransient: false},
+		{name: "230049_in_flight_duplicate", code: 230049, wantRefused: false, wantTransient: true},
+		{name: "230050_message_invisible", code: 230050, wantRefused: false, wantTransient: false},
+		{name: "230070_forwarding_restricted", code: 230070, wantRefused: true, wantTransient: false},
+		{name: "99991403_monthly_quota", code: 99991403, wantRefused: false, wantTransient: false},
+		{name: "99992361_cross_app_open_id", code: 99992361, wantRefused: true, wantTransient: false, wantInvalidUR: true},
+	}
+
+	distractingMsgs := []string{
+		"card failed",
+		"post failed",
+		"markdown failed",
+		"card post markdown rejected",
+	}
+
+	for _, tc := range cases {
+		for _, msg := range distractingMsgs {
+			t.Run(tc.name+"/"+strings.ReplaceAll(msg, " ", "_"), func(t *testing.T) {
+				apiErr := &APIError{Op: "reply", Code: tc.code, Msg: msg}
+				wrappedErr := fmt.Errorf("deliver: %w", apiErr)
+				textErr := fmt.Errorf("feishu send: %d %s", tc.code, msg)
+
+				for _, err := range []error{apiErr, wrappedErr, textErr} {
+					if got := Refused(err); got != tc.wantRefused {
+						t.Fatalf("Refused(%v) = %v, want %v", err, got, tc.wantRefused)
+					}
+					if got := Transient(err); got != tc.wantTransient {
+						t.Fatalf("Transient(%v) = %v, want %v", err, got, tc.wantTransient)
+					}
+					if Refused(err) && Transient(err) {
+						t.Fatalf("Refused and Transient both true for %v", err)
+					}
+					if CardRejected(err) {
+						t.Fatalf("CardRejected(%v) = true, want false", err)
+					}
+					if PostRejected(err) {
+						t.Fatalf("PostRejected(%v) = true, want false", err)
+					}
+					if got := InvalidUserResource(err); got != tc.wantInvalidUR {
+						t.Fatalf("InvalidUserResource(%v) = %v, want %v", err, got, tc.wantInvalidUR)
+					}
+				}
+			})
+		}
+	}
+
+	t.Run("refused_code_with_http_429_text_stays_non_transient", func(t *testing.T) {
+		err := &APIError{Op: "send", Code: 230018, Msg: "chat muted (HTTP 429)"}
+		if !Refused(err) {
+			t.Fatalf("Refused(%v) = false, want true", err)
+		}
+		if Transient(err) {
+			t.Fatalf("Transient(%v) = true, want false", err)
+		}
+	})
+}
+
+func TestInvalidUserResource(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		// Positive cases: 99992361
+		{"99992361 structured", &APIError{Op: "send", Code: 99992361, Msg: "open_id cross app"}, true},
+		{"99992361 canonical text", errors.New("feishu send: 99992361 open_id cross app"), true},
+		{"99992361 wrapped structured", fmt.Errorf("deliver: %w", &APIError{Op: "reply", Code: 99992361, Msg: "cross app"}), true},
+		{"99992361 wrapped canonical", fmt.Errorf("deliver: %w", errors.New("feishu reply: 99992361 mismatch")), true},
+
+		// Positive cases: 230099 with ErrCode: 100290 or case-insensitive "invalid user resource"
+		{"230099 ErrCode space 100290", &APIError{Op: "reply", Code: 230099, Msg: "Failed to create card content, ext=ErrCode: 100290, ErrMsg: failed"}, true},
+		{"230099 ErrCode tight 100290", &APIError{Op: "reply", Code: 230099, Msg: "Failed to create card content, ErrCode:100290"}, true},
+		{"230099 ErrCode tab 100290", &APIError{Op: "reply", Code: 230099, Msg: "ErrCode:\t100290"}, true},
+		{"230099 lowercase errcode 100290", &APIError{Op: "reply", Code: 230099, Msg: "errcode: 100290"}, true},
+		{"230099 invalid user resource lowercase", &APIError{Op: "reply", Code: 230099, Msg: "Failed to create card content: invalid user resource"}, true},
+		{"230099 invalid user resource mixed case", &APIError{Op: "reply", Code: 230099, Msg: "Failed to create card content: Invalid User Resource"}, true},
+		{"230099 invalid user resource uppercase", &APIError{Op: "reply", Code: 230099, Msg: "INVALID USER RESOURCE"}, true},
+		{"230099 canonical text ErrCode 100290", errors.New("feishu reply: 230099 Failed to create card content, ErrCode: 100290"), true},
+		{"230099 canonical text invalid user resource", errors.New("feishu send: 230099 Invalid User Resource"), true},
+		{"230099 wrapped structured ErrCode 100290", fmt.Errorf("deliver: %w", &APIError{Op: "send", Code: 230099, Msg: "ErrCode: 100290"}), true},
+		{"230099 wrapped structured invalid user resource", fmt.Errorf("deliver: %w", &APIError{Op: "send", Code: 230099, Msg: "Invalid User Resource"}), true},
+
+		// Negative cases
+		{"nil", nil, false},
+		{"230099 generic card error", &APIError{Op: "reply", Code: 230099, Msg: "Failed to create card content"}, false},
+		{"230099 longer ErrCode 1002901", &APIError{Op: "reply", Code: 230099, Msg: "ErrCode: 1002901"}, false},
+		{"230099 prefixed MyErrCode 100290", &APIError{Op: "reply", Code: 230099, Msg: "MyErrCode: 100290"}, false},
+		{"230099 bare 100290 without label", &APIError{Op: "reply", Code: 230099, Msg: "failed on 100290"}, false},
+		{"230099 other ErrCode 100291", &APIError{Op: "reply", Code: 230099, Msg: "ErrCode: 100291"}, false},
+		{"230001 with ErrCode 100290 and phrase", &APIError{Op: "reply", Code: 230001, Msg: "ErrCode: 100290 invalid user resource"}, false},
+		{"230034 with ErrCode 100290 and phrase", &APIError{Op: "send", Code: 230034, Msg: "ErrCode: 100290 invalid user resource"}, false},
+		{"500 with ErrCode 100290 and phrase", &APIError{Op: "send", Code: 500, Msg: "ErrCode: 100290 invalid user resource"}, false},
+		{"unstructured error with ErrCode 100290 and phrase", errors.New("ErrCode: 100290 invalid user resource"), false},
+		{"unstructured error mentioning 99992361", errors.New("upstream failed with code 99992361"), false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := InvalidUserResource(tc.err); got != tc.want {
+				t.Fatalf("InvalidUserResource(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}

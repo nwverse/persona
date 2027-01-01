@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"pgregory.net/rapid"
 )
@@ -64,26 +65,8 @@ func TestFolderIndexMatchesTrailingSlashAndUncleanedPaths(t *testing.T) {
 	if got := idx.Place(dirty); got != 1 {
 		t.Fatalf("FolderIndex.Place(%q) = %d, want 1", dirty, got)
 	}
-	if got := FolderKey(""); got != "" {
-		t.Fatalf("FolderKey(\"\") = %q, want empty", got)
-	}
-}
-
-func TestVerifyEditEntriesBoundsChecksTarget(t *testing.T) {
-	t.Parallel()
-
-	// Empty queue + target 0 must return changed=true rather than panicking.
-	if changed, unsupported := VerifyEditEntries(nil, nil, 0); !changed || unsupported {
-		t.Fatalf("VerifyEditEntries(nil, nil, 0) = (%v, %v), want (true, false)", changed, unsupported)
-	}
-	entries := []QueueItem{{id: "id-1", input: []queueInput{{Type: "text", Text: "hello"}}}}
-	for _, bad := range []int{-1, 1, 99} {
-		if changed, unsupported := VerifyEditEntries(entries, []string{"hello"}, bad); !changed || unsupported {
-			t.Fatalf("VerifyEditEntries(target=%d) = (%v, %v), want (true, false)", bad, changed, unsupported)
-		}
-	}
-	if got := RemainingEditTexts([]string{"a", "b"}, []int{-1, 1, 5}); len(got) != 1 || got[0] != "b" {
-		t.Fatalf("RemainingEditTexts out-of-range keep = %v, want [b]", got)
+	if got := localpath.FolderKey(""); got != "" {
+		t.Fatalf("localpath.FolderKey(\"\") = %q, want empty", got)
 	}
 }
 

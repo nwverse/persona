@@ -54,10 +54,11 @@ func (pl *Plugin) serveSpeechInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	info := SpeechInfo{Protocol: SpeechProtocol, Rate: ttsRate}
 	cfg := pl.snapshot()
+	print := fingerprint(cfg.cred, cfg.form)
 	switch {
 	case !cfg.cred.set():
 		info.Setup = setupKey
-	case pl.keyRejected(serviceTTS):
+	case pl.keyRejected(print, serviceTTS):
 		info.Setup = setupKeyRejected
 	case !cfg.form.readAnswers():
 		info.Setup = setupOff
@@ -104,6 +105,7 @@ func (pl *Plugin) serveSpeak(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := pl.snapshot()
+	print := fingerprint(cfg.cred, cfg.form)
 	switch {
 	case n == 0:
 		speakError(w, http.StatusBadRequest, "bad_request", "no text to read")
@@ -126,6 +128,10 @@ func (pl *Plugin) serveSpeak(w http.ResponseWriter, r *http.Request) {
 	began := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), speakMost)
 	defer cancel()
+	// Stop reading aloud when the program stops, instead of holding the HTTP
+	// drain until its deadline.
+	stopLife := context.AfterFunc(pl.lifeCtx(), cancel)
+	defer stopLife()
 	bytes, first := 0, time.Duration(0)
 	err = synthesize(ctx, cfg.client, cfg.cred, voice, text, func(pcm []byte) error {
 		if bytes == 0 {
@@ -147,9 +153,16 @@ func (pl *Plugin) serveSpeak(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, errHungUp), err != nil && r.Context().Err() != nil:
 		outcome = "the app hung up"
+	case err != nil && errors.Is(ctx.Err(), context.Canceled):
+		// The program stopped while reading aloud: no failure of the saved
+		// settings is recorded, and a reply not yet started says so.
+		outcome = "stopped"
+		if bytes == 0 {
+			speakError(w, http.StatusServiceUnavailable, "upstream_unavailable", "the extension is stopping")
+		}
 	case err != nil && bytes > 0:
 		outcome = "cut off: " + kindOf(err)
-		pl.board.set(serviceTTS, err, 0, sourceUse)
+		pl.board.recordIfCurrent(print, serviceTTS, err, 0, sourceUse)
 	case err != nil && errors.Is(err, errNoAudio):
 		// The stream was valid but silent: keep the established 504 no_audio
 		// contract instead of reporting a generic upstream failure.
@@ -158,13 +171,13 @@ func (pl *Plugin) serveSpeak(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		status, code := speakStatus(err)
 		outcome = fmt.Sprintf("failed, %d %s", status, code)
-		pl.board.set(serviceTTS, err, 0, sourceUse)
+		pl.board.recordIfCurrent(print, serviceTTS, err, 0, sourceUse)
 		speakError(w, status, code, "Volcengine did not read it: "+kindOf(err))
 	case bytes == 0:
 		outcome = "done (quiet)"
 		speakError(w, http.StatusGatewayTimeout, "no_audio", "Volcengine sent no audio")
 	default:
-		pl.board.set(serviceTTS, nil, first, sourceUse)
+		pl.board.recordIfCurrent(print, serviceTTS, nil, first, sourceUse)
 	}
 	pl.logf("speak %d: voice %s, %d characters: %s; %d bytes at %d Hz in %v (first audio %v)%s", id, voice, n, outcome, bytes,
 		ttsRate, since(began), first.Round(time.Millisecond), errNote(err))

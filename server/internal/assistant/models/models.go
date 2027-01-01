@@ -66,6 +66,7 @@ type ModelProvider struct {
 	Effort          string                  `json:"effort,omitempty"`
 	Model           string                  `json:"model,omitempty"`
 	Machines        []string                `json:"machines,omitempty"`
+	RuntimeMachine  string                  `json:"runtime_machine,omitempty"` // opt-in reader precondition for runtime-only Agent defaults
 	Hidden          bool                    `json:"hidden,omitempty"`
 	HasKey          bool                    `json:"has_key,omitempty"`
 	Fallbacks       []proto.FallbackTarget  `json:"fallbacks,omitempty"`
@@ -218,6 +219,9 @@ type SettingsView struct {
 	permissionTier string
 	// resolvedPermissionTier is the effective three-tier permission level always projected to clients.
 	resolvedPermissionTier string
+	// permissionState is the single server-derived permission and orchestration state projected on /model-config.
+	permissionState    assistantwire.PermissionState
+	permissionStateSet bool
 	// limitFallbacks are the launchers a usage limit falls back to, as saved (CleanLimitFallbacks cleans them).
 	limitFallbacks []string
 
@@ -258,6 +262,21 @@ func (v SettingsView) WirePermissionTier() string {
 		return v.resolvedPermissionTier
 	}
 	return v.permissionTier
+}
+
+// WithPermissionState carries the single server-derived permission and orchestration state projected on /model-config.
+func (v SettingsView) WithPermissionState(state assistantwire.PermissionState) SettingsView {
+	v.permissionState, v.permissionStateSet = state, true
+	return v
+}
+
+// PermissionState returns the unified permission state, deriving a conservative state when the host supplied only
+// the legacy permission tier and default mode fields.
+func (v SettingsView) PermissionState() assistantwire.PermissionState {
+	if v.permissionStateSet {
+		return v.permissionState
+	}
+	return dispatchcap.ResolveGlobalPermissionState(v.permissionTier, v.defaultPermissionMode, "", nil, nil)
 }
 
 // WithMainCompactWindow returns a copy of v carrying the global assistant.main_compact_window value.
@@ -539,18 +558,19 @@ type modelsState struct {
 	secret *secretkey.Box              // secret.key; a key made for this run only in tests
 	quotas staleread.Cache[quotaEntry] // the launchers' quota (models_quota.go)
 
-	CacheMu          sync.Mutex                        `json:"-"`
-	CacheAt          map[string]time.Time              `json:"-"`
-	Have             map[string]map[string]bool        `json:"-"` // machine \x00 launcher → its models (ids and what aliases resolve to)
-	partial          map[string]time.Time              // machine \x00 launcher → when a list was last asked for that lacks an extension's models
-	declared         map[string][]string               // machine \x00 launcher → every id the launcher declared (ids, resolved, aliases)
-	aliases          map[string]map[string]string      // machine \x00 launcher → alias id → its resolved id
-	defaults         map[string]string                 // machine \x00 launcher → its default model's resolved or own id
-	RowsAt           map[string]time.Time              `json:"-"` // machine \x00 launcher (+\x00 purpose) → full row cache timestamp
-	Rows             map[string][]proto.AgentModel     `json:"-"`
-	modelRowsChanged time.Time                         // discards cache fills started before a gateway catalog change
-	LocalDefaultsAt  map[string]time.Time              `json:"-"` // machine \x00 launcher (or \x00 agent:<name>) → LocalCLIDefault cache timestamp
-	LocalDefaults    map[string]*proto.LocalCLIDefault `json:"-"`
+	CacheMu            sync.Mutex                        `json:"-"`
+	CacheAt            map[string]time.Time              `json:"-"`
+	Have               map[string]map[string]bool        `json:"-"` // machine \x00 launcher → its models (ids and what aliases resolve to)
+	partial            map[string]time.Time              // machine \x00 launcher → when a list was last asked for that lacks an extension's models
+	declared           map[string][]string               // machine \x00 launcher → every id the launcher declared (ids, resolved, aliases)
+	aliases            map[string]map[string]string      // machine \x00 launcher → alias id → its resolved id
+	defaults           map[string]string                 // machine \x00 launcher → its default model's resolved or own id
+	RowsAt             map[string]time.Time              `json:"-"` // machine \x00 launcher (+\x00 purpose) → full row cache timestamp
+	Rows               map[string][]proto.AgentModel     `json:"-"`
+	modelRowsChanged   time.Time                         // discards cache fills started before a gateway catalog change
+	LocalDefaultsAt    map[string]time.Time              `json:"-"` // machine \x00 launcher (or \x00 agent:<name>) → LocalCLIDefault cache timestamp
+	LocalDefaults      map[string]*proto.LocalCLIDefault `json:"-"`
+	localDefaultsAgent map[string]string
 
 	customMu     sync.Mutex // one change of the remembered typed ids at a time (models_custom.go)
 	requestedMu  sync.Mutex // one change of the extensions' requested candidate lists at a time (model_candidates.go)

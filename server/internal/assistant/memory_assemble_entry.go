@@ -5,6 +5,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -79,15 +80,17 @@ type memoryExtensionEntry = memoryapp.Entry
 // memoryExtensionBatch joins validated rows with per-source cache diagnostics.
 type memoryExtensionBatch struct {
 	Entries          []memoryapp.Entry
+	Trusted          *memoryapp.RecallTodoIndex
 	Tagged           bool
 	Names            []string
 	StandingBytes    int
 	Drops            map[string]int
 	SourceGeneration *uint64
+	failed           bool
 }
 
 func extensionBatch(m memoryapp.Merged) memoryExtensionBatch {
-	return memoryExtensionBatch{Entries: m.Entries(), Tagged: m.Tagged(), Names: m.Names(), StandingBytes: m.Budget(), Drops: m.Drops(), SourceGeneration: m.Generation()}
+	return memoryExtensionBatch{Entries: m.Entries(), Trusted: m.RecallTodoIndex(), Tagged: m.Tagged(), Names: m.Names(), StandingBytes: m.Budget(), Drops: m.Drops(), SourceGeneration: m.Generation(), failed: m.Failed()}
 }
 
 // standingBudget applies the pure memoryapp budget rule with this manager's choices (#15312).
@@ -108,6 +111,7 @@ func (s *Service) memoryExtensionEntries(ctx context.Context, personal bool) mem
 	}
 	b, err := s.memoryExtension.MemoryExtensionEntries(ctx, personal)
 	if err != nil {
+		memrecall.RecordStandingReadFailure(ctx)
 		s.logf("memory: extension entries: %v", err)
 		return memoryExtensionBatch{}
 	}
@@ -123,8 +127,9 @@ func (s *Service) memoryExtensionUses(ctx context.Context, tagged bool) func(pro
 
 // memorySources are the assembler's sources together, oldest first: the memory extension's entries, then the ledger's. Each entry is seen by its own source's rules and spends its own source's budget (assembleEntries).
 func (s *Service) memorySources(ctx context.Context, ledger []proto.AssistantEntry, ext memoryExtensionBatch, f assembleFor) ([]proto.AssistantEntry, func(proto.AssistantEntry) infoUse) {
-	if cache, ok := s.memoryExtension.(*memoryExtensionCache); ok && ext.SourceGeneration != nil &&
-		*ext.SourceGeneration != cache.r.MemorySourcesGeneration() {
+	if reader, ok := s.memoryExtension.(*memoryExtensionReader); ok && ext.SourceGeneration != nil &&
+		*ext.SourceGeneration != reader.r.MemorySourcesGeneration() {
+		memrecall.RecordStandingReadFailure(ctx)
 		ext = memoryExtensionBatch{}
 	}
 	return memoryapp.Sources(ledger, ext.Entries, f.Scene, f.MemoryLang, s.memoryEntryUses(ctx, ledger), s.memoryExtensionUses(ctx, ext.Tagged))

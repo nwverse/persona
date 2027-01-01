@@ -8,10 +8,9 @@
 // The page itself reads the hub's flag from one hello before it loads (src/modules/standalone.ts); off, here or on the
 // hub, /screen/<machine> is an unknown address and its chunk is never requested.
 import { byLanguage, t, type CatalogModule } from "../../i18n";
-import { moduleFeature } from "../../core/module-flags";
-import type { ModuleDescriptor } from "../../core/module-host";
+import { defineModule, moduleFeature } from "../../core/module-flags";
 
-export const screenShare: ModuleDescriptor = {
+export const screenShare = defineModule({
   id: "screen-share",
   feature: moduleFeature("screen-share"),
   title: () => t("sidebar.module_screen_share"),
@@ -20,4 +19,4 @@ export const screenShare: ModuleDescriptor = {
   i18nNamespaces: ["screen-share-displays", "screen-share-screen", "screen-share-screenview", "screen-share-video"],
   locales: byLanguage(import.meta.glob<CatalogModule>("../../i18n/locales/*/_meta.json", { query: "?catalog=module-screen-share" })),
   load: () => import("./standalone").then((m) => ({ Standalone: m.screenStandalone })),
-};
+});

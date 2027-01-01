@@ -46,7 +46,7 @@ const (
 
 // hierarchyWireLayout is the layout hash of SessionHierarchy, SessionChildren and BotRef, whose members appendSession
 // writes on the row: while any differs, appendSession leaves every session to the reflect encoder, as for sessionWireLayout.
-const hierarchyWireLayout = 0x346e3d08516c9e19
+const hierarchyWireLayout = 0x3c8ebc71b5f9950e
 
 // hierarchyLayout hashes SessionHierarchy's fields, then SessionChildren's, then BotRef's.
 func hierarchyLayout() uint64 {
@@ -312,6 +312,7 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 	if h := s.Hierarchy; h != nil { // sessionWire's hierarchy members, keys of the row itself (compatibility.go)
 		w.str(`"quota_scope":`, h.QuotaScope, true)
 		w.boolean(`"hidden_by_directory":`, h.HiddenByDirectory, true)
+		w.boolean(`"session_hidden":`, h.SessionHidden, true)
 		w.str(`"runtime_read_turn":`, h.RuntimeReadTurn, true)
 		w.boolean(`"runtime_marked_unread":`, h.RuntimeMarkedUnread, true)
 		if !h.RuntimeReadAt.IsZero() {
@@ -366,6 +367,8 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 		if len(h.QueuedUnconfirmed) > 0 {
 			w.value(`"queued_unconfirmed":`, &h.QueuedUnconfirmed)
 		}
+		w.integer(`"queued_internal":`, int64(h.QueuedInternal), true)
+		w.integer(`"queued_internal_unconfirmed":`, int64(h.QueuedInternalUnconfirmed), true)
 		w.clientMsgIDs(`"withdrawn_queued_ids":`, h.WithdrawnQueuedIDs)
 		if h.View != nil {
 			w.value(`"view":`, h.View)
@@ -417,6 +420,8 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 			w.str(`"id":`, string(b.ID), false)
 			w.str(`"name":`, b.Name, false)
 			w.boolean(`"home":`, b.Home, false)
+			w.boolean(`"untitled":`, b.Untitled, true)
+			w.boolean(`"blocked":`, b.Blocked, true)
 			w.close()
 		}
 		if len(h.ReportedModels) > 0 {
@@ -425,9 +430,10 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 		if !h.SnoozedUntil.IsZero() {
 			w.time(`"snoozed_until":`, h.SnoozedUntil)
 		}
+		w.boolean(`"restart_gone":`, h.RestartGone, true)
+		w.boolean(`"native_suggestion_pending":`, h.NativeSuggestionPending, true)
 	}
 	w.currentSummary(s)
-	w.boolean(legacyStartedMember, s.StartedByPersona, false) // sessionWire's legacy key (compatibility.go)
 	return append(w.b, '}'), w.ok
 }
 
@@ -631,6 +637,14 @@ var nestedBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
 const wireHex = "0123456789abcdef"
 
+// wirePlain is the ASCII bytes appendWireString and appendWireBytes write as they are.
+var wirePlain = func() (plain [256]bool) {
+	for c := ' '; c < utf8.RuneSelf; c++ {
+		plain[c] = c != '"' && c != '\\' && c != '<' && c != '>' && c != '&'
+	}
+	return plain
+}()
+
 // appendWireString appends s quoted as encoding/json writes a string: '"', '\\' and the control characters escaped
 // (\b, \f, \n, \r, \t or \u00XX), '<', '>', '&', U+2028 and U+2029 as \uXXXX, and each byte that is not UTF-8 as
 // U+FFFD.
@@ -640,8 +654,9 @@ func appendWireString(b []byte, s string) []byte {
 	for i := 0; i < len(s); {
 		c := s[i]
 		if c < utf8.RuneSelf {
-			if c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
-				i++
+			if wirePlain[c] {
+				for i++; i < len(s) && wirePlain[s[i]]; i++ {
+				}
 				continue
 			}
 			b = append(b, s[start:i]...)
@@ -689,8 +704,9 @@ func appendWireBytes(b, s []byte) []byte {
 	for i := 0; i < len(s); {
 		c := s[i]
 		if c < utf8.RuneSelf {
-			if c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
-				i++
+			if wirePlain[c] {
+				for i++; i < len(s) && wirePlain[s[i]]; i++ {
+				}
 				continue
 			}
 			b = append(b, s[start:i]...)

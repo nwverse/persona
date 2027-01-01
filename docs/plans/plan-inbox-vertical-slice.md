@@ -101,7 +101,7 @@ a communication center. "Inbox" is the user-facing Inbox, not #7563's durable in
 - **The hub**, which no step changes. It relays the routes, merges, pages and localizes lists, merges deltas, caches
   answers, and keeps reply and hand-off receipts and the roster's needs-you count. `hub/bus_broadcast.go` picks Inbox
   answers by path (`strings.HasPrefix(r.URL.Path, "/api/v1/inbox")` at 245, with `/api/v1/translate` beside it);
-  comments in `hub/inbox_answers.go`, `hub/inbox_delta.go` and `hub/inbox_forms.go` name it. The answer-only regexes in
+  comments in `hub/routeowner/lists/inbox_answers.go`, `hub/routeowner/lists/inbox_delta.go` and `hub/routeowner/lists/inbox_forms.go` name it. The answer-only regexes in
   `hub/devicetokens.go` are a security boundary and stay hand-edited.
 - **The task bridge** (`supervise_inbox.go`, `tasks_inbox.go`, `inbox_no_output.go`, `inbox_task_*.go`,
   `inbox_todo.go`): To-dos code that consumes Inbox events and writes task links onto items. It stays with tasks (D5).
@@ -122,7 +122,7 @@ their own. Each new package states its layer in its package comment (`//persona:
 
 The kernel is a typed registration seam (D2). `Kernel` is an opaque struct with unexported fields, and only
 `(*Registry).Register` makes one. Its members are either the few services every module uses (its routes, the access
-check, body errors and publishing events, which moved from S4 to #15222) or slots that each replace a central-list
+check, body errors and publishing events, which landed with saved in #15222) or slots that each replace a central-list
 line; never a domain method and never a store. A module takes its own dependencies through its own constructor, from
 the composition root in assistant.New. saved is its first user, so it starts with the services and no slots:
 
@@ -133,15 +133,15 @@ type Module interface {
 }
 
 // In assistant.New; the ports are package assistant's own, typed:
-reg := kernel.NewRegistry(routes, access, bodies) // RouteTable, Access, BodyErrors; a nil port is a defect
-reg.Register(saved.NewModule(store, events))       // a module's dependencies come through its constructor
+reg := seam.NewRegistry(routes, access, bodies, defects) // a nil port is a defect
+reg.Register(saved.NewModule(prompts, revisions, events))
 reg.Seal()                                          // registering after Seal is a defect
 
 // Services, as Kernel methods:
 func (k Kernel) Route(r Route) // r from NewRoute(pattern, fn): a relayed route, in assistantwire.Routes or InboxRoutes
 func (k Kernel) Full(r *http.Request) bool
 func (k Kernel) BodyError(w http.ResponseWriter, err, bad error)
-func (k Kernel) Publish(ctx context.Context, ev assistantwire.Event) // #15222, moved from S4: a struct per event kind
+func (k Kernel) Publish(ctx context.Context, ev assistantwire.Event) // landed in #15222 with one struct per kind
 
 // Slots, added in steps S4 and S5.
 func (k Kernel) Bus(m BusMethod) // m from NewBusMethod[P, R](name, fn): params decoded into P once
@@ -161,11 +161,9 @@ func (k Kernel) Snapshot(fn func(ctx context.Context, snap *assistantwire.Snapsh
   handlers registered through the kernel run under the one listed catch site, kernel/seam/dispatch.go: a defect there is
   reported and answered with 500, and any other panic goes on to net/http. Tables run in registration order, which is
   today's line order, and dispatch goes through the registry, which never hands out its slices.
-- **Hosts stay with their modules.** `saved.Host` and `saved.Register` stay as saved's adapter: a new saved/module.go
-  holds the dependencies `saved.NewModule` was given and builds `saved.Host` from them and the Kernel's methods, so
-  `server/internal/assistant/saved/saved.go` is untouched. saved's own untyped Host stays inside package saved until
-  its open drafts merge or idle 14 days; its typed ports then replace it (#15222). The Inbox module takes typed ports
-  through its NewModule from the start, never saved's `func() any` store or map events.
+- **Hosts stay with their modules.** `saved/module.go` builds `saved.Host` from the typed prompt, revision and
+  broadcast ports passed to `saved.NewModule` and the Kernel's methods. Saved publishes its three contract events
+  through `Kernel.Publish` (#15222). The Inbox module also takes typed ports through its constructor.
 - **One registry.** The same registry backs #7891's registry stage: in-package domains register routes, loops and tools
   from their own files through package-level front doors taking the same typed names, which New feeds in before the
   modules, so there is one duplicate rule and one tool placement function. `Kernel.Bus` is the seam for any domain's
@@ -392,7 +390,7 @@ repository and the facade; and the client steps wait for the client domain guard
 
 ### S3. Seams in quiet files
 - **Change:** pure moves in package assistant, in files no open PR touches. `clipRunesTo`
-  (`assistant/inbox_merge.go:50`, also used by the urgent-call files) and `cardLocks` (`assistant/inbox_hub.go`,
+  (`assistant/text.go`, also used by the urgent-call files) and `cardLocks` (`assistant/inbox_hub.go`,
   also used by `assistant/tasks.go`) move to neutral files. The Inbox half of `assistant/extension_context.go`
   (`inboxExtensionCache`, `inboxExtensionContext`) moves to an inbox-prefixed file; `projectExtensionContext` stays for
   `assistant/todo_outcome.go:542`. `assistant/tasks_draft_decisions.go` reads the book through the first two Reader
@@ -411,7 +409,7 @@ repository and the facade; and the client steps wait for the client domain guard
   still name `extension_context.go`, whose header now points to the Inbox file.
 
 ### S4. Routes, bus methods, hooks and snapshot through the kernel
-- **Change:** the kernel gains Bus, TurnSettled, Connected, Snapshot and Publish (Publish moved to #15222, as built
+- **Change:** the kernel gains Bus, TurnSettled, Connected and Snapshot (Publish landed separately in #15222, as described
   below); it lands after agentref, the shared session identity after #12899. An Inbox module in package assistant registers through the sealed kernel the unchanged
   `inboxRoutes` body, the 8 bus methods (`inboxRequest` split per method, each a `NewBusMethod` over the existing
   assistantwire request and reply types), `inboxAgentTurnSettled` (its hook takes `agentref.Ref`: turnEnded parses the
@@ -438,7 +436,7 @@ repository and the facade; and the client steps wait for the client domain guard
   switch built. Two parts of the text above did not hold on main, so they did not land: the Inbox in package
   `assistant` builds no `map[string]any` app event (`inbox.changed` and `inbox.needs_you` already carry assistantwire
   structs, and the extension manager builds the apps' `{"type":"inbox"}`), so `Kernel.Publish`, `assistantwire.Event`
-  and the golden per event kind moved to their first user, saved's events (#15222); and `TestDomainLayers` with a
+  and the golden per event kind landed with saved's events (#15222). Also, `TestDomainLayers` with a
   base refuses a count line the merge base lacks, so no `app-bridge-call` count starts: the Inbox's hook matches an open item's Agent link with `agentref.Ref.IsSame`
   and goes on with that link's ids. None of the 57 lines in 26 test files that build `&Service{}` without `New`
   reaches a path that reads the kernel (`Service.snapshot`, `BusHub.request`, `BusHub.onHello`, `turnEnded`), so
@@ -455,7 +453,7 @@ repository and the facade; and the client steps wait for the client domain guard
 - **Change:** the five tools register as one block after ask_escalate, through the tool placement the registry stage
   shares with `Kernel.Tool`, and leave `toolNames` (`assistant/tools.go:38-39`) and `runTool` (221-230);
   `toolInboxDraft` moves out of `assistant/tools_apps.go`. The model-call gate (`assistant/tools.go:81`),
-  `inboxAgentStarted` after agent_start and the read-only lists in `assistant/inbox_policy.go` stay. A rebase note for
+  `inboxAgentStarted` after agent_start and the read-only lists stayed in the root at that step; the PR4 ownership slice moved them to `assistant/inbox/assist/access/policy.go`. A rebase note for
   #6539 and #9782: inbox_replay registers with the Inbox, message_send stays in `toolNames`. The order the models see
   does not change, because the block is inserted right after its anchor.
 - **Done when:** `go test ./internal/hub -run TestGoldenMCPTools` passes with every `mcp_tools.*.golden` unchanged, and
@@ -495,7 +493,7 @@ Every part waits for D3's gates, in this order.
   Decide that returns the next item with its events. Go cannot define methods on an alias of a non-local type, so
   package assistant could not keep calling the stored types' methods after a move, and they leave first: InboxItem's 11
   (open, tiered, listed, Listed, arrived, arrivedAfter and done in assistant/inbox.go; status and handled in
-  `assistant/inbox_events.go`; unfiled in `assistant/inbox_folders.go`; nowKey in `assistant/inbox_follow.go`), and
+  `assistant/inbox_events.go`; unfiled in `assistant/inbox/record/state.go`; nowKey in `assistant/inbox_follow.go`), and
   those of `InboxAgent` and `InboxMail`, become core behaviour or application functions, one file per PR when its file
   is quiet (X6).
 - **S8a, once the stored types have no methods:** the stored item moves unchanged, json tags kept, to
@@ -755,7 +753,11 @@ history. Each row is what the plan now does; sections 3 and 4 carry the details.
 - **Package (changes D1 and S8a for the record):** the record is `assistant/inbox/record`, declared
   `//persona:layer application`, with its types under the names they had. inbox/item stays reserved for the lifecycle
   core of S8b, which this work neither needs nor rules out.
-- **Aliases:** aliases_inbox.go in the root holds the same-name aliases as D4 says, and only shrinks.
+- **Aliases:** aliases_inbox.go in the root held the same-name aliases as D4 says, until the last of #43790's steps
+  replaced each use with the record's own name.
+- **The book** (S9's state) is `assistant/inbox/ledger` since step 2 of #43790, moved by a replayable script and checked
+  with Postgres and the race detector. Since the last of #43790's steps nothing outside it holds its items: the sources
+  (`inbox/source`), the models' answers (`inbox/assist`) and the tasks (`task/inboxlink`) change them in steps of it.
 - **S9** is taken in #43790's steps: the book, then user actions and rules, sending, sources, triage, suggestions and the
   task bridge. One item stays one record with one owner.
 

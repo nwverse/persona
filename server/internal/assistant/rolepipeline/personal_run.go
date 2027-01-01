@@ -39,6 +39,7 @@ func PreservePersonalStart(ctx context.Context, h personalStageReader) (bool, er
 type PersonalHost interface {
 	Connector
 	personalStageReader
+	checkoutReader
 	Save(ctx context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error)
 	Title() string
 	Message(ctx context.Context, p *assistantwire.RolePipeline) string
@@ -344,6 +345,8 @@ func FinishTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeli
 			}
 		}
 		return h.Save(ctx, p, expected, now)
+	}, func(p *assistantwire.RolePipeline) *assistantwire.RolePipelineCheckout {
+		return readCheckout(ctx, h, p, time.Now())
 	}, in, p.Revision, time.Now())
 	if err != nil {
 		if errors.Is(err, ErrInvalid) && in.Kind == assistantwire.RoleReceiptDone {
@@ -356,6 +359,13 @@ func FinishTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeli
 	}
 }
 
+func ordinaryPendingTurnReady(turn *assistantwire.RolePersonalTurn, now time.Time) bool {
+	if turn == nil || turn.StartedAt.IsZero() {
+		return true
+	}
+	return !now.Before(turn.StartedAt.Add(recoveryClaimLease))
+}
+
 // PollTurn reads one to-do's live turn and applies its receipt, or saves a change to its waiting flag.
 func PollTurn(ctx context.Context, h PersonalHost, now time.Time) {
 	p, err := h.Load(ctx)
@@ -364,7 +374,8 @@ func PollTurn(ctx context.Context, h PersonalHost, now time.Time) {
 	}
 	if p.PersonalTurn.SendPending && p.PersonalTurn.SessionKey == "" {
 		if p.PersonalTurn.RecoveryKey == "" && !p.HandedOffToSupervisor &&
-			p.Stages[p.Current].PersonalAgent.Background && !factsBlockAuto(taskFactsOf(h, ctx)) {
+			p.Stages[p.Current].PersonalAgent.Background &&
+			ordinaryPendingTurnReady(p.PersonalTurn, now) && !factsBlockAuto(taskFactsOf(h, ctx)) {
 			reclaimOrdinaryPendingTurn(ctx, h, p, now)
 		}
 		return
@@ -390,7 +401,8 @@ func reclaimOrdinaryPendingTurn(ctx context.Context, h PersonalHost, observed *a
 		}
 		if !delivering(live) || !PersonalStage(live) || live.PersonalTurn == nil || live.PersonalTurn.ID == "" ||
 			!live.PersonalTurn.SendPending || live.PersonalTurn.SessionKey != "" || live.PersonalTurn.RecoveryKey != "" ||
-			!live.Stages[live.Current].PersonalAgent.Background || factsBlockAuto(taskFactsOf(h, ctx)) {
+			!live.Stages[live.Current].PersonalAgent.Background || !ordinaryPendingTurnReady(live.PersonalTurn, now) ||
+			factsBlockAuto(taskFactsOf(h, ctx)) {
 			return
 		}
 		next := Clone(live)

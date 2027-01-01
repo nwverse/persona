@@ -177,14 +177,13 @@ func (h *Hub) serveLinkStream(w http.ResponseWriter, r *http.Request) {
 // relayLinkConn takes Persona Link's connection and hands it to the manager: 503 assistant_offline while there is none
 // (Persona Link tries again).
 func (h *Hub) relayLinkConn(w http.ResponseWriter, r *http.Request, a devicewire.Accept, opts *websocket.AcceptOptions, limit int64) {
-	// Right after the hub started (its listeners come up before the managers do) an absent manager's link waits for
-	// that manager a little, within what Persona Link gives a handshake. A connected non-carrier manager takes it as
-	// before; the carrier keeps its existing wait for its first report.
-	owner := h.machineOwner(a.MachineID)
+	// A promoted slot also needs the replacement's inventory after the first warm start.
+	owner := h.reg().MachineOwner(a.MachineID)
 	if !h.waitHandoverHoldHTTP(w, r, owner) {
 		return
 	}
-	if (owner == h.devicesOwner() || h.busConnOf(owner) == nil) && !h.awaitManagerFor(r.Context(), owner, linkManagerWait) {
+	if !h.slot.AwaitManagerRead(r, owner, h.linkManagerReady) ||
+		(owner == h.devicesOwner() || h.busConnOf(owner) == nil) && !h.awaitManagerFor(r.Context(), owner, linkManagerWait) {
 		writeErrCode(w, http.StatusServiceUnavailable, "assistant_offline", errAssistantOffline)
 		return
 	}
@@ -209,7 +208,7 @@ func (h *Hub) relayLinkConn(w http.ResponseWriter, r *http.Request, a devicewire
 		_ = conn.Close(websocket.StatusGoingAway, "hub stopping")
 		return
 	}
-	if h.isDeviceRevoked(a.TokenID) {
+	if h.devtok.devices.Revoked(a.TokenID) {
 		rs.mu.Unlock()
 		_ = conn.Close(link.CloseRevoked, "credential revoked")
 		return
@@ -238,7 +237,7 @@ func (h *Hub) relayLinkConn(w http.ResponseWriter, r *http.Request, a devicewire
 	uid = h.machineUIDOf(mid)
 	rs.mu.Lock()
 	wasCut := taken.cut.Load()
-	revokedNow := h.isDeviceRevoked(a.TokenID) || h.trust.revocations.IsRevoked(mid, uid)
+	revokedNow := h.devtok.devices.Revoked(a.TokenID) || h.trust.revocations.IsRevoked(mid, uid)
 	if !wasCut && !revokedNow {
 		taken.outside = conn
 	}
@@ -249,7 +248,7 @@ func (h *Hub) relayLinkConn(w http.ResponseWriter, r *http.Request, a devicewire
 		return
 	}
 	// Cut or moved meanwhile (before outside was set): to the new manager, from the start.
-	if wasCut || h.machineOwner(a.MachineID) != taken.handed.manager {
+	if wasCut || h.reg().MachineOwner(a.MachineID) != taken.handed.manager {
 		_ = conn.Close(websocket.StatusTryAgainLater, relayMoved)
 		_ = taken.conn.Close(websocket.StatusTryAgainLater, relayMoved)
 		return
@@ -297,7 +296,7 @@ func (h *Hub) spliceLink(conn *websocket.Conn, taken *relayTaken, stream bool) {
 // handToManager has the manager take a connection the hub holds: it dials the relay with the id and the hub waits
 // for it.
 func (h *Hub) handToManager(ctx context.Context, a devicewire.Accept) (*relayTaken, error) {
-	to := h.machineOwner(a.MachineID)
+	to := h.reg().MachineOwner(a.MachineID)
 	return h.handToManagerVia(ctx, relayFor{manager: to, machine: a.MachineID}, func(ctx context.Context, id string) error {
 		a.ID = id
 		_, err := buswire.Call(ctx, h.managerCaller(to), devicewire.AcceptMethod, a)
@@ -397,7 +396,7 @@ func (h *Hub) serveRelay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, errors.New("no such relay"))
 		return
 	}
-	if f.machine != "" && (ident.Role == bus.RoleComponent || h.machineOwner(f.machine) != ident.ID) {
+	if f.machine != "" && (ident.Role == bus.RoleComponent || h.reg().MachineOwner(f.machine) != ident.ID) {
 		writeErr(w, http.StatusForbidden, errors.New("the machine is another manager's now"))
 		return
 	}
@@ -412,7 +411,7 @@ func (h *Hub) serveRelay(w http.ResponseWriter, r *http.Request) {
 	// Still the machine's manager's and not cut since authentication, checked with the relay registered (cutRelays takes
 	// rs.mu after a move changed the owner or a manager hung up): a move or hangup either finds it here or is seen by
 	// this check.
-	delivered := rs.pending[id] == ch && rs.lastCut[f.manager] <= beforeAuth && (f.machine == "" || h.machineOwner(f.machine) == f.manager)
+	delivered := rs.pending[id] == ch && rs.lastCut[f.manager] <= beforeAuth && (f.machine == "" || h.reg().MachineOwner(f.machine) == f.manager)
 	if delivered {
 		delete(rs.pending, id)
 		delete(rs.owner, id)
@@ -436,7 +435,7 @@ func (h *Hub) serveRelay(w http.ResponseWriter, r *http.Request) {
 // id it does not know: it answers 404).
 func (h *Hub) relayOwner(q url.Values) string {
 	if q.Get("hub") != "" {
-		return h.machineOwner(q.Get("machine"))
+		return h.reg().MachineOwner(q.Get("machine"))
 	}
 	rs := &h.relay
 	rs.mu.Lock()
@@ -511,7 +510,7 @@ func (h *Hub) holdRelay(t *relayTaken, beforeAuth uint64) bool {
 	if mid != "" && h.trust.revocations.IsRevoked(mid, uid) {
 		return false
 	}
-	if t.handed.machine != "" && h.machineOwner(t.handed.machine) != t.handed.manager {
+	if t.handed.machine != "" && h.reg().MachineOwner(t.handed.machine) != t.handed.manager {
 		return false
 	}
 	if rs.taken == nil {
@@ -535,7 +534,7 @@ func (h *Hub) letRelayGo(t *relayTaken) {
 func (h *Hub) cutRelays(gone, mid string) {
 	owner := ""
 	if mid != "" {
-		owner = h.machineOwner(mid)
+		owner = h.reg().MachineOwner(mid)
 	}
 	rs := &h.relay
 	rs.mu.Lock()
@@ -634,7 +633,7 @@ func (h *Hub) linkEndpoints() link.Message {
 			msg.Endpoints = append(msg.Endpoints, link.Endpoint{URL: e.URL, Kind: e.Kind})
 		}
 	}
-	if tunnelURL := h.linkTunnelURL(); tunnelURL != "" && h.peerComponent().HasMeshMembers() {
+	if tunnelURL := h.peerComponent().LinkTunnelURL(); tunnelURL != "" && h.peerComponent().HasMeshMembers() {
 		if !slices.ContainsFunc(msg.Endpoints, func(e link.Endpoint) bool { return e.URL == tunnelURL }) {
 			msg.Endpoints = append(msg.Endpoints, link.Endpoint{URL: tunnelURL, Kind: "name"})
 		}

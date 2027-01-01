@@ -23,14 +23,6 @@ const CodeModeLevelWireKey = "code_mode_level"
 const CodeModeWriteToolsWireKey = "code_mode_write_tools"
 const CodeModePlanToolsWireKey = "code_mode_plan_tools"
 
-// CodeModeEnabled resolves the saved switch: nil (unset) is off, so the feature is
-// upstream-default-off; an explicit true is on.
-func CodeModeEnabled(saved *bool) bool { return saved != nil && *saved }
-
-func CodeModeLevel(level string, legacy *bool) codemode.Level {
-	return codemode.Resolve(level, legacy)
-}
-
 // CodeModeAllowed narrows the projection to an owner assistant on the full tool set:
 // a guest, a restricted tool_set (supervision/desktop/readonly reports) never gets
 // the aggregation surface.
@@ -49,7 +41,7 @@ func CodeModeOriginAllowed(origin string) bool {
 // (which also checks unrecorded Inbox agents), and consult recorded and listed origins.
 func WorkerCodeModeCheck(ctx context.Context, machine, session string,
 	restriction func(context.Context, string) (string, bool),
-	originOf func(context.Context, string, string) (string, string, string, string, bool, error),
+	originOf func(ctx context.Context, session string) (string, error),
 	listedSession func(context.Context, string, string) (proto.Session, bool),
 ) func() bool {
 	return func() bool {
@@ -60,7 +52,7 @@ func WorkerCodeModeCheck(ctx context.Context, machine, session string,
 		if guest || !CodeModeOriginAllowed(origin) {
 			return false
 		}
-		origin, _, _, _, _, err := originOf(ctx, "", session)
+		origin, err := originOf(ctx, session)
 		if err != nil || !CodeModeOriginAllowed(origin) {
 			return false
 		}

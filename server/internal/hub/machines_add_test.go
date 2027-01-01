@@ -3,24 +3,22 @@ package hub
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 // The ids these tests add (cleared first: the test database outlives a run).
@@ -42,8 +40,8 @@ func addHub(t *testing.T) (*Hub, *db.DB, string) {
 		}
 	}
 	h, _ := trustHub(t, MachineConfig{ID: "onb-own", Name: "Own", Kind: kindLink})
-	h.devices.entries, h.devices.started = slices.Clone(h.cfg.Machines), true
-	h.trust.pending = map[string]time.Time{} // only this test's
+	h.reg().ReplaceConfigEntries(h.cfg.Machines, true)
+	pendingFixture(h) // only this test's
 	h.cfg.PublicURL = "https://hub.example.com"
 	_, phone := call(t, h.routes(), "POST", "/api/v1/auth/tokens", h.cfg.Token, `{"name":"小林的手机","kind":"phone"}`)
 	return h, database, phone["token"].(string)
@@ -108,7 +106,7 @@ func TestDeviceAddsAComputer(t *testing.T) {
 	if c.Command != "persona-link pair '"+c.PairURL+"'" || c.Install != nil || len(c.QR) != 0 {
 		t.Fatalf("command %q install %v qr %s: no site, no install line; no app QR code", c.Command, c.Install, c.QR)
 	}
-	if !h.machinePending("onb-laptop") || !slices.Contains(hubJSONIDs(t, h), "onb-laptop") || h.cfgEntry("onb-laptop") == nil {
+	if !h.trust.Pending("onb-laptop") || !slices.Contains(hubJSONIDs(t, h), "onb-laptop") || h.cfgEntry("onb-laptop") == nil {
 		t.Fatal("not pending, or not in hub.json and the manager's entries")
 	}
 	if mc := h.cfgEntry("onb-laptop"); mc.Kind != kindLink || mc.Icon != "laptop" {
@@ -180,7 +178,7 @@ func TestDeviceAddRefusals(t *testing.T) {
 		t.Fatal("the fourth was added")
 	}
 	// Confirming one makes room; the same name again is that computer's code, which does not count.
-	if _, err := h.confirmMachine(context.Background(), "onb-a", "test"); err != nil {
+	if _, err := h.machineTrust().Confirm(context.Background(), "onb-a", "test"); err != nil {
 		t.Fatal(err)
 	}
 	askCode(t, h, tok, `{"add":{"name":"onb b"}}`, 200, "")
@@ -213,7 +211,7 @@ func TestComputerCodeCallers(t *testing.T) {
 	}
 	h.cfg.PublicURL = "https://hub.example.com"
 
-	h.peerComponent().SetRunningGroup(true, meshGroup{Center: "another-hub", Term: 1})
+	h.peerComponent().SetRunningGroup(true, federation.Group{Center: "another-hub", Term: 1})
 	askCode(t, h, tok, body, 409, "mesh_member")
 	h.peerComponent().SetRunning(false)
 	if h.cfgEntry("onb-a") != nil {
@@ -230,7 +228,7 @@ func TestMasterAddsAConfirmedComputer(t *testing.T) {
 	requireCode(t, w, 200, "")
 	var c computerCode
 	_ = json.Unmarshal(w.Body.Bytes(), &c)
-	if c.Machine != "onb-cli" || c.Trust != "confirmed" || !c.Added || h.machinePending("onb-cli") || h.cfgEntry("onb-cli").Name != "书房的电脑" {
+	if c.Machine != "onb-cli" || c.Trust != "confirmed" || !c.Added || h.trust.Pending("onb-cli") || h.cfgEntry("onb-cli").Name != "书房的电脑" {
 		t.Fatalf("master add %+v", c)
 	}
 	// Again: its code, nothing added.
@@ -306,7 +304,7 @@ func TestComputerCodeAgainRevokesTheEarlier(t *testing.T) {
 		t.Fatalf("redeem 1: %d", code)
 	}
 	firstTok := first["token"].(string)
-	if _, ok := h.authenticate(context.Background(), firstTok); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), firstTok, h.credentialLookupDeps()); !ok {
 		t.Fatal("first link token not accepted")
 	}
 	// Same name (it has not connected): its code again, and the first credential is gone.
@@ -314,7 +312,7 @@ func TestComputerCodeAgainRevokesTheEarlier(t *testing.T) {
 	if c2.Machine != "onb-laptop" || c2.Added {
 		t.Fatalf("again %+v", c2)
 	}
-	if _, ok := h.authenticate(context.Background(), firstTok); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), firstTok, h.credentialLookupDeps()); ok {
 		t.Fatal("the first link token still works after a new code")
 	}
 	code, second := call(t, h.routes(), "POST", "/api/v1/auth/tokens", c2.Token, `{"kind":"link"}`)
@@ -323,14 +321,14 @@ func TestComputerCodeAgainRevokesTheEarlier(t *testing.T) {
 	}
 	// {"machine"} again: the second one is revoked too.
 	askCode(t, h, tok, `{"machine":"onb-laptop"}`, 200, "")
-	if _, ok := h.authenticate(context.Background(), second["token"].(string)); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), second["token"].(string), h.credentialLookupDeps()); ok {
 		t.Fatal("the second link token still works after {machine}")
 	}
 
-	before := h.pendingCount()
+	before := len(h.trust.PendingIDs())
 	askCode(t, h, tok, `{"add":{"name":"`+strings.Repeat("长", 41)+`"}}`, 400, "invalid_name")
 	askCode(t, h, tok, `{"add":{"name":"a\tb"}}`, 400, "invalid_name")
-	if h.pendingCount() != before {
+	if len(h.trust.PendingIDs()) != before {
 		t.Fatal("a bad name took a pending slot")
 	}
 }
@@ -339,24 +337,18 @@ func TestComputerCodeAgainRevokesTheEarlier(t *testing.T) {
 // computer's Persona Link trading it: the one to confirm.
 func TestComputerCodePushes(t *testing.T) {
 	h, _, tok := addHub(t)
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
 	sent := make(chan map[string]any, 4)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	apnsKey := apnsKeyFor(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload map[string]any
 		if json.NewDecoder(r.Body).Decode(&payload) == nil {
 			payload["to"] = strings.TrimPrefix(r.URL.Path, "/3/device/")
 			sent <- payload
 		}
 	}))
-	t.Cleanup(srv.Close)
-	h.push.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
-	h.push.direct.Base = srv.URL
+	testPush(h, withAPNs(apnsKey))
 	phoneID := principalFor(t, h, tok).ID
-	h.push.devices["mine"] = Device{DeviceID: "mine", Name: "小林的手机", APNSToken: "self-token", Credential: phoneID}
-	h.push.devices["other"] = Device{DeviceID: "other", Name: "小林的 iPad", APNSToken: "other-token"}
+	requireNoError(t, register(h.push, push.Device{DeviceID: "mine", Name: "小林的手机", APNSToken: "self-token", Credential: phoneID}))
+	requireNoError(t, register(h.push, push.Device{DeviceID: "other", Name: "小林的 iPad", APNSToken: "other-token"}))
 
 	c := askCode(t, h, tok, `{"add":{"name":"小林的 Onb Laptop"}}`, 200, "")
 	body := alertTo(t, sent, "other-token")
@@ -397,30 +389,11 @@ func alertTo(t *testing.T, sent chan map[string]any, token string) string {
 
 func principalFor(t *testing.T, h *Hub, tok string) principal {
 	t.Helper()
-	p, ok := h.authenticate(context.Background(), tok)
+	p, ok := h.devtok.devices.Authenticate[principal](context.Background(), tok, h.credentialLookupDeps())
 	if !ok {
 		t.Fatal("token not accepted")
 	}
 	return p
-}
-
-// The admin page adds through the same function: confirmed (no trust row), in hub.json and the manager's.
-func TestAdminAddUsesTheSameFunction(t *testing.T) {
-	h, _, _ := addHub(t)
-	mc := MachineConfig{ID: "onb-b", Kind: kindLink, Icon: "weird"}
-	if err := h.addMachine(&mc, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	if mc.Name != "onb-b" || mc.Icon != "laptop" || h.cfgEntry("onb-b") == nil || h.machinePending("onb-b") {
-		t.Fatalf("added %+v", mc)
-	}
-	b, _ := os.ReadFile(filepath.Join(h.cfg.dir, "hub.json"))
-	if !strings.Contains(string(b), `"onb-b"`) {
-		t.Fatal("not in hub.json")
-	}
-	if err := h.addMachine(&mc, "admin"); err == nil || !strings.Contains(err.Error(), "已经有") {
-		t.Fatalf("again: %v", err)
-	}
 }
 
 // adminMachinesRequest calls the admin page's computer routes as a signed-in admin (admin_test.go tests the sign-in).
@@ -442,7 +415,7 @@ func TestAdminDeleteRevokesTheComputer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := h.authenticate(ctx, token); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, token, h.credentialLookupDeps()); !ok {
 		t.Fatal("its credential does not work before the delete")
 	}
 	if w := adminMachinesRequest(h, "DELETE", "/api/v1/admin/machines/onb-own", ""); w.Code != http.StatusOK {
@@ -451,10 +424,10 @@ func TestAdminDeleteRevokesTheComputer(t *testing.T) {
 	if slices.Contains(hubJSONIDs(t, h), "onb-own") {
 		t.Fatal("still in hub.json")
 	}
-	if _, ok := h.authenticate(ctx, token); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, token, h.credentialLookupDeps()); ok {
 		t.Fatal("its Persona Link credential still works after the delete")
 	}
-	if _, ok := h.authenticate(ctx, code.Token); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, code.Token, h.credentialLookupDeps()); ok {
 		t.Fatal("an unused pairing code for it still works after the delete")
 	}
 	audit, err := database.MachineAudits(ctx, "onb-own")
@@ -481,14 +454,14 @@ func TestAdminDeleteOfAPendingComputer(t *testing.T) {
 	if w := adminMachinesRequest(h, "DELETE", "/api/v1/admin/machines/onb-c", ""); w.Code != http.StatusOK {
 		t.Fatalf("delete: %d %s", w.Code, w.Body.String())
 	}
-	if h.machinePending("onb-c") || h.cfgEntry("onb-c") != nil || slices.Contains(hubJSONIDs(t, h), "onb-c") {
+	if h.trust.Pending("onb-c") || h.cfgEntry("onb-c") != nil || slices.Contains(hubJSONIDs(t, h), "onb-c") {
 		t.Fatal("still pending or still there")
 	}
 	list, err := database.PendingMachines(ctx)
 	if err != nil || slices.ContainsFunc(list, func(p db.PendingMachine) bool { return p.ID == "onb-c" }) {
 		t.Fatalf("its pending row stays: %v %v", list, err)
 	}
-	if _, ok := h.authenticate(ctx, token); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, token, h.credentialLookupDeps()); ok {
 		t.Fatal("its Persona Link credential still works after the delete")
 	}
 	audit, err := database.MachineAudits(ctx, "onb-c")
@@ -516,7 +489,7 @@ func TestAddingALinkComputerRevokesWhatWasLeft(t *testing.T) {
 	gone := func(what string, tokens []string) {
 		t.Helper()
 		for _, tok := range tokens {
-			if _, ok := h.authenticate(ctx, tok); ok {
+			if _, ok := h.devtok.devices.Authenticate[principal](ctx, tok, h.credentialLookupDeps()); ok {
 				t.Fatalf("%s: what was left under its id still works", what)
 			}
 		}
@@ -534,7 +507,7 @@ func TestAddingALinkComputerRevokesWhatWasLeft(t *testing.T) {
 	gone("master add", leftovers)
 	var c computerCode
 	_ = json.Unmarshal(w.Body.Bytes(), &c)
-	if _, ok := h.authenticate(ctx, c.Token); !ok || !c.Added {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, c.Token, h.credentialLookupDeps()); !ok || !c.Added {
 		t.Fatalf("the new computer's own code: %+v", c)
 	}
 
@@ -553,7 +526,7 @@ func TestAddingALinkComputerRevokesWhatWasLeft(t *testing.T) {
 	if w := adminMachinesRequest(h, "POST", "/api/v1/admin/machines/onb-own/link-pair", ""); w.Code != http.StatusOK {
 		t.Fatalf("pairing link: %d %s", w.Code, w.Body.String())
 	}
-	if _, ok := h.authenticate(ctx, own); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, own, h.credentialLookupDeps()); !ok {
 		t.Fatal("a computer there is lost its credential")
 	}
 }
@@ -568,11 +541,11 @@ func (s *rosterIdents) PendingManagerInstalls(context.Context) ([]db.ManagerInst
 	return []db.ManagerInstallCode{{ManagerID: s.installing, Name: "Waiting", ExpiresAt: time.Now().Add(time.Hour)}}, nil
 }
 
-// owners is which manager carries which of hub.json's machines, as the hub wrote it (machineOwnersKey).
+// owners is which manager carries which of hub.json's machines, as the hub wrote it ("managers.machines").
 func (s *rosterIdents) owners(t *testing.T) map[string]string {
 	t.Helper()
 	m := map[string]string{}
-	if _, err := s.Setting(context.Background(), machineOwnersKey, &m); err != nil {
+	if _, err := s.Setting(context.Background(), "managers.machines", &m); err != nil {
 		t.Fatal(err)
 	}
 	return m
@@ -592,10 +565,10 @@ func managersAddHub(t *testing.T) (*Hub, string, *rosterIdents, *fakeKeeper, *ht
 	ctx := context.Background()
 	idents := &rosterIdents{keptIdents: &keptIdents{ids: &memIdents{}, kept: map[string]json.RawMessage{}}, installing: addWaiting}
 	h.bus.idents = idents
-	if err := h.loadMachineOwners(ctx); err != nil {
+	if err := h.reg().LoadOwners(ctx, h); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.loadMachinesKept(ctx); err != nil {
+	if err := h.reg().LoadKept(ctx, h); err != nil {
 		t.Fatal(err)
 	}
 	srv := newHubServer(t, h)
@@ -606,7 +579,7 @@ func managersAddHub(t *testing.T) (*Hub, string, *rosterIdents, *fakeKeeper, *ht
 
 // handed: the hand-over to manager o carries machine mid.
 func handed(h *Hub, o, mid string) bool {
-	return slices.ContainsFunc(h.devicesConfigFor(o).Machines, func(raw json.RawMessage) bool { return machineEntryID(raw) == mid })
+	return slices.ContainsFunc(h.reg().ConfigForManager(o).Machines, func(raw json.RawMessage) bool { return httpauth.MachineEntryID(raw) == mid })
 }
 
 // add.manager: the computer is that manager's from the start, never the carrier's first. An online manager that keeps
@@ -618,16 +591,16 @@ func TestDeviceAddsAComputerToAManager(t *testing.T) {
 	ctx := context.Background()
 
 	c := askCode(t, h, tok, `{"add":{"name":"Onb Keep","manager":"`+addKeeper+`"}}`, 200, "")
-	if c.Machine != "onb-keep" || !c.Added || c.Trust != "pending" || c.Manager != addKeeper || h.entryOwner("onb-keep") != addKeeper {
-		t.Fatalf("to a keeper: %+v, owner %s", c, h.entryOwner("onb-keep"))
+	if c.Machine != "onb-keep" || !c.Added || c.Trust != "pending" || c.Manager != addKeeper || h.reg().EntryOwner("onb-keep") != addKeeper {
+		t.Fatalf("to a keeper: %+v, owner %s", c, h.reg().EntryOwner("onb-keep"))
 	}
 	if keeper.has("onb-keep") == nil || h.keptBy("onb-keep") != addKeeper || slices.Contains(hubJSONIDs(t, h), "onb-keep") ||
-		handed(h, devicesOwner, "onb-keep") || !h.machinePending("onb-keep") {
+		handed(h, devicesOwner, "onb-keep") || !h.trust.Pending("onb-keep") {
 		t.Fatalf("not in the keeper's own list alone: keeper %s, kept by %q, hub.json %v", keeper.has("onb-keep"), h.keptBy("onb-keep"), hubJSONIDs(t, h))
 	}
 
 	c = askCode(t, h, tok, `{"add":{"name":"Onb Away","manager":"`+addAway+`"}}`, 200, "")
-	if c.Machine != "onb-away" || !c.Added || c.Manager != addAway || h.entryOwner("onb-away") != addAway {
+	if c.Machine != "onb-away" || !c.Added || c.Manager != addAway || h.reg().EntryOwner("onb-away") != addAway {
 		t.Fatalf("to an offline manager: %+v", c)
 	}
 	if !slices.Contains(hubJSONIDs(t, h), "onb-away") || idents.owners(t)["onb-away"] != addAway ||
@@ -640,15 +613,15 @@ func TestDeviceAddsAComputerToAManager(t *testing.T) {
 	}
 	restarted := newTestHub(t)
 	restarted.cfg.Machines, restarted.bus.idents = disk.Machines, idents
-	if err := restarted.loadMachineOwners(ctx); err != nil {
+	if err := restarted.reg().LoadOwners(ctx, restarted); err != nil {
 		t.Fatal(err)
 	}
-	if restarted.entryOwner("onb-away") != addAway || restarted.entryOwner("onb-own") != devicesOwner {
+	if restarted.reg().EntryOwner("onb-away") != addAway || restarted.reg().EntryOwner("onb-own") != devicesOwner {
 		t.Fatal("a restart lost who the computer belongs to")
 	}
 
 	// Refused before anything is written: no entry, no pending row, no owner reserved.
-	pending := h.pendingCount()
+	pending := len(h.trust.PendingIDs())
 	for _, tc := range []struct {
 		body, id string
 		status   int
@@ -665,32 +638,32 @@ func TestDeviceAddsAComputerToAManager(t *testing.T) {
 		if out["error"] != tc.text {
 			t.Fatalf("%s: %v", tc.code, out)
 		}
-		if h.knownEntry(tc.id) != nil || slices.Contains(hubJSONIDs(t, h), tc.id) || keeper.has(tc.id) != nil || h.machinePending(tc.id) {
+		if h.knownEntry(tc.id) != nil || slices.Contains(hubJSONIDs(t, h), tc.id) || keeper.has(tc.id) != nil || h.trust.Pending(tc.id) {
 			t.Fatalf("%s: the computer was written", tc.code)
 		}
 		if _, reserved := idents.owners(t)[tc.id]; reserved {
 			t.Fatalf("%s: an owner was reserved", tc.code)
 		}
-		rows, err := h.trustStore().PendingMachines(ctx)
+		rows, err := h.store.(trust.Store).PendingMachines(ctx)
 		if err != nil || slices.ContainsFunc(rows, func(p db.PendingMachine) bool { return p.ID == tc.id }) {
 			t.Fatalf("%s: a pending row: %v %v", tc.code, rows, err)
 		}
 	}
-	if h.pendingCount() != pending {
+	if len(h.trust.PendingIDs()) != pending {
 		t.Fatal("a refusal took a pending slot")
 	}
 
 	// No manager, or the carrier named: the carrier's, as before the field.
 	owners := len(idents.owners(t))
 	c = askCode(t, h, tok, `{"add":{"name":"Onb Plain"}}`, 200, "")
-	if c.Machine != "onb-plain" || !c.Added || c.Manager != devicesOwner || h.entryOwner("onb-plain") != devicesOwner {
+	if c.Machine != "onb-plain" || !c.Added || c.Manager != devicesOwner || h.reg().EntryOwner("onb-plain") != devicesOwner {
 		t.Fatalf("without a manager: %+v", c)
 	}
-	if _, err := h.confirmMachine(ctx, "onb-keep", "test"); err != nil { // room for one more pending
+	if _, err := h.machineTrust().Confirm(ctx, "onb-keep", "test"); err != nil { // room for one more pending
 		t.Fatal(err)
 	}
 	c = askCode(t, h, tok, `{"add":{"name":"Onb Carrier","manager":"`+devicesOwner+`"}}`, 200, "")
-	if c.Machine != "onb-carrier" || !c.Added || c.Manager != devicesOwner || h.entryOwner("onb-carrier") != devicesOwner {
+	if c.Machine != "onb-carrier" || !c.Added || c.Manager != devicesOwner || h.reg().EntryOwner("onb-carrier") != devicesOwner {
 		t.Fatalf("the carrier named: %+v", c)
 	}
 	for _, id := range []string{"onb-plain", "onb-carrier"} {
@@ -711,7 +684,7 @@ func TestAComputerUsedAgainMovesToItsManager(t *testing.T) {
 	ctx := context.Background()
 	void := func(what, token string) {
 		t.Helper()
-		if _, ok := h.authenticate(ctx, token); ok {
+		if _, ok := h.devtok.devices.Authenticate[principal](ctx, token, h.credentialLookupDeps()); ok {
 			t.Fatalf("%s: the earlier code still works", what)
 		}
 	}
@@ -721,7 +694,7 @@ func TestAComputerUsedAgainMovesToItsManager(t *testing.T) {
 		t.Fatalf("first: %+v", c1)
 	}
 	c2 := askCode(t, h, tok, `{"add":{"name":"Onb Move","manager":"`+addAway+`"}}`, 200, "")
-	if c2.Machine != "onb-move" || c2.Added || c2.Manager != addAway || h.entryOwner("onb-move") != addAway {
+	if c2.Machine != "onb-move" || c2.Added || c2.Manager != addAway || h.reg().EntryOwner("onb-move") != addAway {
 		t.Fatalf("to an offline manager: %+v", c2)
 	}
 	void("moved to an offline manager", c1.Token)
@@ -730,7 +703,7 @@ func TestAComputerUsedAgainMovesToItsManager(t *testing.T) {
 	}
 
 	c3 := askCode(t, h, tok, `{"add":{"name":"Onb Move","manager":"`+addKeeper+`"}}`, 200, "")
-	if c3.Machine != "onb-move" || c3.Added || c3.Manager != addKeeper || h.entryOwner("onb-move") != addKeeper {
+	if c3.Machine != "onb-move" || c3.Added || c3.Manager != addKeeper || h.reg().EntryOwner("onb-move") != addKeeper {
 		t.Fatalf("to a keeper: %+v", c3)
 	}
 	void("moved to a keeper", c2.Token)
@@ -738,12 +711,12 @@ func TestAComputerUsedAgainMovesToItsManager(t *testing.T) {
 
 	// No manager: where it is, as before the field.
 	c4 := askCode(t, h, tok, `{"add":{"name":"Onb Move"}}`, 200, "")
-	if c4.Machine != "onb-move" || c4.Manager != addKeeper || h.entryOwner("onb-move") != addKeeper {
+	if c4.Machine != "onb-move" || c4.Manager != addKeeper || h.reg().EntryOwner("onb-move") != addKeeper {
 		t.Fatalf("again without a manager: %+v", c4)
 	}
 	// The carrier named: back to it.
 	c5 := askCode(t, h, tok, `{"add":{"name":"Onb Move","manager":"`+devicesOwner+`"}}`, 200, "")
-	if c5.Manager != devicesOwner || h.entryOwner("onb-move") != devicesOwner || keeper.has("onb-move") != nil || !handed(h, devicesOwner, "onb-move") {
+	if c5.Manager != devicesOwner || h.reg().EntryOwner("onb-move") != devicesOwner || keeper.has("onb-move") != nil || !handed(h, devicesOwner, "onb-move") {
 		t.Fatalf("back to the carrier: %+v, keeper %s", c5, keeper.has("onb-move"))
 	}
 	if _, reserved := idents.owners(t)["onb-move"]; reserved {
@@ -759,10 +732,10 @@ func TestAComputerUsedAgainMovesToItsManager(t *testing.T) {
 	eventually(t, 15*time.Second, "the keeper gone", func() bool { return h.busConnOf(addKeeper) == nil })
 	w := securityRequest(h.routes(), "POST", "/api/v1/auth/pair-codes", tok, `{"add":{"name":"Onb Kept","manager":"`+addAway+`"}}`, "198.51.100.1:1", true)
 	requireCode(t, w, 503, "assistant_offline")
-	if h.keptBy("onb-kept") != addKeeper || h.entryOwner("onb-kept") != addKeeper {
+	if h.keptBy("onb-kept") != addKeeper || h.reg().EntryOwner("onb-kept") != addKeeper {
 		t.Fatal("moved with its keeper away")
 	}
-	if _, ok := h.authenticate(ctx, kept.Token); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, kept.Token, h.credentialLookupDeps()); !ok {
 		t.Fatal("a refused request voided the computer's code")
 	}
 }
@@ -789,7 +762,7 @@ func TestAComputerAddedToAManagerThatIsRemoved(t *testing.T) {
 	if code, out := ownershipGet(t, h, srv, "DELETE", "/api/v1/managers/"+addAway, nil); code != 200 {
 		t.Fatalf("remove %s: %d %v", addAway, code, out)
 	}
-	if h.entryOwner("onb-away") != devicesOwner || !handed(h, devicesOwner, "onb-away") || !h.machinePending("onb-away") {
+	if h.reg().EntryOwner("onb-away") != devicesOwner || !handed(h, devicesOwner, "onb-away") || !h.trust.Pending("onb-away") {
 		t.Fatal("not back to the carrier, still waiting to be confirmed")
 	}
 	if _, reserved := idents.owners(t)["onb-away"]; reserved {
@@ -799,7 +772,7 @@ func TestAComputerAddedToAManagerThatIsRemoved(t *testing.T) {
 	if code, out := ownershipGet(t, h, srv, "DELETE", "/api/v1/managers/"+addKeeper, nil); code != 409 || out["code"] != "keeps_machines" {
 		t.Fatalf("remove a keeper of it: %d %v", code, out)
 	}
-	if h.entryOwner("onb-keep") != addKeeper || keeper.has("onb-keep") == nil {
+	if h.reg().EntryOwner("onb-keep") != addKeeper || keeper.has("onb-keep") == nil {
 		t.Fatal("a refused removal let it go")
 	}
 	if code, out := ownershipGet(t, h, srv, "DELETE", "/api/v1/managers/"+addKeeper+"?drop_machines=1", nil); code != 200 {
@@ -811,19 +784,19 @@ func TestAComputerAddedToAManagerThatIsRemoved(t *testing.T) {
 	if _, reserved := idents.owners(t)["onb-keep"]; reserved {
 		t.Fatalf("its reservation stays: %v", idents.owners(t))
 	}
-	if h.machinePending("onb-keep") || h.pendingCount() != 1 {
-		t.Fatalf("it still takes a pending place: %d pending", h.pendingCount())
+	if h.trust.Pending("onb-keep") || len(h.trust.PendingIDs()) != 1 {
+		t.Fatalf("it still takes a pending place: %d pending", len(h.trust.PendingIDs()))
 	}
-	rows, err := h.trustStore().PendingMachines(ctx)
+	rows, err := h.store.(trust.Store).PendingMachines(ctx)
 	if err != nil || slices.ContainsFunc(rows, func(p db.PendingMachine) bool { return p.ID == "onb-keep" }) {
 		t.Fatalf("its pending row stays: %v %v", rows, err)
 	}
 	for what, token := range map[string]string{"its Persona Link credential": keptLink, "its pairing code": kept.Token} {
-		if _, ok := h.authenticate(ctx, token); ok {
+		if _, ok := h.devtok.devices.Authenticate[principal](ctx, token, h.credentialLookupDeps()); ok {
 			t.Fatalf("%s still works", what)
 		}
 	}
-	if !h.machinePending("onb-away") {
+	if !h.trust.Pending("onb-away") {
 		t.Fatal("the carrier's pending computer was dropped too")
 	}
 }
@@ -831,9 +804,9 @@ func TestAComputerAddedToAManagerThatIsRemoved(t *testing.T) {
 // sentPending is the pending list of the last hand-over the hub actually sent manager id.
 func sentPending(t *testing.T, h *Hub, id string) []string {
 	t.Helper()
-	h.devices.mu.Lock()
-	b := h.devices.sent[id]
-	h.devices.mu.Unlock()
+
+	b := h.reg().SentBytes(id)
+
 	var cfg devicewire.Config
 	if len(b) > 0 {
 		if err := json.Unmarshal(b, &cfg); err != nil {
@@ -852,7 +825,7 @@ func TestASlowKeeperIsToldTheComputerIsPending(t *testing.T) {
 	keeper.putDelay = 500 * time.Millisecond
 	keeper.mu.Unlock()
 	c := askCode(t, h, tok, `{"add":{"name":"Onb Keep","manager":"`+addKeeper+`"}}`, 200, "")
-	if c.Manager != addKeeper || !h.machinePending("onb-keep") || keeper.has("onb-keep") == nil {
+	if c.Manager != addKeeper || !h.trust.Pending("onb-keep") || keeper.has("onb-keep") == nil {
 		t.Fatalf("added: %+v", c)
 	}
 	eventually(t, 5*time.Second, "the keeper sent the computer as pending", func() bool {

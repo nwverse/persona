@@ -1,6 +1,7 @@
 package clientoptest
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -27,6 +29,30 @@ type OpenUndeliveredSend func(t *testing.T, ahead bool, refusal error) (SendAsPr
 // A connection that drops before the send's result is known is kept too, with the original attempt's start time: the
 // manager must look for it in the transcript before trying again, not resend blindly and not leave it only "unknown".
 func CheckSendWithUnknownOutcomeIsKeptForLandedCheck(t *testing.T, open OpenRefusal) {
+	for _, tc := range []struct {
+		name, data, want string
+	}{
+		{"legacy restart", "", nodeproto.CodeRestarting},
+		{"unsent restart", `{"delivered":"none"}`, nodeproto.CodeRestarting},
+		{"uncertain restart", `{"delivered":"unknown"}`, assistantwire.CodeDeliveryUnknown},
+		{"conflicting restart", `{"delivered":"yes"}`, assistantwire.CodeDeliveryUnknown},
+		{"null restart", `{"delivered":null}`, assistantwire.CodeDeliveryUnknown},
+		{"numeric restart", `{"delivered":1}`, assistantwire.CodeDeliveryUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			send, keeps := open(t, &rpc.Error{Code: nodeproto.CodeRestarting, Message: "restarting", Data: json.RawMessage(tc.data)})
+			for range 2 {
+				w := send(`{"text":"isolated message","client_msg_id":"restart-check"}`)
+				if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"delivered":"later"`) {
+					t.Fatalf("answer: %d %s", w.Code, w.Body)
+				}
+			}
+			got := keeps()
+			if len(got) != 1 || got[0].Code != tc.want || got[0].TriedAt.IsZero() != (tc.want == nodeproto.CodeRestarting) {
+				t.Fatalf("want one keep with code %s and original attempt time only for reconciliation, got %+v", tc.want, got)
+			}
+		})
+	}
 	send, keeps := open(t, &rpc.Error{Code: assistantwire.CodeDeliveryUnknown, Message: "connection lost", Data: json.RawMessage(`{"delivered":"unknown"}`)})
 	started := time.Now()
 	w := send(`{"text":"check whether this landed","client_msg_id":"keep-unknown"}`)
@@ -268,4 +294,52 @@ func CheckSendBehindAndMigrateKept(t *testing.T, open OpenUndeliveredSend) {
 			t.Fatalf("disallowed sends must not keep or hit node: keeps=%d tries=%d", len(keeps()), tries())
 		}
 	})
+}
+
+// ReadSetting reads the manager's persisted state at the time of the HTTP response.
+type ReadSetting func(context.Context, string, any) (bool, error)
+
+// OpenRealManagerSend connects the real manager to a refusing node and reports direct send attempts.
+type OpenRealManagerSend func(*testing.T, error) (func(string) *httptest.ResponseRecorder, ReadSetting, func() int)
+
+// The owner's message to the main conversation while its runtime compacts (node: runtimeCompactingRefusal) goes
+// through the real manager's assistant.send_params and assistant.keep_undelivered: the hub answers 202 delivered
+// "later" with the kept message, never a plain 409 compacting refusal.
+func CheckCompactionReceipt(t *testing.T, open OpenRealManagerSend) {
+	t.Helper()
+	send, _, _ := open(t, &rpc.Error{Code: assistantwire.CodeConversationCompacting, Message: "compacting", Data: json.RawMessage(`{"delivered":"none"}`)})
+	const id = "00000000-0000-4000-8000-0000000000bb"
+	w := send(`{"text":"hello","client_msg_id":"` + id + `"}`)
+	if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"delivered":"later"`) || !strings.Contains(w.Body.String(), id) {
+		t.Fatalf("answer: %d %s, want 202 delivered:later with the kept message", w.Code, w.Body)
+	}
+}
+
+// A cold resume refused before the write uses the same durable intake as a busy
+// turn. The response must have a matching stored message, including the image.
+func CheckColdAssistantBusyReceipt(t *testing.T, open OpenRealManagerSend) {
+	t.Helper()
+	send, setting, attempts := open(t, &rpc.Error{Code: assistantwire.CodeConversationBusy, Data: json.RawMessage(`{"delivered":"none"}`)})
+	const first = `{"text":"Check this image","client_msg_id":"cold-input","images":[{"mime":"image/png","data":"aW1hZ2U="}]}`
+	for _, body := range []string{first, first, `{"text":"Follow up","client_msg_id":"next-input"}`} {
+		w := send(body)
+		if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"delivered":"later"`) {
+			t.Fatalf("send: %d %s", w.Code, w.Body)
+		}
+		var saved map[string][]struct {
+			ID     string
+			Params struct{ Images []proto.Image }
+		}
+		ok, err := setting(t.Context(), "assistant.undelivered", &saved)
+		q := saved["main-0001"]
+		if !ok || err != nil || len(q) == 0 || q[0].ID != "cold-input" || len(q[0].Params.Images) != 1 || q[0].Params.Images[0].Data != "aW1hZ2U=" {
+			t.Fatalf("missing saved input at acknowledgement: %+v, %v", q, err)
+		}
+		if body == first && len(q) != 1 || body != first && (len(q) != 2 || q[1].ID != "next-input") {
+			t.Fatalf("kept out of order: %+v", q)
+		}
+	}
+	if got := attempts(); got != 1 {
+		t.Fatalf("got %d direct sends, want one", got)
+	}
 }

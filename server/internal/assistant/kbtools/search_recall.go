@@ -3,7 +3,7 @@ package kbtools
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -11,13 +11,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 const semanticSearchTimeout = memoryapp.SearchTimeout
-const semanticSearchMaxBytes = memoryapp.SearchBytes
 
 type memoryPersonalKey struct{}
 
@@ -67,19 +68,58 @@ func guestPartition(ctx context.Context) string {
 	return id
 }
 
-func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind string, messages bool, limit int) []assistantwire.KBSemanticMatch {
+// Disabled and denied sources are outside the requested search. A configured
+// source that failed cannot be represented as a successful empty response.
+type recallStatus struct {
+	err              error
+	denied, disabled bool
+}
+
+var (
+	recallFailed   = recallStatus{err: kb.ErrSearchIncomplete}
+	recallTimeout  = recallStatus{err: context.DeadlineExceeded}
+	recallDenied   = recallStatus{denied: true}
+	recallDisabled = recallStatus{disabled: true}
+	recallComplete = recallStatus{}
+)
+
+func (s recallStatus) failed() bool { return s.err != nil }
+
+// searchSceneReader keeps automatic recall's caller scene and visibility
+// checks. Explicit searches must reject a provider budget cut before the
+// automatic context window can trim the response to a successful prefix.
+type searchSceneReader struct {
+	memorySearchReader
+	status recallStatus
+}
+
+func (r *searchSceneReader) PrimaryMemorySceneReads(ctx context.Context, bounds extmgr.MemoryReadBounds, params wire.MemoryEntriesParams, private bool) []extmgr.MemorySourceRead {
+	reads := r.memorySearchReader.PrimaryMemorySceneReads(ctx, bounds, params, private)
+	for _, read := range reads {
+		if errors.Is(read.Err, memoryhost.ErrReadNotGranted) && len(reads) == 1 {
+			r.status = recallDenied
+		}
+		if errors.Is(read.Err, context.DeadlineExceeded) {
+			r.status = recallTimeout
+		}
+	}
+	return reads
+}
+
+func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind string, messages bool) ([]assistantwire.KBSemanticMatch, recallStatus) {
 	caller := kbrel.CallerFromContext(ctx)
 	guest := guestPartition(ctx)
 	if guest == "" && (c.host.OutwardReader(ctx) || !memoryPersonal(ctx) || caller != nil && (!caller.Known || caller.Guest || strings.HasPrefix(caller.Space, "guest-"))) {
-		return nil
+		return nil, recallDenied
 	}
 	reader, ok := c.memorySource.(memorySearchReader)
-	if !ok || !reader.PrimaryMemoryConfigured() || limit <= 0 {
-		return nil
+	if !ok || !reader.PrimaryMemoryConfigured() {
+		return nil, recallDisabled
 	}
+	query = memoryapp.TurnEntityQuery(query)
 	query = strings.TrimSpace(query)
 	if !memoryQueryAllowed(query) {
-		return nil
+		return nil, recallDenied
 	}
 	space := ""
 	if guest != "" {
@@ -97,29 +137,74 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 		params.Projects = []string{project}
 	}
 	if readCtx.Err() != nil {
-		return nil
+		return nil, recallTimeout
 	}
-	reads := reader.PrimaryMemorySceneReads(readCtx, extmgr.DefaultMemoryReadBounds(), params, includeAssistantOnly)
-	merged, ok := mergePrimaryRecall(readCtx, reads, false)
-	if !ok {
-		return nil
+	versioned, hasGeneration := reader.(interface{ MemorySourcesGeneration() uint64 })
+	var generation uint64
+	if hasGeneration {
+		generation = versioned.MemorySourcesGeneration()
+	}
+	eligible := kind == "" && messages && CanReadProjectWorkspaces(ctx)
+	reuse := eligible && len(params.Projects) == 1
+	if eligible && !reuse && c.callerAuthority != nil {
+		if facts, err := c.callerAuthority.RetireCallerFacts(readCtx); err == nil && facts.isMain {
+			readCtx = WithOwnerMain(readCtx, nil)
+			reuse = true
+		}
+	}
+	// Both paths use the search budget and the same provider generation fence.
+	source := &searchSceneReader{memorySearchReader: reader}
+	var entries []memoryapp.Entry
+	var completed bool
+	if reuse {
+		facts := semanticMainFacts(readCtx, c.sessionPlaces, e, source, query, personal, extwire.MemoryTimeoutScopeSearch)
+		entries, completed = facts.entries, facts.completed
+	} else {
+		bounds := extmgr.DefaultMemoryReadBounds()
+		bounds.TimeoutScope = extwire.MemoryTimeoutScopeSearch
+		bounds.MaxPages = 0
+		reads := source.PrimaryMemorySceneReads(readCtx, bounds, params, includeAssistantOnly)
+		merged, ok := mergePrimaryRecall(readCtx, reads, false)
+		entries, completed = merged.Entries(), ok
+	}
+	if readCtx.Err() != nil {
+		return nil, recallTimeout
+	}
+	if source.status != recallComplete {
+		return nil, source.status
+	}
+	if !completed {
+		return nil, recallFailed
 	}
 	if space == "main" {
 		space = ""
 	}
-	remaining := semanticSearchMaxBytes - 1 // brackets, with one separator charged per match below
-	seen := make(map[string]bool)
-	perSource := make(map[string]int)
-	inferred := make(map[string]bool)
 	var chatSources map[kbwire.SourceID]string
+	var todoCache map[string]int
+	var todoState func(string) int
+	if c.todoCheck && c.todoState != nil {
+		todoState = func(ref string) int {
+			if readCtx.Err() != nil {
+				return memoryapp.TodoStateUnknown
+			}
+			if todoCache == nil {
+				todoCache = make(map[string]int)
+			}
+			if state, ok := todoCache[ref]; ok {
+				return state
+			}
+			state := c.todoState(readCtx, ref)
+			todoCache[ref] = state
+			return state
+		}
+	}
 	var out []assistantwire.KBSemanticMatch
-	for _, entry := range merged.RankedRecall(query) {
+	for _, entry := range entries {
 		picked := entry.Assistant("")
-		ref := entry.SourceRef()
-		if !entry.Searchable() || privateFactText(picked.Text) || picked.OriginSpace != space && !(space == "" && picked.OriginSpace == "main") || !searchSourceMatches(ref, kind, space, messages) {
+		if !entry.Searchable() || (c.todoCheck && !memoryapp.TodoWhenAllows(picked.When, todoState)) || picked.OriginSpace != space && !(space == "" && picked.OriginSpace == "main") {
 			continue
 		}
-		if !entry.AllSources(func(src string) bool {
+		if !reuse && !entry.AllSources(func(src string) bool {
 			if guest != "" {
 				if scope, scoped := ScopeOf(ctx); scoped && scope.SkipPath(e)(src) {
 					return false
@@ -128,60 +213,20 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 					return false
 				}
 			}
-			return searchSourceMatches(src, kind, space, messages) && visibleRecallEntry(readCtx, e, src, picked.Text, &chatSources)
+			return searchSourceMatches(src, kind, space, messages) && visibleRecallEntry(readCtx, e, src, &chatSources)
 		}) {
 			continue
 		}
 		match := assistantwire.KBSemanticMatch{Engine: picked.MemoryExtension, ID: picked.ID, Text: picked.Text}
-		key := normalizeSearchText(match.Text)
-		if seen[key] || entry.Inferred() && inferred[ref] || !entry.Inferred() && perSource[ref] >= 2 {
-			continue
-		}
-		size, clipped := fitSemanticMatch(&match, remaining-1)
-		if size == 0 {
-			break
-		}
-		remaining -= size + 1
-		if entry.Inferred() {
-			inferred[ref] = true
-		} else {
-			perSource[ref]++
-		}
-		seen[key] = true
 		out = append(out, match)
-		if clipped || len(out) >= limit {
-			break
-		}
 	}
-	return out
-}
-
-// Measure the wire representation, including JSON escapes. A partial
-// result closes the page so a shorter, lower-ranked fact cannot jump ahead.
-func fitSemanticMatch(match *assistantwire.KBSemanticMatch, budget int) (int, bool) {
-	encoded, err := json.Marshal(match)
-	if err != nil {
-		return 0, true
+	if readCtx.Err() != nil {
+		return nil, recallTimeout
 	}
-	if len(encoded) <= budget {
-		return len(encoded), false
+	if hasGeneration && versioned.MemorySourcesGeneration() != generation {
+		return nil, recallFailed
 	}
-	text := []rune(match.Text)
-	lo, hi := 0, len(text)
-	size := 0
-	for lo < hi {
-		mid := (lo + hi + 1) / 2
-		match.Text = string(text[:mid]) + "…"
-		b, err := json.Marshal(match)
-		if err != nil || len(b) > budget {
-			hi = mid - 1
-		} else {
-			lo = mid
-			size = len(b)
-		}
-	}
-	match.Text = string(text[:lo]) + "…"
-	return size, true
+	return out, recallComplete
 }
 
 func searchSourceMatches(ref, kind, space string, messages bool) bool {
@@ -223,7 +268,7 @@ func searchChatSourceNotSensitive(e *kb.Engine, id, ref string) bool {
 		return false
 	}
 	chat, found, err := e.Store.ChatStrict(id)
-	return err == nil && found && (ref == "" || string(kb.ChatRetainSourceID(chat)) == ref) && len(chat.SensitiveCategories) == 0 && !kb.AutomatedFeed(chat)
+	return err == nil && found && (ref == "" || string(kb.ChatRetainSourceID(chat)) == ref) && len(chat.SensitiveCategories) == 0
 }
 
 // retainedSourceEntity resolves the coordinate of a retained document or backfill chunk to its local entity.
@@ -265,10 +310,6 @@ func isHexDigest(value string) bool {
 	return true
 }
 
-func normalizeSearchText(text string) string {
-	return strings.ToLower(strings.Join(strings.Fields(text), " "))
-}
-
 func searchSourceNotSensitive(e *kb.Engine, ref string) bool {
 	if e == nil {
 		return false
@@ -299,15 +340,15 @@ func searchEntityVisible(e *kb.Engine, kind, id string) bool {
 	return exists && !kb.DocSensitive(sensitive, category)
 }
 
-// visibleRecallEntry applies the same chat noise and source checks to search and automatic facts.
-func visibleRecallEntry(ctx context.Context, e *kb.Engine, ref, text string, chats *map[kbwire.SourceID]string) bool {
+// visibleRecallEntry applies the same source checks to search and automatic facts.
+func visibleRecallEntry(ctx context.Context, e *kb.Engine, ref string, chats *map[kbwire.SourceID]string) bool {
 	// Incremental messages use a digest. Older archive imports can name
 	// the same chat by entity or by path. Keep curated summaries separate.
 	if isHexDigest(ref) {
 		if *chats == nil {
 			*chats = searchChatSources(ctx, e)
 		}
-		return searchChatSourceNotSensitive(e, (*chats)[kbwire.SourceID(ref)], ref) && !kb.AutomatedStatus(text)
+		return searchChatSourceNotSensitive(e, (*chats)[kbwire.SourceID(ref)], ref)
 	}
 	if !searchSourceNotSensitive(e, ref) {
 		return false
@@ -319,5 +360,5 @@ func visibleRecallEntry(ctx context.Context, e *kb.Engine, ref, text string, cha
 			kind, id = kb.KindChat, chat
 		}
 	}
-	return kind != kb.KindChat || searchChatSourceNotSensitive(e, id, "") && !kb.AutomatedStatus(text)
+	return kind != kb.KindChat || searchChatSourceNotSensitive(e, id, "")
 }

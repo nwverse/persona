@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/breakerreg"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -124,9 +125,10 @@ func (v Verdict) DenialMessage() string {
 
 // FailClosedResolution returns a strict fail-closed denial resolution when the breaker is open for an
 // interaction kind that supports deterministic refusal (permissions and plans). It never returns an
-// Allow=true or Approve=true resolution.
+// Allow=true or Approve=true resolution. A shared Codex's card stays for its owner, without another alert: its node passes on
+// nobody else's answer, and that Codex waits with its next request until this one is answered.
 func (v Verdict) FailClosedResolution(ix proto.Interaction) (proto.Resolution, bool) {
-	if !v.tripped {
+	if !v.tripped || cardpolicy.CodexObserverCard(ix) {
 		return proto.Resolution{}, false
 	}
 	switch ix.Kind {
@@ -367,6 +369,20 @@ func (t *Tracker) ShouldSuppressNotification(ixID string) (Verdict, bool) {
 		return Verdict{}, false
 	}
 	return rec.verdict, true
+}
+
+// ShouldSuppressNonOwnerRelay reports whether a non-owner internal reviewer relay should be
+// suppressed for ixID. A tripped circuit breaker always suppresses duplicate wakes. A coalesced
+// verdict suppresses wakes only when the internal route can still fall back before expiry; routes
+// held through expiry (such as unattended Inbox or scheduled permissions with standaloneUntil ==
+// ExpiresAt) have no owner-fallback release path, so skipping their reviewer relay would deadlock
+// the caller until expiry or timeout.
+func (t *Tracker) ShouldSuppressNonOwnerRelay(ixID string, heldThroughExpiry bool) (Verdict, bool) {
+	v, suppressed := t.ShouldSuppressNotification(ixID)
+	if !suppressed || (heldThroughExpiry && !v.Tripped()) {
+		return Verdict{}, false
+	}
+	return v, true
 }
 
 // OnResolved updates burst state when ix resolves with resolution r and status.

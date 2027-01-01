@@ -30,6 +30,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -90,7 +92,7 @@ func buildFakeClaude(t *testing.T, dir string) string {
 
 // isolatedHC starts a herdr-core of its own (HC_SOCKET, HC_SESSION and XDG dirs under a /tmp dir, so the user's
 // instance and Herdr app are never touched) and stops it when the test ends; it returns the dir, a client and a host.
-func isolatedHC(t *testing.T) (string, *herdrcore.Client, *herdrCoreHost) {
+func isolatedHC(t *testing.T) (string, *herdrcore.Client, *termherdr.CoreHost) {
 	t.Helper()
 	bin := hcBin(t)
 	dir, err := os.MkdirTemp("/tmp", "hcl")
@@ -342,20 +344,18 @@ func TestHerdrCoreLiveReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{home: home, paths: map[string]string{}, agents: map[string]host.Agent{},
-		panePIDs: map[string]panePID{}, state: newState(), cdirs: newClaudeDirs()}
+	n := &Node{home: home, panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil),
+		panePIDs: map[string]panePID{}, state: newRecords()}
 	n.hosts = host.NewRegistry(newHerdrCoreHost(c))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if err := n.refreshHosts(ctx); err != nil {
 		t.Fatal(err)
 	}
-	n.mu.Lock()
 	var lines []string
-	for id, a := range n.agents {
+	for id, a := range n.panes.View().Agents() {
 		lines = append(lines, a.PaneID+"  "+a.Agent+"  "+a.AgentStatus+"  "+id)
 	}
-	n.mu.Unlock()
 	sort.Strings(lines)
 	for _, l := range lines {
 		t.Log(l)

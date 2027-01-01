@@ -290,8 +290,8 @@ func lookupFrozenOptionPayload(list []FrozenOptionPayload, key string) (FrozenOp
 	return found, ok
 }
 
-// FreezeMessageSendOptionPayloads pre-renders and freezes the exact transport-bound payload bytes,
-// wire mentions, renderer version, and canonical payload hash for every selectable sender option
+// FreezeMessageSendOptionPayloads binds the reviewed text and structured references,
+// renderer version, and canonical payload hash for every selectable sender option
 // (or the legacy connectorReply path keyed by "" when options is empty) at approval card creation.
 func FreezeMessageSendOptionPayloads(
 	channel, target, replyTo string,
@@ -317,7 +317,7 @@ func FreezeMessageSendOptionPayloads(
 		}
 		sendReplyTo, sendReplyInThread := "", false
 		if replyTo != "" {
-			if OptionSupportsNativeReply(opt, target, replyTo) {
+			if OptionSupportsNativeReply(opt, channel, target, replyTo) {
 				sendReplyTo = replyTo
 				sendReplyInThread = replyInThread
 			} else if replyInThread {
@@ -328,9 +328,9 @@ func FreezeMessageSendOptionPayloads(
 		if dispatchTarget == "" {
 			dispatchTarget = target
 		}
-		sendText := prepared.EditableText
-		if opt.Connector == "larkcli" {
-			sendText = prepared.WireText
+		sendText, rendererVer := prepared.EditableText, visiblewrite.RendererVersionV1
+		if opt.InlineTags {
+			sendText, rendererVer = prepared.WireText, connectorwire.InlineAtVersion
 		}
 		byKey[string(opt.Key)] = FrozenOptionPayload{
 			optionKey:       string(opt.Key),
@@ -414,11 +414,10 @@ func ResolveMessageSendApproval(
 	if !edited {
 		return frozen.sendText, slices.Clone(frozen.mentions), frozenVer, frozen.hash, 0, nil
 	}
-	editedText := finalEditableText
-	if chosen.Connector == "larkcli" {
-		editedText = finalWireText
+	editedText, editedVer := finalEditableText, visiblewrite.RendererVersionV1
+	if frozenVer == connectorwire.InlineAtVersion {
+		editedVer = frozenVer
 	}
-	editedVer := visiblewrite.RendererVersionV1
 	editedHash := ComputeMessageSendOptionPayloadHash(
 		channel, chosen.Connector, chosen.OptionKey, dispatchTarget, chosen.ResolvedTarget,
 		replyTo, replyInThread,
@@ -635,7 +634,7 @@ func FormatOutboundSendSummary(
 		}
 	}
 	if boundMentions == nil && plainMentions == nil && len(msg.Bindings) > 0 {
-		boundMentions, plainMentions = outboundtext.PreviewLabels(msg.Bindings, channel == "larkcli")
+		boundMentions, plainMentions = outboundtext.PreviewLabels(msg.Bindings, false)
 	} else if boundMentions == nil && plainMentions == nil && len(msg.MentionLabels) > 0 {
 		boundMentions = msg.MentionLabels
 	}
@@ -787,19 +786,34 @@ func FilterMessageSendOptions(
 		if replyInThread {
 			threadReason := i18n.T(lang, "assistant-outbound.larkcli_cross_channel_thread_unsupported")
 			for i := range prepOptions {
-				if !prepOptions[i].Disabled && !OptionSupportsNativeReply(prepOptions[i], target, replyTo) {
+				if !prepOptions[i].Disabled && !OptionSupportsNativeReply(prepOptions[i], channel, target, replyTo) {
 					prepOptions[i].Disabled = true
 					prepOptions[i].UnavailableReason = threadReason
 					prepOptions[i].Hint = ""
 				}
 			}
 		}
-		hasNativeReply := false
+		hasNativeReply, hasPlainReply := false, false
 		for _, opt := range prepOptions {
-			if OptionSupportsNativeReply(opt, target, replyTo) {
+			if OptionSupportsNativeReply(opt, channel, target, replyTo) {
 				hasNativeReply = true
 				break
 			}
+			if !replyInThread && !opt.Disabled && opt.VerifiedPlainReplyTo == replyTo {
+				hasPlainReply = true
+			}
+		}
+		if !hasNativeReply && hasPlainReply {
+			// Source proof belongs to one route. It must not make unrelated
+			// fallbacks selectable or give a plain post a native quote preview.
+			for i := range prepOptions {
+				o := &prepOptions[i]
+				if !o.Disabled && o.VerifiedPlainReplyTo != replyTo {
+					o.Disabled, o.Hint = true, ""
+					o.UnavailableReason = i18n.T(lang, "assistant-outbound.reply_target_unverified")
+				}
+			}
+			return true, nil
 		}
 		if !hasNativeReply {
 			if reason := FirstDisabledReason(prepOptions, channel, outboundtext.SanitizeDisplay); reason != "" {
@@ -817,15 +831,9 @@ func IsBotGroupRuleDefault(prepHasCapOutbound bool, prepOptions []assistantwire.
 	if !prepHasCapOutbound && len(prepOptions) == 0 {
 		return true
 	}
-	for _, opt := range prepOptions {
-		if opt.Key == defaultSender && !opt.Disabled &&
-			!IsBotInviteOption(opt) &&
-			(opt.OptionKey == "bot" || IsGroupBotKey(opt.Key) && opt.ResolvedTarget == target && opt.DispatchTarget == target) &&
-			opt.Connector == "larkcli" &&
-			opt.Identity == connectorwire.OutboundIdentityBot &&
-			opt.ChatScope == connectorwire.OutboundChatScopeGroup &&
-			(opt.DispatchTarget == "" || opt.DispatchTarget == target) {
-			return true
+	for i := range prepOptions {
+		if prepOptions[i].Key == defaultSender {
+			return StandingBotOption(prepOptions[i:i+1], target, target) != nil
 		}
 	}
 	return false

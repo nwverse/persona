@@ -69,6 +69,7 @@ struct PersonalAgentListView: View {
                         .accessibilityIdentifier("personalAgents.sourceNotice")
                 }
             }
+            let groups = groups, computers = sessions.botComputers()
             ForEach(groups) { g in
                 Section {
                     ForEach(g.sessions) { s in
@@ -76,12 +77,24 @@ struct PersonalAgentListView: View {
                         Group {
                             if let chat = s.botChat(group: group) {
                                 // Through the path in a split's list column too, where a value link could open nothing further.
-                                SettingsListLink(value: chat) { PersonalAgentRow(session: s, pinned: prefs.isPinned(s.id)) }
+                                SettingsListLink(value: chat) { PersonalAgentRow(session: s, pinned: prefs.isPinned(s.id), computer: computers[s.id]) }
                             } else {
-                                NavigationLink(value: s) { PersonalAgentRow(session: s, pinned: prefs.isPinned(s.id)) }
+                                NavigationLink(value: s) { PersonalAgentRow(session: s, pinned: prefs.isPinned(s.id), computer: computers[s.id]) }
                             }
                         }
                         .contextMenu { rowMenu(s) }
+                        // Each question the bot waits on, under it: a tap opens the very chat that asks, the bot's row its
+                        // Home Chat as before (#50237).
+                        ForEach(s.bot?.waiting ?? []) { question in
+                            Group {
+                                if let chat = s.chat(asking: question, group: group) {
+                                    SettingsListLink(value: chat) { BotQuestionRow(question: question, place: s.place(of: question, row: model.session(chat))) }
+                                } else {
+                                    BotQuestionRow(question: question, place: s.place(of: question, row: nil))
+                                }
+                            }
+                            .accessibilityIdentifier("personalAgents.question")
+                        }
                     }
                 } header: {
                     if !g.label.isEmpty {
@@ -89,7 +102,11 @@ struct PersonalAgentListView: View {
                             if g.id == "pinned" { ThemedIcon(Theme.Icon.pinned).imageScale(.small) }
                             Text(g.label)
                             Spacer()
-                            if list.page?.paged != true, g.unread > 0 { Text("\(g.unread)").monospacedDigit() }
+                            if g.id == "waiting" {
+                                Text("\(g.sessions.count)").monospacedDigit().foregroundStyle(StatusPalette.needsYou.text)
+                            } else if list.page?.paged != true, g.unread > 0 {
+                                Text("\(g.unread)").monospacedDigit()
+                            }
                         }
                     }
                 }
@@ -113,6 +130,8 @@ struct PersonalAgentListView: View {
             }
             if !list.removed.isEmpty { removedSection }
         }
+        // Back at the list: a bot's row opens its Home Chat again, whichever of its chats the page was left on.
+        .onAppear { if !model.chatSwitched.isEmpty { model.chatSwitched = [:] } }
         .navigationTitle("Bots")
         .pageSearchable(text: $query, prompt: String(localized: "Search Chats [Personal Agent List View feb955]"))
         .pageToolbar {
@@ -133,15 +152,27 @@ struct PersonalAgentListView: View {
             paginationArmed = false
             if !query.isEmpty { try? await Task.sleep(for: .milliseconds(250)) }
             guard !Task.isCancelled, let api = model.api else { return }
-            await list.load(api, query: listQuery, prefs: store)
+            await list.selectQuery(api, query: listQuery, prefs: store)
         }
         .onChange(of: model.api?.config) { _, _ in Task { if let api = model.api { await list.load(api, query: listQuery, prefs: store) } } }
         .onChange(of: model.api?.group) { _, _ in Task { if let api = model.api { await list.load(api, query: listQuery, prefs: store) } } }
         .onScrollPhaseChange { _, phase in if phase != .idle { paginationArmed = true } }
         .task {
-            for await change in PersonalAgentSync.shared.changes() {
+            var prefsTask: Task<Void, Never>?
+            defer { prefsTask?.cancel() }
+            let stream = PersonalAgentSync.shared.changes()
+            if list.needsResyncOnAppear, let api = model.api {
+                await list.handle(.all, api: api, query: listQuery, prefs: store) { api in
+                    prefsTask?.cancel()
+                    prefsTask = Task { await store.load(api) }
+                }
+            }
+            for await change in stream {
                 guard !Task.isCancelled, let api = model.api else { continue }
-                await list.handle(change, api: api, query: listQuery, prefs: store)
+                await list.handle(change, api: api, query: listQuery, prefs: store) { api in
+                    prefsTask?.cancel()
+                    prefsTask = Task { await store.load(api) }
+                }
             }
         }
     }
@@ -269,6 +300,8 @@ struct PersonalAgentListView: View {
 private struct PersonalAgentRow: View {
     let session: PersonalAgentSession
     var pinned = false
+    /// Its computer's name, said only when another computer has a bot of the same name.
+    var computer: String?
     /// A bot's items that wait for the user: the count at the end is theirs, before the unread one's.
     private var needsYou: Int { session.bot?.needsYou ?? 0 }
 
@@ -281,7 +314,12 @@ private struct PersonalAgentRow: View {
     }
 
     private var title: some View {
-        Text(session.title.isEmpty ? session.sessionKey : session.title).lineLimit(1)
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
+            Text(session.title.isEmpty ? session.sessionKey : session.title).lineLimit(1)
+            if let computer {
+                Text(computer).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
     }
 
     private var lastActive: some View {

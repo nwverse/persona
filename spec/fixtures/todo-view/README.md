@@ -12,7 +12,7 @@ unchanged (Go `server/internal/assistantwire/todo_view_gen_test.go`, Kotlin
 
 | File | What it pins | Cases |
 | --- | --- | --- |
-| `todo_view.json` | One to-do, its runs' sessions and pending cards → its view | 66: every phase and section at least once, every reason the hub produces, each kind of ask's risk, and compatibility edge cases, unfinished closeout and pending acceptance |
+| `todo_view.json` | One to-do, its runs' sessions and pending cards → its view | 73: every phase and section at least once, every reason the hub produces, each kind of ask's risk, compatibility edge cases, unfinished closeout, pending acceptance, and legacy canonical running rows with dismissed Agents |
 
 ## Format
 
@@ -41,6 +41,11 @@ unchanged (Go `server/internal/assistantwire/todo_view_gen_test.go`, Kotlin
   normalized title) or a closed finished to-do sharing plan, PR, issue or title
   (`docs/assistant/todo-status-sop.md` "Related to-dos"). The hub works it out over the whole list, as
   `spec/fixtures/todo-counts` shows.
+- `input.direct_cancel` (optional, added here): the row was cancelled directly rather than via a supervision review.
+- `input.canonical` (optional, added here): the row's stored canonical state axes (`section`, `lifecycle`,
+  `execution_state`), for cases that pin canonical projection when the stored axes differ from legacy row fields.
+- `input.has_dismissed_agents` (optional, added here): whether the backing row had linked Agent rows that were
+  soft-unlinked (`dismissed_at` set) and stripped from `input.todo.agents`.
 - `expected.view`: the `TodoSummary`. Compare as JSON values: a field that is absent must stay absent. Optional
   booleans (`seen`, `can_wait`) are written only when true, an empty `args` is left out, and every time is RFC 3339 as
   Go writes it (`2026-11-10T09:00:00Z`, no `.000`).
@@ -119,6 +124,8 @@ failed start reads as open although `done_at` is stored: `done` holds exactly wh
 | `new_activity_after_seen_at` | ready · just_finished · `finished_unseen`, `seen` cleared by newer turn | row 9 | just_done · finished_unseen |
 | `parked_until_expired_stays_waiting` | waiting · waiting · `parked`, expired `until` sets no `next_change_at` | row 8 | parked · parked |
 | `parked_real_wake_agent_running` | working · working · `agent_running`, real wake beats lingering park | rows 5, 8 | working · agent_running |
+| `canonical_running_dismissed_agents_settles_to_todo` | todo · todo · `rest`, legacy canonical `running` row with all Agents dismissed | rows 13, 14 | other · rest |
+| `canonical_running_dismissed_agents_lifts_to_waiting` | waiting · waiting · `parked`, legacy canonical `running` row with all Agents dismissed and external ledger wait | rows 8, 10 | parked · parked |
 
 The last column is what `triageTodo` answers for the same input, for the web's shadow comparison; the view differs
 from it only where 6.3 changes a rule. It was computed with `triageTodo` as of commit `d477f040e2` (the last change to
@@ -178,7 +185,8 @@ no steps.
     opened (`POST /api/v1/todos/{id}/retry` refuses the others), so its row only says why it did not start.
   - A run that waits on the owner: one ask with `run`, and `text` from the session's `asks` (else its
     `attention_reason`). Its `kind` and `interaction` come from the run's pending card, as `input.interactions` says
-    (see "Risk and the lock screen"); with no card, a `question` with no `interaction`.
+    (see "Risk and the lock screen"). With no card there is no `interaction`: `terminal` when the reply asked nothing and
+    the session has a terminal, where alone it can be answered, else a `question`.
   - `risk` and `lockscreen` on every ask: `lockscreen` is `open_only` exactly when `risk` is `open`, else `answer`.
   - A conclusion that says the work cannot be done: a `decision` with its round and no text or options.
   - A step's ask on its parent's row: `step:<step id>/` and the step's own id.
@@ -209,7 +217,8 @@ offers nothing on the lock screen (`lockscreen` `open_only`).
 | A run's card: a plan | `plan` | `open` |
 | A run's card: fields to fill in, or an MCP server's form | `form` | `open` |
 | A run's card that asks for a password (on the screen, or a field to fill in) | `secret` | `open` |
-| A run that asks with no card the hub holds | `question` | `open` |
+| A run that asks in its reply, or has no terminal, with no card the hub holds | `question` | `open` |
+| A run that waits in its terminal, with no card the hub holds | `terminal` | `open` |
 
 ### Line keys
 
@@ -379,6 +388,12 @@ Where the proposal and today's code leave a choice open, these cases make it; ch
   reads as a failed start, open, its 48 hours counted from the close; today's hub reads it the same way.
 - **A due day ends at midnight in `loc`**, and a task due ahead gets no Inactive mark (`due_day_in_loc`, where the day
   has ended in UTC but not in the owner's zone).
+- **Legacy canonical running rows whose linked Agents were all dismissed or released settle out of Working**: when an
+  open to-do's stored canonical axes still say `running` with no active linked Agent left (`has_dismissed_agents` or
+  every `agents[]` entry released/errored) and no launch in flight, projection settles it to To do
+  (`canonical_running_dismissed_agents_settles_to_todo`), or lifts it to Waiting when a delivery gate, active blocker,
+  or recorded external wait holds it (`canonical_running_dismissed_agents_lifts_to_waiting`), keeping `in_progress`
+  accurate instead of spinning indefinitely.
 
 ## Not produced yet
 

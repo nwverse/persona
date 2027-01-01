@@ -7,16 +7,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The counts view (docs/protocol/counts.md, step 7a of docs/plans/plan-derived-counts.md): the counts people see, as
@@ -27,9 +26,6 @@ import (
 // keys and held reasons. This file adds the view's place in this run: its epoch, rev, as_of and
 // build, and when it is told. The view's to-dos count is the to-do list's own (countsTodos): the counts
 // GET /api/v1/todos answers, kept from the last whole-list read.
-
-// sessionTitle is an agent's title for people before it is clipped (task_close_work.go).
-var sessionTitle = fleetlive.SessionTitle
 
 // liveState is what the live loop's rounds keep in the root: the counts view's and the trays' tellers, and the
 // lazily made fleet-live component.
@@ -52,7 +48,7 @@ func (s *Service) fleetLive() *fleetlive.Component {
 			return s.decoratedInto(machine, buf, inventoryOption{round: &roundCutoffs{m: cutoffs}})
 		},
 		FleetMachines: func() []fleetlive.Machine {
-			machines := s.fleetMachines()
+			machines := s.listFleetMachines(true)
 			out := make([]fleetlive.Machine, len(machines))
 			for i, m := range machines {
 				out[i] = fleetlive.NewMachine(m.ID, m.Name)
@@ -68,8 +64,8 @@ func (s *Service) fleetLive() *fleetlive.Component {
 		PruneRemovedFoldMachines:  s.pruneRemovedFoldMachines,
 		TellCounts:                s.tellCounts,
 		TellTrays:                 s.tellTrays,
-		TodoCounts:                l.counts.todos.kept,
-		TurnStarts:                func() func(key string) time.Time { return s.turnsBook().StartOf },
+		TodoCounts:                l.counts.todos.tracker.Kept,
+		TurnStarts:                func() func(key string) time.Time { return s.fleet.done.StartOf },
 		VisiblePendingCards: func(cutoffs map[[2]string]time.Time) ([]proto.Interaction, map[string]bool) {
 			return s.visiblePendingCards(inventoryOption{round: &roundCutoffs{m: cutoffs}})
 		},
@@ -91,7 +87,7 @@ type countsTeller struct {
 // not change tells nothing.
 func (s *Service) tellCounts(v assistantwire.CountsView) {
 	t := &s.fleet.live.counts
-	if t.todos.kept().IsNone() {
+	if t.todos.tracker.Kept().IsNone() {
 		s.todosCountSoon() // this run has not counted its to-dos yet, or could not: no change may push them for a while
 	}
 	view, needTell, err := t.view.Prepare(v, s.build)
@@ -110,15 +106,15 @@ func (s *Service) tellTrays(agents, quiet []fleetlive.Input, ixs []proto.Interac
 	ctx := context.Background()
 	gen, rows := s.fleet.live.counts.todos.tracker.Snapshot()
 	cfg := s.settings(ctx)
-	in := assistantwire.TrayInput{Main: wireids.ConversationID(cfg.Main), BackgroundSupervisor: wireids.SessionID(cfg.BackgroundSupervisor), Interactions: ixs, Now: time.Now()}
+	in := traytell.BuildInput(cfg.Main, cfg.BackgroundSupervisor, cfg.Features.On(featurechannel.FeatureMainTrayExcludeDirections()), ixs, time.Now())
 	plans := func(ids []string) map[string]assistantwire.TrayPlan {
 		if st := s.store(); st != nil { // a plan is decoded again only once its row changed (#34657)
 			return traytell.PlanMap(ctx, &s.fleet.live.trays, ids, st.TaskPlansByID)
 		}
-		raw, _ := s.taskPlanMap(ctx, ids)
+		raw, _ := s.planReads().byID(ctx, ids)
 		return traytell.PlansFrom(raw, trayPlanFrom)
 	}
-	for _, ev := range s.fleet.live.trays.Round(gen, rows, plans, in, traytell.Sessions(agents, quiet), zoneOf(cfg.Timezone)) {
+	for _, ev := range s.fleet.live.trays.Round(gen, rows, plans, in, traytell.Sessions(agents, quiet), cfg.Zone.Location()) {
 		s.conversationEvent(ctx, string(ev.Conversation), assistantwire.ConversationTrayEvent{Type: assistantwire.ConversationTrayChanged, Conversation: ev.Conversation, Tray: ev.Tray})
 	}
 }
@@ -149,20 +145,9 @@ type countsTodos struct {
 // it, before it reads the list itself.
 const todosCountSettle = time.Second
 
-// kept is the to-do list's counts the view carries: the last kept, or none before the to-dos were first counted.
-func (t *countsTodos) kept() opt.Option[assistantwire.TodoCounts] { return t.tracker.Kept() }
-
-// todosCounted keeps the counts of p, the whole list's projection of to-dos read while gen {"type":"todos"} had gone
-// out (taken before they were read, todoViewGen), for the counts view, and has the live loop make the view again (one
-// whose counts did not change tells nothing). Counts of to-dos read before the kept ones' last push are older and
-// change nothing.
-func (s *Service) todosCounted(gen, writes uint64, p todoProjection, list []listedTodo) {
-	s.todosCountedWith(gen, writes, p.counts(), p, list, s.todoViewNow())
-}
-
 func (s *Service) todosCountedWith(gen, writes uint64, counts assistantwire.TodoCounts, p todoProjection, list []listedTodo, now time.Time) {
 	t := &s.fleet.live.counts.todos
-	if t.tracker.Stale(gen) || writes != s.trevision.writes.Load() {
+	if t.tracker.Stale(gen) || writes != s.revision.Writes() {
 		return
 	}
 	trayRows := []assistantwire.TrayTodo{}
@@ -175,9 +160,7 @@ func (s *Service) todosCountedWith(gen, writes uint64, counts assistantwire.Todo
 	}
 	rows := traytell.CachedRows(&s.fleet.live.trays, gen, func() []assistantwire.TrayTodo { return trayRows })
 	if t.tracker.AcceptFenced(gen, counts, rows, func(commit func(bool)) {
-		s.trevision.publish.Lock()
-		commit(writes == s.trevision.writes.Load())
-		s.trevision.publish.Unlock()
+		s.revision.CommitView(writes, commit)
 	}) {
 		s.fleetLive().LiveChanged(false)
 	}
@@ -222,7 +205,7 @@ func (s *Service) todosCountSoon() {
 // second one. A {"type":"todos"} that went out while it waited or read found it armed, so it arms the next recount
 // itself once it is done; a round that asked meanwhile asks again the next round.
 func (s *Service) todosRecount() {
-	s.fleet.live.counts.todos.tracker.Recount(s.todoViewGen, func() bool { return s.runCtx().Err() == nil }, s.todosRead, s.todosCountSoon)
+	s.fleet.live.counts.todos.tracker.Recount(s.viewBook.Gen, func() bool { return s.runCtx().Err() == nil }, s.todosRead, s.todosCountSoon)
 }
 
 // todosRead is a recount's lightweight read of the live to-dos; its failure is logged once, until a count is kept.
@@ -235,46 +218,24 @@ func (s *Service) todosRead() {
 }
 
 func (s *Service) countTodosLight(ctx context.Context) error {
-	gen, writes := s.todoViewGen(), s.trevision.writes.Load()
+	gen, writes := s.viewBook.Gen(), s.revision.Writes()
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
 	defer s.todos.window.Pin()()
 	cfg, _ := s.settingsLastGood(ctx)
-	now, loc := s.todoViewNow(), zoneOf(cfg.Timezone)
+	now, loc := s.viewBook.Now(), cfg.Zone.Location()
 	lister, _ := s.store().(traytell.CanonicalLifecycleLister)
 	stateLister, _ := s.store().(traytell.TodoStateLister)
 	nonClosed, err := traytell.LoadNonClosedLifecycles(ctx, lister, stateLister, func() []string {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		return traytell.ColdLifecycleCandidates(len(s.todos.todos), now, func(yield func(string, bool, *time.Time)) {
-			for _, t := range s.todos.todos {
-				if t != nil {
-					yield(t.ID, t.closedForGood(), t.DoneAt)
-				}
-			}
-		})
+		return s.todos.coldCandidates(now)
 	})
 	if err != nil {
 		return err
 	}
-	s.todos.mu.RLock()
-	countMissing := s.todos.window.ColdCountLocked()
-	liveIDs, coldDone := traytell.SelectLiveIDs(len(s.todos.todos), now, func(yield func(string, bool, *time.Time, string, bool, string, []string)) {
-		for _, t := range s.todos.todos {
-			if t != nil {
-				yield(t.ID, traytell.CanonicalClosed(nonClosed[t.ID], t.closedForGood()), t.DoneAt, t.Origin, len(t.Agents) > 0, t.PartOf, t.After)
-			}
-		}
-	})
-	list := make([]listedTodo, 0, len(liveIDs))
-	for id := range liveIDs {
-		if t := s.todos.todos[id]; t != nil {
-			list = append(list, listedTodo{Todo: formatOwnedTodo(copyTodoLocked(t)), hasChildren: len(s.todos.childrenByTodo[id]) > 0})
-		}
-	}
-	s.todos.mu.RUnlock()
-	absent, err := countMissing(ctx)
+	live := s.todos.liveTodos(now, nonClosed)
+	list, liveIDs := live.rows, live.ids
+	absent, err := live.countAbsent(ctx)
 	if err != nil {
 		return err
 	}
@@ -293,19 +254,13 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 	}
 	applyTodoProjection(list, p)
 	if s.todoViewsSeen(gen, writes, p, liveIDs) {
-		s.todoViewDiffers()
+		s.viewBook.Differ(s)
 	}
-	if p.taskListErr == nil && writes == s.trevision.writes.Load() && gen == s.todoViewGen() {
+	if p.taskListErr == nil && writes == s.revision.Writes() && gen == s.viewBook.Gen() {
 		counts := p.counts()
 		// Every excluded cold row is closed-for-good beyond LiveWindow with no live parent/dep/agent link, so it belongs strictly to Sections.Done.
-		counts.Sections.Done += coldDone + absent
+		counts.Sections.Done += live.coldDone + absent
 		s.todosCountedWith(gen, writes, counts, p, list, now)
 	}
 	return nil
-}
-
-// todosCountStop stops a recount's timer once Run's context ended (the tests' drain); a recount already running
-// finishes, and one that fires later finds the context ended.
-func (s *Service) todosCountStop() {
-	s.fleet.live.counts.todos.tracker.Stop(&s.fleet.live.counts.todos.runs)
 }

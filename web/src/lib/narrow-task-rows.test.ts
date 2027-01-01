@@ -5,11 +5,12 @@
 import { describe, expect, it } from "vitest";
 import type { TaskSummary } from "../features/tasks/types";
 import { assistantEntries, type AssistantEntries } from "./assistant-entries";
-import { partitionRunningDetails } from "./assistant-overview";
+import { buildRowSteps, partitionRunningDetails } from "./assistant-overview";
 import { computeConversationSubtaskStatuses } from "./conversation-subtask-status";
 import { withTrayRunning } from "./conversation-tray";
 import type { ConversationTray } from "./conversation-tray-wire";
 import type { FeedItem, TaskPlan } from "./feed";
+import { conversationID } from "./ids-wire";
 import { beingStarted } from "./start-retry";
 import { stateName, waitName } from "./state-labels";
 import { agentRowKey } from "./task-row-status";
@@ -18,7 +19,7 @@ import { ownerNeeds, todoBucket, triage } from "./todo-triage";
 import { todoLook } from "./todo-wait-reason";
 import { dockAgents, isClosedForHistory, isSupersededFailedStart, makeSessionLookup, shownStatus, todoStatus, type SessionLookup, type Todo } from "./todos";
 import type { Session } from "./types";
-import { applyCompleteSessions, getState, putTodo, reset } from "./store";
+import { applyCompleteSessions, assistantSessionRows, getState, putTodo, reset, taskSessionLookup } from "./store";
 import { taskHandoffs } from "../views/assistant/HandoffGroup";
 
 const NOW = Date.parse("2026-12-23T10:00:00Z");
@@ -92,6 +93,12 @@ const CASES: Case[] = [
     full: wide("t_ask", { agents: [agent("s_ask")], view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 } }),
     summary: narrow("t_ask", { phase: "needs_you", needs: { kind: "question", since: at(2) } }),
     sessions: [session("s_ask", "t_ask", { state: "needs_you", status: "blocked" })],
+  },
+  {
+    name: "its Agent waits in its terminal, no detail read",
+    full: wide("t_term", { agents: [agent("s_term")], view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 } }),
+    summary: narrow("t_term", { phase: "needs_you", needs: { kind: "terminal", since: at(2) } }),
+    sessions: [session("s_term", "t_term", { state: "needs_you", status: "blocked" })],
   },
   {
     name: "settled supervised finish, unseen (judge unable to assess)",
@@ -285,6 +292,85 @@ describe("narrow rows whose old plans are still on the page (#40216)", () => {
       for (const row of rows) expect(agentRowKey({ live: false, status: todoStatus(row), todo: true, starting: beingStarted(row, old) }), row.id).not.toBe("starting");
     }
   });
+
+  it("keeps a direction's Progress popover at 1 working row and files 4 completed user_check tasks to To verify without Starting (#41663)", () => {
+    const dirId = conversationID(DIR);
+    const working = narrow("t_dir_work", { phase: "working", working: { reason: "running" }, effective_direction_id: dirId, supervisor: dirId, origin: dirId });
+    const checks = [1, 2, 3, 4].map((n) => narrow(`t_dir_check_${n}`, {
+      phase: "pending_review", ask_pending: true, effective_direction_id: dirId, supervisor: dirId, origin: dirId,
+    }));
+    const summaries = [working, ...checks];
+    const oldPlan: Record<string, TaskPlan> = {
+      plan_dir: {
+        id: "plan_dir", conversation: DIR, state: "started", created_at: at(90),
+        tasks: summaries.map((row) => ({ title: row.id, prompt: "", machine: "mac", cwd: "/work", todo_id: row.id })),
+      },
+    };
+    const cards = summaries.map((row, index) => ({
+      id: `plan:plan_dir:${index}`, plan_id: "plan_dir", index, todo_id: row.id, at: at(90), updated_at: at(10), state: "working",
+    }));
+    const enrichedDetails = new Map<string, Todo>(checks.map((row) => [row.id, {
+      ...taskSummaryToTodo(row),
+      plan_id: "plan_dir",
+      agents: [{ machine_id: "mac", session_id: `s_${row.id}`, linked_at: at(80), released_at: at(20) }],
+      supervision: { supervisor: DIR, state: "user_check", reviews: [{ at: at(20), verdict: "accepted", note: "Completed verification" }] },
+      ask: { verdict: "Completed verification", asked_at: at(20), outcome: "done" },
+    }]));
+    const activeSession = [session("s_dir_work", "t_dir_work", { state: "working", status: "working" })];
+    const hubTray = { epoch: "e", rev: 1, as_of: 0, entries: { running: { n: 1, rows: [{ key: "task:t_dir_work" }] } } } as unknown as ConversationTray;
+    const staleHubTray = {
+      epoch: "e", rev: 2, as_of: 0,
+      entries: { running: { n: 1, rows: [{ key: "task:t_dir_work" }, { key: "task:t_dir_check_1" }], shelved: [{ key: "task:t_dir_check_2" }] } },
+    } as unknown as ConversationTray;
+
+    const scenarios: [string, Todo[], Session[], ConversationTray][] = [
+      ["narrow summaries on restart before sessions load", summaries.map(taskSummaryToTodo), [], hubTray],
+      ["narrow summaries with only the 1 active Agent linked", withLinkedAgents(enrichDomainTaskRows(summaries, new Map()), activeSession), activeSession, hubTray],
+      ["enriched user_check details with released Agents", withLinkedAgents(enrichDomainTaskRows(summaries, enrichedDetails), activeSession), activeSession, hubTray],
+      ["stale hub tray still listing user_check rows", withLinkedAgents(enrichDomainTaskRows(summaries, new Map()), activeSession), activeSession, staleHubTray],
+    ];
+
+    for (const [label, rows, liveSessions, tray] of scenarios) {
+      const rowsWithPlan = rows.map((row) => ({ ...row, plan_id: row.plan_id ?? "plan_dir" }));
+      const liveLookup = makeSessionLookup(liveSessions);
+      const own = assistantEntries({
+        conversation: DIR, main: MAIN, todos: rowsWithPlan, sessions: liveSessions,
+        interactions: [], plans: oldPlan, feed: [], cards, lookup: liveLookup, now: NOW,
+      });
+      const drawn = withTrayRunning(own, tray);
+      expect(drawn.running, label).toBe(1);
+      expect(drawn.entries.running.map((item) => item.key), label).toEqual(["task:t_dir_work"]);
+      expect(drawn.entries.shelved, label).toEqual([]);
+      expect(drawn.entries.verify.map((item) => item.todo.id).sort(), label).toEqual(checks.map((row) => row.id));
+
+      const parts = partitionRunningDetails({
+        running: drawn.entries.running, shelved: drawn.entries.shelved, roots: drawn.entries.runningRoots,
+        todos: rowsWithPlan, sessions: liveSessions, lookup: liveLookup, plans: oldPlan, now: NOW,
+      });
+      expect(parts.working.map((item) => item.key), label).toEqual(["task:t_dir_work"]);
+      expect(parts.queued, label).toEqual([]);
+      expect(parts.notStarted, label).toEqual([]);
+      expect(parts.shelved, label).toEqual([]);
+
+      const sidebar = computeConversationSubtaskStatuses({
+        todos: rowsWithPlan, sessions: liveSessions, plans: oldPlan,
+        knownConversationIds: new Set([DIR]), mainId: MAIN, lookup: liveLookup, now: NOW,
+      }).get(DIR);
+      expect(sidebar?.starting ?? 0, label).toBe(0);
+      expect(sidebar?.userCheck, label).toBe(4);
+      if (liveSessions.length) expect(sidebar?.running, label).toBe(1);
+
+      for (const row of rowsWithPlan) {
+        const status = todoStatus(row, liveLookup);
+        const lead = row.id === "t_dir_work" ? liveSessions[0] : undefined;
+        expect(beingStarted(row, oldPlan), `${label}:${row.id}`).toBe(false);
+        const key = agentRowKey({ live: false, status, lead, todo: true, starting: beingStarted(row, oldPlan) });
+        expect(key, `${label}:${row.id}`).not.toBe("starting");
+        if (row.id === "t_dir_work") expect(key, `${label}:${row.id}`).toBe("working");
+        else expect(key, `${label}:${row.id}`).toBe("stopped");
+      }
+    }
+  });
 });
 
 describe("what a summary cannot say", () => {
@@ -464,5 +550,178 @@ describe("subtasks once the summary says whose they are (part_of, #39029)", () =
     for (const id of ["t_goal", "t_piece", "t_held", "t_held_piece"]) expect([id, placement(narrowTrays, id)]).toEqual([id, placement(wideTrays, id)]);
     expect(placement(narrowTrays, "t_held_piece")).toBe("parked");
     expect([...narrowTrays.runningRoots]).toEqual([...wideTrays.runningRoots]);
+  });
+});
+
+describe("In progress tray count and row parity when sessions spill past the 50-row summary window", () => {
+  it("keeps badge 6 aligned with 6 counted rows without duplicating off-page task Agents or folded child sessions", () => {
+    const workingSummaries = [1, 2, 3, 4, 5].map((n) =>
+      narrow(`t_work_${n}`, { phase: "working", working: { reason: "running" }, effective_direction_id: undefined }),
+    );
+    const openStopped = narrow("t_open_idle", {
+      phase: "idle", idle: { reason: "stopped", since: at(25) }, seen_at: at(10), effective_direction_id: undefined,
+    });
+    const reviewing = narrow("t_reviewing", {
+      phase: "working", working: { reason: "reviewing", since: at(8) }, effective_direction_id: undefined,
+    });
+    const verify = narrow("t_verify", {
+      phase: "pending_review", ask_pending: true, quiet: true, effective_direction_id: undefined,
+    });
+    const shelved = narrow("t_shelved", {
+      phase: "idle", idle: { reason: "stopped", since: at(60 * 72) }, seen_at: at(60 * 70),
+      created_at: at(60 * 80), updated_at: at(60 * 72), effective_direction_id: undefined,
+    });
+    const unstarted = [1, 2].map((n) =>
+      narrow(`t_unstarted_${n}`, { phase: "idle", idle: { reason: "not_started" }, effective_direction_id: undefined }),
+    );
+    const allSummaries = [...workingSummaries, openStopped, reviewing, verify, shelved, ...unstarted];
+    const startedPlans: Record<string, TaskPlan> = {
+      plan_batch: {
+        id: "plan_batch",
+        conversation: MAIN,
+        state: "started",
+        tasks: [...workingSummaries, openStopped, reviewing, verify].map((row) => ({
+          title: row.id, prompt: "", machine: "mac", cwd: "/work", todo_id: row.id,
+        })),
+      },
+    };
+
+    // Unfiltered 50-row sessionSummaries is full of assistant chats plus folded child/sidecar sessions whose primary
+    // task Agents fell out into agentSummaries and taskRows.
+    const assistantChats = Array.from({ length: 45 }, (_, i) =>
+      session(`c_chat_${i}`, undefined, { assistant: true, state: "idle", status: "idle" }),
+    );
+    const childSidecars = [1, 2, 3, 4, 5].map((n) =>
+      session(`s_child_${n}`, undefined, {
+        state: "working", status: "working", folded_under: `s_work_${n}`, is_subagent: false,
+      }),
+    );
+    const sessionSummaries = [...assistantChats, ...childSidecars];
+    const primaryAgents = [1, 2, 3, 4, 5].map((n) =>
+      session(`s_work_${n}`, `t_work_${n}`, {
+        state: "working", status: "working", running_subagents: 1, waiting: true,
+      }),
+    );
+    const agentSummaries = primaryAgents.slice(0, 3);
+    const taskRows = Object.fromEntries([
+      ...primaryAgents.slice(3).map((s) => [JSON.stringify([s.machine_id, s.session_id]), s]),
+      [JSON.stringify(["mac", "s_open_idle"]), session("s_open_idle", "t_open_idle")],
+      [JSON.stringify(["mac", "s_reviewing"]), session("s_reviewing", "t_reviewing", { state: "unread" })],
+      [JSON.stringify(["mac", "s_verify"]), session("s_verify", "t_verify")],
+      [JSON.stringify(["mac", "s_shelved"]), session("s_shelved", "t_shelved", { updated_at: at(60 * 72) })],
+    ]);
+
+    const stateSlice = {
+      features: ["sessions_list"],
+      sessions: {},
+      sessionSummaries,
+      agentSummaries,
+      taskRows,
+    };
+    const mergedSessions = assistantSessionRows(stateSlice);
+    const storeLookup = taskSessionLookup(stateSlice);
+    const todos = withLinkedAgents(enrichDomainTaskRows(allSummaries, new Map()), mergedSessions);
+
+    // Even if a caller passes only the 50-row unfiltered slice, dockAgents folds child sessions under linked task Agents.
+    expect(dockAgents(sessionSummaries, todos, MAIN, MAIN)).toEqual([]);
+    expect(dockAgents(mergedSessions, todos, MAIN, MAIN)).toEqual([]);
+
+    const feed: FeedItem[] = allSummaries.map((row, idx) => ({
+      id: `f_${idx}`, conversation: MAIN, at: row.updated_at, kind: "task", ref: row.id,
+    }));
+    const own = assistantEntries({
+      conversation: MAIN, main: MAIN, todos, sessions: mergedSessions,
+      interactions: [], plans: startedPlans, feed, lookup: storeLookup, now: NOW,
+    });
+    const hubTray = {
+      epoch: "e1", rev: 4, as_of: 0,
+      entries: {
+        running: {
+          n: 6,
+          rows: [
+            ...workingSummaries.map((r) => ({ key: `task:${r.id}` })),
+            { key: "task:t_open_idle" },
+            ...unstarted.map((r) => ({ key: `task:${r.id}`, uncounted: true })),
+          ],
+          shelved: [{ key: "task:t_shelved", uncounted: true }],
+        },
+      },
+    } as unknown as ConversationTray;
+
+    const drawn = withTrayRunning(own, hubTray);
+    expect(drawn.running).toBe(6);
+    expect(drawn.entries.running.filter((item) => item.kind === "agent")).toEqual([]);
+    expect(drawn.entries.review.map((item) => item.key)).toEqual(["task:t_reviewing"]);
+    expect(drawn.entries.verify.map((item) => item.key)).toEqual(["task:t_verify"]);
+
+    const parts = partitionRunningDetails({
+      running: drawn.entries.running, shelved: drawn.entries.shelved, roots: drawn.entries.runningRoots,
+      todos, sessions: mergedSessions, lookup: storeLookup, plans: startedPlans, now: NOW,
+    });
+    expect(parts.working.map((item) => item.key)).toEqual([
+      "task:t_work_1", "task:t_work_2", "task:t_work_3", "task:t_work_4", "task:t_work_5", "task:t_open_idle",
+    ]);
+    expect(parts.queued).toEqual([]);
+    expect(parts.notStarted.map((item) => item.todo.id)).toEqual(["t_unstarted_1", "t_unstarted_2"]);
+    expect(parts.shelved.map((item) => item.todo.id)).toEqual(["t_shelved"]);
+
+    for (const row of todos) {
+      const status = todoStatus(row, storeLookup);
+      expect(
+        agentRowKey({ live: false, status, lead: storeLookup("mac", `s_${row.id.slice(2)}`), todo: true, starting: beingStarted(row, startedPlans) }),
+        row.id,
+      ).not.toBe("starting");
+    }
+  });
+
+  it("retains manual Agents in agentSummaries and preserves off-page task checklists and blocked-on-agent waits", () => {
+    const manualOld = session("s_manual", undefined, { state: "working", status: "working", rev: 1, updated_at: at(12) });
+    const manualNew = session("s_manual", undefined, { state: "working", status: "working", rev: 3, updated_at: at(2) });
+    const blockedAgent = session("s_blocked", "t_blocked", {
+      state: "idle", status: "idle", waiting: true,
+      work: { phase: "blocked", on: "agent", line: "Waiting on helper" },
+      plan: { done: 1, total: 2, current: "Verify schema", items: [{ text: "Inspect rows", status: "done" }, { text: "Verify schema", status: "in_progress" }] },
+    });
+    const stateSlice = {
+      features: ["sessions_list"],
+      sessions: {},
+      sessionSummaries: [manualOld],
+      agentSummaries: [manualNew],
+      taskRows: { [JSON.stringify(["mac", "s_blocked"])]: blockedAgent },
+    };
+    const mergedSessions = assistantSessionRows(stateSlice);
+    expect(mergedSessions.filter((s) => s.session_id === "s_manual").map((s) => s.rev)).toEqual([3]);
+
+    const storeLookup = taskSessionLookup(stateSlice);
+    const blockedTask = withLinkedAgents(
+      [taskSummaryToTodo(narrow("t_blocked", { phase: "waiting", effective_direction_id: undefined }))],
+      mergedSessions,
+    )[0];
+    const feed: FeedItem[] = [{ id: "f_b", conversation: MAIN, at: at(20), kind: "task", ref: "t_blocked" }];
+    const own = assistantEntries({
+      conversation: MAIN, main: MAIN, todos: [blockedTask], sessions: mergedSessions,
+      interactions: [], plans: {}, feed, lookup: storeLookup, now: NOW,
+    });
+    const hubTray = {
+      epoch: "e1", rev: 2, as_of: 0,
+      entries: { running: { n: 2, rows: [{ key: "task:t_blocked" }, { key: "agent:mac/s_manual" }] } },
+    } as unknown as ConversationTray;
+    const drawn = withTrayRunning(own, hubTray);
+    expect(drawn.running).toBe(2);
+    expect(drawn.entries.running.map((item) => item.key)).toEqual(["task:t_blocked", "agent:mac/s_manual"]);
+
+    const parts = partitionRunningDetails({
+      running: drawn.entries.running, todos: [blockedTask], sessions: mergedSessions, lookup: storeLookup, now: NOW,
+    });
+    expect(parts.queued).toEqual([]);
+    expect(parts.working.map((item) => item.key)).toEqual(["task:t_blocked", "agent:mac/s_manual"]);
+
+    const steps = buildRowSteps({
+      running: drawn.entries.running, todos: [blockedTask], sessions: mergedSessions, lookup: storeLookup, now: NOW,
+    });
+    expect(steps.get("t_blocked")?.planItems).toEqual([
+      { text: "Inspect rows", status: "done" },
+      { text: "Verify schema", status: "in_progress" },
+    ]);
   });
 });
