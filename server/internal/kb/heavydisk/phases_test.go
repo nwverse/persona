@@ -132,7 +132,7 @@ func TestAcquireRechecksCancellationAfterLocalContention(t *testing.T) {
 	}
 }
 
-func TestResumeHonorsCancellationWithAnExistingClaim(t *testing.T) {
+func TestCanceledResumePreservesExistingClaimAndCannotReacquire(t *testing.T) {
 	ctx, l := phaseFixture(t)
 	s, err := l.Begin(ctx)
 	if err != nil {
@@ -141,8 +141,8 @@ func TestResumeHonorsCancellationWithAnExistingClaim(t *testing.T) {
 	defer s.End()
 	parent, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := s.Resume(parent); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Resume(canceled) = %v", err)
+	if err := s.Resume(parent); err != nil {
+		t.Fatalf("Resume of an existing claim = %v", err)
 	}
 	// Cancellation must not unlock underneath an admitted writer.
 	if !s.Held() {
@@ -151,5 +151,8 @@ func TestResumeHonorsCancellationWithAnExistingClaim(t *testing.T) {
 	s.End()
 	if holders(l) != 0 {
 		t.Fatal("ending the canceled writer leaked a claim")
+	}
+	if err := s.Resume(parent); !errors.Is(err, context.Canceled) || s.Held() {
+		t.Fatalf("canceled reacquisition = %v, held=%v", err, s.Held())
 	}
 }

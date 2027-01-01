@@ -148,9 +148,6 @@ func (s *Session) Resume(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if s.h != nil {
 		return nil
 	}
