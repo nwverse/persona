@@ -28,6 +28,7 @@ type relayHub struct {
 	relayMu   sync.Mutex
 	items     []proto.Item
 	execution string
+	probes    int    // times the node was asked whether the turn still runs, since the last list
 	dones     int    // finished pushes
 	shown     string // the conversation's status in the last list the manager told
 }
@@ -41,6 +42,9 @@ func (h *relayHub) Hello(ctx context.Context) (assistant.Hello, error) {
 func (h *relayHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
 	h.relayMu.Lock()
 	items, execution := h.items, h.execution
+	if call.Method == "assistant.execution" {
+		h.probes++
+	}
 	h.relayMu.Unlock()
 	switch call.Method {
 	case "assistant.execution":
@@ -138,6 +142,10 @@ func TestSameProcessRelayIsContinuedFromTheSessionList(t *testing.T) {
 	type node struct {
 		list      func(change func(*proto.Session)) // lists the working row with a change
 		reconnect func()
+		judged    func() // waits until the manager has judged the last list's stop
+	}
+	killed := func(s *proto.Session) {
+		s.TurnError, s.TurnErrorKind = "agy acp exited (SIGTERM)", proto.TurnErrorStopped
 	}
 	restarted := func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{StopCause: proto.StopRestart} }
 	working := func(*proto.Session) {}
@@ -157,7 +165,7 @@ func TestSameProcessRelayIsContinuedFromTheSessionList(t *testing.T) {
 				n.reconnect()
 				n.list(func(s *proto.Session) {
 					s.Status, s.Rev = proto.StatusIdle, 2
-					s.TurnError, s.TurnErrorKind = "agy acp exited (SIGTERM)", proto.TurnErrorStopped
+					killed(s)
 				})
 			}},
 		{name: "the node still loads its state", execution: proto.ExecutionUnknown, loaded: proto.ExecutionStopped, want: db.TurnResuming, sends: 1,
@@ -170,6 +178,46 @@ func TestSameProcessRelayIsContinuedFromTheSessionList(t *testing.T) {
 			drive: func(n node) {
 				n.list(working)
 				n.list(func(s *proto.Session) { s.Status, s.Rev = proto.StatusInterrupted, 2; restarted(s) })
+			}},
+		{name: "interrupted, the worker kill listed late", execution: proto.ExecutionStopped, want: db.TurnResuming, sends: 1,
+			drive: func(n node) {
+				stop := func(s *proto.Session) { s.Status, s.Rev = proto.StatusInterrupted, 2 }
+				n.list(working)
+				n.list(func(s *proto.Session) { stop(s) })
+				n.judged()
+				n.list(func(s *proto.Session) { stop(s); killed(s) })
+			}},
+		{name: "interrupted, the kill classified late", execution: proto.ExecutionStopped, want: db.TurnResuming, sends: 1,
+			drive: func(n node) {
+				stop := func(s *proto.Session) { s.Status, s.Rev = proto.StatusInterrupted, 2 }
+				n.list(working)
+				n.list(func(s *proto.Session) { stop(s); killed(s); s.TurnErrorKind = proto.TurnErrorTransient })
+				n.judged()
+				n.list(func(s *proto.Session) { stop(s); killed(s) })
+			}},
+		{name: "interrupted, the restart listed late", execution: proto.ExecutionStopped, want: db.TurnResuming, sends: 1,
+			drive: func(n node) {
+				stop := func(s *proto.Session) { s.Status, s.Rev = proto.StatusInterrupted, 2 }
+				n.list(working)
+				n.list(func(s *proto.Session) { stop(s) })
+				n.judged()
+				n.list(func(s *proto.Session) { stop(s); restarted(s) })
+			}},
+		{name: "idle after offline, the kill classified late", execution: proto.ExecutionStopped, want: db.TurnResuming, sends: 1,
+			drive: func(n node) {
+				stop := func(s *proto.Session) { s.Status, s.Rev = proto.StatusIdle, 2; killed(s) }
+				n.list(working)
+				n.list(func(s *proto.Session) { s.Status, s.Rev = proto.StatusOffline, 2 })
+				n.list(func(s *proto.Session) { stop(s); s.TurnErrorKind = proto.TurnErrorTransient })
+				n.judged()
+				n.list(stop)
+			}},
+		{name: "interrupted, listed again without evidence", execution: proto.ExecutionStopped, want: db.TurnPending,
+			drive: func(n node) {
+				n.list(working)
+				n.list(func(s *proto.Session) { s.Status, s.Rev = proto.StatusInterrupted, 2 })
+				n.judged()
+				n.list(func(s *proto.Session) { s.Status, s.Rev = proto.StatusInterrupted, 2 })
 			}},
 		{name: "offline, then idle", execution: proto.ExecutionStopped, want: db.TurnResuming, sends: 1,
 			extra: []proto.Item{{ID: "sr#0", Seq: 13, Role: "system", Kind: proto.KindNotice, Text: notice}},
@@ -264,11 +312,21 @@ func TestSameProcessRelayIsContinuedFromTheSessionList(t *testing.T) {
 					box.mu.Lock()
 					box.rows = []proto.Session{row}
 					box.mu.Unlock()
+					hub.relayMu.Lock()
+					hub.probes = 0
+					hub.relayMu.Unlock()
 					svc.NodeEvent("box", "sessions.changed", json.RawMessage(`{}`))
 					wait("the list is taken", func() bool { // a later list would replace one still waiting
 						hub.relayMu.Lock()
 						defer hub.relayMu.Unlock()
 						return hub.shown == row.Status
+					})
+				},
+				judged: func() {
+					wait("the stop is judged", func() bool { // its row is read before the probe
+						hub.relayMu.Lock()
+						defer hub.relayMu.Unlock()
+						return hub.probes > 0
 					})
 				},
 				reconnect: func() {

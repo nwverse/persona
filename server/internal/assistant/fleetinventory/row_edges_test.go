@@ -18,16 +18,19 @@ func TestStopsPastTurnEndAreChangesOfTheRow(t *testing.T) {
 	}
 	failed := func(s *proto.Session) { s.TurnError = "agy acp exited (SIGTERM)" }
 	restarted := func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{StopCause: proto.StopRestart} }
+	said := func(kind string) func(*proto.Session) { return func(s *proto.Session) { s.TurnErrorKind = kind } }
+	blamed := func(s *proto.Session) { s.FailureReason = "runtime_failed" }
 	later := func(s *proto.Session) { s.UpdatedAt = now.Add(time.Second) }
 	deleted := func(s *proto.Session) { s.SetDeleted(true) }
 	nobody := func(*proto.Session) bool { return false }
-	for _, tc := range []struct {
+	type listing struct {
 		name        string
 		was, is     *proto.Session // was nil: listed for the first time
 		reconnected bool
 		isAssistant func(*proto.Session) bool
 		want        bool
-	}{
+	}
+	listings := []listing{
 		{name: "working to interrupted", was: row(proto.StatusWorking, 1), is: row(proto.StatusInterrupted, 2), want: true},
 		{name: "interrupted, a later revision", was: row(proto.StatusInterrupted, 1), is: row(proto.StatusInterrupted, 2), want: true},
 		{name: "offline to idle", was: row(proto.StatusOffline, 1), is: row(proto.StatusIdle, 1), want: true},
@@ -35,9 +38,8 @@ func TestStopsPastTurnEndAreChangesOfTheRow(t *testing.T) {
 		{name: "unknown to idle", was: row(proto.StatusUnknown, 1), is: row(proto.StatusIdle, 1), want: true},
 		{name: "idle on a new connection", was: row(proto.StatusIdle, 1), is: row(proto.StatusIdle, 1), reconnected: true, want: true},
 		{name: "idle, a later revision", was: row(proto.StatusIdle, 1), is: row(proto.StatusIdle, 2), want: true},
-		{name: "idle, updated later", was: row(proto.StatusIdle, 1), is: row(proto.StatusIdle, 1, later), want: true},
-		{name: "idle, a new error", was: row(proto.StatusIdle, 1), is: row(proto.StatusIdle, 1, failed), want: true},
 		{name: "first listed with an error", is: row(proto.StatusIdle, 1, failed), want: true},
+		{name: "first listed with only a kind of error", is: row(proto.StatusIdle, 1, said(proto.TurnErrorStopped)), want: true},
 		{name: "first listed after a restart", is: row(proto.StatusIdle, 1, restarted), want: true},
 		{name: "first listed idle", is: row(proto.StatusIdle, 1)},
 		{name: "working to idle has its own path", was: row(proto.StatusWorking, 1), is: row(proto.StatusIdle, 2)},
@@ -49,7 +51,23 @@ func TestStopsPastTurnEndAreChangesOfTheRow(t *testing.T) {
 		{name: "not an assistant's", was: row(proto.StatusOffline, 1), is: row(proto.StatusIdle, 1, func(s *proto.Session) { s.Assistant = false })},
 		{name: "an assistant's by its directory", was: row(proto.StatusOffline, 1), is: row(proto.StatusIdle, 1, func(s *proto.Session) { s.Assistant = false }),
 			isAssistant: func(*proto.Session) bool { return true }, want: true},
-	} {
+	}
+	// A node can learn how a turn stopped after it listed the stop, and then nothing else of the row changes.
+	for _, status := range []string{proto.StatusInterrupted, proto.StatusIdle, proto.StatusDone} {
+		listings = append(listings,
+			listing{name: status + ", updated later", was: row(status, 1), is: row(status, 1, later), want: true},
+			listing{name: status + ", a late error", was: row(status, 1), is: row(status, 1, failed), want: true},
+			listing{name: status + ", a late error and kind", was: row(status, 1), is: row(status, 1, failed, said(proto.TurnErrorStopped)), want: true},
+			listing{name: status + ", a late kind alone", was: row(status, 1), is: row(status, 1, said(proto.TurnErrorStopped)), want: true},
+			listing{name: status + ", the same error of another kind", was: row(status, 1, failed, said(proto.TurnErrorTransient)),
+				is: row(status, 1, failed, said(proto.TurnErrorStopped)), want: true},
+			listing{name: status + ", a late stop cause", was: row(status, 1), is: row(status, 1, restarted), want: true},
+			listing{name: status + ", no longer a failure", was: row(status, 1, blamed), is: row(status, 1), want: true},
+			listing{name: status + ", the same evidence", was: row(status, 1, failed, said(proto.TurnErrorStopped), restarted),
+				is: row(status, 1, failed, said(proto.TurnErrorStopped), restarted)},
+		)
+	}
+	for _, tc := range listings {
 		t.Run(tc.name, func(t *testing.T) {
 			var l SessionList
 			observe := func(s *proto.Session, reconnected bool) (Observation, []proto.Session) {

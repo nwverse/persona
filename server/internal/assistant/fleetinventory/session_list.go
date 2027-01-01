@@ -60,7 +60,7 @@ type PriorTurn struct {
 	lastText                      string
 	updatedAt                     time.Time
 	capacityTurn                  models.SessionTurnOutcome
-	turnError                     string
+	stop                          stopEvidence
 
 	workingBeforeUnknown, reconnectedBeforeUnknown, lateRecovery bool
 	launcher, lastNonPlanMode                                    string
@@ -184,7 +184,7 @@ func Observe(machine string, rows []proto.Session, conn time.Time, unsure []prot
 			capacityTurn:    models.SessionTurnOutcomeOf(sess),
 			lastText:        sess.LastText,
 			updatedAt:       sess.UpdatedAt,
-			turnError:       sess.TurnError,
+			stop:            stopEvidenceOf(sess),
 			launcher:        sess.Launcher,
 			lastNonPlanMode: lastNonPlan,
 			readOnly:        ro,
