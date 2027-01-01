@@ -47,7 +47,7 @@ export function startRemote(): () => void {
   // Two tones, so one of them stands out on any background: the theme's accent, edged with the page's opposite.
   style.textContent = `
 [data-remote-ring]{position:fixed;left:0;top:0;z-index:2147483647;pointer-events:none;box-sizing:border-box;border-radius:10px;transition:none!important;
-border:3px solid var(--accent);box-shadow:0 0 0 2px var(--surface,#fff),0 0 0 3px var(--ink,#000),0 0 14px 2px color-mix(in srgb,var(--accent) 45%,transparent)}
+border:3px solid var(--accent);box-shadow:0 0 0 2px var(--surface),0 0 0 3px var(--ink),0 0 14px 2px color-mix(in srgb,var(--accent) 45%,transparent)}
 [data-remote-ring=typing]{border-style:dashed}
 [data-remote-ring=unsure]{border-style:dotted}
 html[data-remote-on] :focus-visible{outline-color:transparent!important}
