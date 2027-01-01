@@ -74,6 +74,16 @@ function inRound(item: FeedItem, line: QuietRound, settlement: BackgroundActivit
   // A server locked_outside verdict never enters any background group (docs/protocol/protocol.md).
   if (item.timeline?.eligibility === "locked_outside") return false;
   if (item.kind === "routed" && item.body?.relay === "answer") return false;
+  // Interrupted, still-running, or owner-referenced routed receipts stay fail-visible on the main timeline even when
+  // no server verdict has arrived yet.
+  if (item.kind === "routed" && (
+    item.body?.interrupted === true
+    || item.body?.still_running === true
+    || item.body?.owner_quoted === true
+    || item.body?.owner_subscribed === true
+    || item.body?.owner_referenced === true
+    || Boolean(item.body?.owner_reference)
+  )) return false;
   // A task card may move only after its live to-do/plan proves terminal settlement. Running, waiting, failed,
   // interrupted or unknown cards stay on the main timeline even when their timestamp falls inside this round (#37329).
   if (item.kind === "task" && !isSettledDispatchedFeed(item, settlement.plans, settlement.todos)) return false;
@@ -88,7 +98,7 @@ function inRound(item: FeedItem, line: QuietRound, settlement: BackgroundActivit
     } else if (item.kind === "task") {
       if (!settlement.foldClasses.has("settled_dispatch")) return false;
     } else if (item.kind === "routed") {
-      const classId = isInboxAutoForwardFeed(item) ? "inbox_auto_forward" : "settled_dispatch";
+      const classId = isInboxAutoForwardFeed(item) ? "inbox_auto_forward" : "supervision";
       if (!settlement.foldClasses.has(classId)) return false;
     } else if (item.kind === "answered") {
       if (!settlement.foldClasses.has("answered_receipt")) return false;

@@ -308,4 +308,34 @@ describe("Background activity projection", () => {
     expect(split.activity[0].feed).toEqual([]);
     expect(split.timelineFeed.map((item) => item.id)).toEqual(["f-user-routed", "f-interrupted", "f-settled-task"]);
   });
+
+  it("maps unverdicted automated assistant routed receipts to supervision while keeping interrupted/still_running/owner_referenced receipts outside", () => {
+    const lines = chatLines([input, finish, receipt, answer, next], {
+      main: true, background: true, pushGrading: true, foldClasses: new Set(["supervision"]),
+    });
+    const autoRouted: FeedItem = {
+      ...feed("f-auto-routed", "routed", 3),
+      body: { from: "assistant", text: "[Persona PR Event — automated hub notification, not a user instruction]" },
+    };
+    const interrupted: FeedItem = {
+      ...feed("f-interrupted", "routed", 3),
+      body: { from: "assistant", interrupted: true, text: "Stopped and sent" },
+    };
+    const stillRunning: FeedItem = {
+      ...feed("f-running", "routed", 3),
+      body: { from: "assistant", still_running: true, text: "Still running" },
+    };
+    const ownerRef: FeedItem = {
+      ...feed("f-owner", "routed", 3),
+      body: { from: "assistant", owner_referenced: true, text: "Owner ref" },
+    };
+    const split = splitBackgroundActivity(lines, [autoRouted, interrupted, stillRunning, ownerRef], undefined, {
+      foldClasses: new Set(["supervision"]),
+      insideFeedIds: new Set(),
+      timelineVerdictIds: new Set(),
+    });
+    expect(split.activity).toHaveLength(1);
+    expect(split.activity[0].feed.map((item) => item.id)).toEqual(["f-auto-routed"]);
+    expect(split.timelineFeed.map((item) => item.id)).toEqual(["f-interrupted", "f-running", "f-owner"]);
+  });
 });

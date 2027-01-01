@@ -271,11 +271,25 @@ export function isInboxAutoForward(item: FeedItem): boolean {
   return isInboxAutoForwardFeed(item);
 }
 
+/** Whether an assistant-authored `routed` feed item carries a fail-visible body lock flag (interrupted, still_running,
+ *  or owner provenance) so unverdicted fallback coalescing never hides an alert or owner-referenced receipt. */
+function hasLockedRoutedBody(item: FeedItem): boolean {
+  const body = item.body;
+  if (!body) return false;
+  return body.interrupted === true
+    || body.still_running === true
+    || body.owner_quoted === true
+    || body.owner_subscribed === true
+    || body.owner_referenced === true
+    || Boolean(body.owner_reference);
+}
+
 /** Whether a feed item is an automated background routing/auto-forward receipt eligible to coalesce into an inline
  *  background fold group. Strictly excludes user-authored routed messages, owner answer relays (`relay === "answer"`),
- *  failed/fallback/unconfirmed Inbox delivery audits, and non-routed cards (plans, tasks, decisions, notices, errors). */
+ *  interrupted/still-running/owner-referenced receipts, failed/fallback/unconfirmed Inbox delivery audits, and
+ *  non-routed cards (plans, tasks, decisions, notices, errors). */
 export function isAutomatedBackgroundFeed(item: FeedItem): boolean {
-  if (!sentByPersona(item) || item.body?.relay === "answer") return false;
+  if (!sentByPersona(item) || item.body?.relay === "answer" || hasLockedRoutedBody(item)) return false;
   if (isInboxAutoForwardFeed(item) && !isConfirmedInboxAutoForward(item)) return false;
   return true;
 }
@@ -313,7 +327,7 @@ function isSourceCoalescedFeedDisplay(
   if (opts.foldClasses !== undefined) {
     if (insideBody) return true;
     if (!isAutomatedBackgroundFeed(item)) return false;
-    const classId = isInboxAutoForward(item) ? "inbox_auto_forward" : "settled_dispatch";
+    const classId = isInboxAutoForward(item) ? "inbox_auto_forward" : "supervision";
     return opts.foldClasses.has(classId);
   }
   return isAutomatedBackgroundFeed(item) || insideBody;
