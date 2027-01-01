@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,9 +25,7 @@ func TestConversationModelSourceRoles(t *testing.T) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos["todo_123"] = &Todo{ID: "todo_123", Agents: []TodoAgent{{MachineID: "server", SessionID: "worker", LinkedAt: time.Now()}}}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_123": &todobook.Todo{ID: "todo_123", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "worker", LinkedAt: time.Now()}}}})
 	for _, tc := range []struct {
 		id   string
 		want modelhttp.Source

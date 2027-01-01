@@ -6,6 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
@@ -30,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -39,13 +48,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
-	"math"
-	"slices"
-	"sort"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"time"
 )
 
 // archive is the owner of the archived conversations (conversation/archive). The root gives it its providers.
@@ -1292,18 +1294,18 @@ type taskConversationHost struct{ s *Service }
 
 func (h taskConversationHost) Lang(ctx context.Context) i18n.Lang { return h.s.lang(ctx) }
 func (h taskConversationHost) Load(ctx context.Context) error     { return h.s.ensureTodosLoaded(ctx) }
-func taskConversationLinks(task Todo) []db.TodoAgentRow {
+func taskConversationLinks(task todobook.Todo) []db.TodoAgentRow {
 	links := make([]db.TodoAgentRow, 0, len(task.Agents))
 	for _, a := range task.Agents {
 		links = append(links, db.TodoAgentRow{MachineID: a.MachineID, SessionID: a.SessionID, Via: a.Via, DismissedAt: a.DismissedAt})
 	}
 	return links
 }
-func taskConversationRead(task Todo) taskapp.ConversationTask {
+func taskConversationRead(task todobook.Todo) taskapp.ConversationTask {
 	return taskapp.RestoreConversationTask(db.TodoRow{ID: task.ID, Title: task.Title, Notes: task.Notes, Origin: task.Origin}, taskConversationLinks(task), task.Supervision != nil, task.DoneAt != nil || task.CancelledAt != nil)
 }
 func (h taskConversationHost) Find(id string) (taskapp.ConversationTask, bool) {
-	task, exists := h.s.todoNow(id)
+	task, exists := h.s.book().Now(id)
 	return taskConversationRead(task), exists
 }
 func (h taskConversationHost) Insert(ctx context.Context, id, request string, session proto.Session) (taskapp.ConversationTask, error) {
@@ -1313,7 +1315,7 @@ func (h taskConversationHost) Insert(ctx context.Context, id, request string, se
 	return taskConversationRead(task), err
 }
 func (h taskConversationHost) Link(ctx context.Context, id string, session proto.Session) error {
-	task, _ := h.s.todoNow(id)
+	task, _ := h.s.book().Now(id)
 	return h.s.linkTodoAgentMembership(ctx, id, session.MachineID, session.SessionID, task.Title, session.Cwd, session.Agent, "", "manual", taskapp.ConversationVia, todoAgentLinkMode{started: true})
 }
 func (h taskConversationHost) Supervisor(ctx context.Context, session proto.Session) string {
@@ -1356,23 +1358,17 @@ func (h taskConversationHost) Start(ctx context.Context, p StartParams, start fu
 	return h.s.startUserWith(ctx, p, start)
 }
 func (h taskConversationHost) Tasks() []taskapp.ConversationTask {
-	h.s.todos.mu.RLock()
-	defer h.s.todos.mu.RUnlock()
-	tasks := make([]taskapp.ConversationTask, 0)
-	for _, task := range h.s.todos.todos {
-		tasks = append(tasks, taskConversationRead(*task))
-	}
-	return tasks
+	return h.s.book().ConversationTasks()
 }
 func (h taskConversationHost) Root(ctx context.Context, session string) string {
 	return h.s.logicalSessionRoot(ctx, session)
 }
-func (s *Service) taskConversationOf(ctx context.Context, machine, session string) (Todo, bool, error) {
+func (s *Service) taskConversationOf(ctx context.Context, machine, session string) (todobook.Todo, bool, error) {
 	id, found, err := taskapp.ConversationOf(ctx, taskConversationHost{s}, machine, session)
-	task, _ := s.todoNow(id)
+	task, _ := s.book().Now(id)
 	return task, found, err
 }
-func taskConversationBinding(task Todo) (SessionRef, bool) {
+func taskConversationBinding(task todobook.Todo) (SessionRef, bool) {
 	return taskapp.ConversationBinding(task.ID, taskConversationLinks(task))
 }
 
@@ -1582,16 +1578,5 @@ func (s *Service) availWorkEvents(ctx context.Context, since time.Time) ([]db.Wo
 
 // availOpenTasks is how many tasks are open now; -1 when the to-dos are not loaded.
 func (s *Service) availOpenTasks() int {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	if !s.todos.loaded {
-		return -1
-	}
-	n := 0
-	for _, t := range s.todos.todos {
-		if t != nil && t.DoneAt == nil && !t.Cancelled() {
-			n++
-		}
-	}
-	return n
+	return s.book().AvailableOpenCount()
 }

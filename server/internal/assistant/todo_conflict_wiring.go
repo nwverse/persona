@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/conflict"
 	"github.com/nwverse/persona/server/internal/db"
@@ -55,7 +56,7 @@ func (s *Service) signalPlannedWriteConflicts(ctx context.Context, p *TaskPlan) 
 		if task.planID != p.ID {
 			continue
 		}
-		if t, ok := s.todoNow(task.scope.TodoID); ok && t.DoneAt == nil && !t.Cancelled() {
+		if t, ok := s.book().Now(task.scope.TodoID); ok && t.DoneAt == nil && !t.Cancelled() {
 			wake := &supervisequeue.WriteConflictWake{PeerTodo: peer.scope.TodoID, PlanID: task.planID, PeerPlanID: peer.planID}
 			s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigWriteConflict, Key: wake.Key(), WriteConflict: wake,
 				To: s.todoReadySupervisor(ctx, cfg, t)})
@@ -124,7 +125,7 @@ func (s *Service) readOpenWriteScopes(ctx context.Context) (map[string]plannedWr
 				continue
 			}
 			seen[id] = true
-			todo, ok := s.todoNow(id)
+			todo, ok := s.book().Now(id)
 			if !ok || todo.DoneAt != nil || todo.Cancelled() || todo.StartError != "" {
 				continue
 			}
@@ -140,7 +141,7 @@ func (s *Service) readOpenWriteScopes(ctx context.Context) (map[string]plannedWr
 	return open, nil
 }
 
-func (s *Service) currentWriteAssignment(ctx context.Context, todo Todo, history func(context.Context) ([]*TaskPlan, error)) (plannedWriteAssignment, error) {
+func (s *Service) currentWriteAssignment(ctx context.Context, todo todobook.Todo, history func(context.Context) ([]*TaskPlan, error)) (plannedWriteAssignment, error) {
 	p, index, err := s.currentPlanAssignmentIn(ctx, todo, history)
 	if errors.Is(err, errTaskNotInPlan) {
 		return plannedWriteAssignment{}, nil
@@ -203,31 +204,31 @@ func (s *Service) planWriteScopeConflicts(ctx context.Context, planned []PlanTas
 
 // recheckWriteConflict reads the two exact execution bindings so a closed task, replacement plan, or changed workspace
 // cannot leave a stale advisory in the outbox. The saved declarations also let a restarted manager recheck a queued wake.
-func (s *Service) recheckWriteConflict(ctx context.Context, g supervisequeue.Signal) (conflict.PairConflict, Todo, error) {
+func (s *Service) recheckWriteConflict(ctx context.Context, g supervisequeue.Signal) (conflict.PairConflict, todobook.Todo, error) {
 	wake := g.WriteConflict
 	if wake == nil || g.Key != wake.Key() {
-		return conflict.PairConflict{}, Todo{}, nil
+		return conflict.PairConflict{}, todobook.Todo{}, nil
 	}
-	own, ownOpen := s.todoNow(g.Todo)
-	peer, peerOpen := s.todoNow(wake.PeerTodo)
+	own, ownOpen := s.book().Now(g.Todo)
+	peer, peerOpen := s.book().Now(wake.PeerTodo)
 	if !ownOpen || own.DoneAt != nil || own.Cancelled() || !peerOpen || peer.DoneAt != nil || peer.Cancelled() {
-		return conflict.PairConflict{}, Todo{}, nil
+		return conflict.PairConflict{}, todobook.Todo{}, nil
 	}
 	history := s.planHistoryOnce()
 	first, err := s.currentWriteAssignment(ctx, own, history)
 	if err != nil || first.planID != wake.PlanID {
-		return conflict.PairConflict{}, Todo{}, err
+		return conflict.PairConflict{}, todobook.Todo{}, err
 	}
 	second, err := s.currentWriteAssignment(ctx, peer, history)
 	if err != nil || second.planID != wake.PeerPlanID {
-		return conflict.PairConflict{}, Todo{}, err
+		return conflict.PairConflict{}, todobook.Todo{}, err
 	}
 	for _, pair := range conflict.Detect([]conflict.TaskScope{first.scope, second.scope}) {
 		if pair.Action == conflict.ActionSerialize {
 			return pair, peer, nil
 		}
 	}
-	return conflict.PairConflict{}, Todo{}, nil
+	return conflict.PairConflict{}, todobook.Todo{}, nil
 }
 
 func plannedTaskRepoKey(t PlanTask) string {

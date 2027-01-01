@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -112,11 +113,10 @@ func TestFeishuAgentDoneBlockedTaskStory(t *testing.T) {
 	if err := ft.s.linkTodoAgent(ctx, todo.ID, "mac", "s1", "Fix sign-in", "/code/app", "claude"); err != nil {
 		t.Fatal(err)
 	}
-	ft.s.todos.mu.Lock()
-	current := ft.s.todos.todos[todo.ID]
-	current.Brief = &briefs.TaskBrief{BriefRecord: briefs.BriefRecord{Goal: "Restore owner sign-in", Reason: "The release is waiting"}}
-	current.StateRevision = 12
-	ft.s.todos.mu.Unlock()
+	if _, err := ft.s.tbriefs.Create(ctx, ft.s, briefs.BriefRecord{Goal: "Restore owner sign-in", Reason: "The release is waiting"}, todo.ID); err != nil {
+		t.Fatal(err)
+	}
+	bookEditRow(ft.s, todo.ID, func(t *todobook.Todo) { t.StateRevision = 12 })
 	sess := agentSession()
 	sess.Work = &proto.WorkState{Phase: proto.WorkBlocked, Line: "Need the owner to approve access"}
 	head, text := donealert.In(i18n.En, sess, false, replyAsk(sess), interruptedSummary, turnrecovery.CleanWorkerProcessExit(sess))

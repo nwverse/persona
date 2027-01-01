@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -174,15 +175,15 @@ func (s *Service) visibleLedgerUserDecisions(ctx context.Context, machine, sessi
 	}
 	now := time.Now().UTC()
 	todosLoaded := false
-	lookupTodo := func(id string) (Todo, bool) {
+	lookupTodo := func(id string) (todobook.Todo, bool) {
 		if id == "" {
-			return Todo{}, false
+			return todobook.Todo{}, false
 		}
 		if !todosLoaded && s.todoDB() != nil {
 			todosLoaded = true
 			_ = s.ensureTodosLoaded(ctx)
 		}
-		return s.todoNow(id)
+		return s.book().Now(id)
 	}
 	var scoped []proto.AssistantEntry
 	for _, e := range raw {
@@ -190,7 +191,7 @@ func (s *Service) visibleLedgerUserDecisions(ctx context.Context, machine, sessi
 			continue
 		}
 		todoID := entryTodoID(e)
-		var todo Todo
+		var todo todobook.Todo
 		var hasTodo bool
 		if todoID != "" {
 			todo, hasTodo = lookupTodo(todoID)

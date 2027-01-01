@@ -6,11 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 // Existing Inbox and supervisor entry points keep these tests compilable when

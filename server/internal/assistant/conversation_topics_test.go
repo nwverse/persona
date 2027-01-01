@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -411,17 +412,14 @@ func TestConversationTopicsRecoveryOnlyNonMainSpaceAndIsolation(t *testing.T) {
 	s.noteConversationSpaces(ctx, []db.ConversationSpace{
 		{MachineID: "server", SessionID: "health-worker", Space: SpaceHealth},
 	})
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	s.todos.todos["todo-health"] = &Todo{
+	seedTodoMap(s, map[string]*todobook.Todo{"todo-health": &todobook.Todo{
 		ID:        "todo-health",
 		Title:     "Health routine",
 		Stage:     "develop",
 		UpdatedAt: now,
-		Agents:    []TodoAgent{{MachineID: "server", SessionID: "health-worker"}},
-	}
-	s.todos.activeBySession[[2]string{"server", "health-worker"}] = "todo-health"
-	s.todos.mu.Unlock()
+		Agents:    []todobook.TodoAgent{{MachineID: "server", SessionID: "health-worker"}},
+	}})
+	bookSetActiveSession(s, "server", "health-worker", "todo-health")
 
 	// Track with context=none must omit topics even on RecoveryOnly hooks.
 	s.trackReg.mu.Lock()

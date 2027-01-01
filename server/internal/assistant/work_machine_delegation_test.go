@@ -17,20 +17,26 @@ import (
 
 // tokenSyncWaiters holds the WaitGroup that tracks each Service's token reconcile loops, keyed by Service.
 var tokenSyncWaiters sync.Map // *Service -> *sync.WaitGroup
+
+// tokenSyncs keeps what each Service told its machines for the next book a fixture lays down.
+var tokenSyncs sync.Map // *Service -> *tokens.Sync
+
 // installTokenSyncWaiter re-wires token sync's goroutine launcher so every reconcile loop is counted; tokenSendDone
 // waits for the whole loop to end. It returns s for chaining directly after New.
 func installTokenSyncWaiter(t testing.TB, s *Service) *Service {
 	t.Helper()
 	wg := &sync.WaitGroup{}
 	tokenSyncWaiters.Store(s, wg)
-	t.Cleanup(func() { tokenSyncWaiters.Delete(s) })
-	s.wireTokenSync(func(run func()) {
+	t.Cleanup(func() { tokenSyncWaiters.Delete(s); tokenSyncs.Delete(s) })
+	sent := s.newTokenSync(func(run func()) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			run()
 		}()
 	})
+	s.book().WireTokens(sent)
+	tokenSyncs.Store(s, sent)
 	return s
 }
 

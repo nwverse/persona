@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -369,7 +370,7 @@ const assistantHome = "/home/u/.persona/assistant"
 // the main conversation conv1 supervises it and no leader is configured), its agents s1 and s2 on mac.
 type routeEnv struct {
 	*fleetTest
-	todo        Todo
+	todo        todobook.Todo
 	agents      []proto.Session // mac's sessions
 	raiseCtx    context.Context
 	raiseCancel context.CancelFunc
@@ -982,13 +983,13 @@ func (q *questionFaults) store(m *fleetMem) *fleetOver {
 	}}
 }
 
-func requestTestPiece(t *testing.T, service *Service, root Todo, title string, after ...string) Todo {
+func requestTestPiece(t *testing.T, service *Service, root todobook.Todo, title string, after ...string) todobook.Todo {
 	t.Helper()
 	pieceTool(t, service, "conv1", "todo_create", map[string]any{"title": title, "part_of": root.ID, "after": after})
 	return mustTodo(t, service, title)
 }
 
-func requestTestPlan(t *testing.T, service *Service, pieces ...Todo) *TaskPlan {
+func requestTestPlan(t *testing.T, service *Service, pieces ...todobook.Todo) *TaskPlan {
 	t.Helper()
 	var tasks []PlanTask
 	for _, piece := range pieces {
@@ -1011,7 +1012,7 @@ func requestTestPlan(t *testing.T, service *Service, pieces ...Todo) *TaskPlan {
 	return readonlyFeedPlan(t, service, "conv1")
 }
 
-func requestTestSetup(t *testing.T, env *todoEnv) Todo {
+func requestTestSetup(t *testing.T, env *todoEnv) todobook.Todo {
 	t.Helper()
 	env.f.launcherList = []proto.Launcher{{Name: "claude", Agent: "claude"}}
 	setSettings(t, env.s, func(settings *Settings) { settings.Main = "conv1" })

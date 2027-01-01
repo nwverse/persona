@@ -42,7 +42,7 @@ func (p workspaceOrchestrationPort) Hierarchy(ctx context.Context, task modapi.W
 		return modapi.WorkspaceHierarchy{}, p.readError(err)
 	}
 	id := strings.TrimSpace(task.String())
-	parent, ids := s.todos.workspaceHierarchyRows(id)
+	parent, ids := s.book().WorkspaceHierarchyRows(id)
 	if ids == nil {
 		return modapi.WorkspaceHierarchy{}, db.ErrTodoNotFound
 	}
@@ -78,16 +78,6 @@ func (p workspaceOrchestrationPort) Hierarchy(ctx context.Context, task modapi.W
 		out.Children = append(out.Children, child.ID)
 	}
 	return out, nil
-}
-
-func (b *todoBook) workspaceHierarchyRows(id string) (string, map[string]bool) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	task := b.todos[id]
-	if task == nil {
-		return "", nil
-	}
-	return task.PartOf, b.todoNeighborIDsLocked(task)
 }
 
 func (p workspaceOrchestrationPort) SetParent(ctx context.Context, task, parent modapi.WorkspaceTaskID) (modapi.WorkspaceHierarchyLink, error) {

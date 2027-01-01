@@ -3,13 +3,14 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"slices"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
-	"slices"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
@@ -359,8 +360,11 @@ func (s *Service) recheckReconnectedTaskTurns(machine string, unsure []proto.Ses
 		handled[u.SessionID] = true
 	}
 	ctx := context.Background()
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return
+	}
 	lists := machineSessions{}
-	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil && t.Supervision != nil }) {
+	for _, t := range s.book().OpenSupervised(ctx) {
 		hasOnMachine, hasHandled := false, false
 		for _, a := range t.Agents {
 			if a.Active() && a.MachineID == machine {
@@ -383,7 +387,7 @@ func (s *Service) sessionsChanged(machine string) {
 	if _, ok := s.fleetMachineByID(machine, false); !ok {
 		return
 	}
-	if !s.fleet.list.TryPublish(machine, s.archives().Mark(), s.todos.gen.Load(), s.store(), s.runCtx(),
+	if !s.fleet.list.TryPublish(machine, s.archives().Mark(), s.book().Generation(), s.store(), s.runCtx(),
 		func() { s.sessionsChanged(machine) }) {
 		return
 	}
@@ -437,7 +441,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	defer f.dirty.RestoreIf(machine, pendingBatch, &admitted)
 	ixHash := fleetinventory.HashPendingInteractions(f.cards.ViewsOn(machine))
 	heldHash := s.fleet.list.HeldDigest(machine)
-	repRev, seenRev, todosGen := f.rep.rev.Load(), s.fleet.list.ActivityRevision(), s.todos.gen.Load()
+	repRev, seenRev, todosGen := f.rep.rev.Load(), s.fleet.list.ActivityRevision(), s.book().Generation()
 	generation := logicalhistory.PublicationGeneration(s.devs, machine)
 	segments := make(logicalhistory.SegmentGenerations)
 	list, known, complete, sourceListed, sourceComplete := logicalhistory.ReadSnapshotState(s.devs, machine, nil, true, segments)
@@ -945,7 +949,7 @@ func (s *Service) decorateTodos(mid string, list []proto.Session) {
 
 // decorateConversationWork runs after folding, so Hierarchy.Children and Fold.TodoLinked are the single source for child sessions (cross-machine, multi-level and archive/hide filtered).
 func (s *Service) decorateConversationWork(mid string, list []proto.Session) {
-	s.todos.decorateWork(list, time.Now(), s.briefingHolds, s.tasks.starts.InFlight, s.fleet.foldBook.TodoLinked(mid))
+	s.book().DecorateWork(list, time.Now(), s.briefingHolds, s.tasks.starts.InFlight, s.fleet.foldBook.TodoLinked(mid))
 }
 
 func (s *Service) supervisedQuietUnreadEnabled() bool {

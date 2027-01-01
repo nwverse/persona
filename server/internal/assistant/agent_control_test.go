@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -290,7 +291,7 @@ func TestAgentSuperviseAndReport(t *testing.T) {
 	if v := todoNow(s, todo.ID).Supervision; len(v.DoneWhen) != 2 || v.ExpectMinutes != 30 {
 		t.Fatalf("updated: %+v", v)
 	}
-	if n := len(s.todosOf(ctx, "*")); n != 1 {
+	if n := len(s.book().ConversationHistory(ctx, "*")); n != 1 {
 		t.Fatalf("%d todos", n)
 	}
 
@@ -394,7 +395,7 @@ func TestReportIsTheTasksProgress(t *testing.T) {
 	if !v.UpdatedAt.Equal(before) {
 		t.Fatal("the report moved the ledger's updated_at (the review key)")
 	}
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.ExpectMinutes = 40; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.ExpectMinutes = 40; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if v := todoNow(s, todo.ID).Supervision; v.Progress == nil || v.Progress.Step != 3 || v.ExpectMinutes != 40 {

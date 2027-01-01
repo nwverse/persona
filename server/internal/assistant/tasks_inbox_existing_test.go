@@ -12,10 +12,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-func existingInboxArgs(name string, todo Todo, item string) map[string]any {
+func existingInboxArgs(name string, todo todobook.Todo, item string) map[string]any {
 	args := map[string]any{"inbox_item": item}
 	if name == "task_scope" {
 		args["todo_id"], args["change"], args["why"] = todo.ID, "Check the additional reported case", "The owner supplied another example"

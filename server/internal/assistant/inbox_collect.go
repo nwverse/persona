@@ -9,6 +9,8 @@ import (
 	"slices"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
@@ -213,7 +215,7 @@ func isOpenActionCIItem(t connector.InboxThing) bool {
 	return t.Kind == "ci_failed" && t.Tier == connector.TierAction && t.Done == "" && !t.Read
 }
 
-func taskReceivesPRCI(t Todo, prURL string, forward, direct bool) bool {
+func taskReceivesPRCI(t todobook.Todo, prURL string, forward, direct bool) bool {
 	if !taskOpen(t) || t.StartError != "" || t.Phase == assistantwire.TaskPhaseReviewing {
 		return false
 	}
@@ -415,7 +417,7 @@ func (s *Service) publishReviewConflict(ctx context.Context, todoID string, stat
 	if !inboxcontext.ReviewConflictPublishable(status.Own, status.State, status.Conflicts, status.HeadOID, status.BaseOID) {
 		return nil
 	}
-	t, ok := s.todoNow(todoID)
+	t, ok := s.book().Now(todoID)
 	if !ok || !taskOpen(t) || !slices.ContainsFunc(append([]string{t.PRURL}, t.PRs...), func(u string) bool { return taskapp.NormalizePRURL(u) == taskapp.NormalizePRURL(status.URL) }) {
 		return nil
 	}

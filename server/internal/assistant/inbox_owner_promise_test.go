@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -72,9 +73,9 @@ func TestOwnerPromisePrivateReminderAndActions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos[unrelated.ID].Thread = &TodoThread{Channel: "feishu", ChatID: string(p.ChatID), ThreadID: string(p.TopicID)}
-	s.todos.mu.Unlock()
+	bookEditFull(s, unrelated.ID, func(t *todobook.Todo) {
+		t.Thread = &db.TodoThread{Channel: "feishu", ChatID: string(p.ChatID), ThreadID: string(p.TopicID)}
+	})
 	collect(makeRound(false, candidate))
 	collect(makeRound(false, candidate))
 	s.inbox.Hold()

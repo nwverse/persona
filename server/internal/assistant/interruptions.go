@@ -3,12 +3,13 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/models"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"maps"
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/feed"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
@@ -127,7 +128,7 @@ func (b *interruptBook) follow(conv string, at time.Time) {
 // appendInterrupted writes an interrupted receipt for task t's turn on run, which its body names (#10465): its cause
 // (one the caller knows, such as causeStopped, stands), and the batch it joins when another receipt in the same
 // conversation with the same cause began one less than interruptBatchWindow ago.
-func (s *Service) appendInterrupted(ctx context.Context, t Todo, run SessionRef, body receiptBody, silent bool) {
+func (s *Service) appendInterrupted(ctx context.Context, t todobook.Todo, run SessionRef, body receiptBody, silent bool) {
 	body.MachineID, body.SessionID = run.MachineID, run.SessionID
 	if body.Cause == "" { // one the caller knows (causeStopped) stands
 		body.Cause = interruptCause(body.Error, silent)
@@ -289,7 +290,7 @@ func (s *Service) receiptResolution(it assistantwire.FeedItem, loaded, wentOn bo
 	if !loaded || it.Ref == "" {
 		return resolutionPending
 	}
-	t, ok := s.todoNow(it.Ref)
+	t, ok := s.book().Now(it.Ref)
 	if !ok {
 		return resolutionCancelled
 	}
@@ -311,14 +312,8 @@ func (s *Service) receiptResolution(it assistantwire.FeedItem, loaded, wentOn bo
 
 // rerouted: cancelled task t was dispatched again after at, as a new task with the same title from the same
 // conversation (the old one cancelled, a new one started).
-func (s *Service) rerouted(t Todo, at time.Time) bool {
-	return s.todos.rerouted(t, at)
-}
-
-func (b *todoBook) rerouted(t Todo, at time.Time) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.Rerouted(b.todos, t, at)
+func (s *Service) rerouted(t todobook.Todo, at time.Time) bool {
+	return s.book().Rerouted(t, at)
 }
 
 // interruptsSoon has the followed interrupted receipts looked at again shortly: a task changed (cancelled, closed,
@@ -574,28 +569,16 @@ func (s *Service) feedRoutineSessions(ctx context.Context) (map[string]string, b
 }
 
 func (s *Service) feedSessionTodos(want map[[2]string]bool) map[[2]string][]string {
-	return s.todos.feedSessionTodos(want)
-}
-
-func (b *todoBook) feedSessionTodos(want map[[2]string]bool) map[[2]string][]string {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.FeedSessionTodos(b.todos, want)
+	return s.book().FeedSessionTodos(want)
 }
 
 func (s *Service) feedTodo(id string) (kept, open bool) {
-	todo, kept := s.todoNow(id)
+	todo, kept := s.book().Now(id)
 	return kept, kept && todo.DoneAt == nil
 }
 
 func (s *Service) todosSaid(texts []string) [][]string {
-	titles := s.todos.todoTitles()
-	s.todos.deleted.Unnamed(titles)
+	titles := s.book().TodoTitles()
+	s.book().UnnamedDeletedTitles(titles)
 	return taskview.Said(texts, maps.All(titles))
-}
-
-func (b *todoBook) todoTitles() map[string]string {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.TodoTitles(b.todos)
 }

@@ -95,7 +95,7 @@ func (h knowledgeHost) TaskLessonSources(ctx context.Context, ids []string) (boo
 	enabled := h.s.taskLessons(ctx)
 	titles := make(map[string]string, len(ids))
 	for _, id := range ids {
-		if t, ok := h.s.todoNow(id); ok {
+		if t, ok := h.s.book().Now(id); ok {
 			titles[id] = t.Title
 		}
 	}

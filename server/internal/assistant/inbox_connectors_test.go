@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
@@ -935,39 +937,36 @@ func TestCollectSourceDemotesActiveAutonomousOwnedPRCI(t *testing.T) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
-	}
-	s.todos.todos["todo_active_61"] = &Todo{
-		ID:          "todo_active_61",
-		Title:       "Fix PR 61",
-		Audience:    "autonomous",
-		PRURL:       "https://github.com/example/repo/pull/61",
-		Supervision: &Supervision{},
-		CreatedAt:   now,
-		UpdatedAt:   now,
-	}
-	s.todos.todos["todo_waiting_62"] = &Todo{
-		ID:          "todo_waiting_62",
-		Title:       "Waiting PR 62",
-		Audience:    "autonomous",
-		WaitingKind: "owner_decision",
-		PRURL:       "https://github.com/example/repo/pull/62",
-		Supervision: &Supervision{},
-		CreatedAt:   now,
-		UpdatedAt:   now,
-	}
-	s.todos.todos["todo_idle_63"] = &Todo{
-		ID:        "todo_idle_63",
-		Title:     "Unassigned PR 63",
-		Audience:  "human",
-		PRURL:     "https://github.com/example/repo/pull/63",
-		Agents:    []TodoAgent{{MachineID: "m1", SessionID: "s1"}},
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{
+		"todo_active_61": &todobook.Todo{
+			ID:          "todo_active_61",
+			Title:       "Fix PR 61",
+			Audience:    "autonomous",
+			PRURL:       "https://github.com/example/repo/pull/61",
+			Supervision: &todobook.Supervision{},
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+		"todo_waiting_62": &todobook.Todo{
+			ID:          "todo_waiting_62",
+			Title:       "Waiting PR 62",
+			Audience:    "autonomous",
+			WaitingKind: "owner_decision",
+			PRURL:       "https://github.com/example/repo/pull/62",
+			Supervision: &todobook.Supervision{},
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+		"todo_idle_63": &todobook.Todo{
+			ID:        "todo_idle_63",
+			Title:     "Unassigned PR 63",
+			Audience:  "human",
+			PRURL:     "https://github.com/example/repo/pull/63",
+			Agents:    []todobook.TodoAgent{{MachineID: "m1", SessionID: "s1"}},
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+	})
 
 	src := assistantwire.InboxSource{
 		ID:      "github",

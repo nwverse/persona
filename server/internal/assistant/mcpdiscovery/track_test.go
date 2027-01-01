@@ -3,10 +3,11 @@ package mcpdiscovery
 import (
 	"context"
 	"errors"
+	"testing"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"testing"
 )
 
 type discoveryScopeStore struct {

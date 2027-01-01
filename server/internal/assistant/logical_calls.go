@@ -1070,7 +1070,7 @@ func (s *Service) segmentTodos(ctx context.Context, sid, machine, summary string
 	if hidden == nil {
 		return receipts
 	}
-	todos := s.todos.segmentTasks(sid, hidden)
+	todos := s.book().SegmentTasks(sid, hidden)
 	waits := truth.Read(ctx, waitHost{s, todos, machine, sid, nil, hidden, nil})
 	waits.AuditSummary(summary, s.logf)
 	var ptrs []segmentrotate.OpenTodoPointer

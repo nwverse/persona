@@ -4,6 +4,10 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
@@ -17,9 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"strings"
-	"time"
 )
 
 // relayRetryGap is how long a conversation that did not take a message waits for the next try.
@@ -281,8 +282,10 @@ func (s *Service) deliverPicked(fenced context.Context, d *relaySend) (lost bool
 	if !d.stale && d.msg.Tool == relay.NoticeTool && d.msg.Signals != "" {
 		// A resolved association retires its notice even when a previous send is in doubt.
 		if signals, valid := supervisequeue.DecodeSignals[supervisequeue.Signal](d.msg.Signals); valid && len(signals) == 1 && signals[0].DeliveryAssociationPR != "" {
-			if task, found, err := s.todo(ctx, signals[0].Todo); err == nil && found {
-				d.stale = s.deliveryAssociationResolved(ctx, task, signals[0].DeliveryAssociationPR)
+			if err := s.ensureTodosLoaded(ctx); err == nil {
+				if task, found, detailErr := s.book().Detail(ctx, signals[0].Todo); detailErr == nil && found {
+					d.stale = s.deliveryAssociationResolved(ctx, task, signals[0].DeliveryAssociationPR)
+				}
 			}
 		}
 	}
@@ -293,11 +296,13 @@ func (s *Service) deliverPicked(fenced context.Context, d *relaySend) (lost bool
 	}
 	if !d.stale && d.msg.Tool == relay.NoticeTool && d.msg.State == "needs" {
 		// The loading read covers a hub restart whose first drain runs before the todos were read in:
-		if t, ok, _ := s.todo(ctx, d.msg.From); ok && t.Quiet {
-			if waits, known := s.taskNeedsRecheck(ctx, t); !known {
-				d.keep = true
-			} else if !waits {
-				d.stale = true
+		if err := s.ensureTodosLoaded(ctx); err == nil {
+			if t, ok, _ := s.book().Detail(ctx, d.msg.From); ok && t.Quiet {
+				if waits, known := s.taskNeedsRecheck(ctx, t); !known {
+					d.keep = true
+				} else if !waits {
+					d.stale = true
+				}
 			}
 		}
 	}

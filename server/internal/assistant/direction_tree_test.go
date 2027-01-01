@@ -90,34 +90,42 @@ func TestDirectionTreeTaskStatesAndCounts(t *testing.T) {
 		proto.Session{MachineID: "mac", SessionID: "s-run2", State: proto.StateWorking},
 		proto.Session{MachineID: "mac", SessionID: "s-idle", State: proto.StateIdle},
 		proto.Session{MachineID: "mac", SessionID: "s-old", State: proto.StateIdle, UpdatedAt: old, StateSince: old})
-	agent := func(sid string) func(*Todo) {
-		return func(t *Todo) {
-			t.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+	agent := func(sid string) func(*todobook.Todo) {
+		return func(t *todobook.Todo) {
+			t.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
 			t.DirectionID = "conv_lead_a"
-			t.Agents = []TodoAgent{{MachineID: "mac", SessionID: sid, Title: sid}}
+			t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: sid, Title: sid}}
 		}
 	}
-	both := func(fns ...func(*Todo)) func(*Todo) {
-		return func(t *Todo) {
+	both := func(fns ...func(*todobook.Todo)) func(*todobook.Todo) {
+		return func(t *todobook.Todo) {
 			for _, f := range fns {
 				f(t)
 			}
 		}
 	}
-	pending := func(t *Todo) { t.Supervision.State, t.DirectionID = todobook.ReviewPending, "conv_lead_a" }
-	stale := func(t *Todo) { t.CreatedAt, t.UpdatedAt, t.PRURL = old, old, "https://example.com/pull/1" }
+	pending := func(t *todobook.Todo) { t.Supervision.State, t.DirectionID = todobook.ReviewPending, "conv_lead_a" }
+	stale := func(t *todobook.Todo) { t.CreatedAt, t.UpdatedAt, t.PRURL = old, old, "https://example.com/pull/1" }
 	asks := e.task("Agent asks", agent("s-ask"))
 	asksPending := e.task("Pending review but asks", both(agent("s-ask2"), pending))
-	decides := e.task("Owner decides", both(agent("s-idle"), func(t *Todo) { t.Supervision.State = todobook.ReviewNeedsUser }))
+	decides := e.task("Owner decides", both(agent("s-idle"), func(t *todobook.Todo) { t.Supervision.State = todobook.ReviewNeedsUser }))
 	review := e.task("Awaiting acceptance", both(agent("s-idle"), pending))
 	runningPending := e.task("Pending review, still running", both(agent("s-run2"), pending))
 	stuck := e.task("PR to merge, nothing moved for a day", both(agent("s-old"), stale))
-	unreached := e.task("On a machine that does not answer", both(func(t *Todo) {
-		t.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+	unreached := e.task("On a machine that does not answer", both(func(t *todobook.Todo) {
+		t.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
 		t.DirectionID = "conv_lead_a"
-		t.Agents = []TodoAgent{{MachineID: "gone", SessionID: "s-x"}}
+		t.Agents = []todobook.TodoAgent{{MachineID: "gone", SessionID: "s-x"}}
 	}, stale))
 	doing := e.task("Running", agent("s-run"))
+	for _, id := range []string{stuck, unreached} {
+		ledger := seedSupervisionCopy(t, e.s, id)
+		ledger.UpdatedAt = old
+		if _, _, err := seedSupervisionValue(context.Background(), e.s, id, ledger); err != nil {
+			t.Fatal(err)
+		}
+		bookEditRow(e.s, id, func(t *todobook.Todo) { t.CreatedAt, t.UpdatedAt = old, old })
+	}
 
 	a := e.tree().Directions[0]
 	state := map[string]string{}
@@ -128,7 +136,7 @@ func TestDirectionTreeTaskStatesAndCounts(t *testing.T) {
 		runningPending: treeWorking, stuck: treeStuck, unreached: treeWorking, doing: treeWorking}
 	for id, w := range want {
 		if state[id] != w {
-			t.Errorf("%s: %q, want %q", e.s.todos.todos[id].Title, state[id], w)
+			t.Errorf("%s: %q, want %q", todoRowsForTest(e.s)[id].Title, state[id], w)
 		}
 	}
 	if a.Counts != (treeCounts{NeedsYou: 3, Review: 1, Stuck: 1, Working: 3}) {
@@ -150,16 +158,18 @@ func TestDirectionTreeLeavesOutWhatIsNotOpen(t *testing.T) {
 	long := time.Now().Add(-72 * time.Hour)
 	now := time.Now().UTC()
 	open := e.task("Open", supervisedBy("conv_lead_a"))
-	e.task("Closed", func(t *Todo) { t.Supervision, t.DoneAt = &Supervision{Supervisor: "conv_lead_a"}, &now })
-	e.task("Cancelled", func(t *Todo) {
-		t.Supervision, t.DoneAt, t.CancelledAt = &Supervision{Supervisor: "conv_lead_a", State: todobook.ReviewCancelled}, &now, &now
+	e.task("Closed", func(t *todobook.Todo) {
+		t.Supervision, t.DoneAt = &todobook.Supervision{Supervisor: "conv_lead_a"}, &now
 	})
-	e.task("Accepted", func(t *Todo) {
-		t.Supervision = &Supervision{Supervisor: "conv_lead_a", State: todobook.ReviewAccepted,
-			Reviews: []TaskReview{{At: now, Verdict: todobook.ReviewAccepted}}}
+	e.task("Cancelled", func(t *todobook.Todo) {
+		t.Supervision, t.DoneAt, t.CancelledAt = &todobook.Supervision{Supervisor: "conv_lead_a", State: todobook.ReviewCancelled}, &now, &now
 	})
-	e.task("Shelved", func(t *Todo) {
-		t.Supervision, t.Origin, t.CreatedAt, t.UpdatedAt = &Supervision{Supervisor: "conv_lead_a"}, treeMain, long, long
+	e.task("Accepted", func(t *todobook.Todo) {
+		t.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a", State: todobook.ReviewAccepted,
+			Reviews: []todobook.TaskReview{{At: now, Verdict: todobook.ReviewAccepted}}}
+	})
+	e.task("Shelved", func(t *todobook.Todo) {
+		t.Supervision, t.Origin, t.CreatedAt, t.UpdatedAt = &todobook.Supervision{Supervisor: "conv_lead_a"}, treeMain, long, long
 	})
 	if a := e.tree().Directions[0]; !slices.Equal(taskIDs(a), []string{open}) || a.Counts != (treeCounts{Planned: 1}) {
 		t.Fatalf("A: %+v", a)
@@ -171,25 +181,25 @@ func TestDirectionTreeNestsWorkersUnderTheirLeaderAgent(t *testing.T) {
 	now := time.Now().UTC()
 	e.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-lead", State: proto.StateWorking, Title: "Leader"},
 		proto.Session{MachineID: "mac", SessionID: "s-w1", State: proto.StateNeedsYou, Title: "Worker one"})
-	lead := e.task("Leader's task", func(t *Todo) {
+	lead := e.task("Leader's task", func(t *todobook.Todo) {
 		t.DirectionID = "conv_lead_a"
-		t.Supervision = &Supervision{Supervisor: "conv_lead_a"}
-		t.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-lead", Source: sourceLeader, Agent: "claude"}}
+		t.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
+		t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-lead", Source: sourceLeader, Agent: "claude"}}
 	})
-	worker := e.task("Worker's task", func(t *Todo) {
+	worker := e.task("Worker's task", func(t *todobook.Todo) {
 		t.DirectionID = "conv_lead_a"
-		t.Supervision = &Supervision{Supervisor: leaderRef("mac", "s-lead")}
-		t.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-w1", Source: sourceWorker, Via: lead}}
+		t.Supervision = &todobook.Supervision{Supervisor: leaderRef("mac", "s-lead")}
+		t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-w1", Source: sourceWorker, Via: lead}}
 	})
-	closedLead := e.task("Closed leader's task", func(t *Todo) {
+	closedLead := e.task("Closed leader's task", func(t *todobook.Todo) {
 		t.DirectionID = "conv_lead_b"
-		t.Supervision, t.DoneAt = &Supervision{Supervisor: "conv_lead_b"}, &now
-		t.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-lead-old", Source: sourceLeader}}
+		t.Supervision, t.DoneAt = &todobook.Supervision{Supervisor: "conv_lead_b"}, &now
+		t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-lead-old", Source: sourceLeader}}
 	})
-	orphan := e.task("Worker of a closed leader", func(t *Todo) {
+	orphan := e.task("Worker of a closed leader", func(t *todobook.Todo) {
 		t.DirectionID = "conv_lead_b"
-		t.Supervision = &Supervision{Supervisor: leaderRef("mac", "s-lead-old")}
-		t.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-w2", Source: sourceWorker, Via: closedLead}}
+		t.Supervision = &todobook.Supervision{Supervisor: leaderRef("mac", "s-lead-old")}
+		t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-w2", Source: sourceWorker, Via: closedLead}}
 	})
 
 	ds := e.tree().Directions
@@ -221,12 +231,12 @@ func TestDirectionTreeRunningIsAnAgentAtWork(t *testing.T) {
 		proto.Session{MachineID: "mac", SessionID: "s-wait", State: proto.StateWorking, BackgroundWorking: true, BackgroundWaiting: true},
 		proto.Session{MachineID: "mac", SessionID: "s-p", State: proto.StateIdle,
 			Subagents: []proto.Subagent{{ID: "a1", SessionID: "s-p@a1", Description: "Search", Running: true}}})
-	on := func(lead string, sids ...string) func(*Todo) {
-		return func(t *Todo) {
+	on := func(lead string, sids ...string) func(*todobook.Todo) {
+		return func(t *todobook.Todo) {
 			t.DirectionID = lead
-			t.Supervision = &Supervision{Supervisor: lead}
+			t.Supervision = &todobook.Supervision{Supervisor: lead}
 			for _, sid := range sids {
-				t.Agents = append(t.Agents, TodoAgent{MachineID: "mac", SessionID: sid})
+				t.Agents = append(t.Agents, todobook.TodoAgent{MachineID: "mac", SessionID: sid})
 			}
 		}
 	}
@@ -263,13 +273,14 @@ func TestDirectionTreeNestsSpawnedAndSubAgents(t *testing.T) {
 		proto.Session{MachineID: "mac", SessionID: "s-cx", State: proto.StateWorking, Title: "Codex child", Agent: "codex",
 			ParentSessionID: "s-p"},
 		proto.Session{MachineID: "mac", SessionID: "s-cx-done", State: proto.StateIdle, Agent: "codex", ParentSessionID: "s-p"})
-	e.task("Parent and spawned", func(t *Todo) {
+	e.task("Parent and spawned", func(t *todobook.Todo) {
 		t.DirectionID = "conv_lead_a"
-		t.Supervision = &Supervision{Supervisor: "conv_lead_a"}
-		t.Agents = []TodoAgent{
-			{MachineID: "mac", SessionID: "s-c", Source: sourceSpawned, Via: "mac/s-p", Title: "spawned row"},
-			{MachineID: "mac", SessionID: "s-p", Source: "manual", Agent: "claude"},
-			{MachineID: "mac", SessionID: "s-gone", Title: "Not listed", Agent: "codex"},
+		t.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
+		linkedAt := time.Now().Add(-time.Minute)
+		t.Agents = []todobook.TodoAgent{
+			{MachineID: "mac", SessionID: "s-c", Source: sourceSpawned, Via: "mac/s-p", Title: "spawned row", LinkedAt: linkedAt},
+			{MachineID: "mac", SessionID: "s-p", Source: "manual", Agent: "claude", LinkedAt: linkedAt.Add(time.Second)},
+			{MachineID: "mac", SessionID: "s-gone", Title: "Not listed", Agent: "codex", LinkedAt: linkedAt},
 		}
 	})
 
@@ -305,14 +316,12 @@ func TestDirectionTreeNestsSpawnedAndSubAgents(t *testing.T) {
 
 func TestDirectionTreeStoppedSubagentSnapshot(t *testing.T) {
 	e := treeEnv(t)
-	id := e.task("Review", func(t *Todo) {
+	id := e.task("Review", func(t *todobook.Todo) {
 		t.DirectionID = "conv_lead_a"
-		t.Supervision = &Supervision{Supervisor: "conv_lead_a"}
-		t.Agents = []TodoAgent{{MachineID: "mac", SessionID: "root"}}
+		t.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
+		t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "root"}}
 	})
-	e.s.todos.mu.Lock()
-	e.s.todos.activeBySession[[2]string{"mac", "root"}] = id
-	e.s.todos.mu.Unlock()
+	bookSetActiveKeyForTest(e.s, [2]string{"mac", "root"}, id)
 	root := proto.Session{MachineID: "mac", SessionID: "root", State: proto.StateIdle}
 	read := func() treeDirection {
 		t.Helper()
@@ -367,10 +376,10 @@ func TestDirectionTreeStoppedSubagentSnapshot(t *testing.T) {
 func TestDirectionTreeRouteShape(t *testing.T) {
 	e := treeEnv(t)
 	e.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-run", State: proto.StateWorking, Title: "Run"})
-	e.task("A's task", func(t *Todo) {
+	e.task("A's task", func(t *todobook.Todo) {
 		t.DirectionID = "conv_lead_a"
-		t.Supervision = &Supervision{Supervisor: "conv_lead_a"}
-		t.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-run", Agent: "claude"}}
+		t.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
+		t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-run", Agent: "claude"}}
 	})
 	e.task("Main's task", supervisedBy(treeMain))
 
@@ -418,13 +427,11 @@ func TestDirectionTreeSharesChangedBuild(t *testing.T) {
 			env := treeEnv(t)
 			session := proto.Session{MachineID: "mac", SessionID: "s-run", State: proto.StateWorking, Title: "Run"}
 			env.f.setSessions("mac", session)
-			id := env.task("A's task", func(todo *Todo) {
+			id := env.task("A's task", func(todo *todobook.Todo) {
 				supervisedBy("conv_lead_a")(todo)
-				todo.Agents = []TodoAgent{{MachineID: "mac", SessionID: session.SessionID}}
+				todo.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: session.SessionID}}
 			})
-			env.s.todos.mu.Lock()
-			env.s.todos.activeBySession[[2]string{"mac", session.SessionID}] = id
-			env.s.todos.mu.Unlock()
+			bookSetActiveKeyForTest(env.s, [2]string{"mac", session.SessionID}, id)
 			env.task("Secretary's task", supervisedBy(treeMain))
 			env.s.directionTreeSync(context.Background())
 			previous := env.s.dtree.digest
@@ -481,16 +488,15 @@ func TestDirectionTreeDoesNotCacheAcrossClockChange(t *testing.T) {
 	env := treeEnv(t)
 	setTodosV2Enabled(t, env.s, false)
 	env.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-idle", State: proto.StateIdle})
-	id := env.task("Stopped task", func(todo *Todo) {
+	id := env.task("Stopped task", func(todo *todobook.Todo) {
 		supervisedBy("conv_lead_a")(todo)
-		todo.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-idle"}}
+		todo.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-idle"}}
 	})
 	synctest.Test(t, func(t *testing.T) {
-		env.s.todos.mu.Lock()
-		todo := env.s.todos.todos[id]
-		todo.CreatedAt = time.Now().Add(-2 * time.Hour).Add(time.Second)
-		todo.UpdatedAt = todo.CreatedAt
-		env.s.todos.mu.Unlock()
+		bookEditRow(env.s, id, func(t *todobook.Todo) {
+			t.CreatedAt = time.Now().Add(-2 * time.Hour).Add(time.Second)
+			t.UpdatedAt = t.CreatedAt
+		})
 		env.s.directionTreeSoon()
 		read := func() string {
 			w := httptest.NewRecorder()
@@ -567,10 +573,8 @@ func TestDirectionTreeEventOnlyWhenTheTreeChanged(t *testing.T) {
 		t.Fatalf("a renamed direction: %d", n)
 	}
 
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[id].Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-1"}}
-	e.s.todos.activeBySession[[2]string{"mac", "s-1"}] = id
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, id, func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-1"}} })
+	bookSetActiveKeyForTest(e.s, [2]string{"mac", "s-1"}, id)
 	e.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-1", State: proto.StateWorking})
 	e.s.directionTreeSessions(DeviceSessions{MachineID: "mac"})
 	e.s.directionTreeSync(ctx)
@@ -596,31 +600,31 @@ func TestDirectionTreeCountsAddUpToTheOpenCount(t *testing.T) {
 		proto.Session{MachineID: "mac", SessionID: "s-ask", State: proto.StateNeedsYou},
 		proto.Session{MachineID: "mac", SessionID: "s-run", State: proto.StateWorking},
 		proto.Session{MachineID: "mac", SessionID: "s-idle", State: proto.StateIdle, UpdatedAt: old, StateSince: old})
-	with := func(sup, sid string) func(*Todo) {
-		return func(t *Todo) {
-			t.Supervision = &Supervision{Supervisor: sup}
+	with := func(sup, sid string) func(*todobook.Todo) {
+		return func(t *todobook.Todo) {
+			t.Supervision = &todobook.Supervision{Supervisor: sup}
 			if sid != "" {
-				t.Agents = []TodoAgent{{MachineID: "mac", SessionID: sid}}
+				t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: sid}}
 			}
 		}
 	}
 	e.task("A asks", with("conv_lead_a", "s-ask"))
 	e.task("A runs", with("conv_lead_a", "s-run"))
-	e.task("B stuck", func(t *Todo) {
+	e.task("B stuck", func(t *todobook.Todo) {
 		with("conv_lead_b", "s-idle")(t)
 		t.CreatedAt, t.UpdatedAt, t.PRURL = old, old, "https://example.com/pull/2"
 	})
-	e.task("Main pending", func(t *Todo) {
+	e.task("Main pending", func(t *todobook.Todo) {
 		with(treeMain, "s-idle")(t)
 		t.Supervision.State = todobook.ReviewPending
 	})
-	e.task("Quiet", func(t *Todo) { with(treeMain, "s-run")(t); t.Quiet = true })
-	e.task("Failed start", func(t *Todo) { t.Origin, t.StartError = treeMain, "no such launcher" })
-	concern := e.task("Concern", func(t *Todo) { t.Kind = "concern" })
+	e.task("Quiet", func(t *todobook.Todo) { with(treeMain, "s-run")(t); t.Quiet = true })
+	e.task("Failed start", func(t *todobook.Todo) { t.Origin, t.StartError = treeMain, "no such launcher" })
+	concern := e.task("Concern", func(t *todobook.Todo) { t.Kind = "concern" })
 	ask := e.askTask("A question that expired")
 	e.task("Hand-made", nil)
-	e.task("Closed", func(t *Todo) { with("conv_lead_a", "")(t); t.DoneAt = &now })
-	e.task("Shelved", func(t *Todo) { t.Origin, t.CreatedAt, t.UpdatedAt = treeMain, long, long })
+	e.task("Closed", func(t *todobook.Todo) { with("conv_lead_a", "")(t); t.DoneAt = &now })
+	e.task("Shelved", func(t *todobook.Todo) { t.Origin, t.CreatedAt, t.UpdatedAt = treeMain, long, long })
 
 	var list todosList
 	if err := json.Unmarshal(e.must(http.MethodGet, "/api/v1/todos", "").Body.Bytes(), &list); err != nil {
@@ -646,8 +650,8 @@ func TestDirectionTreeCountsAddUpToTheOpenCount(t *testing.T) {
 
 func TestDirectionTreeOrdersTasksByActivityThenID(t *testing.T) {
 	e := treeEnv(t)
-	at := func(when time.Time) func(*Todo) {
-		return func(t *Todo) { supervisedBy("conv_lead_a")(t); t.CreatedAt, t.UpdatedAt = when, when }
+	at := func(when time.Time) func(*todobook.Todo) {
+		return func(t *todobook.Todo) { supervisedBy("conv_lead_a")(t); t.CreatedAt, t.UpdatedAt = when, when }
 	}
 	base := time.Now().Add(-2 * time.Hour).UTC()
 	older := e.task("Older", at(base))
@@ -670,13 +674,12 @@ func TestDirectionTreeWorkerLoopIsTheSameEveryBuild(t *testing.T) {
 	b = e.task("Loop B", nil)
 	in := e.task("Into the loop", nil)
 	set := func(id, sup, sid, via string) {
-		e.s.todos.mu.Lock()
-		t := e.s.todos.todos[id]
-		t.DirectionID = sup
-		t.Supervision = &Supervision{Supervisor: sup}
-		t.Agents = []TodoAgent{{MachineID: "mac", SessionID: sid, Source: sourceLeader},
-			{MachineID: "mac", SessionID: sid + "-w", Source: sourceWorker, Via: via}}
-		e.s.todos.mu.Unlock()
+		bookEditFull(e.s, id, func(t *todobook.Todo) {
+			t.DirectionID = sup
+			t.Supervision = &todobook.Supervision{Supervisor: sup}
+			t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: sid, Source: sourceLeader},
+				{MachineID: "mac", SessionID: sid + "-w", Source: sourceWorker, Via: via}}
+		})
 	}
 	set(a, leaderRef("mac", "s-b"), "s-a", b)
 	set(b, leaderRef("mac", "s-a"), "s-b", a)
@@ -734,10 +737,8 @@ func TestDirectionTreeSessionsChangedSchedulesABuild(t *testing.T) {
 	e.clock.advance(time.Minute)
 	ctx := context.Background()
 	id := e.task("A's task", supervisedBy("conv_lead_a"))
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[id].Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-1"}}
-	e.s.todos.activeBySession[[2]string{"mac", "s-1"}] = id
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, id, func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-1"}} })
+	bookSetActiveKeyForTest(e.s, [2]string{"mac", "s-1"}, id)
 	e.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-1", State: proto.StateWorking})
 	e.s.directionTreeSync(ctx)
 	first := e.directionsEvents()
@@ -782,10 +783,10 @@ func TestDirectionTreeUnifiesNeedsYouWithProjectionAndSeparatesUserCheck(t *test
 	addIX("ix_tree_held", "s-held", proto.IxPermission, "Bash", true)
 	addIX("ix_tree_owner", "s-owner-ask", proto.IxQuestion, "AskUserQuestion", false)
 
-	leadATask := func(title, sid, agentTitle string, edit func(*Todo)) string {
-		return e.task(title, func(td *Todo) {
-			td.DirectionID, td.Supervision = "conv_lead_a", &Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
-			td.Agents = []TodoAgent{{MachineID: "mac", SessionID: sid, Title: agentTitle}}
+	leadATask := func(title, sid, agentTitle string, edit func(*todobook.Todo)) string {
+		return e.task(title, func(td *todobook.Todo) {
+			td.DirectionID, td.Supervision = "conv_lead_a", &todobook.Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
+			td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: sid, Title: agentTitle}}
 			if edit != nil {
 				edit(td)
 			}
@@ -793,18 +794,18 @@ func TestDirectionTreeUnifiesNeedsYouWithProjectionAndSeparatesUserCheck(t *test
 	}
 	var userCheckIDs []string
 	for i := range 6 {
-		userCheckIDs = append(userCheckIDs, leadATask("Read-only verification "+string(rune('A'+i)), "s-idle", "Done run", func(td *Todo) {
-			td.Supervision.State, td.Supervision.Reviews = todobook.ReviewUserCheck, []TaskReview{{At: recent, Verdict: todobook.ReviewAccepted, UserCheck: true}}
+		userCheckIDs = append(userCheckIDs, leadATask("Read-only verification "+string(rune('A'+i)), "s-idle", "Done run", func(td *todobook.Todo) {
+			td.Supervision.State, td.Supervision.Reviews = todobook.ReviewUserCheck, []todobook.TaskReview{{At: recent, Verdict: todobook.ReviewAccepted, UserCheck: true}}
 		}))
 	}
 	sup503ID := leadATask("Supervised 503 task", "s-503-sup", "Supervised 503", nil)
 	heldID := leadATask("Supervisor-held task", "s-held", "Supervisor-held card", nil)
-	decideID := leadATask("Owner decision task", "s-idle", "Done run", func(td *Todo) {
-		td.Supervision.State, td.Supervision.Reviews = todobook.ReviewNeedsUser, []TaskReview{{At: recent, Verdict: todobook.ReviewNeedsUser, Reason: "Choose rollout"}}
+	decideID := leadATask("Owner decision task", "s-idle", "Done run", func(td *todobook.Todo) {
+		td.Supervision.State, td.Supervision.Reviews = todobook.ReviewNeedsUser, []todobook.TaskReview{{At: recent, Verdict: todobook.ReviewNeedsUser, Reason: "Choose rollout"}}
 	})
 	directCardID := leadATask("Direct owner ask task", "s-owner-ask", "Direct owner card", nil)
-	unsup503ID := e.task("Personal terminal 503 task", func(td *Todo) {
-		td.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-503-own", Title: "Unsupervised 503"}}
+	unsup503ID := e.task("Personal terminal 503 task", func(td *todobook.Todo) {
+		td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-503-own", Title: "Unsupervised 503"}}
 	})
 
 	tr := e.s.directionTree(ctx, now)
@@ -870,15 +871,15 @@ func TestDirectionTreeDoesNotDoubleCountCarriedPartOfStepInNeedsYou(t *testing.T
 		CreatedAt: recent, ExpiresAt: now.Add(time.Hour),
 	}})
 
-	parentID := e.task("Parent task", func(td *Todo) {
+	parentID := e.task("Parent task", func(td *todobook.Todo) {
 		td.DirectionID = "conv_lead_a"
-		td.Supervision = &Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
+		td.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
 	})
-	e.task("Child step asking owner", func(td *Todo) {
+	e.task("Child step asking owner", func(td *todobook.Todo) {
 		td.PartOf = parentID
-		td.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-step-ask", Title: "Step asking"}}
+		td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-step-ask", Title: "Step asking"}}
 		td.DirectionID = "conv_lead_a"
-		td.Supervision = &Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
+		td.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
 	})
 
 	tr := e.s.directionTree(ctx, now)
@@ -922,26 +923,26 @@ func TestDirectionTreeSupervisorHeldDirectAndFoldedSubagentCards(t *testing.T) {
 	putIX("ix-beta-held-old", "s-beta-mixed", "Read", true, false, older, nil)
 	putIX("ix-beta-escalated", "s-beta-mixed", "Bash", false, false, recent, nil)
 
-	supTask := func(title, lead string, agents []TodoAgent, edit func(*Todo)) string {
-		return e.task(title, func(td *Todo) {
-			td.DirectionID, td.Supervision, td.Agents = lead, &Supervision{Supervisor: lead, UpdatedAt: recent}, agents
+	supTask := func(title, lead string, agents []todobook.TodoAgent, edit func(*todobook.Todo)) string {
+		return e.task(title, func(td *todobook.Todo) {
+			td.DirectionID, td.Supervision, td.Agents = lead, &todobook.Supervision{Supervisor: lead, UpdatedAt: recent}, agents
 			if edit != nil {
 				edit(td)
 			}
 		})
 	}
-	directHeldID := supTask("dir-alpha direct held permission", "conv_lead_a", []TodoAgent{{MachineID: "mac", SessionID: "s-alpha-direct", Title: "Alpha direct"}}, nil)
-	foldedHeldID := supTask("dir-alpha folded subagent held permission", "conv_lead_a", []TodoAgent{{MachineID: "mac", SessionID: "s-alpha-parent", Title: "Alpha parent"}, {MachineID: "mac", SessionID: "s-alpha-mid", Title: "Alpha mid"}}, nil)
-	failedStartID := supTask("dir-alpha supervised failed start", "conv_lead_a", nil, func(td *Todo) {
+	directHeldID := supTask("dir-alpha direct held permission", "conv_lead_a", []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-alpha-direct", Title: "Alpha direct"}}, nil)
+	foldedHeldID := supTask("dir-alpha folded subagent held permission", "conv_lead_a", []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-alpha-parent", Title: "Alpha parent"}, {MachineID: "mac", SessionID: "s-alpha-mid", Title: "Alpha mid"}}, nil)
+	failedStartID := supTask("dir-alpha supervised failed start", "conv_lead_a", nil, func(td *todobook.Todo) {
 		td.DoneAt, td.StartError = &recent, "Worker failed to boot"
 	})
-	userCheckID := supTask("dir-alpha user check", "conv_lead_a", []TodoAgent{{MachineID: "mac", SessionID: "s-alpha-idle", Title: "Alpha idle"}}, func(td *Todo) {
-		td.Supervision.State, td.Supervision.Reviews = todobook.ReviewUserCheck, []TaskReview{{At: recent, Verdict: todobook.ReviewAccepted, UserCheck: true}}
+	userCheckID := supTask("dir-alpha user check", "conv_lead_a", []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-alpha-idle", Title: "Alpha idle"}}, func(td *todobook.Todo) {
+		td.Supervision.State, td.Supervision.Reviews = todobook.ReviewUserCheck, []todobook.TaskReview{{At: recent, Verdict: todobook.ReviewAccepted, UserCheck: true}}
 	})
-	genuineDecideID := supTask("dir-alpha owner decision", "conv_lead_a", []TodoAgent{{MachineID: "mac", SessionID: "s-alpha-idle", Title: "Alpha idle"}}, func(td *Todo) {
-		td.Supervision.State, td.Supervision.Reviews = todobook.ReviewNeedsUser, []TaskReview{{At: recent, Verdict: todobook.ReviewNeedsUser, Reason: "Confirm release channel"}}
+	genuineDecideID := supTask("dir-alpha owner decision", "conv_lead_a", []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-alpha-idle", Title: "Alpha idle"}}, func(td *todobook.Todo) {
+		td.Supervision.State, td.Supervision.Reviews = todobook.ReviewNeedsUser, []todobook.TaskReview{{At: recent, Verdict: todobook.ReviewNeedsUser, Reason: "Confirm release channel"}}
 	})
-	mixedBetaID := supTask("dir-beta mixed cards", "conv_lead_b", []TodoAgent{{MachineID: "mac", SessionID: "s-beta-mixed", Title: "Beta mixed"}}, nil)
+	mixedBetaID := supTask("dir-beta mixed cards", "conv_lead_b", []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-beta-mixed", Title: "Beta mixed"}}, nil)
 
 	tr := e.s.directionTree(ctx, now)
 	dirAlpha := tr.Directions[0]
@@ -1025,10 +1026,8 @@ func TestCardStateChangedRefreshesTodoViewsAndDirectionTree(t *testing.T) {
 	ctx := context.Background()
 
 	id := e.task("dir-alpha card refresh", supervisedBy("conv_lead_a"))
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[id].Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-parent"}}
-	e.s.todos.activeBySession[[2]string{"mac", "s-parent"}] = id
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, id, func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-parent"}} })
+	bookSetActiveKeyForTest(e.s, [2]string{"mac", "s-parent"}, id)
 
 	child := proto.Session{SessionID: "s-child", ParentSessionID: "s-parent", MachineID: "worker-box"}
 	child.SetParentMachineID("mac")
@@ -1097,8 +1096,8 @@ func TestDirectionTreeEffectiveDirectionsTodosV2(t *testing.T) {
 	// the legacy supervisor, origin, ancestor and unanimous-subtree inference rules.
 
 	// 1. Undirected umbrella parent with unanimous children under conv_lead_a (plus an undirected sibling).
-	legacyTask := func(title string, edit func(*Todo)) string {
-		return e.task(title, func(td *Todo) {
+	legacyTask := func(title string, edit func(*todobook.Todo)) string {
+		return e.task(title, func(td *todobook.Todo) {
 			td.DirectionStored = false
 			if edit != nil {
 				edit(td)
@@ -1106,44 +1105,48 @@ func TestDirectionTreeEffectiveDirectionsTodosV2(t *testing.T) {
 		})
 	}
 	umbrellaA := legacyTask("Umbrella goal A", nil)
-	umbrellaAChild1 := e.task("Umbrella A child 1", func(td *Todo) { td.PartOf, td.DirectionID = umbrellaA, "conv_lead_a" })
-	umbrellaAChild2 := legacyTask("Umbrella A child 2 (undirected sibling)", func(td *Todo) { td.PartOf = umbrellaA })
+	umbrellaAChild1 := e.task("Umbrella A child 1", func(td *todobook.Todo) { td.PartOf, td.DirectionID = umbrellaA, "conv_lead_a" })
+	umbrellaAChild2 := legacyTask("Umbrella A child 2 (undirected sibling)", func(td *todobook.Todo) { td.PartOf = umbrellaA })
 
 	// 2. Directed parent with undirected child (part_of ancestor inheritance).
-	directedParentB := e.task("Directed parent B", func(td *Todo) { td.DirectionID = "conv_lead_b" })
-	inheritedChildB := legacyTask("Undirected child of B", func(td *Todo) { td.PartOf = directedParentB })
+	directedParentB := e.task("Directed parent B", func(td *todobook.Todo) { td.DirectionID = "conv_lead_b" })
+	inheritedChildB := legacyTask("Undirected child of B", func(td *todobook.Todo) { td.PartOf = directedParentB })
 
 	// 3. Undirected umbrella parent with conflicting children (conv_lead_a vs conv_lead_b) -> stays in secretary.
 	conflictUmbrella := legacyTask("Conflicting umbrella", nil)
-	conflictChildA := legacyTask("Conflict child A", func(td *Todo) { td.PartOf, td.Supervision = conflictUmbrella, &Supervision{Supervisor: "conv_lead_a"} })
-	conflictChildB := legacyTask("Conflict child B", func(td *Todo) { td.PartOf, td.Supervision = conflictUmbrella, &Supervision{Supervisor: "conv_lead_b"} })
+	conflictChildA := legacyTask("Conflict child A", func(td *todobook.Todo) {
+		td.PartOf, td.Supervision = conflictUmbrella, &todobook.Supervision{Supervisor: "conv_lead_a"}
+	})
+	conflictChildB := legacyTask("Conflict child B", func(td *todobook.Todo) {
+		td.PartOf, td.Supervision = conflictUmbrella, &todobook.Supervision{Supervisor: "conv_lead_b"}
+	})
 
 	// 4. Explicit direction_id pointing to an ended/unknown (non-leader) direction stays in secretary even when
 	// supervisor, origin, and children belong to current leader conv_lead_a.
-	endedExplicit := e.task("Explicit ended direction", func(td *Todo) {
+	endedExplicit := e.task("Explicit ended direction", func(td *todobook.Todo) {
 		td.DirectionID, td.Origin = "conv_lead_ended", "conv_lead_a"
-		td.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+		td.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
 	})
-	endedExplicitChild := legacyTask("Child of ended explicit", func(td *Todo) { td.PartOf, td.Supervision = endedExplicit, &Supervision{Supervisor: "conv_lead_a"} })
+	endedExplicitChild := legacyTask("Child of ended explicit", func(td *todobook.Todo) {
+		td.PartOf, td.Supervision = endedExplicit, &todobook.Supervision{Supervisor: "conv_lead_a"}
+	})
 
 	// 5. Worker task under a closed task-leader agent keeps existing taskOwner behavior (resolving to conv_lead_b),
 	// and an undirected umbrella parent above that orphan worker inherits conv_lead_b.
-	closedLead := e.task("Closed leader task", func(td *Todo) {
-		td.Supervision, td.DoneAt = &Supervision{Supervisor: "conv_lead_b"}, &now
-		td.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-lead-old", Source: sourceLeader}}
+	closedLead := e.task("Closed leader task", func(td *todobook.Todo) {
+		td.Supervision, td.DoneAt = &todobook.Supervision{Supervisor: "conv_lead_b"}, &now
+		td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-lead-old", Source: sourceLeader}}
 	})
 	workerUmbrella := legacyTask("Umbrella above orphan worker", nil)
-	orphanWorker := legacyTask("Orphan worker of closed leader", func(td *Todo) {
-		td.PartOf, td.Supervision = workerUmbrella, &Supervision{Supervisor: leaderRef("mac", "s-lead-old")}
-		td.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-w2", Source: sourceWorker, Via: closedLead}}
+	orphanWorker := legacyTask("Orphan worker of closed leader", func(td *todobook.Todo) {
+		td.PartOf, td.Supervision = workerUmbrella, &todobook.Supervision{Supervisor: leaderRef("mac", "s-lead-old")}
+		td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-w2", Source: sourceWorker, Via: closedLead}}
 	})
 
 	// 6. Cycle in part_of stays safe and lands in secretary.
 	cycleA := legacyTask("Cycle A", nil)
-	cycleB := legacyTask("Cycle B", func(td *Todo) { td.PartOf = cycleA })
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[cycleA].PartOf = cycleB
-	e.s.todos.mu.Unlock()
+	cycleB := legacyTask("Cycle B", func(td *todobook.Todo) { td.PartOf = cycleA })
+	bookEditRow(e.s, cycleA, func(t *todobook.Todo) { t.PartOf = cycleB })
 
 	byID := func(tr directionTree) map[string]string {
 		out := map[string]string{}
@@ -1177,7 +1180,7 @@ func TestDirectionTreeEffectiveDirectionsTodosV2(t *testing.T) {
 	}
 	for id, want := range wantV2 {
 		if got := v2[id]; got != want {
-			t.Errorf("todos_v2=true task %s (%s): group = %q, want %q", id, e.s.todos.todos[id].Title, got, want)
+			t.Errorf("todos_v2=true task %s (%s): group = %q, want %q", id, todoRowsForTest(e.s)[id].Title, got, want)
 		}
 	}
 
@@ -1194,9 +1197,7 @@ func TestDirectionTreeEffectiveDirectionsTodosV2(t *testing.T) {
 		}
 	}
 	cold := now.Add(-31 * 24 * time.Hour)
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[umbrellaAChild1].DoneAt = &cold
-	e.s.todos.mu.Unlock()
+	bookEditRow(e.s, umbrellaAChild1, func(t *todobook.Todo) { t.DoneAt = &cold })
 	hot := byID(e.s.directionTree(todolist.WithCutoff(context.Background(), todolist.Cutoff(now)), now))
 	if hot[umbrellaA] != "conv_lead_a" || hot[umbrellaAChild2] != "conv_lead_a" {
 		t.Fatalf("hot-window owners = %v; want the umbrella and sibling under conv_lead_a", hot)
@@ -1213,12 +1214,12 @@ func TestDirectionTreeWaitingAndParkedTasks(t *testing.T) {
 		proto.Session{MachineID: "mac", SessionID: "s-idle", State: proto.StateIdle, UpdatedAt: recent, StateSince: recent},
 		proto.Session{MachineID: "mac", SessionID: "s-run", State: proto.StateWorking, UpdatedAt: recent, StateSince: recent})
 
-	makeTask := func(title, lead, sid string, extra func(*Todo)) string {
-		return e.task(title, func(td *Todo) {
+	makeTask := func(title, lead, sid string, extra func(*todobook.Todo)) string {
+		return e.task(title, func(td *todobook.Todo) {
 			td.DirectionID = lead
-			td.Supervision = &Supervision{Supervisor: lead, UpdatedAt: recent}
+			td.Supervision = &todobook.Supervision{Supervisor: lead, UpdatedAt: recent}
 			if sid != "" {
-				td.Agents = []TodoAgent{{MachineID: "mac", SessionID: sid, Title: sid, LinkedAt: recent}}
+				td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: sid, Title: sid, LinkedAt: recent}}
 			}
 			if extra != nil {
 				extra(td)
@@ -1226,20 +1227,20 @@ func TestDirectionTreeWaitingAndParkedTasks(t *testing.T) {
 		})
 	}
 
-	park := func(at time.Time, reason, waitingOn string, ev *ParkEvidence) func(*Todo) {
-		return func(td *Todo) {
+	park := func(at time.Time, reason, waitingOn string, ev *todobook.ParkEvidence) func(*todobook.Todo) {
+		return func(td *todobook.Todo) {
 			td.Supervision.State = todobook.ReviewParked
-			td.Supervision.Reviews = []TaskReview{{At: at, Verdict: todobook.ReviewParked, Reason: reason, Until: future, WaitingOn: waitingOn, Evidence: ev}}
+			td.Supervision.Reviews = []todobook.TaskReview{{At: at, Verdict: todobook.ReviewParked, Reason: reason, Until: future, WaitingOn: waitingOn, Evidence: ev}}
 			td.Supervision.Parked = td.Supervision.ParkedOf()
 		}
 	}
 	// Direction A: parked/externally waiting tasks only — counts.working must stay 0 and running must stay false.
 	parkedPR := makeTask("Parked on PR merge review", "conv_lead_a", "s-idle", park(recent, "Waiting for upstream PR review and merge", todobook.ParkExternalEvent,
-		&ParkEvidence{Kind: "merge_review", Target: "PR #31233", URL: "https://github.com/example/app/pull/31233", Wake: "PR merged"}))
+		&todobook.ParkEvidence{Kind: "merge_review", Target: "PR #31233", URL: "https://github.com/example/app/pull/31233", Wake: "PR merged"}))
 	parkedExternal := makeTask("Parked on external event", "conv_lead_a", "s-idle", park(recent, "Waiting on CI rollout", todobook.ParkExternalEvent, nil))
 	parkedPerson := makeTask("Parked on person reply", "conv_lead_a", "s-idle", park(recent, "Waiting on design review reply", todobook.ParkSomeoneElse, nil))
 	parkedDate := makeTask("Parked until scheduled date", "conv_lead_a", "s-idle", park(recent, "Recheck next release window", parkDate, nil))
-	runtimeWait := makeTask("Structured phase waiting", "conv_lead_a", "s-idle", func(td *Todo) {
+	runtimeWait := makeTask("Structured phase waiting", "conv_lead_a", "s-idle", func(td *todobook.Todo) {
 		td.Phase = assistantwire.TaskPhaseWaiting
 		td.WaitState = &assistantwire.TaskWaitState{
 			WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: "https://github.com/example/app/pull/42"},
@@ -1248,10 +1249,10 @@ func TestDirectionTreeWaitingAndParkedTasks(t *testing.T) {
 	})
 	// Direction B: parked task whose agent resumed working, plus an owner-wait task.
 	resumedParked := makeTask("Parked task with resumed agent", "conv_lead_b", "s-run", park(past, "Waiting on PR", todobook.ParkExternalEvent,
-		&ParkEvidence{Kind: "merge_review", Target: "PR #77", URL: "https://github.com/example/app/pull/77"}))
-	ownerWait := makeTask("Owner decision wait", "conv_lead_b", "s-idle", func(td *Todo) {
+		&todobook.ParkEvidence{Kind: "merge_review", Target: "PR #77", URL: "https://github.com/example/app/pull/77"}))
+	ownerWait := makeTask("Owner decision wait", "conv_lead_b", "s-idle", func(td *todobook.Todo) {
 		td.Supervision.State = todobook.ReviewNeedsUser
-		td.Supervision.Reviews = []TaskReview{{At: recent, Verdict: todobook.ReviewNeedsUser, Reason: "Choose rollout tier"}}
+		td.Supervision.Reviews = []todobook.TaskReview{{At: recent, Verdict: todobook.ReviewNeedsUser, Reason: "Choose rollout tier"}}
 	})
 
 	tr := e.s.directionTree(context.Background(), now)

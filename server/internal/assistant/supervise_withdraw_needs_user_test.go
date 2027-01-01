@@ -133,7 +133,7 @@ func TestWithdrawNeedsUserNeedsANeedsUser(t *testing.T) {
 		t.Fatalf("after refused withdrawals: done=%v state=%q", got.DoneAt, got.Supervision.State)
 	}
 	// Who may withdraw, and from what.
-	waiting := Todo{ID: "todo_w", Supervision: &Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser}}
+	waiting := todobook.Todo{ID: "todo_w", Supervision: &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser}}
 	for _, tc := range []struct {
 		self   string
 		isMain bool

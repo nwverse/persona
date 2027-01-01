@@ -8,7 +8,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -219,11 +218,5 @@ func (s *Service) ownerPromiseCovered(requestItems map[string]bool, p *connector
 		return false
 	}
 	requestID := string(p.RequestID)
-	return s.todos.promiseCovered(requestID, requestItems, message, itemID, string(p.ChatID))
-}
-
-func (b *todoBook) promiseCovered(requestID string, requestItems map[string]bool, message, itemID, chatID string) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.PromiseCovered(b.todos, requestID, requestItems, message, itemID, chatID)
+	return s.book().PromiseCovered(requestID, requestItems, message, itemID, string(p.ChatID))
 }

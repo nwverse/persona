@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -152,9 +153,9 @@ func TestContinuationDeferredActivation(t *testing.T) {
 
 func TestContinuationKeepsAnAgentNowWorkingOnAnotherTodo(t *testing.T) {
 	e := newThreadEnv(t, nil)
-	agent := TodoAgent{MachineID: "box", SessionID: "agent01"}
-	putTodo(e.s, Todo{ID: "todo_old", Title: "Original task", Origin: "m1", Agents: []TodoAgent{agent}})
-	putTodo(e.s, Todo{ID: "todo_current", Title: "Current task", Origin: "m1", Agents: []TodoAgent{agent}})
+	agent := todobook.TodoAgent{MachineID: "box", SessionID: "agent01"}
+	putTodo(e.s, todobook.Todo{ID: "todo_old", Title: "Original task", Origin: "m1", Agents: []todobook.TodoAgent{agent}})
+	putTodo(e.s, todobook.Todo{ID: "todo_current", Title: "Current task", Origin: "m1", Agents: []todobook.TodoAgent{agent}})
 
 	if _, err := e.s.toolTaskPlan(context.Background(), "m1", continuesArgs("todo_old")); err != nil {
 		t.Fatal(err)
@@ -170,9 +171,7 @@ func TestContinuationKeepsAnAgentNowWorkingOnAnotherTodo(t *testing.T) {
 	if len(current.Agents) != 1 || !current.Agents[0].Active() {
 		t.Fatalf("the other task lost its live Agent: %+v", current)
 	}
-	e.s.todos.mu.RLock()
-	owner := e.s.todos.activeBySession[[2]string{agent.MachineID, agent.SessionID}]
-	e.s.todos.mu.RUnlock()
+	owner := e.s.book().ActiveTodoID([2]string{agent.MachineID, agent.SessionID})
 	if owner != current.ID {
 		t.Fatalf("the Agent's active owner changed to %q, want %q", owner, current.ID)
 	}
@@ -217,8 +216,8 @@ func TestContinuationReopensClosedTodo(t *testing.T) {
 
 func TestContinuationStopFailureDoesNotSplitOrReleaseTodo(t *testing.T) {
 	e := newThreadEnv(t, nil)
-	putTodo(e.s, Todo{ID: "todo_x", Title: "Ship the fix", Origin: "m1",
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
+	putTodo(e.s, todobook.Todo{ID: "todo_x", Title: "Ship the fix", Origin: "m1",
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
 	e.f.retireErr = errors.New("stop refused")
 	result, err := e.s.toolTaskPlan(context.Background(), "m1", continuesArgs("todo_x"))
 	mustDo(t, err)
@@ -235,8 +234,8 @@ func TestContinuationStopFailureDoesNotSplitOrReleaseTodo(t *testing.T) {
 
 func TestContinuationCannotTakeAnotherConversationsTask(t *testing.T) {
 	e := newThreadEnv(t, nil)
-	putTodo(e.s, Todo{ID: "todo_x", Title: "Other task", Origin: "c1x1x1",
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
+	putTodo(e.s, todobook.Todo{ID: "todo_x", Title: "Other task", Origin: "c1x1x1",
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
 	_, err := e.s.toolTaskPlan(context.Background(), "m1", continuesArgs("todo_x"))
 	if err == nil || !strings.Contains(err.Error(), "not opened from this conversation") {
 		t.Fatalf("unauthorized continuation was not refused: %v", err)
@@ -248,8 +247,8 @@ func TestContinuationCannotTakeAnotherConversationsTask(t *testing.T) {
 
 func TestContinuationUnknownComputerDoesNotPermitReplacement(t *testing.T) {
 	e := newThreadEnv(t, nil)
-	putTodo(e.s, Todo{ID: "todo_x", Title: "Ship the fix", Origin: "m1",
-		Agents: []TodoAgent{{MachineID: "unknown", SessionID: "agent01"}}})
+	putTodo(e.s, todobook.Todo{ID: "todo_x", Title: "Ship the fix", Origin: "m1",
+		Agents: []todobook.TodoAgent{{MachineID: "unknown", SessionID: "agent01"}}})
 	res, err := e.s.toolTaskPlan(context.Background(), "m1", continuesArgs("todo_x"))
 	mustDo(t, err)
 	// Continuing from machine "unknown" onto "box" is a cross-machine handoff, so task_plan waits for owner Start.
@@ -562,8 +561,8 @@ func TestContinuationRetryAdoptsOrReplacesConfirmedSession(t *testing.T) {
 func TestContinuationTakeoverHoldPreventsConcurrentReplacement(t *testing.T) {
 	e := newThreadEnv(t, nil)
 	ctx := context.Background()
-	putTodo(e.s, Todo{ID: "todo_x", Title: "Ship the fix", Origin: "m1",
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
+	putTodo(e.s, todobook.Todo{ID: "todo_x", Title: "Ship the fix", Origin: "m1",
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
 	task := PlanTask{ReuseTodo: "todo_x", Continues: "todo_x"}
 	_, hold, err := e.s.takeTodoForTask(ctx, "first-plan", "m1", &task)
 	mustDo(t, err)
@@ -579,8 +578,8 @@ func TestContinuationTakeoverHoldPreventsConcurrentReplacement(t *testing.T) {
 func TestLegacyContinuationCardRebindsAtStart(t *testing.T) {
 	e := newThreadEnv(t, nil)
 	ctx := context.Background()
-	putTodo(e.s, Todo{ID: "todo_x", Title: "Ship the fix", Origin: "m1",
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
+	putTodo(e.s, todobook.Todo{ID: "todo_x", Title: "Ship the fix", Origin: "m1",
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
 	plan := &TaskPlan{ID: "legacy-plan", Conversation: "m1", State: planOpen,
 		Tasks: []PlanTask{{Title: "Continue the fix", Prompt: "Verify the fix", Machine: "box", Cwd: "/code/app",
 			Readonly: true, Continues: "todo_x", ContinuesWhy: "Follow-up verification"}}}

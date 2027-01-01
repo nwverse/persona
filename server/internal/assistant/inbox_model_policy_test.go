@@ -540,7 +540,7 @@ func TestInboxOwnerConfirmedTodoRuns(t *testing.T) {
 	if last.Link == nil {
 		t.Fatal("confirmTodo did not link the new to-do")
 	}
-	if todo, ok := h.Service.todoNow(last.Link.ID); !ok || todo.Title != "Send Ana the numbers" {
+	if todo, ok := h.Service.book().Now(last.Link.ID); !ok || todo.Title != "Send Ana the numbers" {
 		t.Fatalf("confirmTodo todo=%+v present=%v", todo, ok)
 	}
 }

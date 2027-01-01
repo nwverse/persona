@@ -59,69 +59,52 @@ type todoEventPublisher interface {
 
 func (b *BusHub) TodoEvent(event string, params any) error { return b.notifyHub(event, params) }
 
-// todoMark is what a change of a todo is told by: what todo.changed carries and whether it is done.
-type todoMark struct {
-	title          string
-	done           bool
-	failed         bool
-	bound          bool
-	thread         TodoThread
-	supervisor     string
-	kind           string
-	hasResponsible bool
-	responsible    TodoResponsible
-	hasExternalRun bool
-	externalRun    assistantwire.TodoExternalRun
+func savedMark(m todobook.TodoMark) savedTodoMark {
+	return savedTodoMark{
+		Title: m.Title(), Done: m.Done(), Failed: m.Failed(), Bound: m.Bound(), Thread: m.Thread(), Supervisor: m.Supervisor(), Kind: m.Kind(),
+		HasResponsible: m.HasResponsible(), Responsible: m.Responsible(), HasExternalRun: m.HasExternalRun(), ExternalRun: m.ExternalRun(),
+	}
 }
 
-func markOf(t *Todo) todoMark {
-	m := todoMark{title: t.Title, done: t.DoneAt != nil, failed: t.StartError != "", kind: t.Kind}
-	if t.Supervision != nil {
-		m.supervisor = t.Supervision.Supervisor
+func savedMarks(marks map[string]todobook.TodoMark) map[string]savedTodoMark {
+	saved := make(map[string]savedTodoMark, len(marks))
+	for id, m := range marks {
+		saved[id] = savedMark(m)
 	}
-	if t.Thread != nil {
-		m.bound, m.thread = true, *t.Thread
-	}
-	if t.Responsible != nil {
-		m.hasResponsible, m.responsible = true, *t.Responsible
-	}
-	if t.ExternalRun != nil {
-		m.hasExternalRun, m.externalRun = true, *t.ExternalRun
-	}
-	return m
+	return saved
 }
 
-func (m todoMark) eventThread() *assistantwire.TodoEventThread {
-	if !m.bound {
+func (m savedTodoMark) eventThread() *assistantwire.TodoEventThread {
+	if !m.Bound {
 		return nil
 	}
 	return &assistantwire.TodoEventThread{
-		Channel:  m.thread.Channel,
-		ChatID:   assistantwire.TodoEventChatID(m.thread.ChatID),
-		ThreadID: assistantwire.TodoEventThreadID(m.thread.ThreadID),
-		Title:    m.thread.Title,
+		Channel:  m.Thread.Channel,
+		ChatID:   assistantwire.TodoEventChatID(m.Thread.ChatID),
+		ThreadID: assistantwire.TodoEventThreadID(m.Thread.ThreadID),
+		Title:    m.Thread.Title,
 	}
 }
 
-func (m todoMark) eventResponsible() *assistantwire.TodoEventResponsible {
-	if !m.hasResponsible {
+func (m savedTodoMark) eventResponsible() *assistantwire.TodoEventResponsible {
+	if !m.HasResponsible {
 		return nil
 	}
 	return &assistantwire.TodoEventResponsible{
-		Kind:      assistantwire.TodoEventResponsibleKind(m.responsible.Kind),
-		Name:      m.responsible.Name,
-		MachineID: wireids.MachineID(m.responsible.MachineID),
-		SessionID: wireids.SessionID(m.responsible.SessionID),
+		Kind:      assistantwire.TodoEventResponsibleKind(m.Responsible.Kind),
+		Name:      m.Responsible.Name,
+		MachineID: wireids.MachineID(m.Responsible.MachineID),
+		SessionID: wireids.SessionID(m.Responsible.SessionID),
 	}
 }
 
-func (m todoMark) eventExternalRun() *assistantwire.TodoEventExternalRun {
-	if !m.hasExternalRun {
+func (m savedTodoMark) eventExternalRun() *assistantwire.TodoEventExternalRun {
+	if !m.HasExternalRun {
 		return nil
 	}
 	return &assistantwire.TodoEventExternalRun{
-		Source: m.externalRun.Source, RunID: m.externalRun.RunID, Status: m.externalRun.Status,
-		Summary: m.externalRun.Summary, URL: m.externalRun.URL, UpdatedAt: m.externalRun.UpdatedAt,
+		Source: m.ExternalRun.Source, RunID: m.ExternalRun.RunID, Status: m.ExternalRun.Status,
+		Summary: m.ExternalRun.Summary, URL: m.ExternalRun.URL, UpdatedAt: m.ExternalRun.UpdatedAt,
 	}
 }
 
@@ -130,52 +113,20 @@ type savedTodoMark struct {
 	Done           bool                          `json:"done,omitempty"`
 	Failed         bool                          `json:"failed,omitempty"`
 	Bound          bool                          `json:"bound,omitempty"`
-	Thread         TodoThread                    `json:"thread,omitzero"`
+	Thread         db.TodoThread                 `json:"thread,omitzero"`
 	Supervisor     string                        `json:"supervisor,omitempty"`
 	Kind           string                        `json:"kind,omitempty"`
 	HasResponsible bool                          `json:"has_responsible,omitempty"`
-	Responsible    TodoResponsible               `json:"responsible,omitzero"`
+	Responsible    todobook.TodoResponsible      `json:"responsible,omitzero"`
 	HasExternalRun bool                          `json:"has_external_run,omitempty"`
 	ExternalRun    assistantwire.TodoExternalRun `json:"external_run,omitzero"`
-}
-
-func saveTodoMark(m todoMark) savedTodoMark {
-	return savedTodoMark{
-		Title:          m.title,
-		Done:           m.done,
-		Failed:         m.failed,
-		Bound:          m.bound,
-		Thread:         m.thread,
-		Supervisor:     m.supervisor,
-		Kind:           m.kind,
-		HasResponsible: m.hasResponsible,
-		Responsible:    m.responsible,
-		HasExternalRun: m.hasExternalRun,
-		ExternalRun:    m.externalRun,
-	}
-}
-
-func (m savedTodoMark) mark() todoMark {
-	return todoMark{
-		title:          m.Title,
-		done:           m.Done,
-		failed:         m.Failed,
-		bound:          m.Bound,
-		thread:         m.Thread,
-		supervisor:     m.Supervisor,
-		kind:           m.Kind,
-		hasResponsible: m.HasResponsible,
-		responsible:    m.Responsible,
-		hasExternalRun: m.HasExternalRun,
-		externalRun:    m.ExternalRun,
-	}
 }
 
 type savedTodoChanged struct {
 	ID    string         `json:"id"`
 	Known bool           `json:"known,omitempty"`
 	Was   *savedTodoMark `json:"was,omitempty"`
-	Gone  *Todo          `json:"gone,omitempty"`
+	Gone  *todobook.Todo `json:"gone,omitempty"`
 }
 
 type savedTodoNotice struct {
@@ -197,9 +148,9 @@ type queuedTodoNotice struct {
 // of them (nil until the todos are loaded: nothing is told of the todos as they were found).
 type todoEvents struct {
 	mu       sync.Mutex // marks, armed, gone, retryArmed, retries, changedSaved, changedRetryPending
-	marks    map[string]todoMark
-	armed    bool            // a flush is scheduled
-	gone     map[string]Todo // the todos deleted since the last flush read the todos, as they last were (todoGone)
+	marks    map[string]savedTodoMark
+	armed    bool                     // a flush is scheduled
+	gone     map[string]todobook.Todo // the todos deleted since the last flush read the todos, as they last were (todoGone)
 	flushing sync.Mutex
 	after    func(d time.Duration, f func()) // tests replace the timer
 
@@ -208,7 +159,7 @@ type todoEvents struct {
 	retryArmed          bool
 	retries             int
 	changedSaved        bool                        // todoChangedHeldKey holds waiting entries to clear once resolved
-	changedRetryPending bool                        // held todo.changed entries were restored and need arming once s.todos.mu unlocks
+	changedRetryPending bool                        // held todo.changed entries were restored and need arming once s.book().mu unlocks
 	heldChanged         map[string]savedTodoChanged // currently held todo.changed entries by todo ID
 	changedSaveMu       sync.Mutex                  // serializes PutSetting writes to todoChangedHeldKey
 
@@ -241,13 +192,10 @@ func (s *Service) todoEventsOn() bool {
 // todoMarksBaseline takes the todos as they were loaded for what the extensions are told of them; the loader holds the
 // todos' lock. Any todo.changed entries held across a manager restart are overlaid here so no flush runs before they
 // are in place; armRecoveredTodoChanged schedules their retry once the todos' lock is released.
-func (s *Service) todoMarksBaseline(todos map[string]*Todo) {
-	marks := make(map[string]todoMark, len(todos))
-	for id, t := range todos {
-		marks[id] = markOf(t)
-	}
+func (s *Service) todoMarksBaseline(todos map[string]todobook.TodoMark) {
+	marks := savedMarks(todos)
 	var (
-		gone         map[string]Todo
+		gone         map[string]todobook.Todo
 		heldChanged  map[string]savedTodoChanged
 		changedSaved bool
 		retryPending bool
@@ -261,7 +209,7 @@ func (s *Service) todoMarksBaseline(todos map[string]*Todo) {
 				}
 				retryPending = true
 				if h.Known && h.Was != nil {
-					marks[h.ID] = h.Was.mark()
+					marks[h.ID] = *h.Was
 				} else {
 					delete(marks, h.ID)
 				}
@@ -269,7 +217,7 @@ func (s *Service) todoMarksBaseline(todos map[string]*Todo) {
 					h.Gone = nil
 				} else if h.Gone != nil {
 					if gone == nil {
-						gone = map[string]Todo{}
+						gone = map[string]todobook.Todo{}
 					}
 					gone[h.ID] = *h.Gone
 				}
@@ -403,7 +351,7 @@ func (s *Service) saveHeldTodoChanged(held []savedTodoChanged) {
 
 // todoGonePersist attaches a deleted todo's snapshot to any already-held todo.changed entry immediately so a restart
 // before the next flush still has evidence to judge the deletion.
-func (s *Service) todoGonePersist(gone *Todo) {
+func (s *Service) todoGonePersist(gone *todobook.Todo) {
 	if !s.todoEventsOn() || gone == nil {
 		return
 	}
@@ -438,7 +386,7 @@ func (s *Service) todoGonePersist(gone *Todo) {
 
 // todoGone keeps todo t, which is being deleted, for the todo.changed that tells of it: todoChangedFlush judges it as
 // it last was. The caller holds the todos' lock.
-func (s *Service) todoGone(t *Todo) {
+func (s *Service) todoGone(t *todobook.Todo) {
 	if !s.todoEventsOn() {
 		return
 	}
@@ -446,7 +394,7 @@ func (s *Service) todoGone(t *Todo) {
 	e.mu.Lock()
 	if e.marks != nil {
 		if e.gone == nil {
-			e.gone = map[string]Todo{}
+			e.gone = map[string]todobook.Todo{}
 		}
 		e.gone[t.ID] = copyTodoLocked(t)
 	}
@@ -484,16 +432,11 @@ func (s *Service) todoFlush() {
 	e := &s.tevents
 	e.flushing.Lock()
 	defer e.flushing.Unlock()
-	s.todos.mu.RLock()
-	cur := make(map[string]todoMark, len(s.todos.todos))
-	for id, t := range s.todos.todos {
-		cur[id] = markOf(t)
-	}
-	s.todos.mu.RUnlock()
+	cur := savedMarks(s.book().TodoMarks())
 	e.mu.Lock()
 	prev := e.marks
 	e.marks = cur
-	gone := map[string]Todo{}
+	gone := map[string]todobook.Todo{}
 	for id, t := range e.gone {
 		if _, there := cur[id]; !there { // deleted before the todos were read: told now (or never known)
 			gone[id] = t
@@ -548,13 +491,13 @@ func (s *Service) todoFlush() {
 			e.mu.Lock()
 			if known {
 				e.marks[id] = was
-				m := saveTodoMark(was)
+				m := was
 				item.Was = &m
 			} else {
 				delete(e.marks, id)
 			}
 			if t, ok := gone[id]; ok && !there {
-				e.gone = fleetinventory.HoldGone(e.gone, gone, id, func(t *Todo) *string { return &t.PartOf })
+				e.gone = fleetinventory.HoldGone(e.gone, gone, id, func(t *todobook.Todo) *string { return &t.PartOf })
 				t = e.gone[id]
 				item.Gone = &t
 			} else if t, ok := e.gone[id]; ok {
@@ -568,15 +511,15 @@ func (s *Service) todoFlush() {
 		switch {
 		case there && !known:
 			s.todoQueue(todoNotice{event: assistantwire.EventTodoChanged, params: assistantwire.TodoChangedEvent{
-				ID: wireids.TodoID(id), Title: now.title, Thread: now.eventThread(), Done: now.done, Supervisor: now.supervisor, Kind: assistantwire.TodoChangedEventKind(now.kind),
+				ID: wireids.TodoID(id), Title: now.Title, Thread: now.eventThread(), Done: now.Done, Supervisor: now.Supervisor, Kind: assistantwire.TodoChangedEventKind(now.Kind),
 				Responsible: now.eventResponsible(), ExternalRun: now.eventExternalRun(), What: assistantwire.TodoCreated}})
 		case there && now != was:
 			s.todoQueue(todoNotice{event: assistantwire.EventTodoChanged, params: assistantwire.TodoChangedEvent{
-				ID: wireids.TodoID(id), Title: now.title, Thread: now.eventThread(), Done: now.done, Supervisor: now.supervisor, Kind: assistantwire.TodoChangedEventKind(now.kind),
+				ID: wireids.TodoID(id), Title: now.Title, Thread: now.eventThread(), Done: now.Done, Supervisor: now.Supervisor, Kind: assistantwire.TodoChangedEventKind(now.Kind),
 				Responsible: now.eventResponsible(), ExternalRun: now.eventExternalRun(), What: assistantwire.TodoUpdated}})
 		case !there:
 			s.todoQueue(todoNotice{event: assistantwire.EventTodoChanged, params: assistantwire.TodoChangedEvent{
-				ID: wireids.TodoID(id), Title: was.title, Thread: was.eventThread(), Done: was.done, Supervisor: was.supervisor, Kind: assistantwire.TodoChangedEventKind(was.kind),
+				ID: wireids.TodoID(id), Title: was.Title, Thread: was.eventThread(), Done: was.Done, Supervisor: was.Supervisor, Kind: assistantwire.TodoChangedEventKind(was.Kind),
 				Responsible: was.eventResponsible(), ExternalRun: was.eventExternalRun(), What: assistantwire.TodoDeleted}})
 			shown = append(shown, id)
 		}
@@ -584,13 +527,13 @@ func (s *Service) todoFlush() {
 	e.mu.Lock()
 	for id := range gone { // one that was never told waits too, with a deleted one that waits for it
 		if _, told := prev[id]; !told && len(e.gone) > 0 && verdicts[id] == todoUntold {
-			e.gone = fleetinventory.HoldGone(e.gone, gone, id, func(t *Todo) *string { return &t.PartOf })
+			e.gone = fleetinventory.HoldGone(e.gone, gone, id, func(t *todobook.Todo) *string { return &t.PartOf })
 		}
 	}
 	e.mu.Unlock()
 	ctx, cancel = context.WithTimeout(s.runCtx(), todoNoticeTimeout)
 	defer cancel()
-	if err := s.todos.deleted.Told(ctx, s.store(), shown); err != nil {
+	if err := s.book().TellDeleted(ctx, s.store(), shown); err != nil {
 		s.logf("todos: what names %d deleted todos stays untold: %v", len(shown), err)
 	}
 	if dropped > 0 {
@@ -634,26 +577,20 @@ func (s *Service) todoDecisionEvent(row db.TodoDecisionRow) {
 	if !s.todoEventsOn() {
 		return
 	}
-	var m todoMark
-	t, ok := s.todos.rowSnapshot(row.TodoID)
+	var m savedTodoMark
+	t, ok := s.book().RowSnapshot(row.TodoID)
 	if ok {
-		m = markOf(&t)
+		m = savedMark(todobook.MarkOf(&t))
 	}
 	if !ok {
 		return
 	}
 	s.todoQueue(todoNotice{event: assistantwire.EventTodoDecision, params: assistantwire.TodoDecisionEvent{
-		ID: wireids.TodoID(row.TodoID), Title: m.title, Thread: m.eventThread(),
+		ID: wireids.TodoID(row.TodoID), Title: m.Title, Thread: m.eventThread(),
 		Decision: assistantwire.TodoEventDecision{
 			ID: assistantwire.TodoEventDecisionID(row.ID), Question: row.Question, Choice: row.Choice, Reason: row.Reason,
 			Source: row.Source, SupersedesID: assistantwire.TodoEventDecisionID(row.SupersedesID),
 		}}})
-}
-
-func (b *todoBook) rowSnapshot(id string) (Todo, bool) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.RowSnapshot(b.todos, id)
 }
 
 // todoQueue keeps the todos' writes independent of a slow or disconnected bus: one worker hands the hub what waits, in

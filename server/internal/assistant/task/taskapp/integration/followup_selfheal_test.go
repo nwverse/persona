@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -457,7 +458,7 @@ func createTestTask(t *testing.T, svc *assistant.Service, title string) string {
 		t.Fatalf("todo_create(%q) failed: %+v", title, res.Content)
 	}
 	list := httpJSON[struct {
-		Todos []assistant.Todo `json:"todos"`
+		Todos []todobook.Todo `json:"todos"`
 	}](t, svc, http.MethodGet, "/api/v1/todos", nil, http.StatusOK)
 	for _, td := range list.Todos {
 		if td.Title == title {

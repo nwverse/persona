@@ -3,6 +3,9 @@ package logicalhistory
 import (
 	"context"
 	"encoding/json"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
@@ -11,8 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
-	"strings"
-	"time"
 )
 
 // Physical notifications remain synchronization hints. Only an authoritative pull

@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -35,12 +36,10 @@ func TestOwnerAnswerResumesStoppedTaskAgent(t *testing.T) {
 			todo := onBoxTask(t, s, c.SessionID, "conv1", false, "keep the original task")
 			if released {
 				now := time.Now()
-				s.todos.mu.Lock()
-				todo = *s.todos.todos[todo.ID]
-				todo.Agents[0].ReleasedAt = &now
-				s.todos.todos[todo.ID] = &todo
-				delete(s.todos.activeBySession, [2]string{"box", c.SessionID})
-				s.todos.mu.Unlock()
+				if len(todo.Agents) > 0 {
+					_, _ = s.book().UnlinkAgent(context.Background(), todo.ID, todo.Agents[0].MachineID, todo.Agents[0].SessionID)
+					todo.Agents[0].ReleasedAt = &now
+				}
 			}
 			ctx := ownerAnswerRoute(t.Context(), time.Now())
 			item, err := s.relayToTask(ctx, todo.Origin, todo.ID,
@@ -231,7 +230,7 @@ func TestVerificationFeedbackStartsSuccessorAfterDefiniteResumeRefusal(t *testin
 		return map[string]any{"session": proto.Session{SessionID: "successor1", Agent: "claude"}}, nil
 	})
 	_, err := s.routeToTaskAs(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
-		"Please fix the remaining test failure", "", "", func(cur Todo) bool { return cur.ID == todo.ID })
+		"Please fix the remaining test failure", "", "", func(cur todobook.Todo) bool { return cur.ID == todo.ID })
 	if err != nil {
 		t.Fatalf("verification feedback did not use its successor fallback: %v", err)
 	}
@@ -247,11 +246,10 @@ func TestCompactSendFailureDoesNotStartSuccessorOrReleaseLink(t *testing.T) {
 	f.setSessions("box", c)
 	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
 	now := time.Now()
-	s.todos.mu.Lock()
-	current := s.todos.todos[todo.ID]
+	current, _ := s.book().Resident(todo.ID)
 	current.Agents[0].ReleasedAt = &now
-	delete(s.todos.activeBySession, [2]string{"box", c.SessionID})
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{todo.ID: &current})
+	bookDeleteActiveSession(s, "box", c.SessionID)
 	f.answerNode(DeviceSessionStart, func(string, json.RawMessage) (any, error) {
 		return map[string]any{"session": proto.Session{SessionID: c.SessionID, Agent: "claude"}}, nil
 	})
@@ -259,7 +257,7 @@ func TestCompactSendFailureDoesNotStartSuccessorOrReleaseLink(t *testing.T) {
 		return nil, &rpc.Error{Code: proto.CodeCompactFailed, Message: "compaction failed"}
 	})
 	_, err := s.routeToTaskAs(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
-		"Please fix the remaining tests", "", "", func(cur Todo) bool { return cur.ID == todo.ID })
+		"Please fix the remaining tests", "", "", func(cur todobook.Todo) bool { return cur.ID == todo.ID })
 	if err == nil || !agentdelivery.ResumeFailedAfterStart(err) || answerResumeCanTakeOver(err) {
 		t.Fatalf("post-start compaction failure was treated as pre-start: %v", err)
 	}
@@ -267,7 +265,7 @@ func TestCompactSendFailureDoesNotStartSuccessorOrReleaseLink(t *testing.T) {
 		t.Fatalf("post-start failure caused another start/send: starts=%v sends=%v", startCalls(f), sentToAgent(f))
 	}
 	currentTodo := todoNow(s, todo.ID)
-	if len(current.Agents) != 1 || current.Agents[0].ReleasedAt != nil {
+	if len(currentTodo.Agents) != 1 || currentTodo.Agents[0].ReleasedAt != nil {
 		t.Fatalf("resumed Agent link was released: %+v", currentTodo.Agents)
 	}
 }
@@ -278,16 +276,15 @@ func TestFullContextStartRefusalCanFallBack(t *testing.T) {
 	f.setSessions("box", c)
 	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
 	now := time.Now()
-	s.todos.mu.Lock()
-	current := s.todos.todos[todo.ID]
+	current, _ := s.book().Resident(todo.ID)
 	current.Agents[0].ReleasedAt = &now
-	delete(s.todos.activeBySession, [2]string{"box", c.SessionID})
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{todo.ID: &current})
+	bookDeleteActiveSession(s, "box", c.SessionID)
 	f.answerNode(DeviceSessionStart, func(string, json.RawMessage) (any, error) {
 		return nil, errors.New("launcher is unavailable")
 	})
 	_, err := s.routeToTaskAs(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
-		"Please continue", "", "", func(cur Todo) bool { return cur.ID == todo.ID })
+		"Please continue", "", "", func(cur todobook.Todo) bool { return cur.ID == todo.ID })
 	if err == nil || agentdelivery.ResumeFailedAfterStart(err) || !answerResumeCanTakeOver(err) {
 		t.Fatalf("definite start refusal was classified as post-start: %v", err)
 	}
@@ -308,11 +305,10 @@ func TestCompletedNodeWriteUncertainResumeKeepsLink(t *testing.T) {
 	f.setSessions("box", c)
 	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
 	now := time.Now()
-	s.todos.mu.Lock()
-	current := s.todos.todos[todo.ID]
+	current, _ := s.book().Resident(todo.ID)
 	current.Agents[0].ReleasedAt = &now
-	delete(s.todos.activeBySession, [2]string{"box", c.SessionID})
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{todo.ID: &current})
+	bookDeleteActiveSession(s, "box", c.SessionID)
 	err := &completedNodeWriteError{error: errors.New("undecodable start answer")}
 	f.answerNode(DeviceSessionStart, func(string, json.RawMessage) (any, error) { return nil, err })
 	_, routeErr := s.relayToTask(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
@@ -321,7 +317,7 @@ func TestCompletedNodeWriteUncertainResumeKeepsLink(t *testing.T) {
 		t.Fatalf("route error = %v, want uncertain", routeErr)
 	}
 	currentTodo := todoNow(s, todo.ID)
-	if len(current.Agents) != 1 || current.Agents[0].ReleasedAt != nil {
+	if len(currentTodo.Agents) != 1 || currentTodo.Agents[0].ReleasedAt != nil {
 		t.Fatalf("uncertain start released the Agent link: %+v", currentTodo.Agents)
 	}
 }

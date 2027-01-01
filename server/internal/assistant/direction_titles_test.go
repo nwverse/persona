@@ -9,6 +9,7 @@ import (
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func directionSessionTitle(t *testing.T, snap Snapshot, id string) string {
@@ -30,7 +31,7 @@ func TestDirectionSessionTitleIsItsNameAndRestoresTheOrdinaryTitle(t *testing.T)
 	if got, _, _ := switchAllConversation(e.s, ctx, "", "lead0001"); got != "Platform supervisor" || directionSessionTitle(t, snap, "lead0001") != "Platform supervisor" {
 		t.Fatalf("active direction title: snapshot=%q switchAll=%q", directionSessionTitle(t, snap, "lead0001"), got)
 	}
-	if from, _ := e.s.decisionBackground(ctx, Todo{ID: "todo_x", Origin: "lead0001"}); from.Title != "Platform supervisor" {
+	if from, _ := e.s.decisionBackground(ctx, todobook.Todo{ID: "todo_x", Origin: "lead0001"}); from.Title != "Platform supervisor" {
 		t.Fatalf("a decision from the leader is not named by its direction: %+v", from) // #29059
 	}
 	if got, _, _ := switchAllConversation(e.s, ctx, "", "conv_main"); got != "Persona" || directionSessionTitle(t, snap, "conv_main") != "Persona" {
@@ -57,7 +58,7 @@ func TestDirectionSessionTitleIsItsNameAndRestoresTheOrdinaryTitle(t *testing.T)
 	if got, _, _ := switchAllConversation(e.s, ctx, "", "lead0001"); got != "Handoff notes" || directionSessionTitle(t, e.s.snapshotWithCards(ctx), "lead0001") != "Handoff notes" {
 		t.Fatalf("cleared name's fallback: switchAll=%q", got)
 	}
-	if from, _ := e.s.decisionBackground(ctx, Todo{ID: "todo_x", Origin: "lead0001"}); from.Title == "Platform supervisor" {
+	if from, _ := e.s.decisionBackground(ctx, todobook.Todo{ID: "todo_x", Origin: "lead0001"}); from.Title == "Platform supervisor" {
 		t.Fatalf("an unnamed direction's decision keeps the old name: %+v", from)
 	}
 	stored, _ := e.s.titles.Snapshot()

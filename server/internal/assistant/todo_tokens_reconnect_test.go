@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -24,9 +25,8 @@ func todoTokenReconnectService(t *testing.T) (*Service, *fleetDevs, []proto.Sess
 	h := &todoTokenTestHub{Hub: newFakeHub(), bus: BusHub{opts: BusOptions{Devices: d}}}
 	s := withKnowledge(&Service{devs: d, hub: &hubOver{Hub: h.Hub, deviceCall: h.deviceCall}, logf: testLogf(t)})
 	installTokenSyncWaiter(t, s)
-	s.todos.loaded = true
-	s.todos.todos = map[string]*Todo{"todo": {ID: "todo", Title: "Before reconnect"}}
-	s.todos.activeBySession = map[[2]string]string{{todoTokenMachine, "session"}: "todo"}
+	seedTodoMap(s, map[string]*todobook.Todo{"todo": {ID: "todo", Title: "Before reconnect"}})
+	bookSetActiveSession(s, todoTokenMachine, "session", "todo")
 	return s, d, []proto.Session{{SessionID: "session", PaneID: "w1:p1", Status: proto.StatusIdle}}
 }
 
@@ -95,13 +95,11 @@ func TestTodoTokensCatchUpOnReconnectWithoutSessionEvent(t *testing.T) {
 			tokenSendDone(t, s, todoTokenMachine)
 			assertTodoTokenWrites(t, d, initial)
 
-			s.todos.mu.Lock()
 			if len(tc.want) == 0 {
-				delete(s.todos.activeBySession, [2]string{todoTokenMachine, "session"})
+				bookDeleteActiveSession(s, todoTokenMachine, "session")
 			} else {
-				s.todos.todos["todo"].Title = "After reconnect"
+				bookEditRow(s, "todo", func(t *todobook.Todo) { t.Title = "After reconnect" })
 			}
-			s.todos.mu.Unlock()
 			todoTokenReconnect(t, s, d, nil)
 			tokenSendDone(t, s, todoTokenMachine)
 			assertTodoTokenWrites(t, d, initial, tc.want)

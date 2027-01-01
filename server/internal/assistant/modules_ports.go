@@ -98,11 +98,11 @@ func (p briefTaskPort) AskCopy(todoID, lang string) (modapi.BriefAsk, bool) {
 	}
 	l := i18n.Lang(lang)
 	var delivery *stages.TodoDelivery
-	if t, ok := p.s.todoNow(todoID); ok {
+	if t, ok := p.s.book().Now(todoID); ok {
 		delivery = currentDelivery(t)
 	}
 	return modapi.BriefAsk{
-		Links: append([]visualLink(nil), a.Links...), Changed: a.Changed, Conclusion: a.Conclusion,
+		Links: append([]todobook.VisualLink(nil), a.Links...), Changed: a.Changed, Conclusion: a.Conclusion,
 		Outcome: a.Outcome, Recommend: a.Recommend, Verdict: clip(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes),
 		RecommendText: recommendText(l, &a), Decide: a.IsDecision(), RecommendInApp: grantsByPress(a.Options, a.Recommend),
 	}, true
@@ -226,8 +226,12 @@ func (p briefTodoPort) Attention(ctx context.Context) assistantwire.Attention {
 func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodoProgress {
 	var out []modapi.BriefTodoProgress
 	lists := machineSessions{}
-	for _, t := range p.s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil }) {
-		st := taskState(t, p.s.taskAgentsIn(ctx, t, lists))
+	var openTasks []todobook.Todo
+	if p.s.ensureTodosLoaded(ctx) == nil {
+		openTasks = p.s.book().OpenTracked(ctx)
+	}
+	for _, t := range openTasks {
+		st := t.TaskState(p.s.taskAgentsIn(ctx, t, lists))
 		out = append(out, modapi.BriefTodoProgress{
 			Depth: t.Depth, ID: t.ID, Title: t.Title, Stage: t.DisplayStage(currentDelivery(t)), StageKind: t.StageKind,
 			CreatedAt: t.CreatedAt, Active: st == "working" || st == "waiting", // under way either way (#3274)
@@ -237,7 +241,7 @@ func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodo
 }
 
 func (p briefTodoPort) TodoTitle(id string) (string, bool) {
-	t, ok := p.s.todoNow(id)
+	t, ok := p.s.book().Now(id)
 	if !ok {
 		return "", false
 	}
@@ -279,7 +283,7 @@ func (p briefTodoPort) StalePRFollowups(ctx context.Context, at time.Time, lang 
 	out := make([]modapi.BriefPRFollowup, 0, len(fups))
 	for _, fup := range fups {
 		title := fup.TodoID
-		if t, ok := p.s.todoNow(fup.TodoID); ok {
+		if t, ok := p.s.book().Now(fup.TodoID); ok {
 			title = t.Title
 		}
 		row := modapi.BriefPRFollowup{
@@ -372,7 +376,7 @@ func (h secondOpinionHost) LoadDecision(ctx context.Context, id wireids.TodoID, 
 	if err := h.s.ensureTodosLoaded(ctx); err != nil && scope != nil {
 		return assistantwire.SecondOpinionDecisionInput{}, false, err
 	}
-	t, ok := h.s.todoNow(string(id))
+	t, ok := h.s.book().Now(string(id))
 	if !ok || scope != nil && (!taskOpen(t) || !scope.AllowsDecision(t.Origin, func(machine, session string) bool {
 		_, guest, err := h.s.guestOf(ctx, machine, session)
 		return err == nil && !guest && h.s.canonical(machine) != "" && h.s.todoHasDeliveryAgent(t, machine, session)
@@ -435,7 +439,7 @@ func (s *Service) secondOpinionPlanInput(p *TaskPlan) assistantwire.SecondOpinio
 	}
 	return in
 }
-func (s *Service) secondOpinionDecisionInput(ctx context.Context, t Todo) assistantwire.SecondOpinionDecisionInput {
+func (s *Service) secondOpinionDecisionInput(ctx context.Context, t todobook.Todo) assistantwire.SecondOpinionDecisionInput {
 	in := assistantwire.SecondOpinionDecisionInput{TodoID: wireids.TodoID(t.ID), Title: t.Title, Notes: t.Notes}
 	if dirID, d, ok := s.directionForTodo(ctx, t); ok {
 		in.DirectionID = assistantwire.SecondOpinionDirectionID(dirID)
@@ -464,7 +468,7 @@ func (s *Service) recordSecondOpinionPlanOutcome(ctx context.Context, p *TaskPla
 	}
 }
 func (s *Service) secondOpinionDecisionSnapshot(ctx context.Context, todoID string) (string, string) {
-	if t, found := s.todoNow(todoID); found {
+	if t, found := s.book().Now(todoID); found {
 		in := s.secondOpinionDecisionInput(ctx, t)
 		return secondopinionadapt.DecisionContentHash(in), in.Recommend
 	}
@@ -680,7 +684,7 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 	if err := h.s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
-	todos, active := h.s.todos.linkedTodos(machine, session, h.s.sameMachine)
+	todos, active := h.s.book().LinkedTodos(machine, session, h.s.sameMachine)
 	if cwd != "" && machine != "" {
 		if td, ok := h.s.dedicatedTaskWorkspaceTodo(ctx, machine, cwd); ok && todos[td.ID].ID == "" {
 			todos[td.ID], active[td.ID] = td, td.DoneAt == nil
@@ -704,12 +708,6 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 		out = append(out, webpublishadapt.NewTodoOriginInfo(t.ID, t.Title, t.DoneAt == nil && t.CancelledAt == nil, active[id], t.UpdatedAt, t.InboxItem, t.Origin, t.ConversationID, sup, planConv))
 	}
 	return out, nil
-}
-
-func (b *todoBook) linkedTodos(machine, session string, sameMachine func(string, string) bool) (map[string]Todo, map[string]bool) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.LinkedTodos(b.todos, machine, session, sameMachine)
 }
 
 func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session string) (string, string, string, bool, error) {

@@ -4,12 +4,13 @@ package assistant
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 // getChainLast is GET /api/v1/inbox?since=&sources=all, with chain=last when lean.

@@ -154,16 +154,13 @@ func TestManualTaskRetryAdoptsLateSessionInsteadOfSpawningDuplicateInWorkspace(t
 		t.Fatalf("retryTask: %v", err)
 	}
 	waitFor(t, "manual retry to attach existing late session", func() bool {
-		cur, ok := s.todoNow(todo.ID)
+		cur, ok := s.book().Now(todo.ID)
 		return ok && cur.DoneAt == nil && len(cur.Agents) == 1 && cur.Agents[0].SessionID == "agy-late-before-retry"
 	})
 	if afterStarts := startCount(f); afterStarts != beforeStarts {
 		t.Fatalf("manual retry launched %d extra session.start call(s); want 0 when workspace already has a live session", afterStarts-beforeStarts)
 	}
-	cur, ok := s.todoNow(todo.ID)
-	if !ok {
-		t.Fatal("adopted manual-retry todo disappeared")
-	}
+	cur := mustNow(t, s, todo.ID)
 	p, idx, err = s.currentPlanAssignment(context.Background(), cur)
 	if err != nil {
 		t.Fatal(err)

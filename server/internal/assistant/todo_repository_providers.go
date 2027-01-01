@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
 
-// Custom links are resolved before a store transaction and outside todos.writing. Already saved links can be edited
+// Custom links are resolved before a store transaction and outside the book's writer. Already saved links can be edited
 // offline. Agent reports use cached discovery and defer provider calls off the hub's event loops (askReportedLater).
 
 // describeProviderRow adds the current provider state and link labels to the read view.

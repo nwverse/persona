@@ -41,7 +41,7 @@ func TestTaskCardsKeepPlanningSlotThroughProgressAndAcceptance(t *testing.T) {
 	if err := s.savePlan(t.Context(), plan); err != nil {
 		t.Fatal(err)
 	}
-	todo := Todo{ID: "todo_card", Origin: plan.Conversation, PlanID: plan.ID, CreatedAt: at.Add(time.Minute), UpdatedAt: at.Add(time.Minute), Agents: []TodoAgent{{MachineID: "box", SessionID: "session_card"}}, Supervision: &Supervision{Progress: &TaskProgress{Kind: "progress", Step: 2, Steps: 4, At: at.Add(2 * time.Minute)}}}
+	todo := todobook.Todo{ID: "todo_card", Origin: plan.Conversation, PlanID: plan.ID, CreatedAt: at.Add(time.Minute), UpdatedAt: at.Add(time.Minute), Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "session_card"}}, Supervision: &todobook.Supervision{Progress: &todobook.TaskProgress{Kind: "progress", Step: 2, Steps: 4, At: at.Add(2 * time.Minute)}}}
 	putTodo(s, todo)
 	hub.mu.Lock()
 	hub.sessions["box"] = []proto.Session{{SessionID: "session_card", State: proto.StateWorking, UpdatedAt: at.Add(time.Minute)}}
@@ -69,8 +69,8 @@ func TestTaskCardsDeduplicateEventsAndRetainLatestEvidence(t *testing.T) {
 	s, _ := newTaskService(t)
 	at := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
 	plan := cardPlan(t, s, at, planStarted, PlanTask{Title: "Search", TodoID: "one"}, PlanTask{Title: "Index", TodoID: "two"})
-	putTodo(s, Todo{ID: "one", PlanID: plan.ID, CreatedAt: at})
-	putTodo(s, Todo{ID: "two", PlanID: plan.ID, CreatedAt: at})
+	putTodo(s, todobook.Todo{ID: "one", PlanID: plan.ID, CreatedAt: at})
+	putTodo(s, todobook.Todo{ID: "two", PlanID: plan.ID, CreatedAt: at})
 	items := []assistantwire.FeedItem{{ID: "p2", Kind: feedPlan, Ref: plan.ID, At: at.Add(time.Hour)}, {ID: "p1", Kind: feedPlan, Ref: plan.ID, At: at}, {ID: "r_new", Kind: feedReceipt, Ref: "one", At: at.Add(3 * time.Minute)},
 		{ID: "r_old", Kind: feedReceipt, Ref: "one", At: at.Add(time.Minute)}, {ID: "report", Kind: feedReport, Ref: "one", At: at.Add(2 * time.Minute)}, {ID: "message", Kind: feedMessage, Ref: "one", At: at.Add(time.Hour)}}
 	if cards, err := s.taskCards(t.Context(), items, map[string]*TaskPlan{plan.ID: plan}); err != nil || len(cards) != 2 || cards[0].ID == cards[1].ID || cards[0].ReceiptID != "r_new" || cards[0].ReportID != "report" || !cards[0].At.Equal(at) || !cards[1].At.Equal(at) {
@@ -83,12 +83,12 @@ func TestTaskCardsDoNotCallCancellationAcceptanceOrDeleteOnEmptyPage(t *testing.
 	at := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name, state string
-		todo        Todo
+		todo        todobook.Todo
 	}{
-		{"cancelled", "cancelled", Todo{DoneAt: &at, DoneBy: db.DoneByCancelled, Supervision: &Supervision{State: todobook.ReviewAccepted}}},
-		{"auto done", "done", Todo{DoneAt: &at, DoneBy: db.DoneByAuto, Audience: db.AudienceHuman, OwnerRequested: true}},
-		{"reopened", "not_started", Todo{Supervision: &Supervision{State: todobook.ReviewAccepted}}},
-		{"start failed", "failed", Todo{DoneAt: &at, StartError: "Launcher unavailable"}},
+		{"cancelled", "cancelled", todobook.Todo{DoneAt: &at, DoneBy: db.DoneByCancelled, Supervision: &todobook.Supervision{State: todobook.ReviewAccepted}}},
+		{"auto done", "done", todobook.Todo{DoneAt: &at, DoneBy: db.DoneByAuto, Audience: db.AudienceHuman, OwnerRequested: true}},
+		{"reopened", "not_started", todobook.Todo{Supervision: &todobook.Supervision{State: todobook.ReviewAccepted}}},
+		{"start failed", "failed", todobook.Todo{DoneAt: &at, StartError: "Launcher unavailable"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.todo.ID, tc.todo.CreatedAt = "standalone", at
@@ -130,7 +130,7 @@ func TestTaskCardsReuseOnlyCurrentPlan(t *testing.T) {
 	s, _ := newTaskService(t)
 	at := time.Now().UTC()
 	old, current := &TaskPlan{ID: "old", State: planStarted, CreatedAt: at, Tasks: []PlanTask{{TodoID: "reused"}}}, &TaskPlan{ID: "current", State: planStarted, CreatedAt: at, Tasks: []PlanTask{{TodoID: "reused"}}}
-	putTodo(s, Todo{ID: "reused", PlanID: current.ID, CreatedAt: at})
+	putTodo(s, todobook.Todo{ID: "reused", PlanID: current.ID, CreatedAt: at})
 	if cards, err := s.taskCards(t.Context(), []assistantwire.FeedItem{{Kind: feedPlan, Ref: old.ID}, {Kind: feedPlan, Ref: current.ID}}, map[string]*TaskPlan{old.ID: old, current.ID: current}); err != nil || len(cards) != 1 || cards[0].PlanID != current.ID {
 		t.Fatalf("reused task appeared twice: %+v, %v", cards, err)
 	}
@@ -139,8 +139,8 @@ func TestTaskCardsReuseOnlyCurrentPlan(t *testing.T) {
 func TestTaskCardsReadEachMachineOnceAndKeepFailuresUnknown(t *testing.T) {
 	s, hub := newTaskService(t)
 	at := time.Now().UTC()
-	putTodo(s, Todo{ID: "one", CreatedAt: at, Agents: []TodoAgent{{MachineID: "box", SessionID: "one"}}})
-	putTodo(s, Todo{ID: "two", CreatedAt: at, Agents: []TodoAgent{{MachineID: "box", SessionID: "two"}}})
+	putTodo(s, todobook.Todo{ID: "one", CreatedAt: at, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "one"}}})
+	putTodo(s, todobook.Todo{ID: "two", CreatedAt: at, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "two"}}})
 	hub.mu.Lock()
 	hub.sessions["box"], hub.calls = []proto.Session{{SessionID: "one", State: proto.StateWorking}, {SessionID: "two", State: proto.StateNeedsYou}}, nil
 	hub.mu.Unlock()
@@ -167,9 +167,7 @@ func TestTaskCardsReadEachMachineOnceAndKeepFailuresUnknown(t *testing.T) {
 		s.broadcastFeedItem(parent, "card_chat", assistantwire.FeedItem{ID: "live_timeout", Kind: feedTask, Ref: "one", At: at})
 		parentErr = parent.Err()
 	})
-	s.todos.mu.Lock()
-	s.todos.loaded = false
-	s.todos.mu.Unlock()
+	resetColdBookForTest(s)
 	s.broadcastFeedItem(context.Background(), "card_chat", assistantwire.FeedItem{ID: "live_cold", Kind: feedTask, Ref: "one", At: at})
 	hub.mu.Lock()
 	emitted := len(slices.DeleteFunc(slices.Clone(hub.events), func(e string) bool { return e != string(assistantwire.FeedItemChanged) }))
@@ -181,7 +179,7 @@ func TestTaskCardsReadEachMachineOnceAndKeepFailuresUnknown(t *testing.T) {
 
 func TestFeedTaskCardReadFailurePreservesOriginalEvents(t *testing.T) {
 	s, hub := newTaskService(t)
-	putTodo(s, Todo{ID: "one", CreatedAt: time.Now().UTC(), Agents: []TodoAgent{{MachineID: "box", SessionID: "one"}}})
+	putTodo(s, todobook.Todo{ID: "one", CreatedAt: time.Now().UTC(), Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "one"}}})
 	keepFeed(t, s, "card_chat", feedTask, "one", nil, time.Now().UTC())
 	hub.mu.Lock()
 	hub.sessionsFail["box"] = 1

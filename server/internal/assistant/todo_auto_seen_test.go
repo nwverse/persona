@@ -122,10 +122,7 @@ func TestTodosV2AutoSeenOnReviewAccept(t *testing.T) {
 			}
 			acceptReviewForTest(t, s, todo.ID, extra)
 
-			got, ok := s.todoNow(todo.ID)
-			if !ok {
-				t.Fatalf("todo %s missing after accept", todo.ID)
-			}
+			got := mustNow(t, s, todo.ID)
 			if tc.wantTodoSeen {
 				if got.SeenAt == nil {
 					t.Fatalf("expected seen_at to be set, got nil")
@@ -159,7 +156,7 @@ func TestTodosV2AutoSeenUndoProtection(t *testing.T) {
 
 	// 1. First acceptance auto-sees the to-do and its finished worker.
 	acceptReviewForTest(t, s, todo.ID, nil)
-	got, _ := s.todoNow(todo.ID)
+	got := mustNow(t, s, todo.ID)
 	if got.SeenAt == nil || got.AutoSeenUndone {
 		t.Fatalf("after first accept: seen_at=%v auto_seen_undone=%t", got.SeenAt, got.AutoSeenUndone)
 	}
@@ -175,14 +172,14 @@ func TestTodosV2AutoSeenUndoProtection(t *testing.T) {
 	if strings.Contains(w.Body.String(), "auto_seen_undone") {
 		t.Fatalf("internal auto_seen_undone leaked onto wire: %s", w.Body.String())
 	}
-	got, _ = s.todoNow(todo.ID)
+	got = mustNow(t, s, todo.ID)
 	if got.SeenAt != nil || !got.AutoSeenUndone {
 		t.Fatalf("after manual Undo: seen_at=%v auto_seen_undone=%t", got.SeenAt, got.AutoSeenUndone)
 	}
 
 	// 3. Re-acceptance in the same completion round respects manual Undo.
 	acceptReviewForTest(t, s, todo.ID, nil)
-	got, _ = s.todoNow(todo.ID)
+	got = mustNow(t, s, todo.ID)
 	if got.SeenAt != nil || !got.AutoSeenUndone {
 		t.Fatalf("re-accept overwrote manual Undo: seen_at=%v auto_seen_undone=%t", got.SeenAt, got.AutoSeenUndone)
 	}
@@ -191,7 +188,7 @@ func TestTodosV2AutoSeenUndoProtection(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("PUT /seen: code=%d body=%s", w.Code, w.Body.String())
 	}
-	got, _ = s.todoNow(todo.ID)
+	got = mustNow(t, s, todo.ID)
 	if got.SeenAt == nil || !got.AutoSeenUndone {
 		t.Fatalf("after manual PUT /seen: seen_at=%v auto_seen_undone=%t", got.SeenAt, got.AutoSeenUndone)
 	}
@@ -208,12 +205,12 @@ func TestTodosV2AutoSeenUndoProtection(t *testing.T) {
 		t.Fatalf("reopen did not clear completion marks: todo=%+v err=%v", got, err)
 	}
 	s.autoSeeAcceptedTodo(ctx, completionOf(prior), acceptance.OutcomeDone, false)
-	got, _ = s.todoNow(todo.ID)
+	got = mustNow(t, s, todo.ID)
 	if got.SeenAt != nil {
 		t.Fatalf("late auto-seen marked an open to-do: %v", got.SeenAt)
 	}
 	acceptReviewForTest(t, s, todo.ID, nil)
-	got, _ = s.todoNow(todo.ID)
+	got = mustNow(t, s, todo.ID)
 	if got.SeenAt == nil || got.AutoSeenUndone {
 		t.Fatalf("new completion round was not auto-seen: seen_at=%v auto_seen_undone=%t", got.SeenAt, got.AutoSeenUndone)
 	}
@@ -244,14 +241,14 @@ func TestTodosV2AutoSeenUndoSurvivesRestart(t *testing.T) {
 	if err := reloaded.ensureTodosLoaded(context.Background()); err != nil {
 		t.Fatalf("ensureTodosLoaded: %v", err)
 	}
-	got, ok := reloaded.todoNow(todo.ID)
+	got, ok := reloaded.book().Now(todo.ID)
 	if !ok || got.SeenAt != nil || !got.AutoSeenUndone {
 		t.Fatalf("after restart: ok=%t seen_at=%v auto_seen_undone=%t", ok, got.SeenAt, got.AutoSeenUndone)
 	}
 
 	// Re-acceptance after restart still respects persisted AutoSeenUndone.
 	reloaded.autoSeeAcceptedTodo(context.Background(), completionOf(got), acceptance.OutcomeDone, false)
-	got, _ = reloaded.todoNow(todo.ID)
+	got = mustNow(t, reloaded, todo.ID)
 	if got.SeenAt != nil {
 		t.Fatalf("autoSeeAcceptedTodo after restart overwrote Undo: seen_at=%v", got.SeenAt)
 	}

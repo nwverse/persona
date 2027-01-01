@@ -428,7 +428,7 @@ type compositeFacts struct {
 }
 
 func (f compositeFacts) CompositeTask(todoID, machine, session string) (found, cancelled, reviewCancelledTask, bound, active bool) {
-	cur, ok := f.s.todoNow(todoID)
+	cur, ok := f.s.book().Now(todoID)
 	if !ok || cur.Cancelled() || cur.Supervision.StateOf(cur) == todobook.ReviewCancelled {
 		return false, false, false, false, false
 	}

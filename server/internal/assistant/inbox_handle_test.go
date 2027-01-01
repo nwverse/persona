@@ -778,7 +778,7 @@ func TestInboxSpawnedTodoAutoSettlesOnReplyArchiveAndGuards(t *testing.T) {
 	ctx := context.Background()
 	h, _, it := handledHub(t)
 	h.Service.originSet(ctx, "server", "s1", conversationhistory.OriginInbox, it.ID, "")
-	mkTodo := func(title, origin, sid string) Todo {
+	mkTodo := func(title, origin, sid string) todobook.Todo {
 		td, err := h.Service.createTodo(ctx, title, "prep", origin, "")
 		if err != nil {
 			t.Fatal(err)
@@ -795,9 +795,14 @@ func TestInboxSpawnedTodoAutoSettlesOnReplyArchiveAndGuards(t *testing.T) {
 	}
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusIdle}, proto.Session{SessionID: "sub-idle", Status: proto.StatusIdle}, proto.Session{SessionID: "sub-work", Status: proto.StatusWorking},
 		proto.Session{SessionID: "sub-pr", Status: proto.StatusIdle}, proto.Session{SessionID: "sub-main", Status: proto.StatusIdle}, proto.Session{SessionID: "sub-shared", Status: proto.StatusIdle})
-	h.Service.todos.mu.Lock()
-	h.Service.todos.todos[prep.ID].Supervision, h.Service.todos.todos[prTask.ID].PRStatus = &Supervision{State: todobook.ReviewUserCheck}, &stages.TodoPRStatus{URL: "https://github.com/org/repo/pull/7", State: "open"}
-	h.Service.todos.mu.Unlock()
+	ledger := seedSupervisionCopy(t, h.Service, prep.ID)
+	{
+		ledger = todobook.Supervision{State: todobook.ReviewUserCheck}
+	}
+	if _, _, err := seedSupervisionValue(ctx, h.Service, prep.ID, ledger); err != nil {
+		t.Fatal(err)
+	}
+	h.Service.book().SetStage(prTask.ID, stages.TodoStage{PRStatus: &stages.TodoPRStatus{URL: "https://github.com/org/repo/pull/7", State: "open"}})
 	other := actionItem("other-open", time.Now())
 	other.Agent = &record.InboxAgent{State: record.AgentRunning, TodoID: shared.ID}
 	h.Service.inbox.Hold()
@@ -809,11 +814,11 @@ func TestInboxSpawnedTodoAutoSettlesOnReplyArchiveAndGuards(t *testing.T) {
 	if code, out := suggestionCall(t, h, it.ID, `{"version":1,"action":"confirm"}`); code != 200 {
 		t.Fatalf("confirm reply = %d %v", code, out)
 	}
-	if gotPrep, _ := h.Service.todoNow(prep.ID); gotPrep.DoneAt == nil || gotPrep.DoneBy != "" || gotPrep.DoneReason == "" || (gotPrep.Supervision != nil && gotPrep.Supervision.State != todobook.ReviewAccepted) {
+	if gotPrep, _ := h.Service.book().Now(prep.ID); gotPrep.DoneAt == nil || gotPrep.DoneBy != "" || gotPrep.DoneReason == "" || (gotPrep.Supervision != nil && gotPrep.Supervision.State != todobook.ReviewAccepted) {
 		t.Fatalf("exclusive prep todo not cleanly settled: %+v", gotPrep)
 	}
 	for _, keepID := range []string{working.ID, prTask.ID, mainTask.ID, shared.ID} {
-		if td, _ := h.Service.todoNow(keepID); td.DoneAt != nil {
+		if td, _ := h.Service.book().Now(keepID); td.DoneAt != nil {
 			t.Fatalf("guarded todo %s was wrongly closed: %+v", keepID, td)
 		}
 	}
@@ -823,7 +828,7 @@ func TestInboxSpawnedTodoAutoSettlesOnReplyArchiveAndGuards(t *testing.T) {
 	if _, err := h.Service.setInboxDone(ctx, it.ID, true, false); err != nil {
 		t.Fatal(err)
 	}
-	if gotShared, _ := h.Service.todoNow(shared.ID); gotShared.DoneAt == nil || gotShared.DoneReason == "" {
+	if gotShared, _ := h.Service.book().Now(shared.ID); gotShared.DoneAt == nil || gotShared.DoneReason == "" {
 		t.Fatalf("archive did not settle exclusive prep todo: %+v", gotShared)
 	}
 }
