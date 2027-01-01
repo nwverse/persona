@@ -226,8 +226,8 @@ func (c *Component) reloadActiveCursors(ctx context.Context, st searchStore) err
 		prefixes[k] = r.PrefixHash
 	}
 	c.search.cursors, c.search.prefix = cursors, prefixes
-	// Refused chats kept their live cursors instead of the staged ones.
-	if len(c.search.refusal) > 0 {
+	// Refused and missing chats kept their live cursors instead of the staged ones.
+	if len(c.search.refusal) > 0 || len(c.search.missingRev) > 0 {
 		c.search.refusalsDirty = true
 	}
 	for k := range c.search.readRev {
