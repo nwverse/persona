@@ -1,6 +1,14 @@
 package persona.core.data
 
 import java.time.Instant
+import java.time.ZoneId
+import java.util.concurrent.TimeUnit
+import persona.core.contracts.ConversationBranch
+import persona.core.contracts.Item
+import persona.core.contracts.TailBranch
+import persona.core.domain.rewind.BranchViewState
+import persona.core.domain.rewind.RewindEligibility
+import persona.core.domain.rewind.SelectedBranch
 import persona.core.contracts.FeedItem
 import persona.core.contracts.Interaction
 import persona.core.contracts.Session
@@ -26,6 +34,12 @@ import persona.core.inbox.InboxSnapshot
 /** The compiler removes the entire branch, including argument evaluation, before shrinking. */
 object ProjectionAdapters {
     const val enabled = false
+    fun editEligibility(session: Session, item: Item, readOnly: Boolean, sending: Boolean, queued: Boolean,
+        assistant: Boolean, hasImages: Boolean, imageOnly: Boolean, local: RewindEligibility) = Unit
+    fun branchView(items: List<Item>, feed: List<FeedItem>, tails: List<TailBranch>, payloads: Map<String, ConversationBranch>,
+        selection: SelectedBranch?, local: BranchViewState) = Unit
+    fun chatTime(time: Instant, now: Instant, zone: ZoneId, unit: TimeUnit?, count: Int) = Unit
+    fun agentTime(time: Instant, now: Instant, unit: TimeUnit, count: Long) = Unit
     internal fun sidebarAlias(raw: String, local: String) = Unit
     internal fun restoredSidebarKeys(keys: List<String>) = Unit
     fun usageWindows(accounts: List<UsageAccount>, now: Instant, live: List<UsageAccount>) = Unit

@@ -278,6 +278,31 @@ impl CardDelivery {
     }
 }
 
+/// Off-thread, single-operation replays. Keep the original input until the selected
+/// reader can reject duplicate fields and distinguish objects from positional arrays.
+pub const REPLAY_LIMIT: usize = 512 * 1024;
+
+pub(super) fn replay_request<O: DeserializeOwned>(json: &str) -> Option<(O, &str)> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, bound(deserialize = "O: DeserializeOwned"))]
+    struct Request<'a, O> {
+        #[serde(deserialize_with = "word")]
+        operation: O,
+        #[serde(borrow)]
+        input: &'a serde_json::value::RawValue,
+    }
+    if json.len() > REPLAY_LIMIT {
+        return None;
+    }
+    let Record(request): Record<Request<'_, O>> = serde_json::from_str(json).ok()?;
+    Some((request.operation, request.input.get()))
+}
+
+pub(super) fn record<'a, T: Deserialize<'a>>(json: &'a str) -> Option<T> {
+    let Record(value) = serde_json::from_str(json).ok()?;
+    Some(value)
+}
+
 #[derive(Debug)]
 pub(super) struct Record<T>(T);
 
