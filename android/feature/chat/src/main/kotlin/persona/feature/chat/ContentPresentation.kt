@@ -511,6 +511,7 @@ internal class ToolNames(
 internal val LocalToolNames = compositionLocalOf { ToolNames() }
 
 internal fun toolPresentation(res: Resources, item: Item, names: ToolNames = ToolNames()): ToolPresentation {
+    if (persona.core.data.ProjectionAdapters.enabled) observeToolPresentation(item)
     val input = item.toolInput as? JsonObject
     val name = item.toolName.orEmpty()
     val kind = when (name) {

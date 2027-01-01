@@ -1,4 +1,5 @@
 import { supportedInterfaceLocale } from './ClientLocale';
+import { projectedPermissionTitle } from './PermissionTitleProjection.ts';
 
 export interface PermissionTitleSpec {
   key: string;
@@ -105,13 +106,17 @@ export function extractPermissionCommand(toolInput?: Record<string, Object> | st
 
 /** Resolve the canonical i18n spec for a tool permission request matching spec/fixtures/permission-title. */
 export function permissionTitleSpec(toolName?: string, command?: string): PermissionTitleSpec {
-  const tool = (toolName ?? '').trim();
+  return projectedPermissionTitle(toolName ?? '', command ?? '', permissionTitleTS);
+}
+
+function permissionTitleTS(toolName: string, command: string): PermissionTitleSpec {
+  const tool = toolName.trim();
   if (tool) {
     const mapped = TOOL_KEY_MAP.get(tool);
     if (mapped) return { key: mapped };
   }
 
-  const cmd = (command ?? '').trim();
+  const cmd = command.trim();
   if (cmd) {
     const match = OL_COMMAND_RE.exec(cmd);
     if (match) {

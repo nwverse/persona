@@ -380,6 +380,14 @@ var movedClusters = []struct {
 		"WorkspaceBoardActivity", "WorkspaceBoardActivityDetail",
 		"ListWorkspaceSnapshots", "SaveWorkspaceSnapshot",
 	}},
+	// KB durable source events and consumer retain checkpoints (#34788, #52689): extracted out of internal/db
+	// onto db.Executor / db.NewExecutor(d) and db.FencedWriteTx, removing internal/kbwire from internal/db.
+	{"db", "kb/eventstore", []string{"kb_durable_events", "kb_retain_checkpoint"}, []string{
+		"AppendKBDurableEvents", "KBDurableEventFrontier", "KBDurableEventsAfter",
+		"KBEventCheckpoint", "AdvanceKBEventCheckpoint",
+		"KBRetainCheckpoint", "KBRetainPurgeCandidates",
+		"SaveKBRetainProgress", "DiscardKBPurgeRetainProgress",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

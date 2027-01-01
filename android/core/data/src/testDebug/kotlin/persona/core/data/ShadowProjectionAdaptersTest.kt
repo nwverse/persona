@@ -8,6 +8,12 @@ import java.util.logging.LogRecord
 import java.util.logging.Logger
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
@@ -35,7 +41,19 @@ import persona.core.contracts.Interaction
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.Session
 import persona.core.contracts.SessionBot
+import persona.core.contracts.CountsEvent
+import persona.core.contracts.CountsViewFeature
+import persona.core.contracts.Hello
+import persona.core.contracts.ServerEvent
+import persona.core.contracts.api.ConnectionState
+import persona.core.contracts.api.HubConnection
+import persona.core.contracts.api.HubManager
 import persona.core.contracts.api.HubPreferenceSet
+import persona.core.contracts.api.ManagerRoster
+import persona.core.contracts.generated.CountsEpoch
+import persona.core.contracts.generated.CountsView
+import persona.core.contracts.generated.CountsViewCount
+import persona.core.contracts.generated.CountsViewCounts
 import persona.core.contracts.generated.OwnerAsk
 import persona.core.contracts.generated.TodoLine
 import persona.core.contracts.generated.TodoListSection
@@ -615,6 +633,74 @@ class ShadowProjectionAdaptersTest {
             assertSame(side, held.single())
             assertEquals(parent, listed.single().session)
         } finally { ProjectionAdapters.enabled = previous }
+    }
+
+    @Test fun realCountsRepositoryAndChatHooksUseOnePrivateWorkerWithoutChangingKeptViews() = runBlocking {
+        val previous = ProjectionAdapters.enabled
+        val worker = ProjectionAdapters.worker
+        val logger = Logger.getLogger("PersonaCoreShadow")
+        val reports = mutableListOf<LogRecord>()
+        val threads = mutableSetOf<Thread>()
+        val caller = Thread.currentThread()
+        val recorder = object : Handler() {
+            override fun publish(record: LogRecord) { reports.add(record); threads.add(Thread.currentThread()) }
+            override fun flush() = Unit
+            override fun close() = Unit
+        }
+        val first = CountsView(epoch = CountsEpoch("epoch-private"), rev = 5,
+            counts = CountsViewCounts(agentsNeedsYou = CountsViewCount(3)))
+        val connection = object : HubConnection {
+            override val state = MutableStateFlow(ConnectionState.Online)
+            override val events = MutableSharedFlow<ServerEvent>()
+            override val latestCountsViews = mapOf("manager-private" to first, "other" to first, "old" to first)
+            override fun reconnect() = Unit
+            override fun send(message: JsonObject) = false
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        worker.awaitIdle()
+        logger.addHandler(recorder)
+        try {
+            ProjectionAdapters.enabled = true
+            val repo = CountsViewRepository("hub-private", connection, scope)
+            repo.awaitRestored()
+            connection.events.emit(CountsEvent("manager-private", null))
+            connection.events.emit(CountsEvent("manager-private", first.copy(build = "ignored-private")))
+            connection.events.emit(Hello(features = listOf(CountsViewFeature)))
+            assertSame(first, repo.views.value["hub-private"]?.get("manager-private"))
+            val newer = first.copy(rev = 6)
+            connection.events.emit(CountsEvent("manager-private", newer))
+            worker.awaitIdle()
+            assertEquals(7, reports.size)
+            repo.syncRoster(ManagerRoster(listOf(HubManager("manager-private", online = false), HubManager("old", online = true))),
+                setOf(CountsViewFeature))
+            assertEquals(mapOf("hub-private" to mapOf("manager-private" to newer)), repo.views.value)
+            repo.clearHub("hub-private")
+            assertTrue(repo.views.value.isEmpty())
+            worker.awaitIdle()
+            ProjectionAdapters.toolNames("Bash", Json.parseToJsonElement("""{"command":"command-private"}"""))
+            ProjectionAdapters.linkRouting("https://example.com/path-private") { ObservedLink.Public }
+            ProjectionAdapters.permissionTitle { ObservedTitle("todo_create", "", ObservedTitle.Choice.Create) }
+            worker.awaitIdle()
+            val domains = List(7) { ProjectionKind.CountsViews } + listOf(ProjectionKind.CountsRoster, ProjectionKind.CountsViews,
+                ProjectionKind.ToolHumanize, ProjectionKind.ToolLabel, ProjectionKind.ToolSubject, ProjectionKind.ToolCommand,
+                ProjectionKind.ToolArguments, ProjectionKind.LinkRouting, ProjectionKind.PermissionTitle)
+            assertEquals(domains.size, reports.size)
+            assertNotEquals(caller, threads.single())
+            for ((index, record) in reports.withIndex()) {
+                assertTrue(record.message, record.message.startsWith("ProjectionDiagnostic(domain=${domains[index]}, rule=Match, "))
+                assertFalse(record.message.contains("private"))
+                assertTrue(record.thrown == null && record.parameters == null)
+            }
+            ProjectionAdapters.enabled = false
+            connection.events.emit(CountsEvent("manager-private", first))
+            worker.awaitIdle()
+            assertSame(first, repo.views.value["hub-private"]?.get("manager-private"))
+            assertEquals(domains.size, reports.size)
+        } finally {
+            scope.cancel()
+            logger.removeHandler(recorder)
+            ProjectionAdapters.enabled = previous
+        }
     }
 
     @Test fun everyAcceptedPrefixIsFifoAndReportsEachDropExactlyOnce() {
