@@ -317,6 +317,14 @@ function video() {
   return host.querySelector<HTMLVideoElement>("[data-preview-video]");
 }
 
+function markVideoReady() {
+  const el = video();
+  expect(el).not.toBeNull();
+  act(() => {
+    el!.dispatchEvent(new Event("loadeddata", { bubbles: true }));
+  });
+}
+
 function listbox() {
   return host.querySelector<HTMLElement>('[role="listbox"]');
 }
@@ -374,10 +382,14 @@ describe("PreviewPanel WebRTC playback and transport", () => {
 
     const first = pc.emitTrack();
     await flush();
-    expect(badge()?.dataset.previewTransport).toBe("webrtc");
-    expect(badge()?.textContent).toBe(t("preview.transport_webrtc"));
+    // An attached track is not a decoded picture yet: keep the drawn canvas visible and the badge connecting.
+    expect(badge()?.dataset.previewTransport).toBe("connecting");
+    expect(badge()?.textContent).toBe(t("preview.transport_connecting"));
     const el = video();
     expect(el).not.toBeNull();
+    expect(el!.dataset.previewVideoReady).toBe("false");
+    expect(el!.className).toContain("opacity-0");
+    expect(canvas.className).not.toContain("opacity-0");
     expect(el!.autoplay).toBe(true);
     expect(el!.muted).toBe(true);
     expect(el!.playsInline).toBe(true);
@@ -385,7 +397,14 @@ describe("PreviewPanel WebRTC playback and transport", () => {
     expect(el!.srcObject).toBe(first.stream);
     expect(el!.style.width).toBe("600px");
     expect(el!.style.height).toBe("800px");
-    // The canvas stays mounted for input, geometry and the select overlay, visually hidden under the video.
+
+    markVideoReady();
+    await flush();
+    expect(badge()?.dataset.previewTransport).toBe("webrtc");
+    expect(badge()?.textContent).toBe(t("preview.transport_webrtc"));
+    expect(el!.dataset.previewVideoReady).toBe("true");
+    expect(el!.className).not.toContain("opacity-0");
+    // The canvas stays mounted for input, geometry and the select overlay, visually hidden under ready video.
     expect(canvas.isConnected).toBe(true);
     expect(canvas.style.width).toBe("600px");
     expect(canvas.style.height).toBe("800px");
@@ -401,16 +420,59 @@ describe("PreviewPanel WebRTC playback and transport", () => {
     expect(video()!.style.width).toBe("600px");
     expect(video()!.style.height).toBe("800px");
 
-    // A replacement track switches the <video> source; ending it falls back to the CDP canvas.
+    // A replacement track switches the <video> source and is hidden again until it decodes a frame.
     const second = pc.emitTrack();
     await flush();
     expect(second.stream).not.toBe(first.stream);
     expect(video()!.srcObject).toBe(second.stream);
+    expect(video()!.dataset.previewVideoReady).toBe("false");
+    expect(badge()?.dataset.previewTransport).toBe("connecting");
+    expect(canvas.className).not.toContain("opacity-0");
+    markVideoReady();
+    await flush();
+    expect(badge()?.dataset.previewTransport).toBe("webrtc");
+    expect(canvas.className).toContain("opacity-0");
+
+    // Ending the track falls back to the CDP canvas and clears the video surface.
     act(() => void second.track.onended?.());
     await flush();
     expect(video()).toBeNull();
     expect(canvas.className).not.toContain("opacity-0");
     expect(badge()?.dataset.previewTransport).toBe("connecting");
+  });
+
+  it("returns to the CDP canvas when the video element is emptied or errors before a picture is shown", async () => {
+    const { sock, canvas } = await live();
+    await readyWithSession(sock);
+    const pc = FakePeerConnection.last!;
+    pc.openChannels();
+    pc.connect();
+    sock.receiveBinary(framePacket(1, 600, 800, PNG_BYTES));
+    await flush();
+    pc.emitTrack();
+    await flush();
+    markVideoReady();
+    await flush();
+    expect(badge()?.dataset.previewTransport).toBe("webrtc");
+    expect(canvas.className).toContain("opacity-0");
+
+    act(() => {
+      video()!.dispatchEvent(new Event("emptied", { bubbles: true }));
+    });
+    await flush();
+    expect(badge()?.dataset.previewTransport).toBe("connecting");
+    expect(canvas.className).not.toContain("opacity-0");
+    expect(video()!.className).toContain("opacity-0");
+
+    markVideoReady();
+    await flush();
+    expect(badge()?.dataset.previewTransport).toBe("webrtc");
+    act(() => {
+      video()!.dispatchEvent(new Event("error", { bubbles: true }));
+    });
+    await flush();
+    expect(badge()?.dataset.previewTransport).toBe("connecting");
+    expect(canvas.className).not.toContain("opacity-0");
   });
 
   it("keeps SelectListbox overlay geometry aligned with the fitted canvas while video is shown", async () => {
@@ -420,6 +482,8 @@ describe("PreviewPanel WebRTC playback and transport", () => {
     pc.openChannels();
     pc.connect();
     pc.emitTrack();
+    await flush();
+    markVideoReady();
     await flush();
     expect(video()).not.toBeNull();
     expect(video()!.style.width).toBe(canvas.style.width);
@@ -444,6 +508,8 @@ describe("PreviewPanel WebRTC playback and transport", () => {
     pc.openChannels();
     pc.connect();
     pc.emitTrack();
+    await flush();
+    markVideoReady();
     await flush();
     const control = pc.channel("control");
     const input = pc.channel("input");
@@ -497,6 +563,10 @@ describe("PreviewPanel WebRTC playback and transport", () => {
     expect(visibleCopy()).not.toMatch(/WebRTC|CDP/i);
     pc.emitTrack();
     await flush();
+    expect(badge()?.dataset.previewTransport).toBe("connecting");
+    expect(visibleCopy()).not.toMatch(/WebRTC|CDP/i);
+    markVideoReady();
+    await flush();
     expect(badge()?.dataset.previewTransport).toBe("webrtc");
     expect(badge()?.textContent).toBe(t("preview.transport_webrtc"));
     expect(visibleCopy()).not.toMatch(/WebRTC|CDP/i);
@@ -517,6 +587,8 @@ describe("PreviewPanel WebRTC playback and transport", () => {
     const pc = FakePeerConnection.last!;
     pc.openChannels();
     const { track, stream } = pc.emitTrack();
+    await flush();
+    markVideoReady();
     await flush();
     expect(video()?.srcObject).toBe(stream);
     const input = pc.channel("input");

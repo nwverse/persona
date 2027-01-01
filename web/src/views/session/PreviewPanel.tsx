@@ -719,6 +719,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   const [rtcSession, setRtcSession] = useState<{ session: string; tab: string } | null>(null);
   const [rtcState, setRtcState] = useState<{ state: RTCState; fallback: RTCFallbackReason | "" }>({ state: "idle", fallback: "" });
   const [videoStream, setVideoStream] = useState<MediaStream | null>(null);
+  const [videoReady, setVideoReady] = useState(false);
   const rtc = useRef<PreviewRTCClient | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
 
@@ -1078,6 +1079,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   useEffect(() => {
     if (direct || !rtcSession || !webrtcHint) {
       setRtcState((prev) => (prev.state === "idle" && prev.fallback === "" ? prev : { state: "idle", fallback: "" }));
+      setVideoReady(false);
       setVideoStream((prev) => (prev === null ? prev : null));
       return;
     }
@@ -1090,9 +1092,17 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
       }),
       onState: (state, _reason, fallback) => {
         setRtcState((prev) => (prev.state === state && prev.fallback === fallback ? prev : { state, fallback }));
-        if (state === "degraded_cdp" || state === "closed") setVideoStream((prev) => (prev === null ? prev : null));
+        if (state === "degraded_cdp" || state === "closed") {
+          setVideoReady(false);
+          setVideoStream((prev) => (prev === null ? prev : null));
+        }
       },
-      onTrack: (stream) => setVideoStream((prev) => (prev === stream ? prev : stream)),
+      onTrack: (stream) => {
+        // A newly attached track starts hidden until the <video> reports a decoded frame (loadeddata), so a stream
+        // without fresh frames never hides the existing CDP canvas or claims Live playback.
+        setVideoReady(false);
+        setVideoStream((prev) => (prev === stream ? prev : stream));
+      },
     });
     rtc.current = client;
     client.start();
@@ -1113,6 +1123,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
       // A DOM without srcObject support leaves the element without a stream.
     }
     if (videoStream) {
+      if (v.readyState >= 2) setVideoReady(true);
       try {
         const played = v.play?.();
         if (played && typeof played.catch === "function") played.catch(() => undefined);
@@ -1133,9 +1144,10 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
 
   // Input mapping and the select overlay follow the requested logical viewport; when WebRTC video is shown the
   // CDP frame path may be idle, so keep the page size aligned with the requested viewport and DPR.
+  const videoVisible = videoStream !== null && videoReady;
   useEffect(() => {
-    if (videoStream && size) pageSize.current = { w: size.w, h: size.h };
-  }, [videoStream, size]);
+    if (videoVisible && size) pageSize.current = { w: size.w, h: size.h };
+  }, [videoVisible, size]);
 
   const draw = async (seq: number, data: Uint8Array, w: number, h: number) => {
     const c = canvas.current;
@@ -1550,7 +1562,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     return canvasFit(area, PHONE_SIZE, { mobile: true, dpr: window.devicePixelRatio || 1 });
   }, [area]);
   const transportKind: "webrtc" | "connecting" | "cdp" =
-    rtcState.state === "webrtc" && videoStream !== null
+    rtcState.state === "webrtc" && videoVisible
       ? "webrtc"
       : rtcState.state === "connecting" || rtcState.state === "webrtc"
         ? "connecting"
@@ -1776,7 +1788,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
                 "block touch-none bg-white transition-opacity duration-200 select-none",
                 phone && PHONE_FRAME_CLASS,
                 picking ? "cursor-crosshair" : "cursor-default",
-                videoStream ? "opacity-0" : cx((lost || stopped) && drawn && "opacity-40", !drawn && "opacity-0"),
+                videoVisible ? "opacity-0" : cx((lost || stopped) && drawn && "opacity-40", !drawn && "opacity-0"),
               )}
               style={fit ? { width: fit.w, height: fit.h } : undefined}
               data-preview-canvas
@@ -1790,10 +1802,14 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
                 muted
                 aria-label={t("preview.page_label", { title: pageLabel })}
                 data-preview-video
+                data-preview-video-ready={videoReady ? "true" : "false"}
+                onLoadedData={() => setVideoReady(true)}
+                onEmptied={() => setVideoReady(false)}
+                onError={() => setVideoReady(false)}
                 className={cx(
-                  "pointer-events-none absolute bg-white object-fill",
+                  "pointer-events-none absolute bg-white object-fill transition-opacity duration-200",
                   phone ? `top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 ${PHONE_FRAME_CLASS}` : "top-0 left-0",
-                  (lost || stopped) && "opacity-40",
+                  videoReady ? cx((lost || stopped) && "opacity-40") : "opacity-0",
                 )}
                 style={fit ? { width: fit.w, height: fit.h } : undefined}
               />
@@ -1851,7 +1867,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
                 el.value = "";
               }}
             />
-            {!drawn && !videoStream && !stopped && (
+            {!drawn && !videoVisible && !stopped && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-tree-row text-ink-3">
                 <Spinner />
                 {t("preview.connecting", { machine: machineName })}
