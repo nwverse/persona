@@ -21,7 +21,7 @@ import (
 const (
 	// savedRules changes with the format, and whenever other files are taken for a conversation's own (own.go,
 	// written.go, classify.go): what was kept by other rules is not used.
-	savedRules    = 1
+	savedRules    = 2
 	savedMost     = conversationsMost
 	savedBytes    = 2 << 20 // a conversation that takes more is read from its start each time
 	savedFor      = 30 * 24 * time.Hour

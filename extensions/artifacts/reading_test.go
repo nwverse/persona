@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -908,5 +909,150 @@ func TestPartialOrGappedPagesDoNotAdvanceOrPersistCursor(t *testing.T) {
 		}
 		files, _, err := c.Show(context.Background(), focus, false)
 		t.Fatalf("after clear_floor_seq rose: files=%+v err=%v, want [fresh.md] only", files, err)
+	})
+
+	t.Run("rising clear_floor_seq after partial read at cursor zero discards pre-clear artifacts", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "cache", savedFolder)
+		src := &filteredPagesSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}},
+				msgs:     map[string][]wire.AssistantMessage{"chat": {{Seq: 50, At: now, Role: "assistant", Text: "ok"}}},
+				cwd:      "/work",
+			},
+			pages: map[int]itemsPage{
+				0: {
+					Items:     []hubSessionItem{wrote(10, "/work/trip/pre-clear-partial.md"), said(11, "/work/trip/pre-clear-partial.md")},
+					FromSeq:   intPtr(5),
+					ToSeq:     20,
+					MoreAfter: false,
+					Partial:   true,
+					History:   "h1",
+				},
+			},
+		}
+		clock := func() time.Time { return now }
+		c := NewCollector(src, "/home/alex-example", clock)
+		c.saved.dir = dir
+		c.firstWait = 5 * time.Second
+		focus := Focus{ID: "chat"}
+
+		// First read is partial: folds pre-clear-partial.md while cv.after remains 0.
+		if files, done, err := c.Show(context.Background(), focus, false); err != nil || !done || len(files) != 1 || files[0].Title != "pre-clear-partial.md" {
+			t.Fatalf("initial partial read: files=%+v done=%v err=%v", files, done, err)
+		}
+		c.mu.Lock()
+		if gotAfter := c.conversations[focus].after; gotAfter != 0 {
+			c.mu.Unlock()
+			t.Fatalf("after initial partial read: after=%d, want 0", gotAfter)
+		}
+		c.mu.Unlock()
+
+		// Conversation is cleared at seq 30 with the same history token.
+		src.mu.Lock()
+		src.pages[0] = itemsPage{
+			Items:         []hubSessionItem{wrote(35, "/work/trip/post-clear.md"), said(36, "/work/trip/post-clear.md")},
+			ClearFloorSeq: 30,
+			FromSeq:       intPtr(30),
+			ToSeq:         40,
+			MoreAfter:     false,
+			History:       "h1",
+		}
+		src.mu.Unlock()
+		now = now.Add(time.Minute)
+		files, done, err := c.Show(context.Background(), focus, false)
+		if err != nil || !done || len(files) != 1 || files[0].Title != "post-clear.md" {
+			t.Fatalf("after clear_floor_seq rose from partial cursor 0: files=%+v done=%v err=%v, want [post-clear.md]", files, done, err)
+		}
+	})
+
+	t.Run("unmatched tool_result on partial page replays once its tool_use gap heals", func(t *testing.T) {
+		workDir := t.TempDir()
+		outFile := filepath.Join(workDir, "report.pdf")
+		if err := os.WriteFile(outFile, []byte("%PDF-1.4"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runStart := now
+		runEnd := now.Add(2 * time.Minute)
+		writtenAt := now.Add(time.Minute)
+		if err := os.Chtimes(outFile, writtenAt, writtenAt); err != nil {
+			t.Fatal(err)
+		}
+
+		src := &filteredPagesSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}},
+				msgs:     map[string][]wire.AssistantMessage{"chat": {{Seq: 95, At: runEnd, Role: "assistant", Text: "ok"}}},
+				cwd:      workDir,
+			},
+			pages: map[int]itemsPage{
+				0: {
+					// Partial read has the tool_result and assistant reply at seq 90, while the matching tool_use
+					// (seq 50) is still missing in the gap.
+					Items: []hubSessionItem{
+						{Seq: 90, TS: runEnd, Kind: "tool_result", ToolUseID: "long-cmd"},
+						{Seq: 90, TS: runEnd, Kind: "text", Role: "assistant", Text: "file: " + outFile},
+					},
+					FromSeq:   intPtr(80),
+					ToSeq:     100,
+					MoreAfter: false,
+					Partial:   true,
+					History:   "h1",
+				},
+			},
+		}
+		clock := func() time.Time { return now }
+		c := NewCollector(src, "/home/alex-example", clock)
+		c.firstWait = 5 * time.Second
+		focus := Focus{ID: "chat"}
+
+		// Partial read cannot confirm ownership yet because the tool_use is missing.
+		if files, done, err := c.Show(context.Background(), focus, false); err != nil || !done || len(files) != 0 {
+			t.Fatalf("partial read before gap heals: files=%+v done=%v err=%v, want empty", files, done, err)
+		}
+
+		// Gap heals: page 0 now includes the relative-output command (named "report.pdf", not full path),
+		// and page 80 replays the same seq 90 tool_result + reply.
+		src.mu.Lock()
+		src.pages[0] = itemsPage{
+			Items: []hubSessionItem{
+				{Seq: 50, TS: runStart, Kind: "tool_use", ToolUseID: "long-cmd", ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"python3 make_report.py report.pdf"}`)},
+			},
+			FromSeq:   intPtr(0),
+			ToSeq:     80,
+			MoreAfter: true,
+			Partial:   false,
+			History:   "h1",
+		}
+		src.pages[80] = itemsPage{
+			Items: []hubSessionItem{
+				{Seq: 90, TS: runEnd, Kind: "tool_result", ToolUseID: "long-cmd"},
+				{Seq: 90, TS: runEnd, Kind: "text", Role: "assistant", Text: "file: " + outFile},
+			},
+			FromSeq:   intPtr(80),
+			ToSeq:     100,
+			MoreAfter: false,
+			Partial:   false,
+			History:   "h1",
+		}
+		src.mu.Unlock()
+
+		now = now.Add(time.Minute)
+		files, done, err := c.Show(context.Background(), focus, false)
+		if err != nil || !done {
+			t.Fatalf("healed read: files=%+v done=%v err=%v", files, done, err)
+		}
+		if len(files) != 1 || files[0].Title != "report.pdf" {
+			t.Fatalf("healed read files = %+v, want [report.pdf]", files)
+		}
+		c.mu.Lock()
+		cv := c.conversations[focus]
+		citedCount, runsCount, runTo := len(cv.cited), len(cv.runs), cv.runs[0].to
+		c.mu.Unlock()
+		if !runTo.Equal(runEnd) {
+			t.Fatalf("recovered run.to = %v, want %v", runTo, runEnd)
+		}
+		if citedCount != 1 || runsCount != 1 {
+			t.Fatalf("healed read duplicated state: cited=%d runs=%d, want 1 and 1", citedCount, runsCount)
+		}
 	})
 }
