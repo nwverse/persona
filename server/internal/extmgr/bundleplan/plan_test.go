@@ -119,3 +119,22 @@ func TestPlanKeepsTheIDAskedForOfAReplacement(t *testing.T) {
 		t.Fatalf("downloads %+v", got)
 	}
 }
+
+// A pack that is installed stays as it is when no member of it can run here: only the member is left out.
+func TestChooseKeepsInstalledPackWithNoCompatibleMember(t *testing.T) {
+	installed := []*extension.Extension{{Full: packOf("inner", "source"),
+		Record: extension.Record{ID: "inner", Version: "1.0.0", Source: extension.SourceInstalled}}}
+	plan := Choose(t.Context(), i18n.En, packOf("pack", "plain", "inner"), "market", installed, func(id string, _ Requirements) (Choice, error) {
+		if id == "source" {
+			why := errors.New("can't run here")
+			return CantRun(why), why
+		}
+		return Offer(extension.MarketRecord{ID: "market"}, &extension.MarketEntry{Parsed: depending(id)}), nil
+	})
+	if got := plan.Installs(); !slices.Equal(got, []string{"pack", "plain"}) || len(plan.Unresolved()) != 0 {
+		t.Fatalf("installs %v, unresolved %q", got, plan.Unresolved())
+	}
+	if got := slices.Sorted(maps.Keys(plan.Skipped())); !slices.Equal(got, []string{"source"}) {
+		t.Fatalf("skipped %v", got)
+	}
+}
