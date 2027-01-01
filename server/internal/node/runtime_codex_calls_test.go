@@ -4,6 +4,7 @@ package node
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,11 +16,11 @@ import (
 // id, as a node that scanned ~/.codex has it.
 func codexThread(t *testing.T, n *Node, thread string) {
 	t.Helper()
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
 	n.dir = filepath.Join(n.home, ".persona")
 	home := canonicalCodexHome(t.TempDir(), n.home)
-	n.configureCodex(proto.CodexConfig{LegacyHome: home})
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: home})
 	raw, err := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]any{"id": thread, "originator": "codex-tui", "cwd": "/w/app"}})
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +29,7 @@ func codexThread(t *testing.T, n *Node, thread string) {
 	if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if id := n.registerCodex(home, thread, path); id != thread {
+	if id := n.codexPool.Register(home, thread, path); id != thread {
 		t.Fatalf("the thread is registered as %q, want its own id", id)
 	}
 }

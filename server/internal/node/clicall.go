@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"maps"
 	"net"
 	"os"
@@ -875,21 +876,13 @@ func (n *Node) codexSessionMatchesThread(id, thread string) bool {
 	if id == thread {
 		return true
 	}
-	if src, ok := n.codexSource(id); ok && src.thread == thread {
+	if src, ok := n.codexPool.Source(id); ok && src.Thread() == thread {
 		return true
 	}
-	if r := n.codices; r != nil && strings.HasPrefix(id, "c0de-") {
-		r.mu.Lock()
-		legacy := r.config.LegacyHome
-		homes := slices.Clone(r.config.Homes)
-		for _, h := range r.byPane {
-			if h != "" && !slices.Contains(homes, h) {
-				homes = append(homes, h)
-			}
-		}
-		r.mu.Unlock()
+	if r := n.codexPool; r != nil && strings.HasPrefix(id, "c0de-") {
+		legacy, homes := r.ObservedHomes()
 		for _, home := range homes {
-			if codexSourceID(home, thread, legacy) == id {
+			if codexhome.SourceID(home, thread, legacy) == id {
 				return true
 			}
 		}
@@ -932,14 +925,10 @@ func (n *Node) panesForKnownPID(pid int) []string {
 		}
 	}
 	n.mu.Unlock()
-	if r := n.codices; r != nil {
-		r.mu.Lock()
-		for pane, rpid := range r.byPanePID {
-			if rpid == pid {
-				codexChecks = append(codexChecks, checkedPane{pane: pane, start: r.byPanePIDStart[pane]})
-			}
+	if r := n.codexPool; r != nil {
+		for pane, start := range r.ProcessPanes(pid) {
+			codexChecks = append(codexChecks, checkedPane{pane: pane, start: start})
 		}
-		r.mu.Unlock()
 	}
 	if len(codexChecks) > 0 {
 		mark := procStartMarkOf(pid)
@@ -1061,7 +1050,7 @@ func (n *Node) harmonyCodexCaller(reqPane, thread, claimed string, verify func(s
 }
 
 // liveCodexAgentForThread resolves a live Codex agent entry directly when the Codex rollout index
-// has not yet registered thread in n.codices.threads.
+// has not yet registered thread in the Codex registry.
 func (n *Node) liveCodexAgentForThread(thread string) string {
 	if !validID(thread) {
 		return ""
@@ -1183,14 +1172,13 @@ func (n *Node) cliAgentCaller(req sockRequest) string {
 // Codex's shared daemon can inherit a different pane's environment. A tool's per-turn thread id takes precedence;
 // resolve it to exactly one public session, including non-default Codex homes, and never fall back to a stale pane.
 func (n *Node) taskCodexCaller(thread string) string {
-	if n.codices == nil || !validID(thread) {
+	if n.codexPool == nil || !validID(thread) {
 		return ""
 	}
-	n.codices.mu.Lock()
-	defer n.codices.mu.Unlock()
+
 	found := ""
-	for id, src := range n.codices.threads {
-		if src.thread == thread {
+	for id, src := range n.codexPool.Sources() {
+		if src.Thread() == thread {
 			if found != "" {
 				return "" // identical raw thread ids in different Codex homes are ambiguous
 			}
@@ -1406,7 +1394,7 @@ func (n *Node) sessionSkillCatalog(ctx context.Context, owner, id string) (assis
 	return localext.SessionCatalog(ctx, owner, id, f)
 }
 
-func (n *Node) sessionSelectedSkills(ctx context.Context, id, text string) ([]assistantskills.Entry, error) {
+func (n *Node) Skills(ctx context.Context, id, text string) ([]assistantskills.Entry, error) {
 	hasMentions, err := localext.HasMentions(text)
 	if err != nil {
 		return nil, localext.SelectionError(err)
@@ -1428,9 +1416,9 @@ func (n *Node) sessionBaseFacts(ctx context.Context, owner, id string) localext.
 	in := localext.NewRequest(owner, n.skillMachineID(), id, "", "", "")
 	f := n.skillBaseFacts(in)
 	f.AssistantSession = n.isAssistantSession(id)
-	if c, t, err := n.codexOwnerCtx(ctx, id); err == nil && c != nil {
+	if c, t, err := n.codexPool.OwnerCtx(ctx, id); err == nil && c != nil {
 		f.ThreadOK, f.ThreadCwd, f.ThreadHome, f.ThreadGen, f.ThreadCaller =
-			true, t.cwd, c.spec.Home, c.generation, c.wire
+			true, t.Cwd(), c.Spec().Home, c.Generation(), c
 		return f
 	}
 	if a, ok := n.agent(id); ok {

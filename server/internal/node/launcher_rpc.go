@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
@@ -82,7 +84,7 @@ func (n *Node) launchersList(ctx context.Context, params json.RawMessage) (any, 
 			if withDesktop, added := n.withDesktopLauncher(ls); added {
 				ls = withDesktop
 			}
-			if withApp, added := n.withCodexAppLauncher(ls); added {
+			if withApp, added := codexdesktop.OfferLauncher(ls, n.sessionScope != nil, n.codexHome(), codexAppCLI); added {
 				ls = withApp
 			}
 			return agentexec.LauncherListReply{Launchers: typedLaunchers(ls, n.driverRegistry), Host: p.Host, HostRuntime: true}, nil
@@ -103,7 +105,7 @@ func (n *Node) launchersList(ctx context.Context, params json.RawMessage) (any, 
 		if withDesktop, added := n.withDesktopLauncher(ls); added {
 			ls, overlay = withDesktop, true
 		}
-		if withApp, added := n.withCodexAppLauncher(ls); added {
+		if withApp, added := codexdesktop.OfferLauncher(ls, n.sessionScope != nil, n.codexHome(), codexAppCLI); added {
 			ls, overlay = withApp, true
 		}
 	}

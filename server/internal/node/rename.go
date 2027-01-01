@@ -206,7 +206,7 @@ type renameTitleSource interface {
 // renameThread names the Codex thread on its app-server. Without a connected server and while the pane is live, it
 // declines so the shared terminal source can type /rename; offline it refuses as before.
 func (c codexCLI) renameThread(ctx context.Context, id, home, thread, title string, live bool) (bool, error) {
-	server := c.n.codexArchiveServer(id, home)
+	server := c.n.codexPool.ArchiveServer(id, home)
 	if server == nil {
 		if !live {
 			return true, fmt.Errorf("%w: connect this Codex session before renaming it", host.ErrUnsupported)
@@ -215,7 +215,7 @@ func (c codexCLI) renameThread(ctx context.Context, id, home, thread, title stri
 	}
 	call, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	return true, server.wire.Call(call, "thread/name/set", map[string]any{"threadId": thread, "name": title}, nil)
+	return true, server.Call(call, "thread/name/set", map[string]any{"threadId": thread, "name": title}, nil)
 }
 
 // renameTitle renames an Antigravity conversation through its verified local companion and writes the manual title

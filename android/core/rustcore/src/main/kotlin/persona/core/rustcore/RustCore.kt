@@ -109,6 +109,9 @@ internal object NativeBridge {
     /** Replays a caller-timed Assistant entries snapshot. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectEntries(input: String): String
 
+    /** To-do list SOP replay only. No JNI export in Release Android libraries. */
+    @JvmStatic external fun projectTriage(input: String): String
+
     /** Replays the sidebar sections off the UI thread. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectSidebarChats(input: String): String
 

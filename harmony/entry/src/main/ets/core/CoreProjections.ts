@@ -12,6 +12,8 @@ export interface CoreProjectionHooks {
   coreProjectNeedsYou?: (input: string) => string;
   /** Optional snapshot replay only. The manager's conversation tray remains authoritative. */
   coreProjectEntries?: (input: string) => string;
+  /** Optional replay only. Never overrides the manager's To-do list or counts. */
+  coreProjectTriage?: (input: string) => string;
   /** Optional host replay. Empty string signals failure, not an empty sidebar. */
   coreProjectSidebarChats?: (input: string) => string;
   /** Optional replay only. Empty string means unavailable, while '[]' is a successful search. */
@@ -44,6 +46,7 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectAgentViews) next.coreProjectAgentViews = source.coreProjectAgentViews;
   if (source.coreProjectNeedsYou) next.coreProjectNeedsYou = source.coreProjectNeedsYou;
   if (source.coreProjectEntries) next.coreProjectEntries = source.coreProjectEntries;
+  if (source.coreProjectTriage) next.coreProjectTriage = source.coreProjectTriage;
   if (source.coreProjectSidebarChats) next.coreProjectSidebarChats = source.coreProjectSidebarChats;
   if (source.coreProjectSessionSearch) next.coreProjectSessionSearch = source.coreProjectSessionSearch;
   if (source.coreProjectInbox) next.coreProjectInbox = source.coreProjectInbox;
@@ -85,6 +88,7 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectAgentViews) merged.coreProjectAgentViews = hooks.coreProjectAgentViews;
   if (hooks.coreProjectNeedsYou) merged.coreProjectNeedsYou = hooks.coreProjectNeedsYou;
   if (hooks.coreProjectEntries) merged.coreProjectEntries = hooks.coreProjectEntries;
+  if (hooks.coreProjectTriage) merged.coreProjectTriage = hooks.coreProjectTriage;
   if (hooks.coreProjectSidebarChats) merged.coreProjectSidebarChats = hooks.coreProjectSidebarChats;
   if (hooks.coreProjectSessionSearch) merged.coreProjectSessionSearch = hooks.coreProjectSessionSearch;
   if (hooks.coreProjectInbox) merged.coreProjectInbox = hooks.coreProjectInbox;

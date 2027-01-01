@@ -27,17 +27,18 @@ func TestCodexSendNowRefusesWhenTurnJustEndedWithoutStartingOne(t *testing.T) {
 	n := remoteTestNode(t)
 	home := t.TempDir()
 	f, c := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, "")
-	changeThread(c, func(t *remoteThread) { t.status, t.turn, t.ended = proto.StatusDone, "", "ended-turn" })
-	f.mu.Lock()
-	f.response = func(method string, _ map[string]any) (any, bool) {
+	id := n.codexPool.Register(home, remoteRaw, "")
+	fixtureTurn(c, remoteRaw, "ended-turn")
+	fixtureEvent(c, remoteRaw, "turn/completed", map[string]any{"turn": map[string]string{"id": "ended-turn"}})
+	f.Mu.Lock()
+	f.Response = func(method string, _ map[string]any) (any, bool) {
 		return map[string]any{"data": []any{queuedEntryFixture("q1", "queued while it worked")}}, method == "thread/queue/list"
 	}
-	f.mu.Unlock()
+	f.Mu.Unlock()
 	if err := n.sendCodexQueuedNow(t.Context(), id); rpcCode(err) != "send_now_unsupported" {
 		t.Fatalf("a queue Send now with no active turn = %v, want send_now_unsupported", err)
 	}
-	if got := f.count("turn/steer") + f.count("turn/start") + f.count("thread/queue/start") + f.count("thread/queue/delete"); got != 0 {
+	if got := f.Count("turn/steer") + f.Count("turn/start") + f.Count("thread/queue/start") + f.Count("thread/queue/delete"); got != 0 {
 		t.Fatalf("ended turn must not steer/start/delete, calls=%d", got)
 	}
 }
@@ -78,11 +79,9 @@ func TestCodexSendNowRetryOnlyRemoves(t *testing.T) {
 			if err := click(); rpcCode(err) != "send_now_in_doubt" {
 				t.Fatalf("an unconfirmed removal = %v, want send_now_in_doubt", err)
 			}
-			c := n.codices.remotes["one"]
-			c.mu.Lock()
-			thread := c.threads[remoteRaw]
-			c.mu.Unlock()
-			if _, _, _, _, err := n.codexWithdrawals.Snapshot(t.Context(), thread.publicID, codexqueue.NewThread(c.wire.Call, thread.id)); err != nil {
+			c := fixtureRemote(n, "one")
+			thread := c.LoadedThreads()[remoteRaw]
+			if _, _, _, _, err := n.codexWithdrawals.Snapshot(t.Context(), thread.PublicID(), codexqueue.NewThread(c.Call, thread.ID())); err != nil {
 				t.Fatal(err)
 			}
 			if kind == "after a restart" {

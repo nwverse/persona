@@ -20,7 +20,7 @@ import (
 
 func (c codexCLI) Own(id string) (string, bool) { return c.recorded(id, "codex") }
 
-func (c codexCLI) Left(m *switchflow.Move) { c.n.forgetCodexJoin(m.ID()) }
+func (c codexCLI) Left(m *switchflow.Move) { c.n.codexPool.ForgetJoin(m.ID()) }
 
 func (c codexCLI) VerifyOwn(ctx context.Context, own string) error {
 	if _, ok := c.n.codexLauncher(ctx, own); !ok {
@@ -34,8 +34,8 @@ func (c codexCLI) Busy(ctx context.Context, id string) string {
 	if !live {
 		return ""
 	}
-	_, t, err := c.n.codexOwner(id)
-	return modelswitch.CodexBusy(a.AgentStatus, c.n.codexTurnOverIn(id, time.Now(), nil), err == nil && t.turn != "", starting)
+	_, t, err := c.n.codexPool.Owner(id)
+	return modelswitch.CodexBusy(a.AgentStatus, c.n.codexTurnOverIn(id, time.Now(), nil), err == nil && t.Turn() != "", starting)
 }
 
 func (c codexCLI) StillOpen(id string) error {
@@ -108,7 +108,7 @@ func (c codexCLI) StartLeg(ctx context.Context, m *switchflow.Move, h *recordwir
 // model and effort of the switch. Its record then names that launcher and the history.
 func (c codexCLI) resumeLeg(ctx context.Context, m *switchflow.Move, prompt string) error {
 	n, ps, id, cwd, a := c.n, m.Pick(), m.Parked(), m.ParkedFolder(), m.Site().Agent()
-	if path := n.codexPath(id); path != "" && n.codices != nil && n.codexHeldNow(path) {
+	if path := n.codexPath(id); path != "" && n.codexPool != nil && n.codexHeldNow(path) {
 		return errors.New("a Codex has the thread open")
 	}
 	e := modelExecution{Execution: modelswitch.Execution{Model: m.ResumeModel(), Effort: m.Effort()}}
@@ -171,8 +171,8 @@ func (c codexCLI) Folder(id string, _ host.Agent) string {
 	if st, ok := n.state.Get(id); ok && st.Cwd() != "" {
 		return st.Cwd()
 	}
-	if src, ok := n.codexSource(id); ok && src.path != "" {
-		return metaOf(src.home, src.path).cwd
+	if src, ok := n.codexPool.Source(id); ok && src.Path() != "" {
+		return metaOf(src.Home(), src.Path()).cwd
 	}
 	if p := n.codexPath(id); p != "" {
 		return metaOf(n.codexHome(), p).cwd
@@ -200,23 +200,6 @@ func (n *Node) codexResumeArgv(ctx context.Context, launcher, mode, cwd string, 
 		argv = n.codexBypassArgv(launcher, argv)
 	}
 	return launch, codexExecutionArgs(argv, e), nil
-}
-
-// forgetCodexJoin: Persona no longer joins Codex thread id again when its app-server comes back (config.Joined), once
-// the conversation has moved on from it to Claude Code (sessionexec/switchflow/move.go). The join of the running connection stays
-// until that connection ends: the list leaves the thread out meanwhile (parkedRow).
-func (n *Node) forgetCodexJoin(id string) {
-	r := n.codices
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	_, joined := r.config.Joined[id]
-	delete(r.config.Joined, id)
-	r.mu.Unlock()
-	if joined {
-		n.rememberCodex()
-	}
 }
 
 // codexMessageMayHaveGone says, after a Codex start or resume in a switch's pane did not answer with its thread,
@@ -264,7 +247,7 @@ func (n *Node) paneAtShell(ctx context.Context, pane string) bool {
 // open. Processes that cannot be read count as not holding it: the agent has left its pane, and nothing of the other
 // engine writes the rollout.
 func (n *Node) codexHolds(path string) bool {
-	if path == "" || n.codices == nil {
+	if path == "" || n.codexPool == nil {
 		return false
 	}
 	open, _ := n.codexOpenNow(path, true)

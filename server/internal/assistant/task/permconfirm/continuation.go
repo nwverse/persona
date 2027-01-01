@@ -21,8 +21,11 @@ func BindWorkspace(grant db.TodoDecisionRow, home, homeReal, launcher, host, tie
 		selection = **workspace
 	}
 	isolated := selection.Mode == assistantwire.WorkspaceModeNew || selection.Mode == assistantwire.WorkspaceModeScratch || selection.Mode == assistantwire.WorkspaceModeSpace
+	if sameMachine == nil {
+		sameMachine = func(a, b string) bool { return a == b }
+	}
 	if resolved != nil {
-		if err := CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, true, readonlyGrant, isolated); err != nil {
+		if err := CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, true, readonlyGrant, isolated, sameMachine); err != nil {
 			return err
 		}
 	}
@@ -33,7 +36,7 @@ func BindWorkspace(grant db.TodoDecisionRow, home, homeReal, launcher, host, tie
 	expanded := granted(*cwd)
 	selection.Existing = granted(selection.Existing)
 	if err := ValidateExecutionGrant(grant, launcher, host, tier, expanded, granted(runDir),
-		machine != "" && sameMachine(machine, grant.SourceMachine), machine != "", permission, capability,
+		machine != "" && grant.SourceMachine != "" && sameMachine(machine, grant.SourceMachine), machine != "", permission, capability,
 		selection.Mode != assistantwire.WorkspaceModeNone && !admitted, selection.Mode == assistantwire.WorkspaceModeExisting, selection.Existing, readonlyGrant, isolated); err != nil {
 		return err
 	}

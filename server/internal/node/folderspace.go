@@ -87,7 +87,7 @@ func (n *Node) joinFolderSpaces(list []proto.Session, agents map[string]host.Age
 		}
 	}
 	isExited := func(id string) bool {
-		return n.codices != nil && n.codices.exits.IsExited(id)
+		return n.codexPool != nil && n.codexPool.Exits().IsExited(id)
 	}
 	codexhierarchy.ClearSpacesFor(list, isExited)
 	if len(workspaces) == 0 || !codexhierarchy.HasUnplacedRunningCodexRoot(list, isExited) {

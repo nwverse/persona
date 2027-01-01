@@ -28,12 +28,17 @@ type Hosts struct {
 	once          sync.Once
 	remote        Host
 	remotePrivate Host
+	bridge        *previewInputBridge
 }
 
 func (h *Hosts) init() {
 	h.once.Do(func() {
 		h.remote = NewRemoteHost(false)
 		h.remotePrivate = NewRemoteHost(true)
+		h.bridge = newPreviewInputBridge()
+		h.local.bridge = h.bridge
+		h.remote.bridge = h.bridge
+		h.remotePrivate.bridge = h.bridge
 	})
 }
 
@@ -56,6 +61,7 @@ func (h *Hosts) Close() {
 // allow_private_network (remote browser), never both.
 type previewOpenParams struct {
 	ID                  string  `json:"id"`
+	Tab                 string  `json:"tab"`
 	Port                int     `json:"port"`
 	Path                string  `json:"path"`
 	URL                 string  `json:"url"`
@@ -96,6 +102,11 @@ func (host *Host) openURL(ctx context.Context, p previewOpenParams, mux *streams
 	if p.ID == "" || p.URL == "" {
 		return nil, &rpc.Error{Code: nodeproto.CodeLinkURLInvalid, Message: "preview.open: need id and url"}
 	}
+	tab, err := normalizePreviewTab(p.Tab)
+	if err != nil {
+		return nil, &rpc.Error{Code: "invalid_argument", Message: err.Error()}
+	}
+	p.Tab = tab
 	if p.Port != 0 || p.Path != "" {
 		return nil, &rpc.Error{Code: nodeproto.CodeLinkURLInvalid, Message: "preview.open: url and port/path are mutually exclusive"}
 	}
@@ -121,10 +132,16 @@ func (host *Host) openURL(ctx context.Context, p previewOpenParams, mux *streams
 	t.remote = true
 	t.allowPrivate = p.AllowPrivateNetwork
 	t.proxyAuth = b.proxyAuth
+	if _, err := host.bindPreviewTab(p.ID, p.Tab, t); err != nil {
+		t.close()
+		host.release(logf)
+		return nil, &rpc.Error{Code: "failed", Message: err.Error()}
+	}
 	mine, theirs := net.Pipe()
 	if err := mux.Open(p.ID); err != nil {
 		mine.Close()
 		theirs.Close()
+		t.stopInputBridge()
 		t.close()
 		host.release(logf)
 		return nil, err

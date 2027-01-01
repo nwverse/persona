@@ -215,6 +215,7 @@ type Host struct {
 	idle     *time.Timer
 	closed   bool
 	remote   *remoteHostSettings
+	bridge   *previewInputBridge // active tab bridge; nil for a standalone Host in tests
 }
 
 // remoteHostSettings fixes what a remote URL browser Host differs in: its own profile folder, idle timeout, tab

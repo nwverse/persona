@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
@@ -285,11 +284,11 @@ func (e launchInventory) terminalLaunchStopped(ctx context.Context, id string, c
 			return f.Meta().Cwd, nil
 		},
 		func() (bool, string, bool) {
-			src, ok := n.codexSource(id)
-			if !ok || src.path == "" {
+			src, ok := n.codexPool.Source(id)
+			if !ok || src.Path() == "" {
 				return ok, "", false
 			}
-			return true, metaOf(src.home, src.path).cwd, n.codexRolloutFresh(src.path)
+			return true, metaOf(src.Home(), src.Path()).cwd, n.codexRolloutFresh(src.Path())
 		},
 		func(err error) string {
 			if missing := (noTranscript{}); errors.As(err, &missing) {
@@ -301,43 +300,18 @@ func (e launchInventory) terminalLaunchStopped(ctx context.Context, id string, c
 }
 
 func (n *Node) codexAppServerActive(id string) bool {
-	if n.codices == nil {
+	if n.codexPool == nil {
 		return false
 	}
-	src, known := n.codexSource(id)
+	src, known := n.codexPool.Source(id)
 	if n.codexBlocked(id) || !known {
 		return n.codexBlocked(id)
 	}
-	var remotes []*codexRemote
-	n.codices.mu.Lock()
-	for _, spec := range n.codices.config.Servers {
-		if spec.Home == src.home && (n.codices.remotes[spec.ID] == nil || n.codices.remotes[spec.ID].spec != spec) {
-			n.codices.mu.Unlock()
-			return true
-		}
-	}
-	for _, c := range n.codices.remotes {
-		if c.spec.Home == src.home {
-			remotes = append(remotes, c)
-		}
-	}
-	n.codices.mu.Unlock()
-	seen := false
-	for _, c := range remotes {
-		c.mu.Lock()
-		t, tracked := c.threads[src.thread]
-		ready := c.ready
-		c.mu.Unlock()
-		if !ready || tracked && (seen || localws.CodexThreadBusy(t.provisional, t.turn, t.startingPersonaTurn, t.plan != nil, t.status, c.hasThreadAsk(src.thread))) {
-			return true
-		}
-		seen = seen || tracked
-	}
-	return false
+	return n.codexPool.ServerActive(src)
 }
 
 func (n *Node) codexStopProof(ctx context.Context, id string, idleDaemon bool, stopAt int64, inWindow bool) bool {
-	if n.state == nil || n.codices == nil || !n.recordsLoaded() {
+	if n.state == nil || n.codexPool == nil || !n.recordsLoaded() {
 		return false
 	}
 	clear := func(ctx context.Context) bool {
@@ -351,20 +325,18 @@ func (n *Node) codexStopProof(ctx context.Context, id string, idleDaemon bool, s
 		return n.execution().ObserveIdle(ctx, id, fn)
 	}
 	return localws.RunStableStopProof(ctx, observe, func() localws.LaunchStateStamp { return n.launchStateStamp(id) }, clear, n.refreshStrictOrNoHost, func(ctx context.Context) bool {
-		src, ok := n.codexSource(id)
-		if !ok || !rolloutUUID(src.thread) || src.home == "" || !n.codices.matchesSourceID(id, src) ||
-			n.codexRolloutFresh(src.path) || codexAppOriginIn(src, nil) && n.codexDesktopConflict(src, true, nil) {
+		src, ok := n.codexPool.Source(id)
+		if !ok || !rolloutUUID(src.Thread()) || src.Home() == "" || !n.codexPool.MatchesSourceID(id, src) ||
+			n.codexRolloutFresh(src.Path()) || codexAppOriginIn(src, nil) && n.codexDesktopConflict(src, true, nil) {
 			return false
 		}
 		if !idleDaemon {
 			return n.codexThreadUnheld(ctx, id, src)
 		}
-		if src.path == "" || n.runtimes.holdsNativeThread(id, src.thread) || n.codexWriterLockHeldIn(src, nil) {
+		if src.Path() == "" || n.runtimes.holdsNativeThread(id, src.Thread()) || n.codexWriterLockHeldIn(src, nil) {
 			return false
 		}
-		n.codices.mu.Lock()
-		ready := n.codices.handed && !n.codexDirBlockedLocked(src.home) && slices.Contains(n.codices.config.Homes, src.home)
-		n.codices.mu.Unlock()
+		ready := n.codexPool.ReadyHome(src.Home())
 		if !ready {
 			return false
 		}
@@ -373,7 +345,7 @@ func (n *Node) codexStopProof(ctx context.Context, id string, idleDaemon bool, s
 			return err == nil && len(writers) == 0
 		}
 		hostproc.InvalidateProcSnapshot()
-		open, complete := n.codexOpenNow(src.path, true)
+		open, complete := n.codexOpenNow(src.Path(), true)
 		return !open && complete
 	})
 }

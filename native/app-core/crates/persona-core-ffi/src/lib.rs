@@ -412,6 +412,20 @@ pub unsafe extern "C" fn persona_core_project_entries(input: *const u8, length: 
     .unwrap_or_else(|_| PersonaCoreBytes::empty())
 }
 
+/// Projects one To-do decision, group list or set of related keys. Never shipped in Android Release.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_triage(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let projection = json_input(input, length).and_then(|input| persona_core_domain::triage::project(&input).ok());
+        projection.as_ref().map_or_else(PersonaCoreBytes::empty, json_output)
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
 /// Projects one sidebar snapshot off the UI thread. Not exported by Android Release.
 ///
 /// # Safety
