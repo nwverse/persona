@@ -481,8 +481,9 @@ func TestPR1PriorityOnlyMarksDisplayedProposals(t *testing.T) {
 	}
 	// The priority page's "view all" row now switches groups in place.
 	_, allState := act(t, a, nextState, reviewGroupAction+":"+reviewGroupAll, nil, "en")
+	_, allState = act(t, a, allState, "review:next", nil, "en")
 	allView, raw := render(t, a, allState, "en")
-	if allState.Tab != tabReview || allState.Show != reviewGroupAll || allState.Sub != "" || !strings.Contains(raw, "K-normal-000") {
+	if allState.Tab != tabReview || allState.Show != reviewGroupAll || allState.Sub != "100" || !strings.Contains(raw, "K-normal-000") {
 		t.Fatalf("cannot return to all: %+v", allState)
 	}
 	if allView.Title != "Review" {

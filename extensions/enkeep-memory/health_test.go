@@ -137,7 +137,7 @@ func TestHealthPageDuringARun(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	page = viewText(t, a)
-	if !strings.Contains(page, "模型拒答 2026-11-04") || strings.Contains(page, "正在整理：日级") {
+	if !strings.Contains(page, "内容整理到 11月4日") || strings.Contains(page, "正在整理：日级") {
 		t.Errorf("after the second run the page is not the new snapshot: %s", page)
 	}
 }

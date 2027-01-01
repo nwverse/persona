@@ -906,7 +906,7 @@ func TestRulebookGracefulDegradationWaitingHubAndNoScope(t *testing.T) {
 		"oui-noscope-1",
 		"en",
 	)
-	if !strings.Contains(noScopeCreate, "assistant.entries.write not granted") {
+	if !strings.Contains(noScopeCreate, "rulebook write access not granted") {
 		t.Fatalf("expected ErrNoScope write feedback card on create: %s", noScopeCreate)
 	}
 
@@ -917,7 +917,7 @@ func TestRulebookGracefulDegradationWaitingHubAndNoScope(t *testing.T) {
 		"oui-noscope-2",
 		"en",
 	)
-	if !strings.Contains(noScopeRetire, "assistant.entries.write not granted") {
+	if !strings.Contains(noScopeRetire, "rulebook write access not granted") {
 		t.Fatalf("expected ErrNoScope write feedback card on retire: %s", noScopeRetire)
 	}
 
@@ -925,7 +925,7 @@ func TestRulebookGracefulDegradationWaitingHubAndNoScope(t *testing.T) {
 	readDeniedHub := &uiRulebookHub{rulebooksErr: &hubapi.LedgerDenied{Scope: hubapi.LedgerScope}}
 	aDenied := rulebookUIApp(t, readDeniedHub)
 	_, deniedView := renderStrict(t, aDenied, page{Tab: tabStart, Open: "rulebooks"}, "en")
-	if !strings.Contains(deniedView, "Ledger scope not granted yet") {
+	if !strings.Contains(deniedView, "Ledger permission not granted yet") {
 		t.Fatalf("expected ErrNoScope read card: %s", deniedView)
 	}
 }
