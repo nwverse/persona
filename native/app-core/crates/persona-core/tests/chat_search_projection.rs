@@ -559,6 +559,49 @@ fn legacy_owner_retry_requires_a_subscribed_notice() {
 }
 
 #[test]
+fn repeated_source_fields_follow_go_wire_order_not_sorted_keys() {
+    for (metadata, owner) in [
+        (r#"{"Author":"user","author":"bot","kind":"notice"}"#, false),
+        (r#"{"author":"bot","Author":"user","kind":"notice"}"#, true),
+        (r#"{"kind":"notice","Kind":""}"#, true),
+        (r#"{"kind":3,"kind":"notice"}"#, true),
+        (r#"{"kind":"notice","kind":null}"#, false),
+        (r#"{"kind":"notice","author":1,"author":"bot"}"#, true),
+        (r#"{"kind":"notice"} {"author":"user"}"#, true),
+        (r#"{"Kind":"notice"}"#, false),
+    ] {
+        let text = format!(r#"<persona-context kind="message-source">{metadata}</persona-context>words"#);
+        check(
+            &item("user", "text", &text),
+            json!([["text", "words"]]),
+            owner.then_some("words"),
+        );
+    }
+}
+
+#[test]
+fn repeated_extension_fields_must_all_be_well_typed() {
+    let sample =
+        include_str!("../../../../../server/internal/assistant/testdata/prompts/extension_event.minimal.golden").trim();
+    let original = sample.lines().nth(4).unwrap();
+    for (payload, injected) in [
+        (r#"{"Key":"k","Title":"t"}"#, true),
+        (r#"{"key":"k","title":"t","title":null}"#, true),
+        (r#"{"key":"k","title":"t","title":""}"#, false),
+        (r#"{"key":5,"key":"k","title":"t"}"#, false),
+        (r#"{"key":"k","title":"t","other":null}"#, false),
+    ] {
+        let text = sample.replace(original, payload);
+        let message = item("user", "text", &text);
+        if injected {
+            check(&message, json!([]), None);
+        } else {
+            check(&message, json!([["text", text]]), Some(&text));
+        }
+    }
+}
+
+#[test]
 fn legacy_extension_events_need_the_whole_wire_envelope() {
     // The hub's independent prompt samples pin the intro, payload and severity footers.
     for event in [

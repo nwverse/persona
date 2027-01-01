@@ -121,19 +121,17 @@ fn origin(item: &Message, raw: &str) -> Origin {
 /// Only the first leading message-source record matters. Match Go's case-insensitive field names
 /// and reject wrong types on known metadata, rather than treating a malformed paste as a sender.
 fn source_metadata(body: &str) -> Option<injected::Source> {
-    let Value::Object(meta) = serde_json::from_str(body).ok()? else {
-        return None;
-    };
     let mut kind = None;
+    let mut owner = false;
     let mut bound = false;
     let mut subscribed = false;
-    for (key, value) in meta {
+    injected::fields(body, |key, value| {
         if value.is_null() {
-            continue;
+            return Some(());
         }
-        match key.to_ascii_lowercase().as_str() {
+        match key {
             "kind" => kind = Some(value.as_str()?.to_owned()),
-            "author" if value.as_str()? == "user" => return None,
+            "author" => owner = value.as_str()? == "user",
             "relay_id" => bound = !value.as_str()?.is_empty(),
             "owner_subscribed" => subscribed = value.as_bool()?,
             "owner_quoted" => {
@@ -151,6 +149,10 @@ fn source_metadata(body: &str) -> Option<injected::Source> {
             }
             _ => (),
         }
+        Some(())
+    })?;
+    if owner {
+        return None;
     }
     match kind.as_deref()? {
         "" => None,

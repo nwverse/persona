@@ -1,10 +1,42 @@
 //! Old transcripts lack `injected.line`. Recognize the hub's exact envelopes, never a guessed
 //! substring or a translated fallback. Only the yes/no decision is needed for chat search.
 
+use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{cache_window::automatic_prompt, search_record::escape_json};
+
+/// Embedded messages use Go struct decoding, not the item's own wire decoder. Validate every
+/// occurrence in wire order, including mixed-case keys. A map would discard a previous type
+/// error or sort aliases. The last non-null scalar wins, and trailing data invalidates the record.
+pub(super) fn fields(raw: &str, visit: impl FnMut(&str, &Value) -> Option<()>) -> Option<()> {
+    struct Fields<F>(F);
+    impl<'de, F: FnMut(&str, &Value) -> Option<()>> Visitor<'de> for Fields<F> {
+        type Value = Option<()>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a message metadata object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(mut self, mut map: M) -> Result<Self::Value, M::Error> {
+            while let Some((mut name, value)) = map.next_entry::<String, Value>()? {
+                // Only long s and the Kelvin sign have non-ASCII simple folds to ASCII.
+                if !name.is_ascii() {
+                    name = name.replace('ſ', "s").replace('K', "k");
+                }
+                name.make_ascii_lowercase();
+                if (self.0)(&name, &value).is_none() {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(()))
+        }
+    }
+    let mut decoder = serde_json::Deserializer::from_str(raw);
+    decoder.deserialize_map(Fields(visit)).ok()??;
+    decoder.end().ok()
+}
 
 /// Only distinctions that affect legacy prompt recognition. All four count as deliveries for
 /// the index, but only some allow a model-only card to be hidden from the in-chat fields.
@@ -191,18 +223,21 @@ fn extension_event(rest: &str) -> bool {
     {
         return false;
     }
-    let Ok(Value::Object(payload)) = serde_json::from_str(data) else {
-        return false;
-    };
-    ["key", "title"].iter().all(|k| {
-        payload
-            .get(*k)
-            .and_then(Value::as_str)
-            .is_some_and(|v| !v.trim().is_empty())
-    }) && payload.iter().all(|(k, v)| {
-        matches!(
-            k.as_str(),
-            "extension" | "key" | "title" | "body" | "action_hint" | "state"
-        ) && (v.is_string() || v.is_null())
-    })
+    let (mut key, mut title) = (false, false);
+    let valid = fields(data, |name, value| {
+        match name {
+            "key" | "title" | "extension" | "body" | "action_hint" | "state" => (),
+            _ => return None,
+        }
+        if !value.is_null() {
+            let present = !value.as_str()?.trim().is_empty();
+            match name {
+                "key" => key = present,
+                "title" => title = present,
+                _ => (),
+            }
+        }
+        Some(())
+    });
+    valid.is_some() && key && title
 }
