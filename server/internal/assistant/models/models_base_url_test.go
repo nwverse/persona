@@ -169,11 +169,14 @@ func TestLegacyBareResponsesProviderMatchesProbeOverride(t *testing.T) {
 	var auth, team string
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth, team = r.Header.Get("Authorization"), r.Header.Get("X-Team")
-		if r.URL.Path != "/v1/responses" {
+		switch r.URL.Path {
+		case "/v1/responses":
+			_, _ = w.Write([]byte("data: {\"type\":\"response.completed\"}\n\n"))
+		case "/v1/chat/completions":
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+		default:
 			http.NotFound(w, r)
-			return
 		}
-		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\"}\n\n"))
 	}))
 	defer gw.Close()
 	putLaunchers(t, s, StoredLauncher{
@@ -187,6 +190,12 @@ func TestLegacyBareResponsesProviderMatchesProbeOverride(t *testing.T) {
 		if out["ok"] != true || auth != "Bearer "+fakeKey || team != "hdr-secret-value" {
 			t.Fatalf("%s: %v (auth %q team %q)", typed, out, auth, team)
 		}
+	}
+	// Switching the probe protocol to chat while the editor echoes the legacy bare base still uses the stored key.
+	auth, team = "", ""
+	out := probeResult(t, mux, "/api/v1/launchers/test", `{"name":"legacy-resp","api":"chat","base_url":"`+gw.URL+`"}`)
+	if out["ok"] != true || auth != "Bearer "+fakeKey || team != "hdr-secret-value" {
+		t.Fatalf("responses-to-chat switch lost stored credentials: %v (auth %q team %q)", out, auth, team)
 	}
 	// Endpoint-shaped or other addresses on the same host are other destinations: no stored key or headers.
 	for _, blocked := range []string{gw.URL + "/v1/responses", gw.URL + "/responses", gw.URL + "/v1/v1"} {
