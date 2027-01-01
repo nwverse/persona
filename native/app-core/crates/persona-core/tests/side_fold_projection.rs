@@ -196,7 +196,7 @@ fn paged_cards_can_carry_a_placement_even_without_the_asking_session() {
     worker["folded_as"] = json!("worker");
     let mut p = row("p", "idle");
     p["children"] = json!({"total":3,"workers":1,"working":1,"sides":1});
-    let got = run(&json!({"paged":true,"sessions":[p,worker], "interactions":[side,child,card("w")]}));
+    let got = matrix(json!({"paged":true,"sessions":[p,worker], "interactions":[side,child,card("w")]}));
     assert_eq!(
         got,
         json!({"fold":{}, "rows":[{"id":"m/p","state":"working"}],
@@ -209,11 +209,66 @@ fn a_paged_side_stays_visible_when_its_parent_is_not_on_the_page() {
     let mut side = row("s", "working");
     side["folded_under"] = json!("p");
     side["folded_as"] = json!("side");
-    let got = run(&json!({"paged":true,"sessions":[side],"interactions":[card("s")]}));
+    let got = matrix(json!({"paged":true,"sessions":[side],"interactions":[card("s")]}));
     assert_eq!(
         got,
         json!({"fold":{}, "rows":[{"id":"m/s","state":"working"}], "cards":[route("s","p","s")]})
     );
+}
+
+#[test]
+fn assistant_is_not_a_side_parent_but_real_children_keep_their_parent() {
+    for archived in [false, true] {
+        for field in ["parent_session_id", "asking_parent_session_id", "root_session_id"] {
+            let mut p = row("chat", "idle");
+            p["assistant"] = json!(true);
+            p["archived"] = json!(archived);
+            let mut s = row("side", "unread");
+            s["parent_agent_id"] = json!("chat");
+            let mut kid = row("kid", "working");
+            kid["is_subagent"] = json!(true);
+            kid[field] = json!("chat");
+            kid["parent_agent_id"] = json!("side");
+            let got = matrix(json!({"sessions":[kid,p,s], "interactions":[card("kid"),card("side")]}));
+            assert_eq!(
+                got,
+                json!({"fold":{"m/kid":{"folded_under":"chat"},"m/chat":{"children":{"total":1,"working":1}}},
+                "rows":[{"id":"m/chat","state":"working"},{"id":"m/side","state":"unread"}],
+                "cards":[route("kid","chat","chat"),route("side","side","side")]})
+            );
+        }
+    }
+}
+
+#[test]
+fn orphan_subagents_are_not_roots_but_their_requests_stay_reachable() {
+    for paged in [false, true] {
+        for state in STATES {
+            for parent in ["missing", "archived"] {
+                let mut s = row("kid", state);
+                s["is_subagent"] = json!(true);
+                s["parent_session_id"] = json!(parent);
+                let mut p = row("archived", "idle");
+                p["archived"] = json!(true);
+                let got = matrix(json!({"sessions":[s,p],"interactions":[card("kid")],"paged":paged}));
+                assert_eq!(got, json!({"fold":{},"rows":[],"cards":[route("kid","kid","kid")]}));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_future_placement_does_not_turn_a_page_into_a_side() {
+    for kind in ["", "future"] {
+        let mut child = row("c", "idle");
+        child["folded_under"] = json!("p");
+        child["folded_as"] = json!(kind);
+        let got = matrix(json!({"paged":true, "sessions":[child,row("p","idle")], "interactions":[card("c")]}));
+        assert_eq!(
+            got,
+            json!({"fold":{}, "rows":[{"id":"m/p","state":"idle"}], "cards":[route("c","p","p")]})
+        );
+    }
 }
 
 #[test]
@@ -368,6 +423,36 @@ fn side_links_stop_at_boundaries_but_keep_their_own_descendants() {
                 assert_eq!(got["fold"]["m/branch/tip"]["folded_under"], top);
             }
         }
+    }
+}
+
+#[test]
+fn introduced_panes_without_public_parent_ids_can_be_workers() {
+    for (marker, worker) in [
+        ("origin", true),
+        ("agent", true),
+        ("source", true),
+        ("unrelated", false),
+    ] {
+        let mut lead = row("lead", "idle");
+        let mut w = row("w", "working");
+        for s in [&mut lead, &mut w] {
+            s["space_id"] = json!("a");
+            s["slot_id"] = json!("b");
+        }
+        lead["pane_index"] = json!(0);
+        w["pane_index"] = json!(1);
+        w["parent_thread_id"] = json!("private-thread");
+        match marker {
+            "origin" => w["subagent_origin"] = json!("spawned"),
+            "agent" => w["agent"] = json!("codex"),
+            "source" => w["source_kind"] = json!("codex_rollout"),
+            _ => {}
+        }
+        let got = matrix(json!({"sessions":[lead,w],"interactions":[card("w")]}));
+        let home = if worker { "lead" } else { "w" };
+        assert_eq!(got["cards"], json!([route("w", home, home)]));
+        assert_eq!(got["fold"]["m/w"]["folded_as"].as_str(), worker.then_some("worker"));
     }
 }
 

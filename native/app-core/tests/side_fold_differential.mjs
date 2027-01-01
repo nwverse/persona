@@ -23,8 +23,9 @@ function inputs() {
   });
   const matrix = [...trace.matchAll(/side-fold-input: (.+)$/gm)].map(m => JSON.parse(m[1]));
   assert.equal(doc.cases.length, 15);
-  // Two sides + a child, page rollups, all four-node graphs, boundaries, tab conflicts and ID reuse.
-  assert.equal(matrix.length, 2592 + 384 + 2401 + 14 + 240 + 2);
+  // State and page matrices, all four-node graphs, boundaries, tabs, machine-local ID reuse,
+  // page placements, Assistant parents, orphan subagents, future reasons and introduced panes.
+  assert.equal(matrix.length, 2592 + 384 + 2401 + 14 + 240 + 2 + 2 + 6 + 24 + 2 + 4);
   assert.equal(new Set(matrix.map(row => JSON.stringify(row))).size, matrix.length);
   return [...doc.cases.map(c => c.input), ...matrix];
 }
@@ -67,13 +68,16 @@ test('side-fold: Rust matches Go and Web on the unchanged corpus and every bound
   const key = s => `${s.machine_id}/${s.session_id}`;
   for (const [i, input] of requests.entries()) {
     const actual = await host.projection('side_fold', input);
-    assert.deepEqual(actual, go[i], `manager mismatch at ${i}: ${JSON.stringify(input)}`);
-    const sent = input.paged ? input.sessions : input.sessions.map(s => ({ ...s, ...go[i].fold[key(s)] }));
-    const rows = foldRows(sent).filter(s => !s.archived).map(s => ({ id: key(s), state: activityOf(s) }));
+    const { sent, ...reference } = go[i];
+    assert.deepEqual(actual, reference, `manager mismatch at ${i}: ${JSON.stringify(input)}`);
+    // Use the rows the hub sends, before its roots filter. Web independently picks roots and state.
+    const rows = foldRows(sent).map(s => ({ id: key(s), state: activityOf(s) }));
     const bySession = new Map(sent.map(s => [key(s), s]));
     const cards = input.interactions.map(ix => {
       const s = bySession.get(key(ix));
-      const card = { ...ix, folded_under: s?.folded_under, folded_as: s?.folded_as, folded_side: s?.folded_side };
+      const card = input.paged && ix.folded_under ? ix : {
+        ...ix, folded_under: s?.folded_under, folded_as: s?.folded_as, folded_side: s?.folded_side,
+      };
       return { id: ix.id, home: `${ix.machine_id}/${requestHome(card)}`, chat: `${ix.machine_id}/${cardChat(card)}` };
     });
     assert.deepEqual({ rows, cards }, { rows: actual.rows, cards: actual.cards }, `Web mismatch at ${i}: ${JSON.stringify(input)}`);

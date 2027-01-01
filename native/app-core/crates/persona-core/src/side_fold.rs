@@ -47,6 +47,9 @@ struct Session {
     #[serde(default)]
     agent_introduced: bool,
     subagent_origin: Option<String>,
+    agent: Option<String>,
+    source_kind: Option<String>,
+    parent_thread_id: Option<String>,
     space_kind: Option<String>,
     space_id: Option<String>,
     slot_id: Option<String>,
@@ -75,6 +78,8 @@ struct Interaction {
 enum FoldedAs {
     Side,
     Worker,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -124,7 +129,7 @@ impl Children {
                 self.sides_needs_you += usize::from(state == AgentState::NeedsYou);
                 self.sides_unread += usize::from(state == AgentState::Unread);
             }
-            None => {}
+            None | Some(FoldedAs::Unknown) => {}
         }
     }
 
@@ -185,6 +190,20 @@ impl Session {
             || present(&self.root_session_id).is_some_and(|id| *id != self.key.session_id)
     }
 
+    // Session.IsChild and IsAgentIntroduced answer different questions: a provider's private
+    // thread link can identify an introduced pane, but cannot name a public parent session.
+    fn introduced_pane(&self) -> bool {
+        self.agent_introduced
+            || self.subagent_origin.as_ref().is_some_and(|s| !s.is_empty())
+            || self.parent_thread_id.as_ref().is_some_and(|id| !id.is_empty())
+                && (self.agent.as_deref() == Some("codex")
+                    || self.source_kind.as_ref().is_some_and(|s| s.starts_with("codex_")))
+    }
+
+    fn listed(&self) -> bool {
+        !self.archived || self.assistant
+    }
+
     fn tab(&self) -> Option<Tab<'_>> {
         let space = self.space_id.as_deref()?;
         let slot = self.slot_id.as_deref()?;
@@ -204,14 +223,14 @@ fn parents(rows: &[Record<Session>], index: &Index<'_>) -> Vec<Option<(usize, Op
     let mut leads = HashMap::new();
     let mut workers = Vec::new();
     for (i, s) in rows.iter().enumerate() {
-        if s.archived || s.assistant {
+        if !s.listed() {
             continue;
         }
         let listed = |id: &SessionID| {
             index
                 .get(&(&s.key.machine_id, id))
                 .copied()
-                .filter(|&p| p != i && !rows[p].archived && !rows[p].assistant)
+                .filter(|&p| p != i && rows[p].listed())
         };
         if s.child() {
             // This contract has no cross-machine placement. Never take a local namesake instead.
@@ -226,12 +245,17 @@ fn parents(rows: &[Record<Session>], index: &Index<'_>) -> Vec<Option<(usize, Op
                 .filter_map(present)
                 .find_map(listed)
                 .map(|p| (p, None));
-        } else if let Some(p) = present(&s.parent_agent_id).and_then(listed) {
+        } else if s.assistant {
+            continue;
+        } else if let Some(p) = present(&s.parent_agent_id)
+            .and_then(listed)
+            .filter(|&p| !rows[p].assistant)
+        {
             edges[i] = Some((p, Some(FoldedAs::Side)));
         } else if let Some(tab) = s.tab() {
             if s.pane_index == Some(0) {
                 leads.entry(tab).and_modify(|lead| *lead = None).or_insert(Some(i));
-            } else if s.agent_introduced || s.subagent_origin.as_ref().is_some_and(|v| !v.is_empty()) {
+            } else if s.introduced_pane() {
                 workers.push((i, tab));
             }
         }
@@ -328,9 +352,10 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
             parent != &s.key.session_id
                 && index
                     .get(&(&s.key.machine_id, parent))
-                    .is_some_and(|&p| !sessions[p].archived)
+                    .is_some_and(|&p| sessions[p].listed())
         });
-        if !s.archived && !folded {
+        // Modern roots lists keep a subagent's pending card reachable, never a second root row.
+        if s.listed() && !s.is_subagent && !folded {
             let state = f.children.map_or(s.state, |c| c.state(s.state, s.awaits_reply));
             out.rows.push(Row { id: id.clone(), state });
         }

@@ -347,9 +347,12 @@ ordered `cards` with separate `home` and `chat` targets. It reads each row's exi
 message content. Keys pair a machine with an opaque session ID. Blank or duplicate identities are rejected.
 
 On a complete inventory, child links take priority over side links, and a side cannot be a tab lead or worker.
+The Assistant boundary applies to side links, not explicit child links. The hub keeps archived Assistant rows
+but omits archived Agents. An orphan subagent has no root row of its own; its cards remain reachable.
 Walk down from the roots, carrying the nearest side and counting each descendant's **own** state once. This leaves
 cycles and paths into them untouched without recursion. On a page, use the supplied placements and `children`
-without inferring edges or producing a new fold. This replay covers same-machine Agent sides, not Assistant-to-Assistant
+without inferring edges or producing a new fold. Cards can carry their own placement when their session is off-page.
+A non-subagent row whose parent is missing stays visible. This replay covers same-machine Agent sides, not Assistant-to-Assistant
 side chats, cross-machine subagent placement or local seen overrides. The manager still owns live placements and counts.
 
 Rust, C11, `SideFoldBindingFixtureTest` and `harmony/tests/core-host/side-fold.test.mjs` check the complete results
@@ -362,9 +365,10 @@ PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test te
 ```
 
 The [differential test](tests/side_fold_differential.mjs) takes requests without answers from `PERSONA_SIDE_FOLD_TRACE`.
-A temporary Go test overlay calls `foldInventory` per machine, `FoldedState` and `withTask`, as in
-`server/internal/assistant/fleet_side_fold_test.go`. Compare the whole Go result, then use the **Go** fold for Web's
-`foldRows`, `activityOf`, `requestHome` and `cardChat`. The Rust suite alone needs neither Go nor Web.
+A temporary Go test overlay calls `foldInventory` and `withTask` for full snapshots, or `FileCards` on already
+decorated pages. It checks membership with `PlanIndexPass` and the hub's `roots` filter, and state with `FoldedState`.
+Web gets Go's sent rows before the roots filter and reads them with `foldRows`, `activityOf`, `requestHome` and
+`cardChat`. The Rust suite alone needs neither Go nor Web.
 
 Call off the UI thread. On rejection `persona_core_project_side_fold` returns an empty owned buffer,
 `NativeBridge.projectSideFold` an empty string and `coreProjectSideFold` an error. Both native exports are absent
