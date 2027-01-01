@@ -367,6 +367,9 @@ func TestDailyCheckpoint_ResumeEveryStage_ZeroDuplicateModelCalls(t *testing.T) 
 			dir := t.TempDir()
 			first := newCkptStepModel(ckptClock())
 			c1 := openCkptCurator(t, dir, first, ckptClock(), true)
+			if tc.name == "stage2_unit3" {
+				c1.HubBuild = "build-a"
+			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			if tc.steps != nil {
@@ -416,6 +419,7 @@ func TestDailyCheckpoint_ResumeEveryStage_ZeroDuplicateModelCalls(t *testing.T) 
 			c2 := openCkptCurator(t, dir, second, ckptClock(), false)
 			var sourceCounter *countingDailySource
 			if tc.name == "stage2_unit3" {
+				c2.HubBuild = "build-b"
 				sourceCounter = &countingDailySource{Source: c2.Src}
 				c2.Src = sourceCounter
 			}

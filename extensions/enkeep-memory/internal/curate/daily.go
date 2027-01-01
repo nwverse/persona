@@ -298,7 +298,9 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		daySince = ds.UTC().Format(time.RFC3339)
 		dayUntil = de.UTC().Format(time.RFC3339)
 		if !dry && cp != nil {
-			sio.do(func() { s1Sources = cp.openStage1Sources(ds, de, schema.DailyPrompt, schema.Ruleset, srcCfgHash) })
+			sio.do(func() {
+				s1Sources = cp.openStage1Sources(ds, de, schema.DailyPrompt, schema.Ruleset, srcCfgHash, c.HubBuild)
+			})
 			s1Ctx = withStage1SourceCache(s1Ctx, s1Sources)
 			defer func() {
 				if stLocked {

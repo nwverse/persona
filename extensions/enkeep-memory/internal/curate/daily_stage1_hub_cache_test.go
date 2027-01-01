@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -297,9 +298,15 @@ func TestCachedAgentItemsKeepCursorDiagnosticsAndCounts(t *testing.T) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"items": []map[string]any{{
-				"seq": 1, "kind": "text", "role": "user", "text": "Synthetic agent message", "ts": "2026-12-23T09:00:00Z",
-			}},
+			"items": []map[string]any{
+				{
+					"seq": 1, "kind": "text", "role": "user", "text": "Synthetic agent message", "ts": "2026-12-23T09:00:00Z",
+				},
+				{
+					"seq": 2, "kind": "fold", "ts": "2026-12-23T09:01:00Z",
+					"fold": map[string]any{"through_seq": 5, "tools": 2, "tool_names": []string{"synthetic_tool"}, "errors": 0},
+				},
+			},
 			"more_after": false,
 		})
 	}))
@@ -307,11 +314,12 @@ func TestCachedAgentItemsKeepCursorDiagnosticsAndCounts(t *testing.T) {
 	hh := &hubapi.HTTP{Base: httpSrv.URL, Token: "synthetic", Client: httpSrv.Client()}
 	dir := t.TempDir()
 	ctx, sc := hubSourceContext(t, dir, day)
-	readPass := func() ([]byte, *store.State, *entrySourceCounts) {
+	readPass := func() ([]byte, *store.State, *entrySourceCounts, wire.KBDayResult) {
 		st := &store.State{}
 		s := srcs.With(emptyHubSource{}, hh, time.UTC)
 		s.Begin(st, day)
-		if _, err := s.Day(ctx, "agents/m1/s1", day); err != nil {
+		result, err := s.Day(ctx, "agents/m1/s1", day)
+		if err != nil {
 			t.Fatalf("agent Day: %v", err)
 		}
 		raw, err := s.ExportDailyReadState()
@@ -323,18 +331,18 @@ func TestCachedAgentItemsKeepCursorDiagnosticsAndCounts(t *testing.T) {
 		if a := st.Sources["S3/agents"]; a != nil {
 			counts.sentUnits, counts.sentLines, counts.sentBytes = a.Units, a.Lines, a.Bytes
 		}
-		return raw, st, counts
+		return raw, st, counts, result
 	}
 
-	raw1, st1, counts1 := readPass()
-	raw2, st2, counts2 := readPass()
+	raw1, st1, counts1, result1 := readPass()
+	raw2, st2, counts2, result2 := readPass()
 	sc.flush()
 	var state1, state2 any
 	if json.Unmarshal(raw1, &state1) != nil || json.Unmarshal(raw2, &state2) != nil || !reflect.DeepEqual(state1, state2) {
 		t.Fatalf("agent read state differs after cached ItemsPaged:\n%s\n%s", raw1, raw2)
 	}
-	if !reflect.DeepEqual(counts1, counts2) {
-		t.Fatalf("agent counts differ: %+v / %+v", counts1, counts2)
+	if !reflect.DeepEqual(counts1, counts2) || !reflect.DeepEqual(result1, result2) {
+		t.Fatalf("agent counts or body differ: counts=%+v/%+v result=%+v/%+v", counts1, counts2, result1, result2)
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("agent items HTTP calls=%d, want 1 across restart", calls.Load())
@@ -402,12 +410,12 @@ func TestSourceLogEncodedKeysTornTailAndConfigInvalidation(t *testing.T) {
 	const day = "2026-12-23"
 	start := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
 	dir := t.TempDir()
-	openCache := func(config string) *stage1SourceCache {
+	openCache := func(config string, build ...string) *stage1SourceCache {
 		cp, err := openDailyCheckpoint(dir, day, false, time.Now, func(string, ...any) {})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return cp.openStage1Sources(start, start.AddDate(0, 0, 1), "prompt-a", "rules-a", config)
+		return cp.openStage1Sources(start, start.AddDate(0, 0, 1), "prompt-a", "rules-a", config, build...)
 	}
 	keys := []string{"kb.day:chat 房间/α:" + day, "kb.day:after-record:" + day}
 	sc := openCache("sources-a")
@@ -448,6 +456,57 @@ func TestSourceLogEncodedKeysTornTailAndConfigInvalidation(t *testing.T) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("invalidated log was not removed: %v", err)
 	}
+}
+
+func TestSourceLogHubBuildChangeInvalidates(t *testing.T) {
+	const day = "2026-12-23"
+	start := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	open := func(build string) *stage1SourceCache {
+		cp, err := openDailyCheckpoint(dir, day, false, time.Now, func(string, ...any) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cp.openStage1Sources(start, start.AddDate(0, 0, 1), "prompt-a", "rules-a", "sources-a", build)
+	}
+	sc := open("build-a")
+	sc.save("kb.day:chat-a:"+day, wire.KBDayResult{Messages: []wire.KBDayMessage{{Text: "synthetic"}}})
+	sc.flush()
+	changed := open("build-b")
+	var got wire.KBDayResult
+	if changed.load("kb.day:chat-a:"+day, &got) {
+		t.Fatal("Hub build change must invalidate raw-read cache")
+	}
+}
+
+func TestSourceLogPartialWriteRollsBack(t *testing.T) {
+	const day = "2026-12-23"
+	start := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	cp, err := openDailyCheckpoint(dir, day, false, time.Now, func(string, ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := cp.openStage1Sources(start, start.AddDate(0, 0, 1), "prompt-a", "rules-a", "sources-a")
+	sc.write = func(f *os.File, p []byte) (int, error) {
+		n, _ := f.Write(p[:len(p)/2])
+		return n, io.ErrShortWrite
+	}
+	sc.save("kb.get:people:person-a", wire.KBDetail{Meta: json.RawMessage(`{"id":"person-a"}`)})
+	if sc.size != 0 {
+		t.Fatalf("size after rollback=%d, want 0", sc.size)
+	}
+	fi, err := os.Stat(filepath.Join(cp.dir, dailyStage1SourceLog))
+	if err != nil || fi.Size() != 0 {
+		t.Fatalf("partial record was not truncated: size=%d err=%v", fi.Size(), err)
+	}
+	sc.write = nil
+	sc.save("kb.get:people:person-a", wire.KBDetail{Meta: json.RawMessage(`{"id":"person-a"}`)})
+	var got wire.KBDetail
+	if !sc.load("kb.get:people:person-a", &got) {
+		t.Fatal("cache did not recover after a rolled-back partial write")
+	}
+	sc.flush()
 }
 
 func TestSourceLogIndexMemoryBound(t *testing.T) {

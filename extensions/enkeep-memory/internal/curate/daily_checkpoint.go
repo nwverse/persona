@@ -329,6 +329,7 @@ type stage1SourceCache struct {
 	idx   map[string]int64
 	size  int64 // -1 disables appends after an unsafe or oversized log
 	file  *os.File
+	write func(*os.File, []byte) (int, error)
 }
 
 func stage1SourceSum(key string, payload []byte) string {
@@ -350,8 +351,12 @@ func parseStage1SourceLine(line []byte) (string, []byte, bool) {
 	return key, payload, key != "" && strings.EqualFold(string(parts[0]), stage1SourceSum(key, payload))
 }
 
-func (cp *dailyCheckpoint) openStage1Sources(since, until time.Time, promptVersion, ruleset, configHash string) *stage1SourceCache {
-	bind, _ := json.Marshal([]string{"source-log-v3", promptVersion, ruleset, configHash})
+func (cp *dailyCheckpoint) openStage1Sources(since, until time.Time, promptVersion, ruleset, configHash string, hubBuild ...string) *stage1SourceCache {
+	build := ""
+	if len(hubBuild) > 0 {
+		build = hubBuild[0]
+	}
+	bind, _ := json.Marshal([]string{"source-log-v4", promptVersion, ruleset, configHash, build})
 	sc := &stage1SourceCache{
 		cp: cp, Day: cp.day, Since: since.UTC().Format(time.RFC3339), Until: until.UTC().Format(time.RFC3339), Bind: stage1SourceSum("", bind),
 		idx: map[string]int64{},
@@ -384,6 +389,7 @@ func (sc *stage1SourceCache) scan() {
 	}
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
 	if err != nil {
+		sc.size = -1
 		return
 	}
 	sc.file = f
@@ -448,8 +454,17 @@ func (sc *stage1SourceCache) save(key string, val any) {
 		}
 		sc.file = f
 	}
-	n, err := sc.file.Write(line)
+	write := func(f *os.File, p []byte) (int, error) { return f.Write(p) }
+	if sc.write != nil {
+		write = sc.write
+	}
+	n, err := write(sc.file, line)
 	if err != nil || n != len(line) {
+		if sc.file.Truncate(sc.size) == nil {
+			_ = sc.file.Sync()
+		} else {
+			sc.size = -1
+		}
 		return
 	}
 	sc.idx[enc], sc.size = sc.size, sc.size+int64(n)

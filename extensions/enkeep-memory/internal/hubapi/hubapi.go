@@ -100,6 +100,8 @@ type ItemsQuery struct {
 	// Split, with a folded forward read, ends the stretch of work open at this seq: what was done after it is a fold
 	// of its own (0: none).
 	Split int
+	// Updated is the session's observed update time, binding cached items to its growth/rewrite version.
+	Updated time.Time
 }
 
 // Item kinds as the curator sees them. The hub's items have role and kind (text, thinking, tool_use, tool_result,
@@ -146,7 +148,7 @@ type Fold struct {
 	Files  []string `json:"files,omitempty"`
 	Errors int      `json:"errors,omitempty"`
 	Tools  []string `json:"tool_names,omitempty"`
-	Known  bool     `json:"-"` // Errors and Tools were given
+	Known  bool     `json:"known,omitempty"` // Errors and Tools were given
 }
 
 // InteractionsQuery pages the ask_user history. Since and Before require hub paging support: until then the hub gives only the newest
