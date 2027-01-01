@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
 import { resetInboxForTests, useInbox, type InboxItem } from "../../lib/inbox";
 import { loadRoutedItem } from "../../lib/inbox-more";
@@ -33,6 +33,9 @@ const todo: Todo = { id: "todo_linked", title: "Investigate the report", created
 ], lineage: [{ todo_id: "todo_linked", machine: "worker", session_id: "current", current: true, started: "" }] };
 let host: HTMLDivElement;
 let root: Root;
+// The Rebind dialog is a chunk of its own, loaded when it first opens.
+beforeAll(() => import("./InboxLinkTaskDialog"), 60_000);
+
 beforeEach(() => {
   settleRosterDefault();
   todos = [todo];

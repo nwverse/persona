@@ -141,6 +141,9 @@ async function mount() {
   }
 }
 
+// The full-size viewer is a chunk of its own, loaded when it first opens.
+beforeAll(() => import("../chat/ImageViewer"), 60_000);
+
 beforeAll(async () => {
   await Promise.all([import("./TaskDecision"), import("../shell/overlays/AssistantTrayContents")]);
 }, 30_000);
