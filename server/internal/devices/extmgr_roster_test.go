@@ -3,6 +3,7 @@ package devices_test
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -125,7 +126,8 @@ func until(t *testing.T, what string, ok func() bool) {
 // blocked bot's chat found in the rest of the archive. Both are the real ones here, and only the computers are made up. Nothing was known of
 // the bot before: no list had its Home Chat and nothing is kept of where it lives. Until the roster is there nothing is asked. Only the
 // blocked bot's own chat is kept back then, on its own computer, and a roster that is read again, or refused, asks nothing again and takes
-// nothing back. Here and not in extmgr, as the benchmark of both is.
+// nothing back. The same roster says that the bot moved out of the blocked folder, and back into it, and the known chats go by that, also after
+// an answer from a book with an older home. Here and not in extmgr, as the benchmark of both is.
 func TestTheRosterThatTheManagerReadsFindsABlockedBotsChat(t *testing.T) {
 	rules, _ := json.Marshal([]proto.HiddenAgentDir{{Pattern: "/home/example/.orca/bots/helper", Enabled: true, Action: proto.AgentDirBlock}})
 	store := &archiveSettings{kept: map[string]json.RawMessage{"agent_dirs_hidden/machine-b": rules, "agent_dirs_hidden/machine-c": rules}}
@@ -134,11 +136,12 @@ func TestTheRosterThatTheManagerReadsFindsABlockedBotsChat(t *testing.T) {
 	nodes := map[string]*archiveNode{"machine-b": {refuses: true, roster: blocked, whose: proto.SessionsBots{Chats: []proto.SessionOfBot{
 		{SessionID: "bots", Bot: proto.BotRef{ID: "bot-1", Name: "Helper"}, Folder: "/work/site", Home: "/home/example/.orca/bots/helper"}}}},
 		"machine-c": {roster: blocked}} // it has the bot too, and no word of these sessions
-	folders := map[string]string{"bots": "/work/site", "plain": "/work/site"}
+	folders := map[string]string{"bots": "/work/site", "plain": "/work/site", "late": "/work/site"}
 	var h *extmgr.Manager
 	d := devices.New(devices.Options{Store: store, Hub: quietHub{},
-		DialNode: func(machine string) func(context.Context) (net.Conn, error) { return nodes[machine].dial },
-		OnEvent:  func(machine, event string, params json.RawMessage) bool { return h.NodeEvent(machine, event, params) }, // as managerhost has it
+		DialNode:               func(machine string) func(context.Context) (net.Conn, error) { return nodes[machine].dial },
+		OnEvent:                func(machine, event string, params json.RawMessage) bool { return h.NodeEvent(machine, event, params) }, // as managerhost has it
+		HiddenAgentDirsChanged: func(machine string) { h.NodeEvent(machine, proto.EventOrcaBotsChanged, nil) },                          // and this
 		ArchivedRow: func(_, session string) (proto.Session, bool, bool) {
 			folder, ok := folders[session]
 			return proto.Session{SessionID: session, Cwd: folder}, ok, true
@@ -205,6 +208,46 @@ func TestTheRosterThatTheManagerReadsFindsABlockedBotsChat(t *testing.T) {
 	})
 	if asked, _ := b.questions(); asked != "after bots plain" || told("machine-b", "bots") || !told("machine-b", "plain") {
 		t.Errorf("asked about %q in all; told: the bot's %t, the ordinary one %t", asked, told("machine-b", "bots"), told("machine-b", "plain"))
+	}
+
+	lives := func(folder string, blocked bool) {
+		b.set(func(n *archiveNode) {
+			n.refuses, n.roster = false, proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{{BotID: "bot-1", Name: "Helper", Agent: "claude", Folder: folder, Blocked: blocked}}}
+		})
+		event(b)
+	}
+	lives("/home/example/.orca/bots/elsewhere", false)
+	until(t, "the bot moved out of the blocked folder", func() bool { return told("machine-b", "bots") })
+	lives("/home/example/.orca/bots/helper", true)
+	until(t, "it moved back", func() bool { return !told("machine-b", "bots") })
+	b.set(func(n *archiveNode) { n.refuses = true })
+	for range 2 { // the second is read once the first refusal has been dealt with
+		_, before := b.questions()
+		event(b)
+		until(t, "its roster is refused", func() bool { _, rosters := b.questions(); return rosters > before })
+	}
+	if asked, _ := b.questions(); asked != "after bots plain" || told("machine-b", "bots") || !told("machine-b", "plain") || !told("machine-c", "bots") {
+		t.Errorf("it moved: asked about %q in all; told: its chat %t, the ordinary one %t, the same id on the other computer %t", asked,
+			told("machine-b", "bots"), told("machine-b", "plain"), told("machine-c", "bots"))
+	}
+
+	// The computer's book still has the older home when it is asked about another chat. The apps are told of what was learned, which has the
+	// roster read again: that sets it right, long before the next look, and ends there.
+	b.set(func(n *archiveNode) {
+		n.refuses = false
+		n.whose.Chats = append(slices.Clone(n.whose.Chats), proto.SessionOfBot{SessionID: "late", Bot: proto.BotRef{ID: "bot-1", Name: "Helper"}, Folder: "/work/site", Home: "/home/example/.orca/bots/elsewhere"})
+	})
+	last, began := maps.Clone(next), time.Now()
+	last["late"] = began
+	until(t, "the chat with the older home is asked about and kept back, and so is the other", func() bool {
+		d.LearnBotChats("machine-b", &last, func() ([]string, map[string]string, map[string]time.Time) { return nil, folders, last })
+		return !told("machine-b", "late") && !told("machine-b", "bots")
+	})
+	if took := time.Since(began); took > 20*time.Second {
+		t.Errorf("only the next look at the roster set it right, after %v", took)
+	}
+	if _, rosters := b.questions(); rosters > 40 || !told("machine-b", "plain") {
+		t.Errorf("its roster was read %d times in all; the ordinary one is told: %t", rosters, told("machine-b", "plain"))
 	}
 }
 

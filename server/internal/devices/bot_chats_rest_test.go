@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -332,8 +333,8 @@ func TestTheRestOfTheArchiveWaitsForTheOthers(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.d.SetKeep(map[string][]string{"mac": {"plain"}})
+		r.learns() // before the roster, which reads the book: what is listed would be asked about by itself then
 		r.roster(true)
-		r.learns()
 		later(10 * time.Second)
 		r.want("one after the other", "plain there | bots fork nobodys orcas other bot's", "")
 		r.answers(proto.SessionsBots{}, errors.New("busy"))
@@ -383,18 +384,21 @@ func TestWhatOpensTheQuestionsAboutTheRest(t *testing.T) {
 	want("lifted", false)
 }
 
-// A roster counts by whichever door it was asked for: the manager's own, which the extensions' manager takes, and the hub's.
+// rosterDoors are the two that a roster is asked for by: the manager's own, which the extensions' manager takes, and the hub's.
+var rosterDoors = map[string]func(r *restNode) error{
+	"the manager's": func(r *restNode) error {
+		_, err := r.d.CallNode(r.t.Context(), r.m.cfg.ID, "agentbot.roster", nil)
+		return err
+	},
+	"the hub's": func(r *restNode) error {
+		_, err := r.d.Call(r.t.Context(), devicewire.NodeCall{MachineID: r.m.cfg.ID, Method: "agentbot.roster", TimeoutMS: 2000})
+		return err
+	},
+}
+
+// A roster counts by whichever door it was asked for.
 func TestARosterCountsByEitherDoor(t *testing.T) {
-	for door, read := range map[string]func(r *restNode) error{
-		"the manager's": func(r *restNode) error {
-			_, err := r.d.CallNode(r.t.Context(), r.m.cfg.ID, "agentbot.roster", nil)
-			return err
-		},
-		"the hub's": func(r *restNode) error {
-			_, err := r.d.Call(r.t.Context(), devicewire.NodeCall{MachineID: r.m.cfg.ID, Method: "agentbot.roster", TimeoutMS: 2000})
-			return err
-		},
-	} {
+	for door, read := range rosterDoors {
 		synctest.Test(t, func(t *testing.T) {
 			up := make(chan struct{})
 			close(up)
@@ -423,6 +427,133 @@ func TestARosterCountsByEitherDoor(t *testing.T) {
 			later(time.Minute)
 			r.want(door+" door, the same roster again", "", "bots")
 		})
+	}
+}
+
+// A bot that moves into a blocked folder takes the chats along that are known to be its, and they are back when it moves out or the rule is
+// lifted. Only the roster says that it moved: no list has its Home Chat any more, and nobody asks about a chat whose owner is known. It holds
+// for that bot by its id, on that computer, also once the computer is away and for the next manager. No other word takes it back: not that
+// Orca does not run, not a roster without the bot, and not one that does not say where it lives. The apps are told of a move, and not of the
+// same roster again nor while there is no rule.
+func TestABotThatMovesTakesItsKnownChatsAlong(t *testing.T) {
+	for door, read := range rosterDoors {
+		synctest.Test(t, func(t *testing.T) {
+			folders := func() map[string]string {
+				return map[string]string{"bots": "/work/site", "earlier home": "/bots/old", "namesake's": "/work/site", "plain": "/work/site"}
+			}
+			chat := func(session string, bot proto.BotID, folder string, home bool) proto.Session {
+				s := proto.Session{SessionID: session, Cwd: folder}
+				s.SetBot(&proto.BotRef{ID: bot, Name: "Helper", Home: home})
+				return s
+			}
+			st, up := newMemStore(), make(chan struct{})
+			r, other := newRestNode(t, st, "mac", up, folders()), newRestNode(t, st, "win", up, folders())
+			t.Cleanup(func() { later(time.Minute) })
+			var told atomic.Int32
+			r.d.opts.HiddenAgentDirsChanged = func(string) { told.Add(1) }
+			close(up)
+			later(time.Second)
+			says := func(n *restNode, running bool, bots ...proto.OrcaBot) {
+				t.Helper()
+				n.mu.Lock()
+				n.bots = proto.OrcaBotRoster{Running: running, Bots: bots}
+				n.mu.Unlock()
+				if err := read(n); err != nil {
+					t.Fatal(door, err)
+				}
+				later(time.Second)
+			}
+			lives := func(folder string, blocked bool) []proto.OrcaBot {
+				return []proto.OrcaBot{{BotID: "b1", Name: "Helper", Folder: folder, Blocked: blocked}, {BotID: "b2", Name: "Helper", Folder: "/bots/second"}}
+			}
+			for _, n := range []*restNode{r, other} { // the lists have the chats, and the old home
+				block(t, n.m, "/bots/new")
+				n.m.takeRows([]proto.Session{chat("bots", "b1", "/work/site", false), chat("earlier home", "b1", "/bots/old", true), chat("namesake's", "b2", "/work/site", false)})
+				n.learns()
+				says(n, true, lives("/bots/old", false)...)
+				n.want(door+" door: it lives where no rule holds", "", "")
+			}
+			const its = "bots earlier home"
+			told.Store(0)
+			says(r, true, lives("/bots/new", true)...)
+			r.want(door+" door: it moves into a blocked folder", "plain", its)
+			says(r, true, lives("/bots/new", true)...)
+			r.want(door+" door: the same roster again", "", its)
+			if got := told.Load(); got != 1 {
+				t.Errorf("%s door: the apps are told %d times of one move", door, got)
+			}
+			says(r, false)
+			r.want(door+" door: Orca does not run", "", its)
+			says(r, true)
+			r.want(door+" door: it is not in the roster", "", its)
+			says(r, true, lives("", true)...)
+			r.want(door+" door: nobody says where it lives", "", its)
+			next := newRestNode(t, st, "mac", make(chan struct{}), folders()) // before a list has the book written for another reason
+			next.learns()
+			next.want(door+" door: the next manager, the computer away", "", its)
+			r.node.drop()
+			later(time.Minute)
+			r.learns()
+			later(time.Second)
+			r.want(door+" door: the computer connects again", "", its)
+			other.want(door+" door: the same ids on another computer, where it has not moved", "", "")
+
+			says(r, true, lives("/bots/third", false)...)
+			r.want(door+" door: it moves out", "", "")
+			says(r, true, lives("/bots/new", true)...)
+			r.want(door+" door: and in again", "", its)
+			block(t, r.m, "")
+			r.want(door+" door: lifted", "", "")
+			told.Store(0)
+			says(r, true, lives("/bots/third", false)...)
+			if got := told.Load(); got != 0 {
+				t.Errorf("%s door: the apps are told %d times of a move while no rule blocks", door, got)
+			}
+			if sent := r.node.sent(); len(sent) != 0 {
+				t.Errorf("%s door: sent %v", door, sent)
+			}
+		})
+	}
+}
+
+// The computer's book can have an older home of a bot's than its roster, and says it with the answer about another chat. The next roster sets
+// that right, though it is the same as the last one.
+func TestTheNextRosterSetsAnOlderHomeRight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		up := make(chan struct{})
+		close(up)
+		r := newRestNode(t, newMemStore(), "mac", up, map[string]string{"bots": "/work/site", "plain": "/work/site"})
+		t.Cleanup(func() { later(time.Minute) })
+		r.answers(proto.SessionsBots{Chats: []proto.SessionOfBot{{SessionID: "bots", Bot: proto.BotRef{ID: "b1", Name: "Helper"}, Folder: "/work/site", Home: "/bots/old"}}}, nil)
+		later(time.Second)
+		block(t, r.m, "/bots/helper")
+		r.learns()
+		r.roster(true)
+		later(time.Second)
+		if got := r.questions(); got != "bots plain" {
+			t.Fatalf("asked %q", got)
+		}
+		r.roster(true)
+		later(time.Second)
+		r.want("the same roster again", "", "bots")
+	})
+}
+
+// The first roster counts for the chats that the manager before this one knew, also when nobody has looked at those yet.
+func TestTheFirstRosterCountsForWhatWasKnownBefore(t *testing.T) {
+	d, st := newTestDevices(t), newMemStore()
+	st.kv[botChatsKey("mac")] = json.RawMessage(`{"chats":{"bots":{"bot":{"id":"b1","name":"Helper"},"folder":"/work/site","seen":"2026-12-01T00:00:00Z"}},"homes":{"b1":"/bots/old"}}`)
+	d.opts.Store = st
+	m := offlineMachine(d, "mac", "Studio Mac")
+	raw, _ := json.Marshal(proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{{BotID: "b1", Folder: "/bots/new"}}})
+	m.noteRoster("agentbot.roster", raw)
+	block(t, m, "/bots/new")
+	if got := blockedNow(d, "mac"); got != "[bots]" {
+		t.Errorf("its bot moved: %s are blocked", got)
+	}
+	block(t, m, "/bots/old")
+	if got := blockedNow(d, "mac"); got != "[]" {
+		t.Errorf("where it lived before: %s are blocked", got)
 	}
 }
 

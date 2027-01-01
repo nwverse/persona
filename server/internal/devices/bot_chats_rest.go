@@ -136,16 +136,19 @@ func (r *restAsks) unanswered(now time.Time) {
 	r.failed++
 }
 
-// noteRoster takes from out, the computer's answer to method on its way to who asked, whether a bot is blocked there when it is its roster. The
-// extensions' manager reads that by CallNode, when the computer connects, when its bots change and every half minute; the hub would by Call. It
-// is only what opens the questions about the rest of the archive, and says of no session whose it is. A computer whose Orca does not run says
-// nothing.
+// noteRoster takes from out, the computer's answer to method on its way to who asked, whether a bot is blocked there when it is its roster, and
+// where the bots live now that a chat is known of. The extensions' manager reads that by CallNode, when the computer connects, when its bots
+// change and every half minute; the hub would by Call. The first opens the questions about the rest of the archive. The second holds for the
+// known chats, which are not asked about again: a bot that moved into a blocked folder takes them along, and one that moved out brings those
+// back that did not work there. It says of no session whose it is. A computer whose Orca does not run says nothing, and a bot that the roster does not have, or has
+// without a folder, lives where it was last known to.
 func (m *Machine) noteRoster(method string, out json.RawMessage) {
 	var roster proto.OrcaBotRoster
 	if method != "agentbot.roster" || json.Unmarshal(out, &roster) != nil || !roster.Running {
 		return
 	}
-	c, blocked, homes := &m.botChats, false, []string(nil)
+	ctx := context.Background()
+	c, blocked, homes := m.knownBotChats(ctx), false, []string(nil)
 	for _, bot := range roster.Bots {
 		blocked = blocked || bot.Blocked
 		if bot.Folder != "" {
@@ -155,7 +158,22 @@ func (m *Machine) noteRoster(method string, out json.RawMessage) {
 	c.mu.Lock()
 	news := blocked != c.rest.blocked || !slices.Equal(homes, c.rest.homes)
 	c.rest.blocked, c.rest.homes = blocked, homes
+	known, moved := map[proto.BotID]bool{}, false
+	for _, chat := range c.book.Chats {
+		known[chat.Bot.ID] = true
+	}
+	for _, bot := range roster.Bots { // each time: an answer from an older book may have come since the last one
+		if id := proto.BotID(bot.BotID); known[id] && c.lives(id, bot.Folder) {
+			moved = true
+		}
+	}
 	c.mu.Unlock()
+	if moved {
+		m.keepBotChats()
+		if f := m.d.opts.HiddenAgentDirsChanged; f != nil && m.blocksFolder(ctx, "") {
+			go f(m.cfg.ID) // the rows are told anew; who asked for the roster does not wait for that
+		}
+	}
 	if news {
 		m.askBotChats(false)
 	}

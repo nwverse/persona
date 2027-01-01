@@ -18,7 +18,8 @@ import (
 
 // Which sessions of a computer are chats of a bot's, and where they and the bots work: what the folder rules are held against for a
 // chat that no list has now (bot_blocked.go). The computer's lists say it, and it is kept, since a manager that starts while a bot is
-// blocked gets no list with its chats. Of a session from before this was kept the computer is asked (LearnBotChats). It may say that one is
+// blocked gets no list with its chats. Where a bot lives its roster says too (noteRoster): no list has the Home Chat of one that moved into
+// a blocked folder. Of a session from before this was kept the computer is asked (LearnBotChats). It may say that one is
 // no bot's, which is kept too, or that it has listed one from Orca and cannot say whose it is (Orcas). What it does not know, or has not
 // answered, is not known: that is no word that a session is nobody's or that it is Orca's, and while a folder is blocked nobody is given
 // what an archive has of such a chat of Orca's there (UnknownOwners). Nothing here goes by a title, a name or a folder alone.
@@ -82,9 +83,6 @@ func (c *botChats) put(session string, chat botChat, home string) {
 	if c.book.Chats == nil {
 		c.book.Chats = map[string]botChat{}
 	}
-	if c.book.Homes == nil {
-		c.book.Homes = map[proto.BotID]string{}
-	}
 	was, known := c.book.Chats[session]
 	if chat.Folder == "" {
 		chat.Folder = was.Folder
@@ -96,13 +94,23 @@ func (c *botChats) put(session string, chat botChat, home string) {
 		delete(c.book.Nobodys, session)
 		c.changed = true
 	}
-	if home != "" && c.book.Homes[chat.Bot.ID] != home {
-		c.book.Homes[chat.Bot.ID], c.changed = home, true
-	}
+	c.lives(chat.Bot.ID, home)
 	if len(c.book.Chats) > botChatsKept {
 		old := slices.MinFunc(slices.Collect(maps.Keys(c.book.Chats)), func(a, b string) int { return c.book.Chats[a].Seen.Compare(c.book.Chats[b].Seen) })
 		delete(c.book.Chats, old)
 	}
+}
+
+// lives notes that bot lives in home, and reports whether that is new. With "" nobody has said where, and what was known stands. c.mu is held.
+func (c *botChats) lives(bot proto.BotID, home string) bool {
+	if home == "" || c.book.Homes[bot] == home {
+		return false
+	}
+	if c.book.Homes == nil {
+		c.book.Homes = map[proto.BotID]string{}
+	}
+	c.book.Homes[bot], c.changed = home, true
+	return true
 }
 
 // putNobodys notes that the computer has seen session to be no bot's. What it said of a bot's chat before stands. c.mu is held.
