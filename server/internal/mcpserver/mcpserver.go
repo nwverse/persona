@@ -639,6 +639,9 @@ func invokeTool(ctx context.Context, in toolInvokeParams) (proto.ToolResult, boo
 	if token := os.Getenv("PERSONA_A2A_TOKEN"); token != "" {
 		call["a2a_token"] = token
 	}
+	if token := os.Getenv("PERSONA_AGENT_BROWSER_TOKEN"); token != "" {
+		call["agent_browser_token"] = token
+	}
 	if token := os.Getenv(nodeclient.ReadonlyReportTokenEnv); token != "" {
 		call["readonly_report_token"] = token
 	}
@@ -936,6 +939,9 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 	}
 	if token := os.Getenv("PERSONA_A2A_TOKEN"); token != "" {
 		req["a2a_token"] = token
+	}
+	if token := os.Getenv("PERSONA_AGENT_BROWSER_TOKEN"); token != "" {
+		req["agent_browser_token"] = token
 	}
 	if token := os.Getenv(nodeclient.ReadonlyReportTokenEnv); token != "" {
 		req["readonly_report_token"] = token

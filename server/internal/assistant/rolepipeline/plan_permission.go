@@ -60,9 +60,10 @@ func ResolveAutonomousStagePermission(
 //     bypassPermissions or when the caller ceiling is full and neither the plan nor a prior writer restricts it.
 //   - When no prior writer has run yet (no bypass custody, no restricted custody) and no plan/caller boundary
 //     restricts writes: if the global permission tier is Full access (bypassPermissions) and the caller has
-//     full capability without guest/outward/inbox/taint restrictions, return ("", "") when the target role sets
-//     an explicit lower PermissionMode (so launch resolution respects the role's ceiling without escalating it),
-//     or return (bypassPermissions, full) when no lower role PermissionMode restricts it.
+//     full capability without guest/outward/inbox/taint restrictions (eligible owner channels cleared via ownerChannel=true),
+//     return ("", "") when the target role sets an explicit lower PermissionMode (so launch resolution respects
+//     the role's ceiling without escalating it), or return (bypassPermissions, full) when no lower role
+//     PermissionMode restricts it.
 //   - Otherwise fail closed to ("", "workspace") so restricted contexts, non-full tiers, unread/ambiguous plans,
 //     explicitly restricted plans, or restricted prior writers can never silently escalate.
 func StagePermissionDecision(

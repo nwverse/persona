@@ -212,7 +212,7 @@ func (e modelEvaluator) rootBaseline(p ModelPurpose) (assistantwire.ModelBinding
 		}
 		if e.providerOnly {
 			// Preview and a no-op rollback must leave the live settings cache untouched.
-			return assistantwire.ModelBinding{Provider: LauncherProvider(s.host.AssistantDefaultLauncher(ctx))}, Mc(l, "source_assistant_default"), nil
+			return assistantwire.ModelBinding{Provider: LauncherProvider(s.assistantDefaultLauncher(ctx))}, Mc(l, "source_assistant_default"), nil
 		}
 		return assistantwire.ModelBinding{Provider: "launcher." + s.host.Settings(ctx).launcher}, Mc(l, "source_assistant_default"), nil
 	}

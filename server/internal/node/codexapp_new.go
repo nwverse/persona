@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
@@ -95,7 +97,7 @@ func (n *Node) newCodexAppChat(ctx context.Context, p runtimeStartParams, nameHi
 	if err != nil {
 		return nil, err
 	}
-	return n.codexApp.Create(ctx, start, dir, title, p.Prompt, n.state, n, n.codexPool.PublicID, rolloutPath)
+	return n.codexApp.Create(ctx, start, dir, title, p.Prompt, n.state, n, n.codexPool.PublicID, codexhistory.RolloutPath)
 }
 
 // codexAppStartDir is where a new chat of the App runs: dir as for the desktop app's (desktopStartDir: there, or a new

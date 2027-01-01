@@ -38,7 +38,7 @@ func writePID(t *testing.T, home string, pid int, id string) {
 	}
 }
 
-// engineHostsFor registers the set's terminal hosts in canonical order; Paseo and the empty set register none.
+// engineDrivers.hosts registers the set's terminal hosts in canonical order; Paseo and the empty set register none.
 // Optional engines-extra hosts (Tern, Rex) are registered only when the module is built in and enabled.
 func TestEngineHostsForSets(t *testing.T) {
 	_, hasExtra := engineport.Get(moduleswitch.Set{})
@@ -66,7 +66,7 @@ func TestEngineHostsForSets(t *testing.T) {
 			t.Fatal(err)
 		}
 		var kinds []string
-		for _, h := range engineHostsFor(ch, nil) {
+		for _, h := range engineDrivers.hosts(ch, nil) {
 			kinds = append(kinds, h.Kind())
 		}
 		if !slices.Equal(kinds, c.kinds) {
@@ -77,10 +77,10 @@ func TestEngineHostsForSets(t *testing.T) {
 
 func TestEngineDriverFactoryIsolation(t *testing.T) {
 	drivers := engineRegistry{
-		"left":    {newHost: func(engineLog) host.Host { return newSetHost("left") }},
-		"absent":  {newHost: func(engineLog) host.Host { return nil }},
+		"left":    {newHost: func(func(string, ...any)) host.Host { return newSetHost("left") }},
+		"absent":  {newHost: func(func(string, ...any)) host.Host { return nil }},
 		"runtime": {},
-		"right":   {newHost: func(engineLog) host.Host { return newSetHost("right") }},
+		"right":   {newHost: func(func(string, ...any)) host.Host { return newSetHost("right") }},
 	}
 	choice := proto.EngineChoice{Hosts: []string{"right", "runtime", "absent", "left"}, Default: "left"}
 	results := make(chan []host.Host, 2)
@@ -102,7 +102,7 @@ func TestEngineDriverFactoryIsolation(t *testing.T) {
 // TestMain points nowhere, and look for no other herdr sessions of the account, whatever shell ran the tests.
 func TestDefaultHostsReachNoServerOfTheUsers(t *testing.T) {
 	seen := 0
-	for _, h := range engineHosts(proto.EngineHerdrBoth, nil) {
+	for _, h := range engineDrivers.hosts(proto.EngineHostsOf(proto.EngineHerdrBoth), nil) {
 		switch h := h.(type) {
 		case *herdrHost:
 			seen++

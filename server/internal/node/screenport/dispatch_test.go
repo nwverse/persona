@@ -12,17 +12,17 @@ import (
 
 type fakeMedia struct{ called string }
 
-func (f *fakeMedia) Dial(context.Context, json.RawMessage) (any, error) {
+func (f *fakeMedia) Dial(context.Context, json.RawMessage) (*DialResult, error) {
 	f.called = "dial"
-	return "dial", nil
+	return NewDialResult(true), nil
 }
-func (f *fakeMedia) Phone(context.Context, json.RawMessage) (any, error) {
+func (f *fakeMedia) Phone(context.Context, json.RawMessage) (json.RawMessage, error) {
 	f.called = "phone"
-	return "phone", nil
+	return json.RawMessage(`{"phone":true}`), nil
 }
-func (f *fakeMedia) InstallHelper(context.Context, json.RawMessage) (any, error) {
+func (f *fakeMedia) InstallHelper(context.Context, json.RawMessage) (*HelperInstallResult, error) {
 	f.called = "install"
-	return "install", nil
+	return NewHelperInstallResult("1.0.0", "abc"), nil
 }
 func (f *fakeMedia) Observe(_ string, c net.Conn) net.Conn { return c }
 func (f *fakeMedia) SignedIn(string) bool                  { return false }
@@ -30,11 +30,24 @@ func (f *fakeMedia) AskPermission(string, func())          {}
 func (f *fakeMedia) EndAll()                               {}
 
 func TestScreenMethodForwardsToTheMediaService(t *testing.T) {
-	for method, want := range map[string]string{"screen.dial": "dial", "screen.phone": "phone", "screen.helper_install": "install"} {
+	cases := []struct {
+		method   string
+		called   string
+		wantJSON string
+	}{
+		{method: "screen.dial", called: "dial", wantJSON: `{"link":1}`},
+		{method: "screen.phone", called: "phone", wantJSON: `{"phone":true}`},
+		{method: "screen.helper_install", called: "install", wantJSON: `{"version":"1.0.0","sha256":"abc"}`},
+	}
+	for _, tc := range cases {
 		media := &fakeMedia{}
-		got, err := ScreenMethod(media, method, context.Background(), nil)
-		if err != nil || got != want || media.called != want {
-			t.Fatalf("%s: got %v, %v, called %q", method, got, err, media.called)
+		got, err := ScreenMethod(media, tc.method, context.Background(), nil)
+		if err != nil || media.called != tc.called {
+			t.Fatalf("%s: got %v, %v, called %q", tc.method, got, err, media.called)
+		}
+		raw, err := json.Marshal(got)
+		if err != nil || string(raw) != tc.wantJSON {
+			t.Fatalf("%s: marshaled %s (%v), want %s", tc.method, raw, err, tc.wantJSON)
 		}
 	}
 }

@@ -2,7 +2,7 @@
 import { placedEntries, placeEntries } from "../../test/placed-entries";
 import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { moduleOn, resetModulesForTest } from "../../core/module-host";
 import { initI18n, t } from "../../i18n";
 import { setToken } from "../../lib/api";
@@ -119,6 +119,11 @@ function selectTextIn(el: Element, needle: string): Range {
 function setPaneRects(el: Element, rect = new DOMRect(600, 48, 560, 600)) {
   el.getBoundingClientRect = () => rect;
 }
+
+// Loaded on the first use of the selection bar and of a message's own row.
+beforeAll(() => Promise.all([
+  import("../shell/chat/share-image"), import("../shell/chat/ReplyBar"), import("../../ui/AssistantCardBody"), import("../extensions/ViewBody"), import("./ReplyTranslationView"), import("./SideQuestionPanel"),
+]), 60_000);
 
 beforeEach(async () => {
   await initI18n("en");

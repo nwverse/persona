@@ -34,11 +34,15 @@ func (h *pipelineCompatHost) DeviceLayer() DeviceLayer { return h.devs }
 
 func (*pipelineCompatHost) LogicalLiveTarget(string) (string, string, bool) { return "", "", false }
 
-func (h *pipelineCompatHost) PlacementHit(_ context.Context, machine, key string, args i18n.Args) {
+func (h *pipelineCompatHost) PlacementCandidate(string, *int) {}
+
+func (h *pipelineCompatHost) PlacementHit(machine, key string, args i18n.Args) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.hits = append(h.hits, recordedPlacementHit{machine: machine, key: key, args: args})
 }
+
+func (h *pipelineCompatHost) PlacementReason(string) {}
 
 func (h *pipelineCompatHost) takeHits() []recordedPlacementHit {
 	h.mu.Lock()
@@ -147,7 +151,7 @@ func TestPipelineStageCompatibilityLaterStageLoopbackRefusedOnRemoteAllowedOnLoc
 	// Remote machine: Stage 0 is reachable, Stage 1 is loopback-only -> must fail fast naming Stage 2 (@dev) and URL.
 	for _, remote := range []string{"remote-mac", "remote-ssh"} {
 		h.takeHits()
-		err := c.PipelineStageCompatibility(t.Context(), baseReq, stages, remote, true, false)
+		err := c.PipelineStageCompatibility(WithPlacementRecorder(t.Context(), h), baseReq, stages, remote, true, false)
 		if err == nil {
 			t.Fatalf("%s: expected loopback scope refusal on stage 2, got nil", remote)
 		}
@@ -190,7 +194,7 @@ func TestPipelineStageCompatibilityParallelRolesValidated(t *testing.T) {
 	}
 	baseReq := LaunchResolveReq{Draft: assistantwire.LaunchDraftInput{Workdir: "/code/app"}, EntryPoint: "task_plan", Lang: i18n.En}
 
-	err := c.PipelineStageCompatibility(t.Context(), baseReq, stages, "remote-mac", false, false)
+	err := c.PipelineStageCompatibility(WithPlacementRecorder(t.Context(), h), baseReq, stages, "remote-mac", false, false)
 	if err == nil {
 		t.Fatal("expected remote-mac to fail on parallel seat @audit")
 	}

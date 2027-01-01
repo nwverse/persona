@@ -53,7 +53,7 @@ func (n *Service) PrepareBranch(ctx context.Context, prep proto.WorktreePrepare,
 		return prep, checkoutRefusal(ctx, proto.CodeCheckoutChanged, i18n.Args{"branch": branch, "path": shown})
 	}
 	n.PortableWorktreeLinks(at)
-	if err := n.host.Refresh(ctx); err != nil {
+	if err := n.sessions.Refresh(ctx); err != nil {
 		return prep, unverified(err)
 	}
 	owner := n.CheckoutOwner(at)

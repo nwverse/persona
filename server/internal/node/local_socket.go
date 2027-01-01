@@ -141,11 +141,11 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		case nodeclient.AgyHookKind: // an Antigravity CLI hook's report of the pane's conversation (agyhooks.go)
 			resp = n.agyHookKind(req)
 		case nodeclient.CodexBoundaryKind:
-			resp = n.handleCodexBoundaryHook(ctx, sent)
+			resp = n.boundaryRequest(ctx, sent)
 		case nodeclient.CursorHookKind: // a Cursor CLI hook's report of the pane's conversation and turn (cursor_pane.go)
 			resp = n.cursorHookKind(req)
 		case nodeclient.CodexHookKind:
-			resp = map[string]any{"ok": n.handleCodexHook(req)}
+			resp = map[string]any{"ok": n.hookDriver().Handle(req.Pane, req.Input)}
 		case "claude-plugin.status": // which sessions' Persona plugin polls this node (ccplugin.go): installers, doctor
 			resp = n.ccPluginStatusNow()
 		case "ping": // personad node doctor, persona-link node switch: a round trip that changes nothing
@@ -174,7 +174,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		case "session_routes": // personad node doctor's multi-route session check (session_routes.go, #12604)
 			resp = map[string]any{"sessions": n.doctorSessionRoutesList()}
 		case "codex_hooks": // Read-only Codex observation hook health for the command-line doctor.
-			if check, ok := doctor.CodexHooksCheck(ctx, i18n.Resolve(req.Locale).Or(i18n.Default), codexHookSource{n: n}); ok {
+			if check, ok := doctor.CodexHooksCheck(ctx, i18n.Resolve(req.Locale).Or(i18n.Default), n.hookSource()); ok {
 				resp = check
 			} else {
 				resp = map[string]any{}
@@ -237,12 +237,16 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = map[string]any{"tools": []proto.Tool{}}
 				break
 			}
-			if req.A2AToken != "" {
+			if req.A2AToken != "" || req.AgentBrowserToken != "" {
 				if !n.localOwner(ctx, c) {
 					resp = map[string]any{"tools": []proto.Tool{}}
 					break
 				}
-				resp = n.scopedA2AMCP(ctx, req)
+				if req.AgentBrowserToken != "" {
+					resp = n.scopedAgentBrowserMCP(ctx, req)
+				} else {
+					resp = n.scopedA2AMCP(ctx, req)
+				}
 				break
 			}
 			if err := n.awaitStateLoaded(ctx); err != nil {
@@ -384,12 +388,16 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				break
 			}
 			req.Name = compat.MCPToolIdentity(req.Name)
-			if req.A2AToken != "" {
+			if req.A2AToken != "" || req.AgentBrowserToken != "" {
 				if req.CodeWriteHash != "" || !n.localOwner(ctx, c) {
 					resp = proto.TextResult("A2A requires the runtime to own this session", true)
 					break
 				}
-				resp = n.scopedA2AMCP(ctx, req)
+				if req.AgentBrowserToken != "" {
+					resp = n.scopedAgentBrowserMCP(ctx, req)
+				} else {
+					resp = n.scopedA2AMCP(ctx, req)
+				}
 				break
 			}
 			if err := n.awaitStateLoaded(ctx); err != nil {

@@ -15,7 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/proto"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
@@ -127,7 +128,7 @@ Write-Output 'PROJECT_CREATE_MODIFY_DELETE_RENAME_MKDIR_DENIED'
 		t.Fatal(err)
 	}
 	args := []string{"sandbox"}
-	args = append(args, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...)
+	args = append(args, codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs()...)
 	// sandbox resolves the same profile explicitly rather than a model turn.
 	args = args[:len(args)-2] // --ask-for-approval belongs to the TUI, not sandbox.
 	args = append(args, "-c", `windows.sandbox="elevated"`, "-P", codex.ReadOnlyNetworkProfile,

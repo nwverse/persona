@@ -340,7 +340,7 @@ func (c *Component) reconcileReceiptHistory(ctx context.Context, runs []Schedule
 // including a manager restart with no working-to-idle edge. Keep this off the
 // session-list consumer and read only recent, already dispatched conversations.
 func (c *Component) ReconcileMachineRuns(ctx context.Context, machine string) {
-	if machine == "" || ctx.Err() != nil || !c.host.StoreInstalled() || c.store() == nil {
+	if machine == "" || ctx.Err() != nil || !c.storeInstalled() || c.store() == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)

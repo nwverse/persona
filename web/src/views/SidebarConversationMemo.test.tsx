@@ -27,6 +27,7 @@ import { t } from "../i18n";
 import { connect, flushPushes, getState, refresh, reset, upsertSession } from "../lib/store";
 import type { Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -88,7 +89,7 @@ const hubPush = (msg: Record<string, unknown>) => {
   act(() => flushPushes());
 };
 
-beforeAll(() => loadPages(), 60_000);
+beforeAll(() => Promise.all([loadPages(), loadSidebarParts(), import("./ConversationRowMenu")]), 60_000);
 
 beforeEach(() => {
   localStorage.clear();
