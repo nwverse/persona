@@ -38,6 +38,11 @@ func BeginPhase(ctx context.Context) (context.Context, func(), error) {
 		}
 		return ctx, func() {}, nil
 	}
+	// A deadline can expire before its cancellation callback is scheduled.
+	// Do not admit disk work in that interval, even if Err still returns nil.
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return nil, nil, fmt.Errorf("%w: %w", ErrPhase, context.DeadlineExceeded)
+	}
 	ctx, cancel := context.WithTimeout(ctx, PhaseTimeout)
 	if err := ctx.Err(); err != nil {
 		cancel()
