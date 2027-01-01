@@ -709,3 +709,135 @@ describe("PreviewRTCClient DataChannel input, track and teardown", () => {
     expect(rec.signals.map((s) => s.kind)).toEqual(["offer"]);
   });
 });
+
+describe("PreviewRTCClient serial signaling queue", () => {
+  const iceCandidate = (seq: number) => ({
+    candidate: `candidate:${seq} 1 udp 2122260223 127.0.0.1 ${5000 + seq} typ host`,
+    sdpMid: "0",
+    sdpMLineIndex: 0,
+    usernameFragment: null,
+  }) as unknown as RTCIceCandidate;
+
+  it("buffers local ICE candidates until the offer is accepted and posts signals serially with monotonic generations", async () => {
+    const offerResolvers: ((value: unknown) => void)[] = [];
+    const candidateResolvers: ((value: unknown) => void)[] = [];
+    const { client, rec } = makeClient({}, (signal) => {
+      if (signal.kind === "offer") {
+        return new Promise((resolve) => {
+          offerResolvers.push(resolve);
+        });
+      }
+      if (signal.kind === "candidate") {
+        return new Promise((resolve) => {
+          candidateResolvers.push(resolve);
+        });
+      }
+      return Promise.resolve({ ok: true, accepted: true, routed: true });
+    });
+    client.start();
+    await flush();
+    expect(rec.signals.map((s) => s.kind)).toEqual(["offer"]);
+    const pc = FakePeerConnection.created[0];
+
+    // Candidates gathered while the offer POST is still in flight wait in memory.
+    pc.emitIce(iceCandidate(1));
+    pc.emitIce(iceCandidate(2));
+    pc.emitIce(iceCandidate(3));
+    await flush();
+    expect(rec.signals.map((s) => s.kind)).toEqual(["offer"]);
+    expect(candidateResolvers).toHaveLength(0);
+
+    offerResolvers[0]?.(OFFER_REPLY);
+    await flush();
+    // The first candidate is on the wire; the second waits for its response before being posted.
+    expect(rec.signals.map((s) => s.kind)).toEqual(["offer", "candidate"]);
+    expect(rec.signals[1].candidate?.candidate).toContain("candidate:1 ");
+    expect(rec.signals[1].generation).toBeGreaterThan(rec.signals[0].generation);
+    expect(rec.signals[1].generation).toBeGreaterThan(0);
+    expect(candidateResolvers).toHaveLength(1);
+
+    candidateResolvers[0]?.({ ok: true, accepted: true, routed: true });
+    await flush();
+    expect(rec.signals.map((s) => s.kind)).toEqual(["offer", "candidate", "candidate"]);
+    expect(rec.signals[2].candidate?.candidate).toContain("candidate:2 ");
+    expect(candidateResolvers).toHaveLength(2);
+
+    candidateResolvers[1]?.({ ok: true, accepted: true, routed: true });
+    await flush();
+    expect(rec.signals.map((s) => s.kind)).toEqual(["offer", "candidate", "candidate", "candidate"]);
+    expect(rec.signals[3].candidate?.candidate).toContain("candidate:3 ");
+    expect(candidateResolvers).toHaveLength(3);
+    candidateResolvers[2]?.({ ok: true, accepted: true, routed: true });
+    await flush();
+
+    // A candidate gathered after acceptance joins the same serial queue in order.
+    pc.emitIce(iceCandidate(4));
+    await flush();
+    expect(rec.signals.map((s) => s.kind)).toEqual(["offer", "candidate", "candidate", "candidate", "candidate"]);
+    expect(rec.signals[4].candidate?.candidate).toContain("candidate:4 ");
+    expect(rec.signals.map((s) => s.generation)).toEqual([1, 2, 3, 4, 5]);
+    expect(rec.signals.map((s) => s.epoch)).toEqual([1, 1, 1, 1, 1]);
+    for (const signal of rec.signals) expect(() => validateRTCSignal(signal)).not.toThrow();
+  });
+
+  it("discards unsent queued candidates on timeout fallback while ordering degrade after the offer", async () => {
+    const offerResolvers: ((value: unknown) => void)[] = [];
+    const { client, rec, timers } = makeClient({}, (signal) => {
+      if (signal.kind === "offer") {
+        return new Promise((resolve) => {
+          offerResolvers.push(resolve);
+        });
+      }
+      return Promise.resolve({ ok: true, accepted: true, routed: true, state: "degraded_cdp", transport: "cdp" });
+    });
+    client.start();
+    await flush();
+    const pc = FakePeerConnection.created[0];
+    pc.emitIce(iceCandidate(1));
+    pc.emitIce(iceCandidate(2));
+    await flush();
+    expect(rec.signals.map((s) => s.kind)).toEqual(["offer"]);
+
+    timers.fireAll();
+    await flush();
+    expect(client.state()).toBe("degraded_cdp");
+    expect(client.fallbackReason()).toBe("ice_timeout");
+    // Degrade waits for the in-flight offer to settle so no POST overtakes another.
+    expect(rec.signals.map((s) => s.kind)).toEqual(["offer"]);
+
+    offerResolvers[0]?.(OFFER_REPLY);
+    await flush();
+    expect(rec.signals.map((s) => s.kind)).toEqual(["offer", "degrade"]);
+    expect(rec.signals[1].degrade?.reason).toBe("ice_timeout");
+    expect(rec.signals[1].generation).toBeGreaterThan(rec.signals[0].generation);
+    expect(rec.signals.some((s) => s.kind === "candidate")).toBe(false);
+    expect(rec.signals).toHaveLength(2);
+  });
+
+  it("drops buffered candidates on close while the offer is still in flight", async () => {
+    const offerResolvers: ((value: unknown) => void)[] = [];
+    const { client, rec } = makeClient({}, (signal) => {
+      if (signal.kind === "offer") {
+        return new Promise((resolve) => {
+          offerResolvers.push(resolve);
+        });
+      }
+      return Promise.resolve({ ok: true, accepted: true, routed: true });
+    });
+    client.start();
+    await flush();
+    const pc = FakePeerConnection.created[0];
+    pc.emitIce(iceCandidate(1));
+    pc.emitIce(iceCandidate(2));
+    await flush();
+    expect(rec.signals.map((s) => s.kind)).toEqual(["offer"]);
+
+    client.close();
+    expect(client.state()).toBe("closed");
+    offerResolvers[0]?.(OFFER_REPLY);
+    await flush();
+    await flush();
+    expect(rec.signals.map((s) => s.kind)).toEqual(["offer"]);
+    expect(client.sendEvent({ t: "reload" })).toBe(false);
+  });
+});

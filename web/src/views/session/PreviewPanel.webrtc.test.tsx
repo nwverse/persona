@@ -476,13 +476,16 @@ describe("PreviewPanel WebRTC playback and transport", () => {
 
   it("shows the localized transport badge through connecting, WebRTC and CDP fallback", async () => {
     const { sock, canvas } = await live();
+    const visibleCopy = () => [badge()?.textContent, badge()?.getAttribute("title"), badge()?.getAttribute("aria-label")].join(" ");
     expect(badge()?.dataset.previewTransport).toBe("cdp");
     expect(badge()?.textContent).toBe(t("preview.transport_cdp"));
     expect(badge()?.getAttribute("aria-label")).toBe(t("preview.transport_label", { transport: t("preview.transport_cdp") }));
+    expect(visibleCopy()).not.toMatch(/WebRTC|CDP/i);
 
     await readyWithSession(sock);
     expect(badge()?.dataset.previewTransport).toBe("connecting");
     expect(badge()?.textContent).toBe(t("preview.transport_connecting"));
+    expect(visibleCopy()).not.toMatch(/WebRTC|CDP/i);
 
     const pc = FakePeerConnection.last!;
     pc.openChannels();
@@ -491,16 +494,19 @@ describe("PreviewPanel WebRTC playback and transport", () => {
     // Connected without an ontrack video frame stays "connecting", never the active WebRTC badge.
     expect(badge()?.dataset.previewTransport).toBe("connecting");
     expect(badge()?.textContent).toBe(t("preview.transport_connecting"));
+    expect(visibleCopy()).not.toMatch(/WebRTC|CDP/i);
     pc.emitTrack();
     await flush();
     expect(badge()?.dataset.previewTransport).toBe("webrtc");
     expect(badge()?.textContent).toBe(t("preview.transport_webrtc"));
+    expect(visibleCopy()).not.toMatch(/WebRTC|CDP/i);
 
     // A transport error degrades one-way to CDP and swaps the video surface back to the canvas.
     act(() => void pc.channel("control").onclose?.());
     await flush();
     expect(badge()?.dataset.previewTransport).toBe("cdp");
     expect(badge()?.textContent).toBe(t("preview.transport_cdp"));
+    expect(visibleCopy()).not.toMatch(/WebRTC|CDP/i);
     expect(video()).toBeNull();
     expect(canvas.isConnected).toBe(true);
   });

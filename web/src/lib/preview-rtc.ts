@@ -875,6 +875,12 @@ type RTCTimerHandle = ReturnType<typeof globalThis.setTimeout>;
 type RTCSetTimer = (handler: () => void, timeout: number) => RTCTimerHandle;
 type RTCClearTimer = (handle: RTCTimerHandle) => void;
 
+interface SignalTask {
+  signal: RTCSignal;
+  resolve: (reply: unknown) => void;
+  reject: (error: unknown) => void;
+}
+
 export interface PreviewRTCClientOptions {
   session: string;
   tab?: string;
@@ -914,6 +920,10 @@ export class PreviewRTCClient {
   private signalSuppressed = false;
   private epoch = 1;
   private generation = 0;
+  private signalQueue: SignalTask[] = [];
+  private signalPumping = false;
+  private pendingCandidates: RTCCandidate[] = [];
+  private offerAccepted = false;
   private pc: RTCPeerConnection | null = null;
   private inputChannel: RTCDataChannel | null = null;
   private controlChannel: RTCDataChannel | null = null;
@@ -1042,6 +1052,68 @@ export class PreviewRTCClient {
     return { epoch: this.epoch, generation: this.generation };
   }
 
+  /** One serial signaling pipeline: every POST (offer, trickled candidates, degrade) waits for the previous
+   *  request to settle, so monotonic generations never overtake each other in the network. A task whose epoch is
+   *  no longer current is rejected instead of sent. */
+  private enqueueSignal(signal: RTCSignal): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      this.signalQueue.push({ signal, resolve, reject });
+      this.pumpSignals();
+    });
+  }
+
+  private pumpSignals(): void {
+    if (this.signalPumping || this.closed) return;
+    this.signalPumping = true;
+    void (async () => {
+      try {
+        while (!this.closed && this.signalQueue.length > 0) {
+          const task = this.signalQueue.shift()!;
+          if (task.signal.epoch !== this.epoch) {
+            task.reject(new Error("stale signaling epoch"));
+            continue;
+          }
+          try {
+            task.resolve(await this.sendSignal(task.signal));
+          } catch (error) {
+            task.reject(error);
+          }
+        }
+      } finally {
+        this.signalPumping = false;
+        if (!this.closed && this.signalQueue.length > 0) this.pumpSignals();
+      }
+    })();
+  }
+
+  /** Drops every unsent candidate and queued signal on teardown, degradation or reconnect. */
+  private clearSignalQueue(): void {
+    this.offerAccepted = false;
+    this.pendingCandidates = [];
+    const queued = this.signalQueue;
+    this.signalQueue = [];
+    for (const task of queued) task.reject(new Error("rtc signaling cancelled"));
+  }
+
+  /** Posts the locally gathered candidates that waited for the offer to be accepted, in arrival order. */
+  private flushPendingCandidates(): void {
+    const candidates = this.pendingCandidates;
+    this.pendingCandidates = [];
+    for (const wire of candidates) {
+      const pair = this.nextPair();
+      let signal: RTCSignal;
+      try {
+        signal = validateRTCSignal({
+          version: 1, kind: "candidate", session: this.session, tab: this.tab,
+          epoch: pair.epoch, generation: pair.generation, candidate: wire,
+        });
+      } catch {
+        continue;
+      }
+      void this.enqueueSignal(signal).catch(() => undefined);
+    }
+  }
+
   private async runOffer(pc: RTCPeerConnection): Promise<void> {
     try {
       const pair = this.nextPair();
@@ -1066,7 +1138,7 @@ export class PreviewRTCClient {
       }
       let raw: unknown;
       try {
-        raw = await this.sendSignal(signal);
+        raw = await this.enqueueSignal(signal);
       } catch (error) {
         if (this.closed || this.pc !== pc) return;
         if (isNotFoundError(error)) {
@@ -1099,6 +1171,8 @@ export class PreviewRTCClient {
         return;
       }
       if (this.closed || this.pc !== pc) return;
+      this.offerAccepted = true;
+      this.flushPendingCandidates();
       const candidates = Array.isArray(reply.candidates) ? reply.candidates : [];
       for (const rawCandidate of candidates) {
         if (this.closed || this.pc !== pc) return;
@@ -1127,8 +1201,8 @@ export class PreviewRTCClient {
       const step = this.machine.fail(at, "ice_timeout");
       if (!step.changed) return;
       this.fallback = "ice_timeout";
-      this.sendDegrade("ice_timeout", "no candidate pair within timeout");
       this.releasePeer();
+      this.sendDegrade("ice_timeout", "no candidate pair within timeout");
       this.emit();
     }, delay);
   }
@@ -1223,7 +1297,6 @@ export class PreviewRTCClient {
   }
 
   private sendLocalCandidate(candidate: RTCIceCandidate): void {
-    const pair = this.nextPair();
     const wire: RTCCandidate = { candidate: candidate.candidate };
     if (typeof candidate.sdpMid === "string" && candidate.sdpMid !== "") wire.sdp_mid = candidate.sdpMid;
     if (typeof candidate.sdpMLineIndex === "number" && Number.isInteger(candidate.sdpMLineIndex) &&
@@ -1232,6 +1305,13 @@ export class PreviewRTCClient {
     }
     const ufrag = (candidate as { usernameFragment?: string | null }).usernameFragment;
     if (typeof ufrag === "string" && ufrag !== "") wire.username_fragment = ufrag;
+    // Buffer local trickle candidates until the offer has been accepted by the hub/node; assigning generations and
+    // posting them after that keeps every signal behind the offer and in strictly increasing order.
+    if (!this.offerAccepted) {
+      this.pendingCandidates.push(wire);
+      return;
+    }
+    const pair = this.nextPair();
     let signal: RTCSignal;
     try {
       signal = validateRTCSignal({
@@ -1241,12 +1321,7 @@ export class PreviewRTCClient {
     } catch {
       return;
     }
-    try {
-      const pending = this.sendSignal(signal);
-      if (pending && typeof pending.catch === "function") pending.catch(() => undefined);
-    } catch {
-      // Best-effort trickle; the connect timeout still bounds the attempt.
-    }
+    void this.enqueueSignal(signal).catch(() => undefined);
   }
 
   private sendDegrade(reason: RTCDegradeReason, detail?: string): void {
@@ -1262,12 +1337,7 @@ export class PreviewRTCClient {
     } catch {
       return;
     }
-    try {
-      const pending = this.sendSignal(signal);
-      if (pending && typeof pending.catch === "function") pending.catch(() => undefined);
-    } catch {
-      // Best-effort fallback notification; the viewer is already on the CDP stream.
-    }
+    void this.enqueueSignal(signal).catch(() => undefined);
   }
 
   private enterFallback(reason: RTCFallbackReason, notifyNode: boolean): void {
@@ -1280,13 +1350,14 @@ export class PreviewRTCClient {
     this.fallback = reason;
     this.clearTimeoutNow();
     if (!notifyNode) this.signalSuppressed = true;
-    if (notifyNode) this.sendDegrade(machineReason);
     this.releasePeer();
+    if (notifyNode) this.sendDegrade(machineReason);
     this.emit();
   }
 
   private releasePeer(): void {
     this.clearTimeoutNow();
+    this.clearSignalQueue();
     const channels = [this.inputChannel, this.controlChannel];
     this.inputChannel = null;
     this.controlChannel = null;
