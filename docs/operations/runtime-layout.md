@@ -203,7 +203,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `claude-live-replies/` | [Node Claude integration](../../server/internal/node/hooksplugin.go) | No | No | Generated integration for displaying live replies in Agent terminals. |
 | `op-guard/` | [Node 1Password CLI guard](../../server/internal/node/secgate/op_guard.go) | No | No | Node-generated 1Password CLI guard for Agent sessions and the owner's per-machine choice the hub sends again. |
 | `codex-app-history/` | [Node Codex integration](../../server/internal/node/codex_apphistory_shim.go) | No | No | Node-local projection of Codex App transcripts. |
-| `codex-start-*/` | [Node Codex launcher](../../server/internal/node/codex_start.go) | No | No | Node-local launch handoff for a pending Codex start. |
+| `codex-start-*/` | [Node Codex launcher](../../server/internal/node/agentexec/codex/codexstart/codexterminal/runner.go) | No | No | Node-local launch handoff for a pending Codex start. |
 | `ccd-session-presets.json` | [Node Claude Desktop integration](../../server/internal/node/agentexec/claude/desktop/claude_desktop_envs.go) | No | No | Optional Node-local Claude Desktop launch presets. |
 | `desktop-seen.json` | [Node Claude Desktop integration](../../server/internal/node/agentexec/claude/desktop/seen.go) | No | No | Node-local read state for desktop Agent sessions. |
 | `sessions.json` | [Node session ledger](../../server/internal/node/node.go) | No | No | Old Node session ledger migrated by the Node. |

@@ -5,7 +5,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/askround/askroundwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -98,14 +98,14 @@ func PersistSkip(ctx context.Context, store SkipOutcomeStore, ix proto.Interacti
 		return err
 	}
 	if !matched {
-		return askround.ErrInteractionIDReused
+		return askroundwire.ErrInteractionIDReused
 	}
 	_, kept, err := store.InteractionOutcome(ctx, ix.ID)
 	if err != nil {
 		return err
 	}
 	if kept == nil || !kept.IsQuestionCancel() {
-		return askround.ErrInteractionIDReused
+		return askroundwire.ErrInteractionIDReused
 	}
 	return nil
 }

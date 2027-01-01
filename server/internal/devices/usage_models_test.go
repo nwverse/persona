@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 )
 
@@ -108,9 +108,9 @@ type modelSpansStore struct {
 }
 
 func (s *modelSpansStore) RollupUsageHours(context.Context, time.Time) (int64, error) { return 0, nil }
-func (s *modelSpansStore) UsageSpans(_ context.Context, bounds []time.Time, by db.UsageBy) ([]db.UsageSpan, error) {
-	sums := map[[2]any]*db.UsageSpan{}
-	var out []db.UsageSpan
+func (s *modelSpansStore) UsageSpans(_ context.Context, bounds []time.Time, by usagestore.UsageBy) ([]usagestore.UsageSpan, error) {
+	sums := map[[2]any]*usagestore.UsageSpan{}
+	var out []usagestore.UsageSpan
 	for _, r := range s.rows {
 		i := -1
 		for j := 0; j+1 < len(bounds); j++ {
@@ -122,12 +122,12 @@ func (s *modelSpansStore) UsageSpans(_ context.Context, bounds []time.Time, by d
 			continue
 		}
 		model := ""
-		if by == db.UsageByModel {
+		if by == usagestore.UsageByModel {
 			model = r.model
 		}
 		k := [2]any{i, model}
 		if sums[k] == nil {
-			sums[k] = &db.UsageSpan{Span: i, Model: model}
+			sums[k] = &usagestore.UsageSpan{Span: i, Model: model}
 		}
 		sums[k].CacheRead += r.read
 		sums[k].Requests++

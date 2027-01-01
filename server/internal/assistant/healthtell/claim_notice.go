@@ -25,6 +25,13 @@ type claimNoticeStore interface {
 	HasLegacyHealthRecords(context.Context) (bool, error)
 }
 
+// claimMarketStore is the optional market-listing seam on the manager's store so ClaimNoticeLinkFor resolves
+// the actual registered official market ID (for example, a preserved legacy ID on upgraded hubs) instead of
+// always hashing Official.Spec.
+type claimMarketStore interface {
+	ExtensionMarkets(context.Context) ([]extension.MarketRecord, error)
+}
+
 // claimNoticeTold is the settings row that keeps the claim notice from being sent twice.
 type claimNoticeTold struct {
 	At time.Time `json:"at"`
@@ -38,14 +45,39 @@ func ClaimNoticeDue(authority string, sw settings.ModuleSwitch, hasRecords bool)
 		(slices.Contains(sw.Enabled, healthhost.ModuleID) || hasRecords)
 }
 
-// ClaimNoticeLink is the extension's page in the official market: Install while it is missing, then Open settings, which
-// holds the claim. "" when the market's address cannot be read.
+// ClaimNoticeLink is the extension's page in the default official market: Install while it is missing, then Open
+// settings, which holds the claim. "" when the market's address cannot be read. Uses Official.SeedSpec() so it matches
+// the persisted market ID seeded on both upgraded and freshly initialized hubs during rolling upgrades. Prefer
+// ClaimNoticeLinkFor when a store is available so manually registered official aliases resolve to their exact ID.
 func ClaimNoticeLink() string {
-	spec, err := extension.ParseMarket(extension.Official.Spec)
+	spec, err := extension.ParseMarket(extension.Official.SeedSpec())
 	if err != nil {
 		return ""
 	}
-	return "/settings/integrations/-market/" + extension.MarketID(spec) + "/" + healthhost.ProviderID
+	return claimNoticeLinkForID(extension.MarketID(spec))
+}
+
+// ClaimNoticeLinkFor resolves the registered official market's ID from st when available (preserving the legacy
+// official market ID on upgraded hubs), falling back to ClaimNoticeLink when no official market is registered yet
+// or st does not expose ExtensionMarkets.
+func ClaimNoticeLinkFor(ctx context.Context, st platform.Store) string {
+	if ms, ok := st.(claimMarketStore); ok {
+		if rows, err := ms.ExtensionMarkets(ctx); err == nil {
+			for _, r := range rows {
+				if r.ID != "" && extension.IsOfficialMarket(r.Spec) {
+					return claimNoticeLinkForID(r.ID)
+				}
+			}
+		}
+	}
+	return ClaimNoticeLink()
+}
+
+func claimNoticeLinkForID(marketID string) string {
+	if marketID == "" {
+		return ""
+	}
+	return "/settings/integrations/-market/" + marketID + "/" + healthhost.ProviderID
 }
 
 // TellToClaim tells the owner of an upgraded manager, once, that Health now needs its extension: the built-in module is

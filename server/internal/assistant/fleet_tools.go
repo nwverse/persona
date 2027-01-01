@@ -520,7 +520,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			return res
 		}
 	}
-	if !assistant && isAgentTool(name) {
+	if !assistant && slices.Contains(agentToolNames, name) {
 		return s.agentTool(ctx, machine, session, name, args)
 	}
 	if !assistant && name == "task_spawn" {

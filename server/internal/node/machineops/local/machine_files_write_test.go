@@ -83,7 +83,7 @@ func TestMachineFilesWriteCASAtomicModeAndGuards(t *testing.T) {
 	}
 	hasSymlinks := os.Symlink(outsideFile, filepath.Join(root, "escape-link.txt")) == nil
 
-	eng := NewBrowserEngine(newGuardedBrowserTestHost(home))
+	eng := newGuardedBrowserTestHost(home).newEngine()
 
 	// Preview supplies editable flag + SHA256 + mtime for CAS.
 	prev, err := eng.Preview(proto.MachineFilePreviewRequest{Path: notes, Root: root})
@@ -246,23 +246,23 @@ func TestMachineFilesUploadRetiredAndLimitTranslation(t *testing.T) {
 
 	// Announced size above the explicit 128-byte override cap is rejected by HandleMachineFiles.
 	tooBig, _ := json.Marshal(proto.MachineFileUploadBeginRequest{Dir: root, Name: "big.bin", Root: root, Size: 256})
-	_, err := HandleMachineFiles(ctx, host, reg, 128, proto.MethodMachineFilesUploadBegin, tooBig)
+	_, err := HandleMachineFiles(ctx, host, host, reg, 128, proto.MethodMachineFilesUploadBegin, tooBig)
 	assertRPCCode(t, "handleMachineFiles upload limit", err, proto.CodeTooLarge)
 
 	// Aborting through the registry retires the upload and translates UploadRetired -> filelocal.UploadRetired.
 	beginRaw, _ := json.Marshal(proto.MachineFileUploadBeginRequest{Dir: root, Name: "ok.bin", Root: root, Size: 16})
-	res, err := HandleMachineFiles(ctx, host, reg, 128, proto.MethodMachineFilesUploadBegin, beginRaw)
+	res, err := HandleMachineFiles(ctx, host, host, reg, 128, proto.MethodMachineFilesUploadBegin, beginRaw)
 	if err != nil {
 		t.Fatalf("upload begin: %v", err)
 	}
 	upID := res.(*proto.MachineFileUploadBeginResponse).UploadID
 	reg.AbortAll()
 	chunkRaw, _ := json.Marshal(proto.MachineFileUploadChunkRequest{UploadID: upID, Offset: 0, Data: []byte("abc")})
-	if _, err := HandleMachineFiles(ctx, host, reg, 128, proto.MethodMachineFilesUploadChunk, chunkRaw); !errors.Is(err, UploadRetired) {
+	if _, err := HandleMachineFiles(ctx, host, host, reg, 128, proto.MethodMachineFilesUploadChunk, chunkRaw); !errors.Is(err, UploadRetired) {
 		t.Fatalf("upload chunk after abortAll: got %v, want filelocal.UploadRetired", err)
 	}
 	endRaw, _ := json.Marshal(proto.MachineFileUploadEndRequest{UploadID: upID})
-	if _, err := HandleMachineFiles(ctx, host, reg, 128, proto.MethodMachineFilesUploadEnd, endRaw); !errors.Is(err, UploadRetired) {
+	if _, err := HandleMachineFiles(ctx, host, host, reg, 128, proto.MethodMachineFilesUploadEnd, endRaw); !errors.Is(err, UploadRetired) {
 		t.Fatalf("upload end after abortAll: got %v, want filelocal.UploadRetired", err)
 	}
 }
@@ -308,9 +308,9 @@ func TestMachineFilesWindowsUnsafePathValidation(t *testing.T) {
 	if _, err := machinefile.ValidateRawPathForOS(`C:\`, true); err != nil {
 		t.Fatalf("valid windows drive root rejected: %v", err)
 	}
-	// The node assertion was isHome(fold(workDir), ""), which the owner host
-	// maps to its own empty-home predicate.
-	if newBrowserTestHost("").IsHome(machinefile.Fold(workDir)) {
-		t.Fatal("IsHome must return false when home is empty")
+	// The node assertion was isHome(fold(workDir), ""), which the leaf browser
+	// helper browserIsHome preserves directly.
+	if browserIsHome(machinefile.Fold(workDir), "") {
+		t.Fatal("browserIsHome must return false when home is empty")
 	}
 }

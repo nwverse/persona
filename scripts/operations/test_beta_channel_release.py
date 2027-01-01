@@ -45,6 +45,7 @@ class BetaChannelReleaseTest(unittest.TestCase):
             calls.append(argv)
             if argv[:3] == ["gh", "release", "upload"]:
                 uploaded.append(True)
+            return subprocess.CompletedProcess(argv, 0)
 
         with patch.object(beta, "resolve_tag", return_value=self.commit), \
                 patch.object(beta, "get_json", side_effect=output), \
@@ -60,7 +61,8 @@ class BetaChannelReleaseTest(unittest.TestCase):
     def test_pointer_rejects_stable_manifest(self):
         self.manifest.write_text(json.dumps({"version": "0.7.0-beta.1", "build": 1, "files": {}}))
         self.receipt.write_text(json.dumps({"commit": self.commit, "assets": [{"path": str(self.manifest), "name": "latest.json"}]}))
-        with patch.object(beta, "resolve_tag", return_value=self.commit), patch.object(
+        with patch.object(beta, "resolve_tag", return_value=self.commit), \
+                patch.object(beta, "is_ancestor", return_value=True), patch.object(
                 beta.sys, "argv", ["beta", "--repo", str(self.root), "--repository", "example/project",
                                    "--tag", "v0.7.0-beta.1", "--receipt", str(self.receipt)]):
             with self.assertRaisesRegex(tag_release.ConfigError, "beta-channel"):
@@ -263,6 +265,7 @@ class BetaChannelReleaseTest(unittest.TestCase):
                 1, [gh, "api", path], output="", stderr="gh: Internal Server Error (HTTP 500)")
 
         with patch.object(beta, "resolve_tag", return_value=self.commit), \
+                patch.object(beta, "is_ancestor", return_value=True), \
                 patch.object(beta, "get_json", side_effect=server_error), \
                 patch.object(beta.subprocess, "check_output", return_value=json.dumps(
                     {"tag_name": "v0.7.0-beta.1", "draft": False, "prerelease": True,
@@ -326,10 +329,11 @@ class BetaChannelReleaseTest(unittest.TestCase):
         self.manifest.write_text("[]")
         self.receipt.write_text(json.dumps({"commit": self.commit, "assets": [
             {"path": str(self.manifest), "name": "latest.json"}]}))
-        with patch.object(beta, "resolve_tag", return_value=self.commit), patch.object(
+        with patch.object(beta, "resolve_tag", return_value=self.commit), \
+                patch.object(beta, "is_ancestor", return_value=True), patch.object(
                 beta.sys, "argv", ["beta", "--repo", str(self.root), "--repository", "example/project",
                                    "--tag", "v0.7.0-beta.1", "--receipt", str(self.receipt)]):
-            with self.assertRaises(tag_release.ConfigError):
+            with self.assertRaisesRegex(tag_release.ConfigError, "must be a JSON object"):
                 beta.main()
 
     def test_pointer_replaces_old_index_when_remote_asset_omits_digest(self):
@@ -451,6 +455,119 @@ class BetaChannelReleaseTest(unittest.TestCase):
             with self.assertRaisesRegex(tag_release.ConfigError, "invalid asset download URL"):
                 beta.main()
         self.assertEqual(uploaded, [])
+
+
+class OffMainPredecessorTest(unittest.TestCase):
+    """The pointer sits on a release pin that main never contains (#39464). Uses a real Git history.
+
+    main: older - fork - equivalent - head        pin: fork - pin        side: fork - side
+    """
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.repo = self.root / "repo"
+        self.git("init", "-q", "-b", "main", str(self.repo), cwd=self.root)
+        self.older = self.commit("budget.ts", "1\n")
+        self.fork = self.commit("other.ts", "a\n")
+        self.git("checkout", "-q", "-b", "pin")
+        self.pin = self.commit("budget.ts", "2 // measured on the pin\n")
+        self.git("checkout", "-q", "-b", "side", self.fork)
+        self.side = self.commit("side.ts", "s\n")
+        self.git("checkout", "-q", "main")
+        # main carries the same fix with another comment, so no patch-id can prove the two equivalent.
+        self.commit("budget.ts", "2 // measured on main\n")
+        self.head = self.commit("budget.ts", "3\n")
+        self.git("update-ref", "refs/remotes/origin/main", self.head)
+        self.receipt = {"previous": {"tag": "v0.7.0-beta.3", "commit": self.pin},
+                        "next": {"tag": "v0.8.0-beta.1", "commit": self.head},
+                        "off_main_files": ["budget.ts"]}
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                               "-c", "core.hooksPath=/dev/null", *args],
+                              cwd=cwd or self.repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, name, text):
+        (self.repo / name).write_text(text)
+        self.git("add", name)
+        self.git("commit", "-q", "-m", name)
+        return self.git("rev-parse", "HEAD")
+
+    def advance(self, commit=None, tag="v0.8.0-beta.1", recovery=None):
+        beta.authorize_advance(self.repo, self.pin, "v0.7.0-beta.3", commit or self.head, tag, recovery)
+
+    def test_only_the_exact_reviewed_receipt_moves_it_forward(self):
+        with self.assertRaisesRegex(tag_release.ConfigError, "not on origin/main.*--recovery-receipt"):
+            self.advance()
+        self.advance(recovery=self.receipt)
+        for change in ({"previous": {"tag": "v0.7.0-beta.3", "commit": self.side}},
+                       {"next": {"tag": "v0.8.0-beta.2", "commit": self.head}},
+                       {"off_main_files": []}, {"off_main_files": ["budget.ts", "side.ts"]}, {"extra": True}):
+            with self.subTest(change), self.assertRaisesRegex(tag_release.ConfigError, "does not match"):
+                self.advance(recovery={**self.receipt, **change})
+
+    def test_a_receipt_never_authorizes_an_older_source_or_version(self):
+        for commit, tag in ((self.older, "v0.8.0-beta.1"), (self.fork, "v0.8.0-beta.1"), (self.head, "v0.7.0-beta.2")):
+            receipt = {**self.receipt, "next": {"tag": tag, "commit": commit}}
+            with self.subTest(commit=commit, tag=tag), self.assertRaisesRegex(tag_release.ConfigError, "older"):
+                self.advance(commit, tag, receipt)
+
+    def test_a_mainline_predecessor_still_moves_only_forward(self):
+        beta.authorize_advance(self.repo, self.fork, "v0.7.0-beta.1", self.head, "v0.7.0-beta.2")
+        with self.assertRaisesRegex(tag_release.ConfigError, "unrelated or older"):
+            beta.authorize_advance(self.repo, self.head, "v0.7.0-beta.2", self.fork, "v0.8.0-beta.1")
+
+    def publish(self, commit, *extra):
+        """Run the whole tool against the stuck pointer and return the gh writes it made and its error."""
+        new, old = self.root / "latest.json", self.root / "old.json"
+        new.write_text(json.dumps({"version": "0.8.0-beta.1", "channel": "beta", "commit": commit}))
+        old.write_text(json.dumps({"version": "0.7.0-beta.3", "channel": "beta", "commit": self.pin}))
+        digests = {path: "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest() for path in (new, old)}
+        artifacts = self.root / "receipt.json"
+        artifacts.write_text(json.dumps({"commit": commit, "assets": [{"path": str(new), "name": "latest.json"}]}))
+        writes = []
+        real_run = subprocess.run
+
+        def release(tag, path):
+            return {"tag_name": tag, "draft": False, "prerelease": True, "target_commitish": self.pin,
+                    "assets": [{"name": "latest.json", "digest": digests[path]}]}
+
+        def run(argv, **kwargs):
+            if argv[0] == "git":
+                return real_run(argv, **kwargs)
+            if argv[:3] == ["gh", "release", "download"]:
+                shutil.copyfile(old, Path(argv[-1]))
+            else:
+                writes.append(argv[2])
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch.object(beta, "resolve_tag", side_effect=[commit, self.pin]), \
+                patch.object(beta, "get_json", side_effect=lambda gh, path: release(
+                    beta.POINTER, new if "upload" in writes else old)), \
+                patch.object(beta.subprocess, "check_output", return_value=json.dumps(release("v0.8.0-beta.1", new))), \
+                patch.object(beta.subprocess, "run", side_effect=run), \
+                patch.object(beta.sys, "argv", ["beta", "--repo", str(self.repo), "--repository", "example/project",
+                                                "--tag", "v0.8.0-beta.1", "--receipt", str(artifacts), *extra]):
+            try:
+                beta.main()
+            except tag_release.ConfigError as error:
+                return writes, str(error)
+        return writes, ""
+
+    def test_the_tool_recovers_the_stuck_pointer_but_never_strands_it_again(self):
+        path = self.root / "recovery.json"
+        path.write_text(json.dumps(self.receipt))
+        self.assertEqual(self.publish(self.head, "--recovery-receipt", str(path)), (["edit", "upload"], ""))
+        writes, error = self.publish(self.head)
+        self.assertEqual(writes, [])
+        self.assertIn("--recovery-receipt", error)
+        # Even a matching receipt cannot put another off-main source on the pointer.
+        path.write_text(json.dumps({**self.receipt, "next": {"tag": "v0.8.0-beta.1", "commit": self.side}}))
+        writes, error = self.publish(self.side, "--recovery-receipt", str(path))
+        self.assertEqual(writes, [])
+        self.assertIn("cannot become the beta pointer", error)
 
 
 if __name__ == "__main__":

@@ -34,7 +34,7 @@ func benchJournal() *orcarttest.Journal {
 func benchBridge(b *testing.B, j *orcarttest.Journal) *Bridge {
 	fake := orcarttest.New(b)
 	fake.Handle("agentSession.history", func(p orcarttest.Params) any { return j.History(p) })
-	return NewBridge(&Runtime{MetaPath: fake.MetaPath}, nil, nil, b.Logf)
+	return NewBridge(&Runtime{MetaPath: fake.MetaPath}, nil, BridgeDeps{}, b.Logf)
 }
 
 func BenchmarkNewestPage(b *testing.B) {

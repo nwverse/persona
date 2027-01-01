@@ -72,10 +72,8 @@ func TestAJustStartedClaudeIsNotTakenForAnOlderSession(t *testing.T) {
 	if p := paneOf(older); p != "" {
 		t.Fatalf("w:p2 guessed within its grace: %s in %s", older, p)
 	}
-	n.mu.Lock()
-	n.observations.ObserveLocked(agents[:1], time.Now())
-	n.observations.ObserveLocked(agents, time.Now().Add(-scan.FreshPaneGrace-time.Second))
-	n.mu.Unlock()
+	n.observations.Observe(agents[:1], time.Now())
+	n.observations.Observe(agents, time.Now().Add(-scan.FreshPaneGrace-time.Second))
 	n.setAgents(agents)
 	if p := paneOf(older); p != "w:p2" {
 		t.Fatalf("after the grace %s in %q, want w:p2", older, p)
@@ -108,7 +106,7 @@ func TestPanesThereWhenNodeStartsAreGuessedAtOnce(t *testing.T) {
 	if a, ok := n.panes.View().AgentOK(older); !ok || a.PaneID != "w:p1" {
 		t.Fatalf("a pane there at start was not guessed: %v", n.panes.View().AgentsSnapshot())
 	}
-	if n.observations.Fresh(&n.mu, "w:p1") {
+	if n.observations.Fresh("w:p1") {
 		t.Fatal("a pane there at start counts as fresh")
 	}
 }
