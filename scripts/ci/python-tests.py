@@ -5,6 +5,7 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -215,6 +216,12 @@ def main():
     failed = []
     # Short prefix keeps Unix socket paths under the 108-byte sun_path limit when the root is /dev/shm.
     temp_root = preferred_temp_dir()
+    report_root = temp_root or tempfile.gettempdir()
+    try:
+        free_mib = shutil.disk_usage(report_root).free // (1024 * 1024)
+    except OSError:
+        free_mib = -1
+    print(f"Python temp root: {report_root} ({free_mib} MiB free)", flush=True)
     with tempfile.TemporaryDirectory(prefix="pci-", dir=temp_root) as home:
         # Build from the live environment BEFORE clearing it, then replace it for the worker pool.
         environment = isolated_environment(dict(os.environ), home, caches)

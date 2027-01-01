@@ -94,22 +94,24 @@ class ToolchainHomeTests(unittest.TestCase):
             return "scripts/test/fake.py", 0
 
         caches = json.dumps({"GOCACHE": "/go-cache", "GOMODCACHE": "/go-mod", "GOPATH": "/go-path"})
-        with mock.patch.object(module, "is_suite", return_value=True), \
-                mock.patch.object(module, "select_suites",
-                                  return_value=[Path("scripts/test/fake.py")]), \
-                mock.patch.object(module.subprocess, "check_output", return_value=caches), \
-                mock.patch.object(module, "split_suite_targets", return_value=None), \
-                mock.patch.object(module, "run_suite", side_effect=fake_run_suite), \
-                mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "TMPDIR": "/old-tmp",
-                                              "HOME": "/old-home"}, clear=False), \
-                mock.patch.object(sys, "argv", ["python-tests.py", "--jobs", "1"]):
-            self.assertFalse(module.main())
-        # main() clears os.environ and rebuilds the child environment; PATH must survive that rebuild.
-        self.assertEqual(captured["PATH"], "/usr/bin:/bin")
-        self.assertNotEqual(captured["HOME"], "/old-home")
-        self.assertTrue(captured["home_exists"])
-        self.assertTrue(captured["tmp_exists"])
-        self.assertNotEqual(captured["TMPDIR"], "/old-tmp")
+        with tempfile.TemporaryDirectory() as temp_root:
+            with mock.patch.object(module, "preferred_temp_dir", return_value=temp_root), \
+                    mock.patch.object(module, "is_suite", return_value=True), \
+                    mock.patch.object(module, "select_suites",
+                                      return_value=[Path("scripts/test/fake.py")]), \
+                    mock.patch.object(module.subprocess, "check_output", return_value=caches), \
+                    mock.patch.object(module, "split_suite_targets", return_value=None), \
+                    mock.patch.object(module, "run_suite", side_effect=fake_run_suite), \
+                    mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "TMPDIR": "/old-tmp",
+                                                  "HOME": "/old-home"}, clear=False), \
+                    mock.patch.object(sys, "argv", ["python-tests.py", "--jobs", "1"]):
+                self.assertFalse(module.main())
+            # main() clears os.environ and rebuilds the child environment; PATH must survive that rebuild.
+            self.assertEqual(captured["PATH"], "/usr/bin:/bin")
+            self.assertNotEqual(captured["HOME"], "/old-home")
+            self.assertTrue(captured["home_exists"])
+            self.assertTrue(captured["tmp_exists"])
+            self.assertTrue(captured["TMPDIR"].startswith(temp_root))
 
     def test_split_suite_targets_is_disjoint_and_exhaustive_for_oversized_suites(self):
         module = load_module()
