@@ -191,7 +191,7 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 				Role:     "worker",
 				DoneWhen: []string{"comments addressed"},
 			}}
-			warnings, dupErr := s.checkPlanRepositoryDuplicatesForPolicy(ctx, tasks, policy == permissions.OrchestrationAutonomous)
+			warnings, dupErr := s.checkPlanRepositoryDuplicateWarnings(ctx, tasks, nil)
 			// Sharing a repository link is advisory under both orchestration policies; it never refuses.
 			if dupErr != nil {
 				t.Fatalf("duplicate repo link refused under %s: %v", policy, dupErr)

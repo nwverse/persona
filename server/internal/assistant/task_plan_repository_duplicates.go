@@ -170,12 +170,6 @@ func (s *Service) checkPlanRepositoryDuplicateWarnings(ctx context.Context, task
 	return s.scanPlanRepositoryDuplicates(ctx, tasks, skip)
 }
 
-// checkPlanRepositoryDuplicatesForPolicy keeps the policy entry point for callers that only need the receipt
-// warnings; association reads are best effort, while unsafe URL input still fails validation.
-func (s *Service) checkPlanRepositoryDuplicatesForPolicy(ctx context.Context, tasks []PlanTask, _ bool) ([]string, error) {
-	return s.checkPlanRepositoryDuplicateWarnings(ctx, tasks, nil)
-}
-
 func (s *Service) scanPlanRepositoryDuplicates(ctx context.Context, tasks []PlanTask, skip map[int]bool) ([]string, error) {
 	var warnings []string
 	var openTodos []Todo

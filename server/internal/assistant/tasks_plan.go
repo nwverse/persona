@@ -191,7 +191,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	modelLed := s.autonomousOrchestration(ctx)
 	// Inspect the original fields before goal clipping or any workspace/brief side effects.
-	policyWarnings, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, a.Tasks, modelLed)
+	policyWarnings, err := s.checkPlanRepositoryDuplicateWarnings(ctx, a.Tasks, nil)
 	if err != nil {
 		return "", err
 	}
