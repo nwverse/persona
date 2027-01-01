@@ -45,6 +45,7 @@ var cursorACPPermissionModes = proto.PermissionModeSetOf(
 
 type cursorACPBridge struct {
 	home                          string
+	readonlyPolicy                ReadonlyPolicy
 	conn                          io.ReadWriteCloser
 	peer                          *rpc.Peer
 	logf                          func(format string, args ...any)
@@ -2636,7 +2637,7 @@ func (b *cursorACPBridge) applySessionMode(ctx context.Context, s *cursorACPSess
 
 	for _, p := range pending {
 		readonlyBound := b.isReadonlyReportBound(bind, p.verifiedPersonaMCP)
-		if cursorACPAutoApproveWithPolicy(mode, p.toolName, p.toolInput, p.cwd, b.home, readonlyBound) {
+		if cursorACPAutoApproveWithPolicy(mode, p.toolName, p.toolInput, p.cwd, b.home, readonlyBound, b.readonlyPolicy) {
 			p.approve()
 		}
 	}
@@ -3854,11 +3855,11 @@ func (b *cursorACPBridge) askPermissionCard(
 	readonlyBound := b.isReadonlyReportBound(bind, verifiedPersonaMCP)
 
 	s.mu.Lock()
-	if s.mode == modeSnap && cursorACPAutoApproveWithPolicy(s.mode, toolName, toolInput, cwd, b.home, readonlyBound) {
+	if s.mode == modeSnap && cursorACPAutoApproveWithPolicy(s.mode, toolName, toolInput, cwd, b.home, readonlyBound, b.readonlyPolicy) {
 		s.mu.Unlock()
 		return proto.Resolution{Allow: proto.Bool(true)}, nil
 	}
-	if s.mode != modeSnap && cursorACPAutoApprove(s.mode, toolName, toolInput, cwd, b.home) {
+	if s.mode != modeSnap && cursorACPAutoApprove(s.mode, toolName, toolInput, cwd, b.home, b.readonlyPolicy) {
 		s.mu.Unlock()
 		return proto.Resolution{Allow: proto.Bool(true)}, nil
 	}

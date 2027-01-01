@@ -375,6 +375,17 @@ nonisolated enum LiftLayout {
         return Placement(preview: preview, offset: offset, bar: CGRect(x: barX, y: barY, width: bar.width, height: bar.height), below: below)
     }
 
+    /// Padding around a lifted message's preview. A bare answer on its card (`card == true`) reserves at least
+    /// `handleReach` vertically so selection-handle knobs stay visible and hit-testable inside the card, and up to
+    /// `handleReach` horizontally without pushing the card past `bounds`.
+    static func cardPadding(card: Bool, frame: CGRect, bounds: CGRect,
+                            handleReach: CGFloat = Theme.Lift.handleReach) -> EdgeInsets {
+        guard card else { return EdgeInsets() }
+        let available = min(max(frame.minX - bounds.minX, 0), max(bounds.maxX - frame.maxX, 0))
+        let horizontal = min(handleReach, available)
+        return EdgeInsets(top: handleReach, leading: horizontal, bottom: handleReach, trailing: horizontal)
+    }
+
     /// An end of a selection, the one a finger drags.
     enum End { case start, end }
 
@@ -776,21 +787,37 @@ struct LiftLinesReader: ViewModifier {
 struct MessageLiftLayer: View {
     var menu: MessageMenu
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.shell) private var shell
 
     var body: some View {
-        if menu.raised {
-            GeometryReader { geo in
-                let space = geo.frame(in: .global) // perf-ok: mounted only while menu.raised; aligns global lift.frame with keyWindow safe area
-                if let lift = menu.lift {
-                    LiftedMessage(lift: lift, menu: menu, space: space)
-                } else if let link = menu.link {
-                    #if os(iOS)
-                    LinkLiftView(link: link, menu: menu, space: space) // a pressed link (#26211)
-                    #endif
+        Group {
+            if menu.raised {
+                GeometryReader { geo in
+                    let space = geo.frame(in: .global) // perf-ok: mounted only while menu.raised; aligns global lift.frame with keyWindow safe area
+                    if let lift = menu.lift {
+                        LiftedMessage(lift: lift, menu: menu, space: space)
+                    } else if let link = menu.link {
+                        #if os(iOS)
+                        LinkLiftView(link: link, menu: menu, space: space) // a pressed link (#26211)
+                        #endif
+                    }
                 }
+                #if os(iOS)
+                .background { MessageLiftActiveMark() }
+                #endif
+                .ignoresSafeArea()
+                .transition(reduceMotion ? .opacity.animation(Theme.Motion.tabFade) : .opacity)
             }
-            .ignoresSafeArea()
-            .transition(reduceMotion ? .opacity.animation(Theme.Motion.tabFade) : .opacity)
+        }
+        .onChange(of: menu.raised, initial: true) { _, raised in
+            shell?.setMessageLiftRaised(raised, for: ObjectIdentifier(menu))
+        }
+        .onChange(of: ObjectIdentifier(menu)) { old, new in
+            shell?.setMessageLiftRaised(false, for: old)
+            shell?.setMessageLiftRaised(menu.raised, for: new)
+        }
+        .onDisappear {
+            shell?.setMessageLiftRaised(false, for: ObjectIdentifier(menu))
         }
     }
 }
@@ -857,10 +884,8 @@ private struct LiftedMessage: View {
         var bottom = false
     }
 
-    /// Around an answer on its card: less at the sides, where the answer already keeps the page's margin.
-    private var pad: EdgeInsets {
-        lift.card ? EdgeInsets(top: Theme.Space.m, leading: Theme.Space.s, bottom: Theme.Space.m, trailing: Theme.Space.s) : EdgeInsets()
-    }
+    /// Vertical card padding for a bare answer on its card (`Theme.Lift.handleReach` so selection-handle knobs fit).
+    private var verticalPad: CGFloat { lift.card ? Theme.Lift.handleReach : Theme.Space.flush }
 
     /// The screen inside its safe area, in the layer's coordinates (`LiftBackdrop.safeBounds`).
     private var bounds: CGRect { LiftBackdrop.safeBounds(in: space) }
@@ -871,6 +896,7 @@ private struct LiftedMessage: View {
     var body: some View {
         let bounds = bounds
         let f = lift.frame.offsetBy(dx: -space.minX, dy: -space.minY)
+        let pad = LiftLayout.cardPadding(card: lift.card, frame: f, bounds: bounds)
         // A message drawn in parts: all of it, the pressed part where it was (`frame` is that part's).
         let above = lift.part != nil ? partTop ?? 0 : 0
         let message = CGRect(x: f.minX - pad.leading, y: f.minY - pad.top - above, width: f.width + pad.leading + pad.trailing,
@@ -901,7 +927,8 @@ private struct LiftedMessage: View {
             min(max(actions.count, 1), max(1, Int(bounds.width / Theme.Size.tapTarget)))
         } else {
             MessageActionBar.count(id: lift.bar.id, isUser: lift.bar.isUser, menu: menu, pending: lift.bar.pending,
-                                   deletes: lift.bar.delete != nil, item: lift.bar.starItem) + (translate == nil ? 0 : 1)
+                                   deletes: lift.bar.delete != nil, item: lift.bar.starItem,
+                                   selectableText: MessageActionBar.hasSelectableText(lift.bar)) + (translate == nil ? 0 : 1)
         }
         let rows = actions.isEmpty ? 0 : (actions.count + columns - 1) / columns
         // Read from the menu: it changes while the lifted message stays as it is.
@@ -921,7 +948,7 @@ private struct LiftedMessage: View {
             }
             #endif
             backdrop
-            preview(p, height: message.height, screen: bounds.height)
+            preview(p, pad: pad, height: message.height, screen: bounds.height)
                 .frame(width: p.preview.width, height: p.preview.height)
                 .position(x: p.preview.midX, y: p.preview.midY)
             // Out of the way of the edit menu while the words are selected.
@@ -956,7 +983,7 @@ private struct LiftedMessage: View {
     /// The whole text of a message the page cut, once read.
     private var whole: String? { if case .read(let text) = lift.reading { text } else { nil } }
 
-    @ViewBuilder private func preview(_ p: LiftLayout.Placement, height full: CGFloat, screen: CGFloat) -> some View {
+    @ViewBuilder private func preview(_ p: LiftLayout.Placement, pad: EdgeInsets, height full: CGFloat, screen: CGFloat) -> some View {
         let cut = p.preview.height < full - 1
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
         ScrollView(.vertical) {
@@ -981,6 +1008,7 @@ private struct LiftedMessage: View {
         .gesture(LiftPress(enabled: !selecting) { menu.selectInPlace(at: $0) })
         #endif
         .scrollDisabled(!cut)
+        .scrollClipDisabled(!cut)
         .scrollIndicators(.hidden)
         // Opens at the part that was pressed (the same place on screen). A message drawn in parts opens at its pressed
         // part (`scroll`) and moves once that part is measured (`placing`).
@@ -992,16 +1020,10 @@ private struct LiftedMessage: View {
         .onScrollGeometryChange(for: Fade.self) { g in
             Fade(top: g.contentOffset.y > 1, bottom: g.contentOffset.y + g.containerSize.height < g.contentSize.height - 1)
         } action: { _, f in fade = f }
-        .mask {
-            if cut {
-                LinearGradient(stops: stops(height: p.preview.height), startPoint: .top, endPoint: .bottom)
-            } else {
-                Rectangle()
-            }
-        }
+        .modifier(LiftScrollFade(cut: cut, stops: stops(height: p.preview.height)))
         .background { if lift.card { shape.fill(Theme.card) } }
-        .clipShape(lift.card ? AnyShape(shape) : AnyShape(Rectangle()))
-        .overlay { if lift.card { shape.stroke(Theme.cardStroke, lineWidth: 0.5) } }
+        .clipShape(LiftClipShape(rounded: lift.card, clipped: cut, cornerRadius: Theme.Radius.card, overflow: Theme.Size.tapTarget))
+        .overlay { if lift.card { shape.stroke(Theme.cardStroke, lineWidth: 0.5).allowsHitTesting(false) } }
         .shadow(color: Theme.Fill.scrim, radius: Theme.Space.l, y: Theme.Space.xs)
         // One element when it all shows; a long one keeps its parts, for VoiceOver to go through them and scroll it there.
         .accessibilityElement(children: selecting || cut ? .contain : .combine)
@@ -1029,7 +1051,7 @@ private struct LiftedMessage: View {
         if scrolled.idle, !selecting, abs(v.top - scrolled.top) > 0.25, let shown = scrolled.window {
             // The content offset that puts the part `shown` below the card's top: its place in the content (inside
             // the copy's padding) less that.
-            scroll.scrollTo(y: pad.top + v.top - shown)
+            scroll.scrollTo(y: verticalPad + v.top - shown)
         } else {
             scrolled.window = v.window
         }
@@ -1040,7 +1062,7 @@ private struct LiftedMessage: View {
     private func placed(_ offset: CGFloat?) {
         guard let offset else { return }
         scroll.scrollTo(y: offset)
-        scrolled.window = pad.top + scrolled.top - offset // where the part shows now, for the parts above to keep it there
+        scrolled.window = verticalPad + scrolled.top - offset // where the part shows now, for the parts above to keep it there
         placing = false
     }
 
@@ -1049,5 +1071,39 @@ private struct LiftedMessage: View {
         let f = min(Theme.Size.fadeEdge * 2 / max(height, 1), 0.25)
         return [.init(color: fade.top ? .clear : .black, location: 0), .init(color: .black, location: f),
                 .init(color: .black, location: 1 - f), .init(color: fade.bottom ? .clear : .black, location: 1)]
+    }
+}
+
+/// Applies the top/bottom scroll-fade mask only when a lifted message is taller than its viewport (`cut == true`),
+/// leaving non-scrolling messages unmasked so selection handles are never clipped.
+private struct LiftScrollFade: ViewModifier {
+    var cut: Bool
+    var stops: [Gradient.Stop]
+
+    func body(content: Content) -> some View {
+        if cut {
+            content.mask { LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom) }
+        } else {
+            content
+        }
+    }
+}
+
+/// Clips a lifted message strictly when it scrolls (`clipped == true`); when the entire message fits on screen,
+/// expands the clip path past `overflow` so selection handles remain visible and hit-testable.
+private nonisolated struct LiftClipShape: Shape {
+    var rounded: Bool
+    var clipped: Bool
+    var cornerRadius: CGFloat
+    var overflow: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        guard clipped else {
+            return Path(rect.insetBy(dx: -overflow, dy: -overflow))
+        }
+        if rounded {
+            return RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).path(in: rect)
+        }
+        return Path(rect)
     }
 }

@@ -338,7 +338,7 @@ func TestProjectContextSummaryUsesLongProjectBudget(t *testing.T) {
 	if err := e.Store.PutProject(p); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Store.PutSummary(kb.KindProject, p.Slug, strings.Repeat("界", projectSummaryLongRunes+100)); err != nil {
+	if err := e.Store.PutSummary(kb.KindProject, p.Slug, strings.Repeat("界", kb.ProjectSummaryReadLimit(p)+100)); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.AppendProjectMemory(p.Slug, kb.ProjectMemoryRecord{ID: "one", Type: kb.ProjectMemoryOutcome, Conclusion: "result"}); err != nil {
@@ -351,8 +351,8 @@ func TestProjectContextSummaryUsesLongProjectBudget(t *testing.T) {
 		t.Fatalf("summary section = %q", got)
 	}
 	_, summary, _ := strings.Cut(strings.TrimSpace(got[start+len("Project summary:\n"):end]), "\n")
-	if len([]rune(summary)) != projectSummaryLongRunes || !strings.HasSuffix(summary, "…") {
-		t.Fatalf("summary has %d runes, want %d with an ellipsis", len([]rune(summary)), projectSummaryLongRunes)
+	if len([]rune(summary)) != kb.ProjectSummaryReadLimit(p) || !strings.HasSuffix(summary, "…") {
+		t.Fatalf("summary has %d runes, want %d with an ellipsis", len([]rune(summary)), kb.ProjectSummaryReadLimit(p))
 	}
 }
 

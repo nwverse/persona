@@ -112,7 +112,7 @@ func TestTaskSourceFallbackDeliveryBoundary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeHub().withMachine()
 			s := newTestService(t, f)
-			s.runRetry = 10 * time.Millisecond
+			s.schedule().SchedState().RunRetry = 10 * time.Millisecond
 			var source, own atomic.Int32
 			f.answerNode(DeviceAssistantSend, func(_ string, raw json.RawMessage) (any, error) {
 				var p struct {
@@ -144,7 +144,7 @@ func TestTaskSourceFallbackDeliveryBoundary(t *testing.T) {
 						t.Fatal("uncertain delivery lost the failure notice")
 					}
 					// Advance past the delayed retry on the virtual clock; uncertain sends must stay single.
-					<-time.After(10 * s.runRetry)
+					<-time.After(10 * s.schedule().SchedState().RunRetry)
 					synctest.Wait()
 					if source.Load() != 1 || own.Load() != 0 {
 						t.Fatalf("uncertain source retried: source=%d own=%d", source.Load(), own.Load())
@@ -245,7 +245,7 @@ func TestTaskExecutionKnownMissingLauncherIsNotSubstituted(t *testing.T) {
 func TestTaskSourceFileRefusalRetriesOnlyTheOriginalConversation(t *testing.T) {
 	f := newFakeHub().withMachine()
 	s := newTestService(t, f)
-	s.runRetry = 15 * time.Millisecond
+	s.schedule().SchedState().RunRetry = 15 * time.Millisecond
 	var source, other atomic.Int32
 	f.answerNode(DeviceAssistantSend, func(_ string, raw json.RawMessage) (any, error) {
 		var p struct {

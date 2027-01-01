@@ -31,19 +31,20 @@ import (
 // terminal or put on a command line.
 
 // setManaged is launchers.managed (an older manager): every entry with its secrets.
-func (n *Node) setManaged(list []proto.ManagedLauncher) {
+func (n *Node) setManaged(list []proto.ManagedLauncher) func() {
 	n.managed.SetManaged(list)
 	forgetOfflineScan() // cached transcript rows include the launcher's context window
-	n.ensureCursorHooksAsync()
+	return n.cursor.EnsureHooksAsync(n.cursorHookSettings(), n.logf)
 }
 
 // setCatalog is launchers.catalog: the providers in this computer's scope. A pushed one (delivery push) is fetched right
 // away, one after another in the background.
-func (n *Node) setCatalog(list []proto.ManagedLauncher) {
+func (n *Node) setCatalog(list []proto.ManagedLauncher) func() {
 	prefetch := n.managed.SetCatalog(list)
 	forgetOfflineScan()
-	n.ensureCursorHooksAsync()
+	wait := n.cursor.EnsureHooksAsync(n.cursorHookSettings(), n.logf)
 	n.launcherConfig().Prefetch(prefetch, n)
+	return wait
 }
 
 // Peer is the current connection's peer for the managed-launcher pull owner.

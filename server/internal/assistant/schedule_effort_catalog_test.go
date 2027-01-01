@@ -153,7 +153,7 @@ func TestScheduledConfigurationFailureIsNotRetried(t *testing.T) {
 				initBriefFallbackState(s)
 				setSettings(t, s, func(v *Settings) { v.Main = "main" })
 				setModel(t, s, "assistant", ModelBinding{Provider: "launcher.shared", Effort: "xhigh"})
-				s.runRetry = time.Minute
+				s.schedule().SchedState().RunRetry = time.Minute
 				task := schedule.Task{ID: "report", Title: "Report", Prompt: "Report", Repeat: schedule.RepeatOnce, Enabled: true, At: time.Now(), Facts: kind == "facts", Report: kind == "report"}
 				if task.Facts || task.Report {
 					task.Repeat, task.EveryMinutes = schedule.RepeatInterval, 30
@@ -165,7 +165,7 @@ func TestScheduledConfigurationFailureIsNotRetried(t *testing.T) {
 				}
 				s.schedule().RunDue(t.Context(), time.Now().Add(time.Second))
 				synctest.Wait()
-				time.Sleep(2 * s.runRetry) // sleep-ok: advances synctest's virtual clock beyond the retry deadline
+				time.Sleep(2 * s.schedule().SchedState().RunRetry) // sleep-ok: advances synctest's virtual clock beyond the retry deadline
 				synctest.Wait()
 				runs := waitRuns(t, s, 1)
 				if len(runs) != 1 || runs[0].Status != schedule.RunFailed || runs[0].Retried || runs[0].SessionID != "" || f.sent() != 0 {
@@ -195,11 +195,11 @@ func TestScheduledTransientFailureStillRetries(t *testing.T) {
 		// Similar provider prose is not a typed pre-dispatch configuration refusal.
 		failure := i18n.Err("assistant-models.err_effort_unsupported").Error()
 		f.failAssistant = errors.New(failure)
-		s.runRetry = time.Minute
+		s.schedule().SchedState().RunRetry = time.Minute
 		setTasks(s, schedule.Task{ID: "report", Prompt: "Report", Repeat: schedule.RepeatOnce, Enabled: true, At: time.Now()})
 		s.schedule().RunDue(context.Background(), time.Now().Add(time.Second))
 		synctest.Wait()
-		time.Sleep(2 * s.runRetry) // sleep-ok: advances synctest's virtual clock through the permitted retry
+		time.Sleep(2 * s.schedule().SchedState().RunRetry) // sleep-ok: advances synctest's virtual clock through the permitted retry
 		synctest.Wait()
 		runs := waitRuns(t, s, 2)
 		if len(runs) != 2 || !runs[1].Retried || slices.ContainsFunc(runs, func(r schedule.ScheduleRun) bool { return r.Error != failure }) {
