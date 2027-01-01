@@ -38,7 +38,7 @@ export class BackgroundProjection {
   private async run(worker: ProjectionWorker, input: string, generation: number): Promise<void> {
     try {
       const output = await worker(input);
-      if (generation !== this.generation || !output || output.length > 65536) return;
+      if (generation !== this.generation || typeof output !== 'string' || !output || output.length > 65536) return;
       this.input = input;
       this.output = output;
     } catch (_) {

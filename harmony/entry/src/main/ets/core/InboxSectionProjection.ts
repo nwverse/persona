@@ -20,8 +20,9 @@ export interface InboxSectionPlan {
  * deduplication, pending requests and ordering. No row text or identity goes into the shared cache. */
 export function coreInboxSections(tiers: readonly string[], counts: readonly number[], chosen: string,
   days: boolean): InboxSectionPlan | undefined {
-  if (!sectionBar.enabled || (chosen !== 'all' && !tiers.includes(chosen)) ||
-    counts.length !== tiers.length || counts.reduce((total, count) => total + count, 0) > 128) return undefined;
+  if (!sectionBar.enabled || tiers.length !== 5 || counts.length !== tiers.length ||
+    (chosen !== 'all' && !tiers.includes(chosen)) || counts.some(count => !Number.isSafeInteger(count) || count < 0) ||
+    counts.reduce((total, count) => total + count, 0) > 128) return undefined;
   const items: Record<string, Object>[] = [];
   for (let i = 0; i < tiers.length; i++) {
     for (let n = 0; n < counts[i]; n++) {

@@ -150,7 +150,7 @@ test('incompatible Inbox results never hide rows, fabricate counts or truncate a
   const counts = [1, 0, 0, 0, 0];
   const get = () => coreInboxSections(tiers, counts, 'all', false);
   const valid = { bar: [{ id: 'action', count: 1 }, { id: 'all' }], shown_sections: ['action'] };
-  for (const bad of ['', 'bad', 'null', '{}', '[]', ...[{ ...valid, bar: [] }, { ...valid, shown_sections: [] },
+  for (const bad of ['', 123, 'bad', 'null', '{}', '[]', ...[{ ...valid, bar: [] }, { ...valid, shown_sections: [] },
     { ...valid, bar: [{ id: 'action', count: 2 }, { id: 'all' }] }, { ...valid, shown_sections: ['done'] },
     { ...valid, bar: [null, { id: 'all' }] }].map(v => JSON.stringify(v))]) {
     bindInboxCore(async () => bad);
@@ -160,7 +160,9 @@ test('incompatible Inbox results never hide rows, fabricate counts or truncate a
   }
   let calls = 0;
   bindInboxCore(async () => { calls++; throw new Error('unavailable'); });
-  assert.equal(coreInboxSections(tiers, [129, 0, 0, 0, 0], 'all', false), undefined);
+  for (const invalid of [[], [129, 0, 0, 0, 0], [-1, 2, 0, 0, 0], [NaN, 0, 0, 0, 0], [0.5, 0, 0, 0, 0]]) {
+    assert.equal(coreInboxSections(tiers, invalid, 'all', false), undefined);
+  }
   assert.equal(coreInboxSections(tiers, counts, 'open', false), undefined);
   assert.equal(calls, 0);
   get(); await drain();
