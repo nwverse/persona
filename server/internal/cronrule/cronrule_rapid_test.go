@@ -1057,10 +1057,11 @@ func rapidCheckCronCadence(tb rapidCronTB, spec rapidCronSpec, hits map[string]i
 	// Cross-check the oracle's matcher against Rule.Next: for any classified unbroken cadence,
 	// 14 consecutive runs from 2024-01-25 (crossing both leap Feb 2024 and non-leap Feb 2025)
 	// must exist and obey the exact spacing; for custom schedules (which may fire less than once
-	// every 5 years from 2024, such as Feb 1 when Friday), verify the next run from now matches.
+	// every 5 years from 2024, such as Feb 1 when Friday), probe a fixed deterministic anchor.
 	if want == "custom" {
-		if at := rule.Next(time.Now().UTC().Add(-time.Minute), time.UTC); !at.IsZero() && !rapidCronMatches(spec, at, time.UTC) {
-			tb.Fatalf("Parse(%q).Next(now) = %v disagrees with spec matcher", spec.expr, at)
+		fixedAnchor := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+		if at := rule.Next(fixedAnchor, time.UTC); !at.IsZero() && !rapidCronMatches(spec, at, time.UTC) {
+			tb.Fatalf("Parse(%q).Next(%v) = %v disagrees with spec matcher", spec.expr, fixedAnchor, at)
 		}
 	} else {
 		anchor := time.Date(2024, 1, 25, 0, 0, 0, 0, time.UTC)

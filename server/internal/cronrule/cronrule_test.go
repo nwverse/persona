@@ -536,9 +536,11 @@ func TestCronCadence(t *testing.T) {
 		{"0 9 * * 0-6", "daily"},
 		{"0 9 * * 1-7", "daily"},
 		{"0 9 ? * ?", "daily"},
-		{"0 9 1-31 * 1", "daily"}, // Vixie OR: all doms cover every day
-		{"0 9 1 * 0-6", "daily"},  // Vixie OR: all dows cover every day
+		{"0 9 1-31 * 1", "daily"},   // Vixie OR: all doms cover every day
+		{"0 9 1 * 0-6", "daily"},    // Vixie OR: all dows cover every day
+		{"0 9 1-31 * ?/2", "daily"}, // ?/2 clears starBit -> Vixie OR -> all doms cover every day
 		// Daily counterexamples
+		{"0 9 1-31 * */2", "custom"}, // */2 keeps cronStar -> Vixie AND -> skips odd weekdays
 		{"0 9 * * 1-5", "custom"},
 		{"0 9 * 1-11 *", "custom"},
 		{"0 9 */2 * *", "custom"},
