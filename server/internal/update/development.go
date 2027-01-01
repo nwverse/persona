@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -187,7 +188,7 @@ func developmentSteps(operation string) (string, []string) {
 	case "preflight":
 		return "backing_up", []string{"preflight"}
 	case "backup":
-		return "backing_up", []string{"preflight", "quiesce", "database_dump", "archive_files", "resume_writers", "archive_programs", "verify_snapshot"}
+		return "backing_up", []string{"preflight", "archive_files", "quiesce", "resume_writers", "database_dump", "archive_programs", "verify_snapshot"}
 	case "prepare_backup":
 		return "applying_backup", []string{"verify_snapshot", "prepare_artifacts"}
 	}
@@ -394,36 +395,73 @@ var developmentHelper string
 var developmentMacSigner []byte
 
 type backupFailure struct {
-	Reason   string `json:"reason"`
-	ExitCode int    `json:"exit_code,omitempty"`
+	Reason    string `json:"reason"`
+	ExitCode  int    `json:"exit_code,omitempty"`
+	NeedBytes int64  `json:"need_bytes,omitempty"`
+	FreeBytes int64  `json:"free_bytes,omitempty"`
 }
 
 func (backupFailure) Error() string { return "development backup failed" }
 
-// DevelopmentBackupReason returns a catalog lookup code and numeric exit
-// status. Only a recognized translation may be shown to the user.
-func DevelopmentBackupReason(err error) (string, int) {
+// DevelopmentBackupReason returns a catalog lookup code and the numbers its
+// translation can show. Only a recognized translation may be shown to the user.
+func DevelopmentBackupReason(err error) (string, i18n.Args) {
 	var failure backupFailure
 	if errors.As(err, &failure) {
-		return failure.Reason, failure.ExitCode
+		return failure.Reason, i18n.Args{"code": failure.ExitCode,
+			"need": gigabytes(failure.NeedBytes), "free": gigabytes(failure.FreeBytes)}
 	}
-	return "", 0
+	return "", nil
 }
 
-type developmentQuiescedKey struct{}
+func gigabytes(n int64) string { return strconv.FormatFloat(float64(n)/1e9, 'f', 1, 64) }
 
-// WithDevelopmentQuiescedHook registers a callback invoked inside DevelopmentRequest("backup")
-// right after external quiesce hooks have paused writers and before archiving files.
-func WithDevelopmentQuiescedHook(ctx context.Context, fn func()) context.Context {
-	if fn == nil {
-		return ctx
+// DevelopmentPause stops the writers that a snapshot must not see moving and
+// returns what starts them again. The helper asks for it once most files are
+// copied. With external hooks the writers are already stopped by then.
+type DevelopmentPause func(context.Context) (resume func(), err error)
+
+// CancelUntilPause lets attempt end a backup at once until its writers pause.
+// The returned context ends with attempt before the pause. From the pause on,
+// the backup finishes, so a late cancellation cannot interrupt its recovery.
+// Exactly one of the two wins, whatever their order. Call stop when done.
+func CancelUntilPause(ctx, attempt context.Context, pause DevelopmentPause) (context.Context, DevelopmentPause, context.CancelFunc) {
+	ctx, stop := context.WithCancel(ctx)
+	detach := context.AfterFunc(attempt, stop)
+	return ctx, func(ctx context.Context) (func(), error) {
+		if !detach() {
+			return nil, context.Canceled
+		}
+		return pause(ctx)
+	}, func() { detach(); stop() }
+}
+
+// coordinateWriters answers the helper's two requests: pause, then resume. A
+// helper that exits in between releases the writers as well.
+func coordinateWriters(ctx context.Context, pause DevelopmentPause, requests io.Reader, acks io.Writer) error {
+	var request [1]byte
+	if _, err := io.ReadFull(requests, request[:]); err != nil || request[0] != 'Q' {
+		return nil // The helper failed before it needed the writers stopped.
 	}
-	return context.WithValue(ctx, developmentQuiescedKey{}, fn)
+	resume, err := pause(ctx)
+	if err != nil {
+		return err // Without an acknowledgement the helper captures nothing.
+	}
+	resume = sync.OnceFunc(resume)
+	defer resume()
+	if _, err := acks.Write(request[:]); err != nil {
+		return nil // The helper is gone. Its exit status says why.
+	}
+	if _, err := io.ReadFull(requests, request[:]); err == nil && request[0] == 'R' {
+		resume()
+		_, _ = acks.Write(request[:])
+	}
+	return nil
 }
 
 // DevelopmentRequest runs one bounded phase in an owned private directory. Raw
 // subprocess output stays in log, since tools/hooks may print private details.
-func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, operation string, input map[string]any, result any, resume func(), report func(DevelopmentProgress)) error {
+func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, operation string, input map[string]any, result any, pause DevelopmentPause, report func(DevelopmentProgress)) error {
 	if config == nil {
 		return errors.New("development updates are not configured")
 	}
@@ -503,63 +541,22 @@ func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, ope
 	if writer != nil {
 		extraFiles = append(extraFiles, writer)
 	}
-	var releaseCapture func()
-	delete(input, "capture_fd")
-	delete(input, "resumed_fd")
-	delete(input, "quiesced_fd")
-	delete(input, "quiesced_ack_fd")
-	if operation == "backup" && config.Backup.Builtin && resume != nil {
-		captured, notify, err := os.Pipe()
-		if err != nil {
+	delete(input, "writers_fd")
+	delete(input, "writers_ack_fd")
+	var requests, requested, acked, acks *os.File
+	if operation == "backup" && pause != nil {
+		if requests, requested, err = os.Pipe(); err != nil {
 			return err
 		}
-		defer captured.Close()
-		defer notify.Close()
-		resumed, ack, err := os.Pipe()
-		if err != nil {
+		defer requests.Close()
+		defer requested.Close()
+		if acked, acks, err = os.Pipe(); err != nil {
 			return err
 		}
-		defer resumed.Close()
-		defer ack.Close()
-		input["capture_fd"], input["resumed_fd"] = 3+len(extraFiles), 4+len(extraFiles)
-		extraFiles = append(extraFiles, notify, resumed)
-		releaseCapture = func() {
-			notify.Close()
-			resumed.Close()
-			var request [1]byte
-			if _, err := io.ReadFull(captured, request[:]); err == nil && request[0] == 'R' {
-				resume()
-				_, _ = ack.Write(request[:])
-			}
-			ack.Close() // A helper that lost its acknowledgement cannot publish.
-		}
-	} else if operation == "backup" && !config.Backup.Builtin {
-		if onQuiesced, _ := ctx.Value(developmentQuiescedKey{}).(func()); onQuiesced != nil {
-			quiesced, notify, err := os.Pipe()
-			if err != nil {
-				return err
-			}
-			defer quiesced.Close()
-			defer notify.Close()
-			ackRead, ackWrite, err := os.Pipe()
-			if err != nil {
-				return err
-			}
-			defer ackRead.Close()
-			defer ackWrite.Close()
-			input["quiesced_fd"], input["quiesced_ack_fd"] = 3+len(extraFiles), 4+len(extraFiles)
-			extraFiles = append(extraFiles, notify, ackRead)
-			releaseCapture = func() {
-				notify.Close()
-				ackRead.Close()
-				var request [1]byte
-				if _, err := io.ReadFull(quiesced, request[:]); err == nil && request[0] == 'Q' {
-					onQuiesced()
-					_, _ = ackWrite.Write(request[:])
-				}
-				ackWrite.Close()
-			}
-		}
+		defer acked.Close()
+		defer acks.Close()
+		input["writers_fd"], input["writers_ack_fd"] = 3+len(extraFiles), 4+len(extraFiles)
+		extraFiles = append(extraFiles, requested, acked)
 	}
 	data, err := json.Marshal(input)
 	if err != nil {
@@ -589,6 +586,7 @@ func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, ope
 		// its own escalation, with margin for journal syncing and process exit.
 		cmd.WaitDelay = 90 * time.Second
 	}
+	var pauseErr error
 	err = cmd.Start()
 	if err == nil {
 		var drained chan struct{}
@@ -600,8 +598,11 @@ func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, ope
 				readDevelopmentProgress(reader, operation, report)
 			}()
 		}
-		if releaseCapture != nil {
-			releaseCapture()
+		if requests != nil {
+			requested.Close()
+			acked.Close()
+			pauseErr = coordinateWriters(ctx, pause, requests, acks)
+			acks.Close() // A helper that lost its acknowledgement cannot publish.
 		}
 		err = cmd.Wait()
 		if drained != nil {
@@ -610,6 +611,9 @@ func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, ope
 	}
 	if ctx.Err() != nil {
 		return ctx.Err() // The helper and its child group have exited before work is removed.
+	}
+	if pauseErr != nil {
+		return pauseErr
 	}
 	if err != nil {
 		if inspection {

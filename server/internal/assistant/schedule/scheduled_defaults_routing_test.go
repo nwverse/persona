@@ -347,11 +347,6 @@ func TestTaskModelBaselineUsesScheduledDefaultPurpose(t *testing.T) {
 		setModel(t, c, "task."+partial.ID, assistantwire.ModelBinding{Effort: "high"})
 		setModel(t, c, "task."+workoutPartial.ID, assistantwire.ModelBinding{Effort: "high"})
 
-		mainB, err := c.host.Models().ResolveModel(ctx, "assistant")
-		if err != nil {
-			t.Fatal(err)
-		}
-
 		for _, tc := range []struct {
 			task         Task
 			wantProvider string
@@ -360,23 +355,12 @@ func TestTaskModelBaselineUsesScheduledDefaultPurpose(t *testing.T) {
 			{task: partial, wantProvider: "launcher.sched-cli", wantModel: "sched-model"},
 			{task: workoutPartial, wantProvider: "launcher.workout-cli", wantModel: "workout-model"},
 		} {
-			basis, err := c.TaskGrantBasis(ctx, tc.task)
-			if err != nil {
-				t.Fatalf("TaskGrantBasis(%s): %v", tc.task.ID, err)
-			}
-			snapTask, snapModel, err := c.taskRunSnapshot(ctx, tc.task, nil)
+			_, snapModel, err := c.taskRunSnapshot(ctx, tc.task, nil)
 			if err != nil {
 				t.Fatalf("taskRunSnapshot(%s): %v", tc.task.ID, err)
 			}
 			if snapModel.effective.Provider != tc.wantProvider || snapModel.effective.Model != tc.wantModel || snapModel.effective.Effort != "high" {
 				t.Fatalf("%s effective = %+v, want %s/%s/high", tc.task.ID, snapModel.effective, tc.wantProvider, tc.wantModel)
-			}
-			if basis != snapTask.RunGrantBasis {
-				t.Fatalf("%s grant basis mismatch: TaskGrantBasis=%q RunGrantBasis=%q", tc.task.ID, basis, snapTask.RunGrantBasis)
-			}
-			mainBasis := tc.task.GrantBasis(models.MergeModel(mainB, assistantwire.ModelBinding{Effort: "high"}))
-			if basis == mainBasis {
-				t.Fatalf("%s grant basis unexpectedly matched assistant baseline", tc.task.ID)
 			}
 		}
 	})

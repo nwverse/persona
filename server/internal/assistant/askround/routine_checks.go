@@ -30,7 +30,7 @@ func (s RoutineChecks) Select(ctx context.Context, machine, self string, lines [
 	}
 	sc := s.sc
 	round, ok := sc.LiveRound(machine, self, time.Now())
-	if !ok || round.Task == "" || sc.CleanRoundSession(self) {
+	if !ok || round.Task == "" {
 		return nil
 	}
 	task, ok := sc.ScheduledTask(ctx, round.Task)
