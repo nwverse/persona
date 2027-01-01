@@ -341,11 +341,6 @@ export function catalogModule(metaPath: string, kind: Kind, inline: boolean | "f
   ].join("\n");
 }
 
-/** Every catalog there is: the parts of the client's, the admin UI's, and the feature modules', together and one by one. */
-export function catalogKinds(metaPath: string): Kind[] {
-  return [...KINDS, ...moduleIds(metaPath).map((id) => `module-${id}` as const)];
-}
-
 /** Where the file form's JSON is kept. */
 export const catalogCacheDir = fileURLToPath(new URL("./node_modules/.cache/persona-i18n-catalogs/", import.meta.url));
 
@@ -365,6 +360,22 @@ export function catalogJSONFile(json: string): string {
   return file;
 }
 
+/**
+ * Writes every language's file form before the first test. A CI shard begins with an empty cache, and Vitest's main
+ * process would otherwise write each file the first time a test asks for that catalog: creating a file can wait for tens
+ * of seconds on a busy CI host, and this write holds every worker meanwhile (#52631). A checkout that has run its tests
+ * has the files; after an edit, a changed catalog is written when it is read.
+ */
+function writeTestCatalogs() {
+  if (existsSync(catalogCacheDir) && readdirSync(catalogCacheDir).some((name) => name.endsWith(".json"))) return;
+  const locales = fileURLToPath(new URL("./src/i18n/locales/", import.meta.url));
+  for (const entry of readdirSync(locales, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const meta = join(locales, entry.name, "_meta.json");
+    for (const kind of [...KINDS, ...moduleIds(meta).map((id) => `module-${id}` as const)]) catalogModule(meta, kind, "file");
+  }
+}
+
 /** Whether Vite is building (not serving): set by configResolved. */
 let building = false;
 
@@ -380,6 +391,9 @@ function catalogsPlugin(testRunner: boolean): Plugin {
     enforce: "pre",
     configResolved(config) {
       building = config.command === "build";
+    },
+    configureServer() {
+      if (testRunner) writeTestCatalogs();
     },
     resolveId(source, importer) {
       const [path, query] = source.split("?");

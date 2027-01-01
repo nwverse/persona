@@ -268,7 +268,11 @@ describe("Markdown drafts in Assistant conversations", () => {
     transcript.items = [{ id: "first", seq: 1, role: "assistant", kind: "text", text: "Hello" }];
     answering(ok);
     await act(async () => root.render(<Shell />));
-    if (collapse) act(() => host.querySelector<HTMLButtonElement>("[data-composer-collapsed-bar]")!.click());
+    if (collapse) {
+      act(() => host.querySelector<HTMLButtonElement>("[data-composer-collapsed-bar]")!.click());
+      // Opening focuses the box a frame later. Collapsed again before that frame, it would open once more.
+      await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    }
     const field = box();
     const source = "# Weekend";
     typeInto(source);

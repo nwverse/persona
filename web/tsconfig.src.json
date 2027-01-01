@@ -28,8 +28,7 @@
     "test-pool.ts",
     "test-scheduling.ts",
     "third-party-licenses.ts",
-    "scripts/browser-extension-zip.ts",
-    "scripts/test-catalogs.ts"
+    "scripts/browser-extension-zip.ts"
   ],
   "exclude": ["**/*.test.ts", "**/*.test.tsx"]
 }

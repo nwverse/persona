@@ -541,7 +541,7 @@ export default defineConfig({
   // The core-only lane (web/core-only.ts, #13932) leaves the modules' own tests out: their code is not in that build.
   // Each test file's worker reuses the code V8 compiled for jsdom, React and Vitest in earlier ones (src/test-compile-cache.ts).
   test: {
-    globalSetup: ["scripts/installed-deps.mjs", "scripts/test-catalogs.ts"],
+    globalSetup: ["scripts/installed-deps.mjs"],
     setupFiles: ["src/i18n/test-setup.ts", "src/test-compile-cache.ts", "src/ui/icon-library/test-setup.ts", "src/views/inbox/draft-cache.test-setup.ts"],
     env: testCompileCacheEnv(),
     execArgv: ["--no-experimental-webstorage"],
