@@ -66,19 +66,7 @@
         "server/internal/proto/interaction.go:519",
         "server/internal/assistant/outboundvoice/compose_card.go:946"
       ],
-      "known_differences": [
-        {
-          "client": "harmony",
-          "decision": "U1-V3-HARMONY-NO-PREVIEW",
-          "why": "Harmony InteractionDecision outbound body review exposes only body, subject and attachments; target, mentions, reply and sender preview metadata are dropped.",
-          "source": [
-            "harmony/entry/src/main/ets/models/InteractionDecision.ets:838"
-          ],
-          "replace": {
-            "target_visible": false
-          }
-        }
-      ],
+      "known_differences": [],
       "expected": {
         "shown_full_body": true,
         "expanded": false,
@@ -1002,23 +990,7 @@
         "server/internal/extmgr/assistant_tools_write.go:130",
         "server/internal/extmgr/assistant_tools_write.go:143"
       ],
-      "known_differences": [
-        {
-          "client": "server",
-          "decision": "U1-V5-MCP-SUMMARY-CAP-500",
-          "why": "The MCP write card cuts describe.Summary at 500 runes into Summary without structured truncation metadata; the canonical preview is built separately from the outward args.",
-          "source": [
-            "server/internal/extmgr/assistant_tools_write.go:104",
-            "server/internal/extmgr/assistant_tools_write.go:105",
-            "server/internal/extmgr/assistant_tools_write.go:130",
-            "server/internal/extmgr/assistant_tools_write.go:143"
-          ],
-          "replace": {
-            "truncation": null,
-            "truncation_notice": false
-          }
-        }
-      ],
+      "known_differences": [],
       "expected": {
         "shown_full_body": false,
         "expanded": false,
@@ -1209,20 +1181,7 @@
         "server/internal/extmgr/collab_executor.go:129",
         "web/src/views/chat/PermissionCard.tsx:455"
       ],
-      "known_differences": [
-        {
-          "client": "harmony",
-          "decision": "U1-V3-HARMONY-NO-PREVIEW",
-          "why": "Harmony InteractionDecision outbound body review exposes only body, subject and attachments; target, mentions, reply and sender preview metadata are dropped.",
-          "source": [
-            "harmony/entry/src/main/ets/models/InteractionDecision.ets:838"
-          ],
-          "replace": {
-            "target_visible": false,
-            "preview_source": "summary"
-          }
-        }
-      ],
+      "known_differences": [],
       "expected": {
         "shown_full_body": true,
         "expanded": false,
@@ -1314,20 +1273,7 @@
         "server/internal/node/larkgate/larkgate_message_preview.go:62",
         "server/internal/node/larkgate/approval/review.go:447"
       ],
-      "known_differences": [
-        {
-          "client": "harmony",
-          "decision": "U1-V3-HARMONY-NO-PREVIEW",
-          "why": "Harmony InteractionDecision outbound body review exposes only body, subject and attachments; target, mentions, reply and sender preview metadata are dropped.",
-          "source": [
-            "harmony/entry/src/main/ets/models/InteractionDecision.ets:838"
-          ],
-          "replace": {
-            "target_visible": false,
-            "preview_source": "summary"
-          }
-        }
-      ],
+      "known_differences": [],
       "expected": {
         "shown_full_body": true,
         "expanded": false,
@@ -1585,20 +1531,7 @@
         "server/internal/modules/lark/chat.go:60",
         "sdk/go/textfmt/clip.go:9"
       ],
-      "known_differences": [
-        {
-          "client": "server",
-          "decision": "U1-V5-FEISHU-ASK-CARDS-2500",
-          "why": "The Feishu ask card clips Interaction.Summary at 2500 runes without recording structured summary-cap truncation metadata on the canonical preview.",
-          "source": [
-            "server/internal/modules/lark/ask_cards.go:176"
-          ],
-          "replace": {
-            "truncation": null,
-            "truncation_notice": false
-          }
-        }
-      ],
+      "known_differences": [],
       "expected": {
         "shown_full_body": false,
         "expanded": false,
@@ -1975,19 +1908,7 @@
         "server/internal/assistant/autonomy/sender_guard.go:219",
         "server/internal/assistant/autonomy/gate.go:582"
       ],
-      "known_differences": [
-        {
-          "client": "apple",
-          "decision": "U1-V3-APPLE-NO-PREVIEW",
-          "why": "Apple InboxDraftCard shows the AI twin draft folded at four lines and offers a one-tap Send without expand or full-body confirmation.",
-          "source": [
-            "apple/Persona/Views/Inbox/InboxRowViews.swift:251"
-          ],
-          "replace": {
-            "preview_source": "summary"
-          }
-        }
-      ],
+      "known_differences": [],
       "expected": {
         "shown_full_body": false,
         "expanded": false,
@@ -2081,20 +2002,7 @@
         "web/src/views/chat/CardDetails.tsx:115",
         "server/internal/assistant/outboundvoice/compose_card.go:946"
       ],
-      "known_differences": [
-        {
-          "client": "apple",
-          "decision": "U1-V3-APPLE-NO-PREVIEW",
-          "why": "Apple InboxDraftCard shows the AI twin draft folded at four lines and offers a one-tap Send without expand or full-body confirmation.",
-          "source": [
-            "apple/Persona/Views/Inbox/InboxRowViews.swift:251"
-          ],
-          "replace": {
-            "shown_full_body": false,
-            "preview_source": "summary"
-          }
-        }
-      ],
+      "known_differences": [],
       "expected": {
         "shown_full_body": true,
         "expanded": true,
@@ -2180,20 +2088,7 @@
         "harmony/entry/src/main/ets/core/HeldMessage.ts:123",
         "harmony/entry/src/main/ets/components/HeldMessageCard.ets:99"
       ],
-      "known_differences": [
-        {
-          "client": "harmony",
-          "decision": "U1-V3-HARMONY-NO-PREVIEW",
-          "why": "Harmony InteractionDecision outbound body review exposes only body, subject and attachments; target, mentions, reply and sender preview metadata are dropped.",
-          "source": [
-            "harmony/entry/src/main/ets/models/InteractionDecision.ets:838"
-          ],
-          "replace": {
-            "preview_source": "summary",
-            "target_visible": false
-          }
-        }
-      ],
+      "known_differences": [],
       "expected": {
         "shown_full_body": true,
         "expanded": true,
@@ -2301,20 +2196,7 @@
         "server/internal/assistant/autonomy/sender_guard.go:248",
         "server/internal/assistant/autonomy/gate.go:581"
       ],
-      "known_differences": [
-        {
-          "client": "harmony",
-          "decision": "U1-V3-HARMONY-NO-PREVIEW",
-          "why": "Harmony InteractionDecision outbound body review exposes only body, subject and attachments; target, mentions, reply and sender preview metadata are dropped.",
-          "source": [
-            "harmony/entry/src/main/ets/models/InteractionDecision.ets:838"
-          ],
-          "replace": {
-            "preview_source": "summary",
-            "target_visible": false
-          }
-        }
-      ],
+      "known_differences": [],
       "expected": {
         "shown_full_body": true,
         "expanded": false,

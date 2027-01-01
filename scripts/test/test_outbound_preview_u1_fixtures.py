@@ -1002,8 +1002,8 @@ class OutboundPreviewU1FixtureTests(unittest.TestCase):
                 marks += 1
                 clients.add(mark["client"])
                 self.assertTrue(mark["replace"], f"{case['name']} {mark['decision']}")
-        self.assertGreaterEqual(marks, 8)
-        self.assertEqual(clients, {"server", "apple", "harmony"})
+        self.assertEqual(marks, 0)
+        self.assertEqual(clients, set())
 
     def test_tamper_broken_expectation_is_rejected(self):
         document = self.tampered()
@@ -1100,10 +1100,36 @@ class OutboundPreviewU1FixtureTests(unittest.TestCase):
     def test_tamper_vacuous_known_difference_is_rejected(self):
         document = self.tampered()
         case = self.case(document, "message_send_short_full_preview_web")
-        mark = case["known_differences"][0]
-        mark["replace"] = {"target_visible": case["expected"]["target_visible"]}
+        case["known_differences"] = [
+            {
+                "client": "harmony",
+                "decision": "U1-V3-HARMONY-NO-PREVIEW",
+                "why": "Synthetic mark used to prove vacuous known differences stay rejected.",
+                "source": [case["source"][0]],
+                "replace": {"target_visible": case["expected"]["target_visible"]},
+            }
+        ]
         errors = validate_document(document, self.validator, self.schema, SCHEMA_PATH.name)
         self.assertTrue(any("changes nothing" in error for error in errors), errors)
+
+    def test_synthetic_non_vacuous_known_difference_is_accepted(self):
+        document = self.tampered()
+        case = self.case(document, "message_send_short_full_preview_web")
+        case["known_differences"] = [
+            {
+                "client": "harmony",
+                "decision": "U1-V3-HARMONY-NO-PREVIEW",
+                "why": "Synthetic mark used to prove non-vacuous known differences still validate.",
+                "source": [case["source"][0]],
+                "replace": {"target_visible": not case["expected"]["target_visible"]},
+            }
+        ]
+        errors = []
+        validate_known_differences(case, errors)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            validate_document(document, self.validator, self.schema, SCHEMA_PATH.name), []
+        )
 
     def test_tamper_source_out_of_range_is_rejected(self):
         document = self.tampered()
