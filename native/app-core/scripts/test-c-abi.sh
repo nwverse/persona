@@ -2,7 +2,8 @@
 # Compile an independent C client against the exact release library and check its dynamic C exports (#8560, #8912).
 # The client replays the unchanged spec fixtures through every pure C projection: sort's empty_list, Needs You (18),
 # Assistant entries (64 snapshots + 13 grouped trays), triage (75 decisions + 14 lists + 3 related-key sets),
-# session search (32 shared arrays + 2 Web regressions), chat search (20 items), Inbox (65), sidebar chats (39), side fold (15), answer and
+# session search (32 shared arrays + 2 Web regressions), chat search (20 items), Inbox (65), sidebar chats (39),
+# deep links (110), side fold (15), answer and
 # display_answer (15 + 9 cases), stream_chunks (21), stream_repair (80 complete objects, #9241),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
@@ -31,7 +32,7 @@ mkdir -p "$OUT"
 "$OUT/c_abi_smoke" "$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$WORK/tests/session_search_manifest.json" "$WORK/tests/inbox_manifest.json" \
   "$WORK/tests/triage_manifest.json" "$WORK/tests/sidebar_chats_manifest.json" "$WORK/tests/chat_search_manifest.json" \
-  "$WORK/tests/side_fold_manifest.json"
+  "$WORK/tests/deep_links_manifest.json" "$WORK/tests/side_fold_manifest.json"
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()

@@ -52,7 +52,7 @@ func TestCurrentPairAndGeneration(t *testing.T) {
 		t.Fatal(src, err)
 	}
 	doc := &receiptDoc{MessageID: "om_card", Generation: 2, Pair: p.Pair, CardText: "allow?"}
-	if err := s.commitReceiptAndIndex(ctx, receiptKeyOf("ask"), 0, doc, "om_card"); err != nil {
+	if err := s.saveReceipt(ctx, receiptKeyOf("ask"), doc, "om_card"); err != nil {
 		t.Fatal(err)
 	}
 	press := cardEvent(map[string]any{"token": "tok", "action": "allow"}, testOwnerOpenID, "om_card")

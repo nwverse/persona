@@ -659,4 +659,89 @@ struct CompactFloatingChromeTests {
         #expect(!hiddenFacts.items.contains { $0.id == .files })
         #expect(!hiddenFacts.items.contains { $0.id == .terminal })
     }
+
+    @Test func foldedDuoCompactRailRemovesHardTopBandAndKeepsRailAlignedAt174Pt() throws {
+        // Folded iPhone Duo in compact floating vertical-rail mode removes the 24 pt outer top pad on `page`.
+        let foldedCompactActive = CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: true,
+            railEdge: .trailing,
+            windowWidth: 466
+        )
+        #expect(foldedCompactActive)
+        let compactPageTop = CompactFloatingFoldedRailLayout.pageTopPad(
+            sideBars: true,
+            ownSafeTop: 0,
+            minimum: SplitTopPadState.minimum,
+            foldedCompactRail: foldedCompactActive
+        )
+        #expect(compactPageTop == 0)
+
+        // Because `duoFoldedCodexTopPad` receives `compactPageTop` (0), the closed rail aligns pixel-for-pixel
+        // with `DuoFoldedCodexRailOverlay` at `Theme.Shell.systemBarTopOuter` (174 pt).
+        let openRailTop = DuoFoldedCodexDrawerLayout.railTopClearance(windowWidth: 466)
+        let closedRailLocalOffset = CompactFloatingFoldedRailLayout.topOffset(
+            windowWidth: 466,
+            containerTopPad: compactPageTop
+        )
+        #expect(openRailTop == Theme.Shell.systemBarTopOuter)
+        #expect(compactPageTop + closedRailLocalOffset == openRailTop)
+        #expect(closedRailLocalOffset == 174)
+
+        // Classic non-compact mode on folded Duo keeps the standard 24 pt top pad so its traditional top bar is untouched.
+        let foldedClassicActive = CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: false,
+            isPhone: true,
+            isCompactWidth: true,
+            railEdge: .trailing,
+            windowWidth: 466
+        )
+        #expect(!foldedClassicActive)
+        let classicPageTop = CompactFloatingFoldedRailLayout.pageTopPad(
+            sideBars: true,
+            ownSafeTop: 0,
+            minimum: SplitTopPadState.minimum,
+            foldedCompactRail: foldedClassicActive
+        )
+        #expect(classicPageTop == SplitTopPadState.minimum)
+        #expect(classicPageTop + CompactFloatingFoldedRailLayout.topOffset(windowWidth: 466, containerTopPad: classicPageTop) == openRailTop)
+
+        // Ordinary compact iPhone (no side bars) keeps 0 top pad regardless of compact floating preference.
+        let ordinaryPhoneTop = CompactFloatingFoldedRailLayout.pageTopPad(
+            sideBars: false,
+            ownSafeTop: 59,
+            minimum: SplitTopPadState.minimum,
+            foldedCompactRail: false
+        )
+        #expect(ordinaryPhoneTop == 0)
+
+        // Unfolded iPhone Duo landscape (regular width) never activates foldedCompactRail and preserves SplitTopPadState.
+        let unfoldedActive = CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: false,
+            railEdge: .trailing,
+            windowWidth: 951
+        )
+        #expect(!unfoldedActive)
+        #expect(CompactFloatingFoldedRailLayout.pageTopPad(
+            sideBars: true,
+            ownSafeTop: 0,
+            minimum: SplitTopPadState.minimum,
+            foldedCompactRail: unfoldedActive
+        ) == SplitTopPadState.minimum)
+
+        // Verify AssistantDrawerLayout wires pageTop to both `page.padding(.top, pageTop)` and `duoFoldedCodexTopPad`.
+        let appleRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let drawerSource = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Assistant/AssistantDrawerLayout.swift"),
+            encoding: .utf8
+        )
+        #expect(drawerSource.contains("CompactFloatingFoldedRailLayout.pageTopPad("))
+        #expect(drawerSource.contains(".environment(\\.duoFoldedCodexTopPad, codexOverlay ? pageTop : 0)"))
+        #expect(drawerSource.contains("sidebar.padding(.top, sidebarTop)"))
+    }
 }

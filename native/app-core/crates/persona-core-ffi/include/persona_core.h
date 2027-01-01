@@ -95,6 +95,9 @@ PersonaCoreBytes persona_core_project_chat_search(const uint8_t *input, size_t l
 // Projects {operation, input} for one Inbox snapshot or bar trace off the UI thread. inbox_list also takes
 // section_titles (caller-supplied headings keyed by section). Not exported by Android Release.
 PersonaCoreBytes persona_core_project_inbox(const uint8_t *input, size_t length);
+// One deep_links::Input: build {page}, links {base,page} or parse {url,hubs,desktop?} with an operation tag.
+// Rejected URLs return {page:null,reason,...}, not an empty buffer. Not exported by Android Release.
+PersonaCoreBytes persona_core_project_deep_links(const uint8_t *input, size_t length);
 // Replays {sessions, interactions, paged?} off the UI thread. Returns {fold, rows, cards}; a page has
 // no new fold entries. Not exported by Android Release libraries.
 PersonaCoreBytes persona_core_project_side_fold(const uint8_t *input, size_t length);

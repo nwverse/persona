@@ -145,6 +145,11 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_deep_links(input: String) -> Result<String> {
+        persona_core::deep_links::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_side_fold(input: String) -> Result<String> {
         persona_core::side_fold::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }

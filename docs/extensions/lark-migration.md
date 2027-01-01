@@ -301,6 +301,20 @@ are not lost and come back after upgrading to a release that can read them. Befo
 release, hand the bot back to the built-in implementation, then fill in the App Secret again in the built-in's bot
 settings; the host no longer keeps a copy after the secret moves to the extension.
 
+### Rehearsing the bot handover
+
+Run the manager's `TestBotRehearsal` in the `syncsucc` package with an isolated test database. The test
+uses the actual candidate program and a local HTTP and WebSocket service. The host keeps the pairing and
+the approval state. A test turn ends at the assistant queue without calling a model. Compare the owner and
+generation on each side of the change, the number of connected sockets and the receipts after handback.
+
+Run `bash scripts/ci/verify_lark_removal.sh` from a committed checkout with a test database. It exports the
+commit to a temporary directory, removes the native module and both composition files there, and builds
+the four commands in the default and core editions. Dependency checks keep both implementations out of
+the binaries. A second rehearsal opens a database already assigned to the installed program, restarts it
+and checks the send receipt again. The reserved channel belongs to the host even if the native package is
+absent. The reservation neither installs an extension nor authorizes it.
+
 ### When something fails
 
 | Failure | Result |

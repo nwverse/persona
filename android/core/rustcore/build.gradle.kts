@@ -125,6 +125,8 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("chatSearchManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/inbox_manifest.json"))
             .withPropertyName("inboxManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/deep_links_manifest.json"))
+            .withPropertyName("deepLinksManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/side_fold_manifest.json"))
             .withPropertyName("sideFoldManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         filter {

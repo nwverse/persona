@@ -815,20 +815,21 @@ export function TaskWorkspaceCanvas({
                 </section>
               )}
 
-              {/* Direction OKR & attribution board: strictly below urgent conflicts & pending decisions, above active tasks */}
-              {isDirectionScoped && (
-                <DirectionOkrSlot
-                  directionId={directionFilter}
-                  directionLabel={directionLabel}
-                  manager={manager}
-                  owner={owner}
-                  canWrite={canWrite}
-                  refreshTick={refreshTick}
-                  compact={Boolean(onBack)}
-                  taskById={taskById}
-                  onSelectTask={onSelectTask}
-                />
-              )}
+              {/* Direction OKR & attribution board: strictly below urgent conflicts & pending decisions and the
+                  direction cards, above active tasks. The same pinned placement renders the all-directions overview
+                  in the global summary and the single-direction section when a direction is selected. */}
+              <DirectionOkrSlot
+                directionId={directionFilter}
+                directionLabel={directionLabel}
+                manager={manager}
+                owner={owner}
+                canWrite={canWrite}
+                refreshTick={refreshTick}
+                compact={Boolean(onBack)}
+                taskById={taskById}
+                onSelectTask={onSelectTask}
+                onSelectDirection={onSelectDirection}
+              />
 
               {/* Active tasks focus list */}
               {overviewOpenTasks.length > 0 ? (

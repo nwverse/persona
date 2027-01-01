@@ -20,6 +20,7 @@ pub mod cache_window;
 #[cfg(feature = "chat-search")]
 pub mod chat_search;
 pub mod continuity;
+pub mod deep_links;
 pub mod entries;
 #[rustfmt::skip]
 pub mod ids_wire;
