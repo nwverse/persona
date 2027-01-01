@@ -1853,8 +1853,8 @@ func (a *app) tick(ctx context.Context) {
 	// days, and a newly due yesterday. Dedup and sort oldest first; each tick
 	// starts at most one pass and start()/runMu keep execution single-flight.
 	dailyAt, dailyEnabled := curate.ParseScheduleTime(dailyAtStr, now, c.Loc)
-	yesterdayDue := dailyEnabled && !now.Before(dailyAt) &&
-		(!a.ran("daily", yesterday) || a.hasPendingDailyCheckpoint(yesterday))
+	yesterdayPending := dailyEnabled && (!a.ran("daily", yesterday) || a.hasPendingDailyCheckpoint(yesterday))
+	yesterdayDue := yesterdayPending && !now.Before(dailyAt)
 	dailySet := map[string]bool{}
 	for _, day := range a.pendingUnfinishedDailyDays(now) {
 		dailySet[day] = true
@@ -1883,38 +1883,67 @@ func (a *app) tick(ctx context.Context) {
 	if yesterdayDue && !pressureBlocked {
 		return
 	}
-	// The weekly pass, once due, goes before the reruns (reruns are the low-priority queue; a long
-	// backfill must not hold the week's consolidation back). If weekly-checkpoint.json still exists for lastWeek
-	// (e.g. crash between S11 and S12c), weeklyDone stays false even though S11 wrote Runs, guaranteeing S12 resumes.
+	// Finish the latest completed week's overview, month and report before opening
+	// the next one. An unfinished checkpoint for that week resumes first.
 	monday := now.AddDate(0, 0, -int((now.Weekday()+6)%7))
 	lastWeek := curate.ISOWeek(monday.AddDate(0, 0, -1).Format("2006-01-02"))
 	weeklyAt, weeklyEnabled := curate.ParseScheduleTime(weeklyAtStr, now, c.Loc)
-	weeklyDue := weeklyEnabled && (now.Weekday() != time.Monday || !now.Before(weeklyAt))
-	weeklyDone := a.ran("weekly", lastWeek) && !a.hasPendingWeeklyCheckpoint(lastWeek)
-	if weeklyDue && !weeklyDone && !pressureBlocked {
-		a.startPass(ctx, "weekly", lastWeek)
-		return
+	done := a.latestCompletedWeek()
+	next, after := lastWeek, time.Time{}
+	if done != "" {
+		var ok bool
+		if next, after, ok = nextWeek(done); !ok { return }
 	}
-	// The periodic overview (overview_app.go): the week's cross-event synthesis once the week's pass has run, and on
-	// the first Monday of a month the month's consolidation; before the report, which carries them, and the reruns.
-	if weeklyDue && weeklyDone && a.overviewDue(lastWeek) && !pressureBlocked {
-		a.startPass(withBackgroundCuration(ctx), kindOverview, lastWeek)
-		return
-	}
-	if weeklyDue {
-		if month := a.monthDue(monday, lastWeek); month != "" {
-			if !pressureBlocked {
-				a.startPass(withBackgroundCuration(ctx), kindOverviewMonth, month)
-			}
+	if weeklyEnabled {
+		if done != "" && a.hasPendingWeeklyCheckpoint(done) && !pressureBlocked {
+			a.startPass(ctx, "weekly", done)
 			return
 		}
+		if done != "" && a.overviewDue(done) && !pressureBlocked {
+			a.startPass(withBackgroundCuration(ctx), kindOverview, done)
+			return
+		}
+		if done != "" {
+			if month := a.monthDue(after, done); month != "" {
+				if !pressureBlocked {
+					a.startPass(withBackgroundCuration(ctx), kindOverviewMonth, month)
+				}
+				return
+			}
+		}
 	}
-	if a.isDraining() || a.closing.Load() || tickCtx.Err() != nil {
+	if done != "" && (a.isDraining() || a.closing.Load() || tickCtx.Err() != nil) {
 		return
 	}
-	// The weekly report to the user, once the week's pass has run (weekly_report.go): not held back by reruns either.
-	if err := a.weeklyTick(tickCtx, time.Now()); err != nil {
-		log.Printf("enkeep-memory: weekly report: %v", err)
+	if done != "" {
+		if err := a.weeklyTick(tickCtx, time.Now(), done); err != nil { log.Printf("enkeep-memory: weekly report: %v", err) }
+	}
+	if weeklyEnabled {
+		nextDue := next <= lastWeek &&
+			(next != lastWeek || now.Weekday() != time.Monday || !now.Before(weeklyAt))
+		if nextDue && !pressureBlocked && !a.isDraining() && !a.closing.Load() && tickCtx.Err() == nil {
+			if yesterdayPending {
+				dailySet[yesterday] = true
+			}
+			var rerunDays []string
+			locked := c.St.TryLock()
+			if locked {
+				rerunDays = c.RerunPlan()
+				c.St.Unlock()
+			}
+			for _, day := range rerunDays {
+				if !a.reran(day) && !a.attempted(day) {
+					dailySet[day] = true
+				}
+			}
+			if ready, missing := a.weeklyDaysReady(next, dailySet); locked && ready {
+				if len(missing) > 0 {
+					log.Printf("enkeep-memory: weekly %s starts with missing daily days: %v", next, missing)
+				}
+				a.startPass(ctx, "weekly", next)
+				return
+			}
+		}
 	}
 	if a.isDraining() || a.closing.Load() || tickCtx.Err() != nil {
 		return
