@@ -731,7 +731,7 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   (`orchestration_v2_projection_threads`, falling back safely to the project root when absent or unreadable) and keeps newly launched
   worktree paths in memory until listed, so `session.cwd` reflects the real worktree directory while `space_id` keeps grouping under the
   parent T3 project.
-- **Calls from a thread** (`node/clicall.go`, `claudeCallerSession`, `t3codeCodexCaller`; `node/runtimetranscript.go`, `t3codeThreadOf`;
+- **Calls from a thread** (`node/secgate/tools/agent.go`, `claudeCallerSession`, `T3CodeCodexCaller`; `node/runtimetranscript.go`, `t3codeThreadOf`;
   `node/runtimecodex.go`, `t3codeCodexThreadOf`): a thread on Claude or Codex has no Persona MCP tools, so its Agent runs
   `personad tool <name>`, as terminal Codex does. For a Claude thread, its claude is in no pane and no Codex thread, and its Claude session
   is not one Persona lists: Persona lists the thread, whose row names that session as its transcript (above). The node binds such a call

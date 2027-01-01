@@ -626,7 +626,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	// Space assistant instructions and control tree. Ordinary cwds return unchanged.
 	if !visitor {
 		var spaceSettingsErr error
-		spec.Settings, spec.AdditionalDirs, spaceSettingsErr = n.localWorkspace().ApplySpaceClaudeLaunch(ctx, localWorkspaceHost{n: n}, spaceLaunchSettings(n), launcher, cwd, spec.Settings, spec.AdditionalDirs)
+		spec.Settings, spec.AdditionalDirs, spaceSettingsErr = n.localWorkspace().ApplySpaceClaudeLaunch(ctx, n.workspaceHost(), spaceLaunchSettings(n), launcher, cwd, spec.Settings, spec.AdditionalDirs)
 		if spaceSettingsErr != nil {
 			return nil, spaceSettingsErr
 		}

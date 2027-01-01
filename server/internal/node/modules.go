@@ -15,7 +15,7 @@ import (
 
 // hubModules is the run-time module switch as this computer's hub announced it (node.configure's hub_features, by the
 // clients' rule: moduleswitch.FromFeatures). A node has no settings row; its hub's manager reads the `modules` row and
-// announces a module.<id> flag for each module it loaded. The node's provider seams (imessageport, …) ask it. It is the
+// announces a module.<id> flag for each module it loaded. The node's provider seams (imessageport, ...) ask it. It is the
 // process's, not one connection's: a node serves one hub, and a reconnect's node.configure replaces it. Before the
 // first node.configure, or from a hub that publishes no module flags, every module is on.
 var hubModules atomic.Pointer[moduleswitch.Set]
@@ -49,10 +49,7 @@ func (n *Node) applyHubModules(features []string) {
 	changed, terms := n.syncExtraEngineHostsLocked(on)
 	n.eng.use.Unlock()
 
-	if !screenLinksOn() {
-		n.links.EndAll()
-		screenport.EndAll(n.media)
-	}
+	screenport.ApplyModuleSwitch(screenLinksOn(), n.links.EndAll, n.media)
 	if wasOn != on {
 		select {
 		case n.engRep.extraKick <- struct{}{}:

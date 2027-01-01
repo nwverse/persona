@@ -121,7 +121,13 @@ func (s *Service) Signal(ctx context.Context, sig nodeproto.PreviewRTCSignal) (n
 }
 
 // ClosePreviewRTC closes one peer bound to session and tab (screenport.PreviewRTCSignaler).
-func (s *Service) ClosePreviewRTC(session, tab string) { s.rtcManager().ClosePreviewRTC(session, tab) }
+func (s *Service) ClosePreviewRTC(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID) {
+	s.rtcManager().ClosePreviewRTC(session, tab)
+}
+
+// SetPreviewRTCActive fences preview signaling admission across a module disable or teardown
+// (screenport.PreviewRTCAdmission).
+func (s *Service) SetPreviewRTCActive(active bool) { s.rtcManager().SetPreviewRTCActive(active) }
 
 // EndPreviewRTC closes every peer and releases its resources (screenport.PreviewRTCSignaler).
 func (s *Service) EndPreviewRTC() { s.rtcManager().EndAll() }

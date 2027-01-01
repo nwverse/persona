@@ -83,7 +83,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	}
 	var catalog string
 	if id != "" {
-		catalog = n.launchCatalog(context.Background(), id, cwd, "", false, false)
+		catalog = n.catalog().Launch(context.Background(), id, cwd, "", false, false)
 	}
 	procOrigin := execution.Origin
 	if procOrigin == "" && !execution.OriginKnown && id != "" {
@@ -205,7 +205,7 @@ func (s assistantCodexStart) OpenThread(p *nodeassistant.Process) error {
 	s.timing.Mark("codex_handshake", err == nil)
 	if err == nil && s.id == "" { // a new thread received its session ID as it opened
 		link := p.Codex().StartedWith()
-		p.CatalogTold(s.n.launchCatalog(ctx, firstNonEmpty(string(link.VisitorID), p.ID()), p.StartedWith().Cwd, "", false, false))
+		p.CatalogTold(s.n.catalog().Launch(ctx, firstNonEmpty(string(link.VisitorID), p.ID()), p.StartedWith().Cwd, "", false, false))
 	}
 	return err
 }

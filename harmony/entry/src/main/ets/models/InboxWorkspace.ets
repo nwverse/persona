@@ -212,6 +212,7 @@ import {
   buildTasksKernelRosterEntry,
   collectInboxLabelChoicesFromData,
   computeInboxReadFlushPlan,
+  coreInboxSections,
   decodeInboxMailFields,
   decodeInboxMessageFields,
   extractAttachmentMime,
@@ -877,13 +878,17 @@ export class InboxWorkspace {
     }
     const result = new InboxListView();
     const chosen = this.statusFilter;
+    const days = this.haveDoneDays && !query && !this.kindFilter && this.sourceFilter === 'all' && this.accountFilter === 'all';
+    const projected = coreInboxSections(INBOX_TIERS, INBOX_TIERS.map((key: string) => buckets.get(key)!.rows.length), chosen, days);
     for (const key of INBOX_TIERS) {
       const section = buckets.get(key)!;
-      if (key === 'action' || section.rows.length || chosen === key ||
-        key === 'done' && this.haveDoneDays && !query && !this.kindFilter && this.sourceFilter === 'all' && this.accountFilter === 'all') {
+      // Done keeps its loaded-row count here even though its native bar entry has no displayed number.
+      if (projected ? projected.choices.includes(key) :
+        key === 'action' || section.rows.length || chosen === key || key === 'done' && days) {
         result.choices.push(new InboxQuickFilter(key,section.rows.length));
       }
-      if (chosen === 'all' || chosen === key || chosen === 'open' && key !== 'done') {
+      if (projected ? projected.shown.includes(key) :
+        chosen === 'all' || chosen === key || chosen === 'open' && key !== 'done') {
         if (key === 'done') section.rows.sort((a:ResourceRow,b:ResourceRow) => Wire.text(b.readData(),'done_at').localeCompare(Wire.text(a.readData(),'done_at')));
         if (section.rows.length) {
           if (key!=='working' && key!=='done') {

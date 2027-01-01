@@ -399,7 +399,7 @@ func TestInboxVisibilityTriageAndReplyVetoBeforeModel(t *testing.T) {
 		setPrivateVisibility(h)
 		it := putLarkVisibilityItem(h, "lark:synthetic-private:folder", "synthetic-private", time.Now())
 		it.Preview, it.FolderOf = "SECRET-PRIVATE-FOLDER", ""
-		if err := h.Service.fileBatch(t.Context(), []string{it.ID}); err != nil || !it.VisibilityExcluded || len(calls()) != 0 {
+		if err := assist.FileBatch(t.Context(), h.Service.inbox.Book, organizerHost{h.Service}, []string{it.ID}); err != nil || !it.VisibilityExcluded || len(calls()) != 0 {
 			t.Fatalf("folder pass: err=%v excluded=%v calls=%d", err, it.VisibilityExcluded, len(calls()))
 		}
 	})
@@ -458,7 +458,7 @@ func TestInboxVisibilityFolderExamplesVetoBeforeModel(t *testing.T) {
 	addEx("lark:synthetic-allowed:folder-example", "synthetic-allowed", "ORDINARY-EXAMPLE", "Ordinary Sender", false)
 	target := putLarkVisibilityItem(h, "lark:synthetic-allowed:folder-target", "synthetic-allowed", time.Now())
 	target.Title = "ORDINARY-TARGET"
-	if err := h.Service.fileBatch(t.Context(), []string{target.ID}); err != nil || len(calls()) != 1 {
+	if err := assist.FileBatch(t.Context(), h.Service.inbox.Book, organizerHost{h.Service}, []string{target.ID}); err != nil || len(calls()) != 1 {
 		t.Fatalf("folder classification: err=%v calls=%d", err, len(calls()))
 	}
 	prompt := calls()[0].System + "\n" + calls()[0].User

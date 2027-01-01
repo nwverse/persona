@@ -106,7 +106,7 @@ func (host *Host) openURL(ctx context.Context, p previewOpenParams, mux *streams
 	if err != nil {
 		return nil, &rpc.Error{Code: "invalid_argument", Message: err.Error()}
 	}
-	p.Tab = tab
+	p.Tab = string(tab)
 	if p.Port != 0 || p.Path != "" {
 		return nil, &rpc.Error{Code: nodeproto.CodeLinkURLInvalid, Message: "preview.open: url and port/path are mutually exclusive"}
 	}
@@ -132,7 +132,7 @@ func (host *Host) openURL(ctx context.Context, p previewOpenParams, mux *streams
 	t.remote = true
 	t.allowPrivate = p.AllowPrivateNetwork
 	t.proxyAuth = b.proxyAuth
-	if _, err := host.bindPreviewTab(p.ID, p.Tab, t); err != nil {
+	if _, err := host.bindPreviewTab(nodeproto.PreviewSessionID(p.ID), tab, t); err != nil {
 		t.close()
 		host.release(logf)
 		return nil, &rpc.Error{Code: "failed", Message: err.Error()}

@@ -71,7 +71,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/hooks"
-	"github.com/nwverse/persona/server/internal/node/hooks/hookreceipt"
 	"github.com/nwverse/persona/server/internal/node/hubwatch"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/localext"
@@ -96,6 +95,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
@@ -174,11 +174,8 @@ type Node struct {
 	dataDirs  machineops.DataDirs
 	workRoots machineops.WorkRoots
 
-	// decided: calls another PermissionRequest hook answered (hookdecided.go).
-	decided hooks.Authorizer
-	// questions: AskUserQuestion calls shared by the terminal and the phone (questioncalls.go).
-	questions hooks.Questions
-	receipts  hookreceipt.Queue
+	// Tool authorization and the shared hook approval objects have one lifetime per node.
+	toolGate toolgate.State
 	// closeoutBriefs: what the manager said to tell each starting session of the closeout's form (closeout_start.go).
 	closeoutBriefs closeoutBriefs
 	// desktopSeen: when someone was found attending a session in Claude's desktop app (claudedesktop_unread.go).
@@ -264,14 +261,13 @@ type Node struct {
 	// workspaceStarts serializes concurrent exclusive task starts per normalized workspace directory (#21106).
 	workspaceStarts keyqueue.Queue
 
-	hosts          *host.Registry // the terminal hosts, by kind (hosts.go): the one of the machine's engine
-	eng            engineState    // which engine, and its change stream (engine.go)
-	owners         ownership      // which host owns a session seen live in two (ownership.go)
-	hstart         herdrStarter   // starting herdr's server when it is not running (herdrstart.go)
-	hinstall       herdrInstaller // installing herdr when there is none (herdrinstall.go)
-	peer           *rpc.Peer
-	logger         *log.Logger
-	toolVisibility toolVisibilityCache
+	hosts    *host.Registry // the terminal hosts, by kind (hosts.go): the one of the machine's engine
+	eng      engineState    // which engine, and its change stream (engine.go)
+	owners   ownership      // which host owns a session seen live in two (ownership.go)
+	hstart   herdrStarter   // starting herdr's server when it is not running (herdrstart.go)
+	hinstall herdrInstaller // installing herdr when there is none (herdrinstall.go)
+	peer     *rpc.Peer
+	logger   *log.Logger
 	// missingPersonaMCP bounds the zero-Persona-tool startup rebuild fallback per conversation.
 	missingPersonaMCP mcpcatalog.MissingGuard
 	// ownerLines reports the lines written into this computer's Agent sessions to a manager that takes them, and finds
@@ -535,8 +531,7 @@ type Node struct {
 	sharedGates *larkgate.Gates
 	larkKnown   larkgate.CLI // what this connection learned about lark-cli (larkCLI)
 
-	// assistantPrepared keeps each assistant directory's last prepare state (clicall.go).
-	assistantPrepared map[string]assistantPrepareState
+	preparations toolgate.Preparations
 
 	// claudeV is claude's version as last asked (agentplugin.go).
 	claudeV claudeVersionCache
@@ -749,7 +744,7 @@ func New(version string, args ...any) (*Node, error) {
 	if wd, werr := n.workRoots.DirForStartup(home, dir); werr != nil {
 		return nil, werr
 	} else if wd != "" {
-		if n.offLimitsResolved(wd) != nil {
+		if n.pathGuard().OffLimitsResolved(wd) != nil {
 			return nil, identity.ErrWorkDirInvalid
 		}
 		if legTW, legRepos := n.workRoots.LegacyControls(home, dir); legTW || legRepos {
@@ -922,7 +917,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 			return
 		}
 		if n.resident.ManagerEpochs().CheckRPC(ctx, &n.mgrEpoch, event) == nil &&
-			!n.receipts.Signal(event, params) && !n.mcpWaits.HandleEvent(event, params) && !n.streams.Event(event, params) && !n.fullViews().OnEvent(event, params) && !n.onRouteFenceEvent(event, params) &&
+			!n.toolGate.Receipts().Signal(event, params) && !n.mcpWaits.HandleEvent(event, params) && !n.streams.Event(event, params) && !n.fullViews().OnEvent(event, params) && !n.onRouteFenceEvent(event, params) &&
 			!n.onSessionsResync(event) && !n.stopLoss.HandleEvent(event, params, func() { n.stopLoss.ScheduleInterrupt(ctx, func() { _ = n.interruptStopLossMatches() }) }) {
 			n.onTerminalEvent(event, params)
 		}
@@ -3080,7 +3075,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			ExtensionInstructionsIndex *nodeproto.ExtensionInstructionsIndex `json:"extension_instructions_index,omitempty"`
 			// Connectors are the hub's signed in: the built-in skills that need one go in the directory (Requires).
 			Connectors []string `json:"connectors"`
-			// CLIs are their command lines (name → connector id), on the assistant's PATH (node/clicall.go).
+			// CLIs are their command lines (name → connector id), on the assistant's PATH (node/secgate/tools/prepare.go).
 			CLIs map[string]string `json:"clis"`
 			// PluginSkills are the hub's plugins' skills (nil from a hub without plugins: those kept stay).
 			PluginSkills []assistantskills.PluginSkill `json:"plugin_skills"`
@@ -3145,23 +3140,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		// Before every message: a connector signed out since the last one takes its skill (and tg) away.
-		key := assistantPrepareDir(dir)
-		var prepCats string
-		var prepCatsKnown bool
-		if a.Categories != nil {
-			prepCats, prepCatsKnown = categoriesValue(*a.Categories)
-		}
-		n.mu.Lock()
-		if n.assistantPrepared == nil {
-			n.assistantPrepared = map[string]assistantPrepareState{}
-		}
-		guidedReference, supervisionReference := nodekit.GuidedReferenceFor(a.Space != nil, a.PromptProfile, a.SupervisionReference)
-		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
-			guidedReference: guidedReference, supervisionReference: supervisionReference,
-			settingsSkill: a.SettingsV2 == nil || *a.SettingsV2,
-			trackKind:     trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown,
-			direct: a.Space == nil && a.PromptProfile == nodekit.PromptProfileDirect}
-		n.mu.Unlock()
+		n.preparations.Store(dir, toolgate.NewPreparation(assistantskills.Selection{
+			Connectors: a.Connectors, WorkGuide: a.WorkGuideMD != "", WorkGuideFeatures: a.WorkGuideFeatures,
+			SettingsSkill: a.SettingsV2 == nil || *a.SettingsV2,
+		}, a.CLIs).WithPrompt(a.Space != nil, a.PromptProfile, a.SupervisionReference).
+			WithTrack(trackKindValue(a.TrackKind), a.Categories))
 		n.assistantState.mcpMounts.Set(dir, a.MCPMounts)
 		var need []string
 		if a.PluginSkills != nil {
@@ -3170,7 +3153,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				n.logger.Printf("assistant: plugin skills: %v", err)
 			}
 		}
-		if err := n.syncAssistantSkills(dir); err != nil {
+		if err := n.preparations.Sync(dir, n.dir, n.home, n.bin, n.logger); err != nil {
 			n.logger.Printf("assistant: skills: %v", err)
 		} else {
 			workReady := a.WorkGuideMD != "" && assistantskills.WorkGuideReady(dir)
@@ -3186,7 +3169,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				nonClaudeMD = cmp.Or(a.NonClaude.WorkGuide, nonClaudeMD)
 			}
 		}
-		if section, _ := assistantskills.PinnedSection(a.PinnedSkills, n.skillSelection(dir)); section != "" {
+		if section, _ := assistantskills.PinnedSection(a.PinnedSkills, n.preparations.Selection(dir)); section != "" {
 			for _, instructions := range []*string{&a.ClaudeMD, &fullClaudeMD, &nonClaudeMD, &fullNonClaudeMD} {
 				if *instructions != "" {
 					*instructions += section
@@ -3484,7 +3467,7 @@ func (n *Node) connectionInfo(ctx context.Context, deferVersion bool) proto.Node
 		OS:                 runtime.GOOS,
 		Arch:               runtime.GOARCH,
 		Home:               n.home,
-		HomeReal:           realHome(n.home),
+		HomeReal:           localpath.RealHome(n.home),
 		DataDir:            n.dir,
 		HerdrVersion:       hv,
 		HerdrRunning:       running,

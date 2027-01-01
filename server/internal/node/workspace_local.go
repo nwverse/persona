@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -52,16 +53,20 @@ func (n *Node) WorktreeReclaimRPC(ctx context.Context, p worktreeReclaimParams) 
 func (n *Node) localWorkspace() *localws.Service {
 	wd, err := n.workRoots.Dir(n.home, n.dir)
 	legTW, legRepos := n.workRoots.LegacyControls(n.home, n.dir)
-	return localws.New(&n.workspaceState, n.home, n.dir, n.logger, n.sessionScope != nil, localWorkspaceHost{n}).WithWorkDirResolved(wd, err, legTW, legRepos)
+	return localws.New(&n.workspaceState, n.home, n.dir, n.logger, n.sessionScope != nil, n.workspaceHost()).WithWorkDirResolved(wd, err, legTW, legRepos)
 }
 
-type localWorkspaceHost struct{ n *Node }
+type localWorkspaceHost struct {
+	pathgate.Guard
+	n *Node
+}
 
-func (h localWorkspaceHost) RealPath(path string) (string, error) { return h.n.realPath(path) }
-func (h localWorkspaceHost) VisiblePath(path string) string       { return h.n.visiblePath(path) }
-func (h localWorkspaceHost) OffLimits(path string) error          { return h.n.offLimits(path) }
-func (h localWorkspaceHost) OffLimitsResolved(path string) error  { return h.n.offLimitsResolved(path) }
-func (h localWorkspaceHost) SessionScopeAllows(path string) bool  { return h.n.sessionScopeAllows(path) }
+func (n *Node) workspaceHost() localWorkspaceHost {
+	return localWorkspaceHost{Guard: n.pathGuard(), n: n}
+}
+
+func (h localWorkspaceHost) VisiblePath(path string) string      { return h.n.visiblePath(path) }
+func (h localWorkspaceHost) SessionScopeAllows(path string) bool { return h.n.sessionScopeAllows(path) }
 func (h localWorkspaceHost) GuardAgentDirectory(ctx context.Context, path string) error {
 	return h.n.guardAgentDirectory(ctx, path)
 }

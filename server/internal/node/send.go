@@ -565,7 +565,7 @@ func (n *Node) saveImages(images []proto.Image) ([]string, error) {
 const imagePathLine = "path:"
 
 func (n *Node) originalImages() workspace.OriginalImageValidator {
-	return workspace.NewOriginalImageValidator(n.dir, n.home, n.resolvePath, n.realPath)
+	return workspace.NewOriginalImageValidator(n.dir, n.home, n.resolvePath, n.pathGuard().RealPath)
 }
 
 func (n *Node) attachOriginalImageNotes(text string, images []proto.Image) string {

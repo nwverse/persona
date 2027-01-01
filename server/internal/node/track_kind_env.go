@@ -22,11 +22,3 @@ func trackKindValue(kind string) string {
 	}
 	return ""
 }
-
-// trackKind is the kind of the track of assistant directory cwd as its last assistant.prepare said it.
-func (n *Node) trackKind(cwd string) string {
-	key := assistantPrepareDir(cwd)
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.assistantPrepared[key].trackKind
-}

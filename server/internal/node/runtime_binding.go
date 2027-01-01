@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -46,7 +47,7 @@ type runtimeEndpoint interface {
 	allowRuntimeToken(*runtimeConn, string) error
 	visitorCommandSource(context.Context) (string, func(string) bool, error)
 	recordsLoaded() bool
-	runtimeWorkerBoundToSession(*runtimeConn, string) bool
+	assistantCallers() toolgate.Assistants[runtimeConn]
 	foundTranscripts(map[string]string) map[string]string
 	normalizeRuntimeSessionsWithForkDenied(*runtimeConn, []proto.Session, map[string]bool) []proto.Session
 	publishRuntimeList(*runtimeConn, json.RawMessage, []proto.Session, []string, map[string]runtimereg.Attempt, []string)
@@ -115,7 +116,7 @@ func (n *Node) runtimeTools(ctx context.Context, reg *runtimeRegistry, h *runtim
 		query.ToolSet = assistantwire.ToolSetDesktop
 		query.LeaderOnly = false
 	}
-	res, err := n.discoverMCP(ctx, query)
+	res, err := n.catalog().Discover(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -186,33 +187,33 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 		return nil, errUnsupportedForDaemons("non-A2A tools")
 	}
 	if !n.runtimeMayAsk(ctx, h, p.SessionID, true) {
-		return toolVisibilityDenied(), nil
+		return toolgate.Denied(), nil
 	}
 	// As the assistant only for one of the assistant's conversations that this runtime runs.
 	mcpGen, owned := reg.ownsGen(h, p.SessionID)
 	if (p.Name == assistantwire.ExpandEventTool || assistantwire.IsResourceLaneTool(p.Name)) && (!owned || p.SessionID == "") {
-		return proto.TextResult(verifiedSessionRequiredMsg(p.Name), true), nil
+		return proto.TextResult(runtimeextras.VerifiedSessionRequiredMsg(p.Name), true), nil
 	}
 	var isGuest bool
 	var guestKind string
 	var guestTools []string
 	if p.SessionID != "" {
 		if err := n.awaitStateLoaded(ctx); err != nil {
-			return toolVisibilityDenied(), nil
+			return toolgate.Denied(), nil
 		}
 		isGuest, _, guestKind, guestTools, _ = n.guests(nil).Resolve(p.SessionID, "")
 	}
 	assistant := p.Assistant && h.assistant() && owned && n.isAssistantSession(p.SessionID)
 	if isGuest && (!runtimeSessionID(p.SessionID) || !owned || !n.runtimeSupportsGuest(h) || !assistantguest.ToolAllowed(guestKind, guestTools, p.Name)) ||
 		!isGuest && !owned && p.SessionID != "" && (n.sessionFlags().Router(p.SessionID) || h.agent() == piAgent && n.sessionFlags().Visitor(p.SessionID)) {
-		return toolVisibilityDenied(), nil
+		return toolgate.Denied(), nil
 	}
 	if !assistant && slices.Contains(callerTools, p.Name) && !owned {
 		return proto.TextResult("Persona Agent tool requires a session owned by this runtime", true), nil
 	}
 	if p.Name == toolMailSaveAttachment { // writes on this machine (mailattachment.go)
-		if !owned && p.SessionID != "" && !n.localToolVisible(ctx, "", p.Name) {
-			return toolVisibilityDenied(), nil
+		if !owned && p.SessionID != "" && !n.catalog().Visible(ctx, "", p.Name) {
+			return toolgate.Denied(), nil
 		}
 		saveSID := ""
 		if owned {
@@ -223,10 +224,10 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 	isVisitor := !isGuest && p.SessionID != "" && n.sessionFlags().Visitor(p.SessionID)
 	if g := n.gateTool(p.Name); assistant && g != nil {
 		if isGuest || isVisitor {
-			return toolVisibilityDenied(), nil
+			return toolgate.Denied(), nil
 		}
-		if !n.localToolVisible(ctx, p.SessionID, p.Name) {
-			return toolVisibilityDenied(), nil
+		if !n.catalog().Visible(ctx, p.SessionID, p.Name) {
+			return toolgate.Denied(), nil
 		}
 		if h.remoteAgent() {
 			reg.markRemote(p.SessionID)
@@ -238,8 +239,8 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 		if !h.remoteAgent() || !assistant || isGuest {
 			return proto.TextResult("Memory tools require a remote assistant session", true), nil
 		}
-		if !n.localToolVisible(ctx, p.SessionID, p.Name) {
-			return toolVisibilityDenied(), nil
+		if !n.catalog().Visible(ctx, p.SessionID, p.Name) {
+			return toolgate.Denied(), nil
 		}
 		return n.assistantMemoryTool(ctx, p.Name, p.SessionID, p.Args), nil
 	}
@@ -373,7 +374,7 @@ func (n *Node) attestSessionOrigin(reg *runtimeRegistry, h *runtimeConn, params 
 	if runtimePID <= 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
 		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: "runtime peer PID is required for inbox origin attestation"}
 	}
-	if runtimePID > 0 && !strictDescendant(p.WorkerPID, runtimePID, parentPID) {
+	if runtimePID > 0 && !toolgate.StrictDescendant(p.WorkerPID, runtimePID, parentPID) {
 		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: "worker_pid is not a descendant of this runtime"}
 	}
 	rec, err := reg.consumeOriginStart(h, p.OriginToken, p.Origin, p.SessionID)
@@ -470,7 +471,7 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 	runtimePID := h.pid
 	h.mu.Unlock()
 	sid, kind, token, tools, workerPID, err := nodekit.ParseGuestAttest(params, runtimeSessionID, runtimePID, runtime.GOOS == "linux" || runtime.GOOS == "darwin", func(child, anc int) bool {
-		return strictDescendant(child, anc, parentPID)
+		return toolgate.StrictDescendant(child, anc, parentPID)
 	})
 	if err != nil {
 		return nil, err
