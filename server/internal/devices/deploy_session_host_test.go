@@ -1195,6 +1195,256 @@ func TestSessionHostReconnectCannotDowngradeOrSkipVerification(t *testing.T) {
 	})
 }
 
+func withShortReconnectTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := nodeUpdateReconnectTimeout
+	nodeUpdateReconnectTimeout = d
+	t.Cleanup(func() { nodeUpdateReconnectTimeout = prev })
+}
+
+func connectSessionHostReplacement(t *testing.T, m *Machine, n *updatingNode, ctx context.Context, handover *sessionhost.Report) {
+	t.Helper()
+	toNode, nodeIn := io.Pipe()
+	toHub, hubIn := io.Pipe()
+	t.Cleanup(func() { _ = toNode.Close(); _ = toHub.Close() })
+	newHubPeer := rpc.New("hub-new", nodeIn)
+	newNodePeer := rpc.New("node-new", hubIn)
+	newHubPeer.OnEvent = m.onEvent
+	newNodePeer.OnRequest = n.handle
+	go newHubPeer.Serve(ctx, toHub)
+	go newNodePeer.Serve(ctx, toNode)
+
+	m.mu.Lock()
+	m.peer = newHubPeer
+	m.online = true
+	m.info.Version = "new-build"
+	m.info.Instance = &proto.NodeInstance{ID: "inst-new", PID: 101, StartedAt: time.Now().UTC()}
+	m.info.Handover = handover
+	m.mu.Unlock()
+}
+
+func TestSessionHostDeployWaitsForOfflineReplacementToReconnect(t *testing.T) {
+	withShortDrainTimers(t, 120*time.Millisecond, 10*time.Millisecond, time.Second, time.Second)
+	withShortReconnectTimeout(t, time.Second)
+	h, m, n, bin := linkedDeployFixture(t, kindLink)
+	h.opts.Store = newMemStore()
+	makeSessionHostNode(m, "inst-old", 1)
+	n.sessionErr = errors.New("sessions.list must not be called")
+	n.hotCommit = func() {
+		m.mu.Lock()
+		m.online = false
+		m.peer = nil
+		m.mu.Unlock()
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	run, err := m.startRPCDeploymentRun(nodePackage{Version: h.hubVersion(), path: bin}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- m.waitDeploy(ctx, run) }()
+
+	waitMachineFast(t, m, 2*time.Second, func(s proto.Machine) bool {
+		return s.Deploying && s.DeployPhase == "switching" && !s.Online
+	})
+	if err := waitElapsed(ctx, 250*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if s := m.snapshot(); !s.Deploying || s.DeployError != "" {
+		t.Fatalf("offline replacement past confirmation deadline: %+v", s)
+	}
+
+	d2 := sampleHandoverDigest(2, "c1")
+	validHandover := &sessionhost.Report{
+		Update:       "update-one",
+		Generation:   2,
+		Before:       1,
+		Reattached:   1,
+		Finished:     0,
+		DigestBefore: d2,
+		DigestAfter:  d2,
+		Outcome:      sessionhost.OutcomeCommitted,
+	}
+	// The replacement reconnects before reattachment has published its handover report; node.info refreshes it.
+	n.hotInfo = func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.info.Handover = validHandover
+	}
+	connectSessionHostReplacement(t, m, n, ctx, nil)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("deployment failed after reconnect: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("deployment did not confirm after replacement reconnected")
+	}
+	if s := m.snapshot(); s.Deploying || s.DeployError != "" {
+		t.Fatalf("final snapshot = %+v", s)
+	}
+	var saved nodeDeployRecord
+	found, err := h.opts.Store.Setting(ctx, m.deployRecordKey(), &saved)
+	if err != nil || !found || saved.State != "succeeded" || saved.Error != "" {
+		t.Fatalf("saved record = %+v found=%v err=%v", saved, found, err)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.confirms != 1 {
+		t.Fatalf("confirms = %d, want 1", n.confirms)
+	}
+}
+
+func TestSessionHostDeployAllowsFastPeerSwapHandoverToSettle(t *testing.T) {
+	withShortDrainTimers(t, 120*time.Millisecond, 10*time.Millisecond, time.Second, time.Second)
+	withShortReconnectTimeout(t, time.Second)
+	h, m, n, bin := linkedDeployFixture(t, kindLink)
+	h.opts.Store = newMemStore()
+	makeSessionHostNode(m, "inst-old", 1)
+	n.sessionErr = errors.New("sessions.list must not be called")
+	n.stayOld = true
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	run, err := m.startRPCDeploymentRun(nodePackage{Version: h.hubVersion(), path: bin}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- m.waitDeploy(ctx, run) }()
+	waitMachineFast(t, m, 2*time.Second, func(s proto.Machine) bool {
+		return s.Deploying && s.DeployPhase == "switching"
+	})
+
+	// The replacement peer appears between polls while the machine remains marked online.
+	connectSessionHostReplacement(t, m, n, ctx, nil)
+	if err := waitElapsed(ctx, 250*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if s := m.snapshot(); !s.Deploying || s.DeployError != "" {
+		t.Fatalf("fast peer swap should keep handover verification open: %+v", s)
+	}
+
+	d2 := sampleHandoverDigest(2, "c1")
+	n.hotInfo = func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.info.Handover = &sessionhost.Report{
+			Update:       "update-one",
+			Generation:   2,
+			Before:       1,
+			Reattached:   1,
+			Finished:     0,
+			DigestBefore: d2,
+			DigestAfter:  d2,
+			Outcome:      sessionhost.OutcomeCommitted,
+		}
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("deployment failed after fast peer swap: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("handover did not settle after fast peer swap")
+	}
+}
+
+func TestSessionHostDeployRejectsReconnectedBadHandoverAfterOfflineWait(t *testing.T) {
+	withShortDrainTimers(t, 120*time.Millisecond, 10*time.Millisecond, time.Second, time.Second)
+	withShortReconnectTimeout(t, time.Second)
+	h, m, n, bin := linkedDeployFixture(t, kindLink)
+	h.opts.Store = newMemStore()
+	makeSessionHostNode(m, "inst-old", 1)
+	n.sessionErr = errors.New("sessions.list must not be called")
+	n.hotCommit = func() {
+		m.mu.Lock()
+		m.online = false
+		m.peer = nil
+		m.mu.Unlock()
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	run, err := m.startRPCDeploymentRun(nodePackage{Version: h.hubVersion(), path: bin}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- m.waitDeploy(ctx, run) }()
+	waitMachineFast(t, m, 2*time.Second, func(s proto.Machine) bool {
+		return s.Deploying && s.DeployPhase == "switching" && !s.Online
+	})
+
+	d2 := sampleHandoverDigest(3, "c1")
+	connectSessionHostReplacement(t, m, n, ctx, &sessionhost.Report{
+		Update:       "update-one",
+		Generation:   3,
+		Before:       1,
+		Reattached:   1,
+		Finished:     0,
+		DigestBefore: d2,
+		DigestAfter:  d2,
+		Outcome:      sessionhost.OutcomeCommitted,
+	})
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("unexpected success for generation 3 instead of expected 2")
+		}
+	case <-ctx.Done():
+		t.Fatal("bad handover was not rejected after reconnect")
+	}
+	var saved nodeDeployRecord
+	found, err := h.opts.Store.Setting(ctx, m.deployRecordKey(), &saved)
+	if err != nil || !found || saved.State != "failed" {
+		t.Fatalf("saved = %+v found=%v err=%v", saved, found, err)
+	}
+	payload := parseStructuredDeployError(t, saved.Error)
+	if payload.Code != "generation_mismatch" {
+		t.Fatalf("code = %q, want generation_mismatch (raw=%q)", payload.Code, saved.Error)
+	}
+}
+
+func TestSessionHostDeployFailsOfflineAfterReconnectWindow(t *testing.T) {
+	withShortDrainTimers(t, 80*time.Millisecond, 10*time.Millisecond, time.Second, time.Second)
+	withShortReconnectTimeout(t, 180*time.Millisecond)
+	h, m, n, bin := linkedDeployFixture(t, kindLink)
+	h.opts.Store = newMemStore()
+	makeSessionHostNode(m, "inst-old", 1)
+	n.sessionErr = errors.New("sessions.list must not be called")
+	n.hotCommit = func() {
+		m.mu.Lock()
+		m.online = false
+		m.peer = nil
+		m.mu.Unlock()
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	run, err := m.startRPCDeploymentRun(nodePackage{Version: h.hubVersion(), path: bin}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = m.waitDeploy(ctx, run)
+	if err == nil {
+		t.Fatal("offline replacement succeeded without reconnecting")
+	}
+	var saved nodeDeployRecord
+	found, storeErr := h.opts.Store.Setting(ctx, m.deployRecordKey(), &saved)
+	if storeErr != nil || !found || saved.State != "failed" {
+		t.Fatalf("saved = %+v found=%v err=%v", saved, found, storeErr)
+	}
+	payload := parseStructuredDeployError(t, saved.Error)
+	if payload.Code != "node_offline" {
+		t.Fatalf("code = %q, want node_offline (raw=%q)", payload.Code, saved.Error)
+	}
+}
+
 func TestLegacyNodeWithoutSessionHostRoutesToLegacyFlow(t *testing.T) {
 	_, m, n, bin := linkedDeployFixture(t, kindLink)
 	// Node without session_host_v1 keeps legacy waiting_idle isolation in deploy_legacy.go.

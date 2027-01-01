@@ -198,7 +198,7 @@ func (e *BrowserEngine) UploadBegin(reg *UploadRegistry, req proto.MachineFileUp
 	}
 	dirSt, err := os.Stat(dirRes.CanonicalPath)
 	if err != nil {
-		return nil, e.host.ExplainDenied(dirRes.DisplayPath, err)
+		return nil, e.guard.ExplainDenied(dirRes.DisplayPath, err)
 	}
 	if !dirSt.IsDir() {
 		return nil, fmt.Errorf("upload target is not a directory")
@@ -213,7 +213,7 @@ func (e *BrowserEngine) UploadBegin(reg *UploadRegistry, req proto.MachineFileUp
 	if dirRes.RootPath != "" && !machinefile.WithinCanonicalRoot(destLeaf, dirRes.RootPath) {
 		return nil, browserBoundaryError("path escapes the allowed root boundary")
 	}
-	if err := e.host.OffLimitsResolved(destLeaf); err != nil {
+	if err := e.guard.OffLimitsResolved(destLeaf); err != nil {
 		return nil, browserBoundaryError(err.Error())
 	}
 	if e.machineProtectedEntry(destLeaf) {
@@ -235,12 +235,12 @@ func (e *BrowserEngine) UploadBegin(reg *UploadRegistry, req proto.MachineFileUp
 			return nil, browserExistsError(name)
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, e.host.ExplainDenied(destDisplay, err)
+		return nil, e.guard.ExplainDenied(destDisplay, err)
 	}
 
 	tmp, err := os.CreateTemp(dirCanonical, ".persona-mfupload-*")
 	if err != nil {
-		return nil, e.host.ExplainDenied(destDisplay, err)
+		return nil, e.guard.ExplainDenied(destDisplay, err)
 	}
 	id := proto.MachineFileUploadID(browserRandHex(8))
 	up := &browserUpload{
@@ -375,7 +375,7 @@ func (e *BrowserEngine) UploadEnd(reg *UploadRegistry, req proto.MachineFileUplo
 	if up.rootPath != "" && !machinefile.WithinCanonicalRoot(destRecheck, up.rootPath) {
 		return nil, browserBoundaryError("path escapes the allowed root boundary")
 	}
-	if err := e.host.OffLimitsResolved(destRecheck); err != nil {
+	if err := e.guard.OffLimitsResolved(destRecheck); err != nil {
 		return nil, browserBoundaryError(err.Error())
 	}
 	if e.machineProtectedEntry(destRecheck) {
@@ -397,7 +397,7 @@ func (e *BrowserEngine) UploadEnd(reg *UploadRegistry, req proto.MachineFileUplo
 			mode = lst.Mode().Perm()
 		}
 	} else if !errors.Is(lerr, fs.ErrNotExist) {
-		return nil, e.host.ExplainDenied(up.destDisplay, lerr)
+		return nil, e.guard.ExplainDenied(up.destDisplay, lerr)
 	}
 
 	if err := os.Chmod(up.tmpPath, mode); err != nil {
@@ -414,7 +414,7 @@ func (e *BrowserEngine) UploadEnd(reg *UploadRegistry, req proto.MachineFileUplo
 	if up.overwrite {
 		renameErr = os.Rename(up.tmpPath, destRecheck)
 	} else {
-		renameErr = e.host.RenameExclusive(up.tmpPath, destRecheck)
+		renameErr = e.guard.RenameExclusive(up.tmpPath, destRecheck)
 	}
 	if renameErr == nil {
 		up.closed = true
@@ -426,7 +426,7 @@ func (e *BrowserEngine) UploadEnd(reg *UploadRegistry, req proto.MachineFileUplo
 		if errors.Is(renameErr, os.ErrExist) {
 			return nil, browserExistsError(up.name)
 		}
-		return nil, e.host.ExplainDenied(up.destDisplay, renameErr)
+		return nil, e.guard.ExplainDenied(up.destDisplay, renameErr)
 	}
 
 	st, err := os.Lstat(destRecheck)

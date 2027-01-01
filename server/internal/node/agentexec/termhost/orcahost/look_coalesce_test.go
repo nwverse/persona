@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -110,22 +109,22 @@ func (l *syncTestLocal) ProcessesIf(maxAge time.Duration, commitGuard func(func(
 
 func (*syncTestLocal) PasteGap(string) time.Duration { return 0 }
 
-func (*syncTestLocal) WorktreeError(_ context.Context, key string, _ ...i18n.Args) error {
-	return errors.New("worktree_error:" + key)
-}
-
-func (*syncTestLocal) ComposerRepo(_ context.Context, dir string) (proto.WorktreePrepare, error) {
-	return proto.WorktreePrepare{Root: dir, RepoName: "repo", Branch: "main"}, nil
-}
-
-func (*syncTestLocal) Git(_ context.Context, _ string, args ...string) (string, error) {
-	if len(args) > 0 && args[0] == "show-ref" {
-		return "", errors.New("not found")
+func newSyncTestHost(metaPath string, local *syncTestLocal, clock func() time.Time) *Host {
+	h := New(&orcart.Client{MetaPath: metaPath}, local, local)
+	h.clock = clock
+	h.repoAtFn = func(_ context.Context, dir string) (proto.WorktreePrepare, error) {
+		return proto.WorktreePrepare{Root: dir, RepoName: "repo", Branch: "main"}, nil
 	}
-	if len(args) > 0 && (args[0] == "branch" || args[0] == "for-each-ref") {
-		return "main\n", nil
+	h.gitFn = func(_ context.Context, _ string, args ...string) (string, error) {
+		if len(args) > 0 && args[0] == "show-ref" {
+			return "", errors.New("not found")
+		}
+		if len(args) > 0 && (args[0] == "branch" || args[0] == "for-each-ref") {
+			return "main\n", nil
+		}
+		return "", nil
 	}
-	return "", nil
+	return h
 }
 
 type testFataler interface {
@@ -248,8 +247,7 @@ func steadyReadHost(t testing.TB) (*orcarttest.Fake, *Host, *syncTestLocal, *fak
 		"tab1:leaf1": {NewProcess(1001, "claude", orcaCwd, clk.Now().Add(-time.Minute), "b1")},
 		"tab2:leaf2": {NewProcess(1002, "codex", orcaCwd, clk.Now().Add(-time.Minute), "b2")},
 	})
-	h := New(&orcart.Client{MetaPath: fake.MetaPath}, local)
-	h.clock = clk.Now
+	h := newSyncTestHost(fake.MetaPath, local, clk.Now)
 	notify := attachWaiterNotify(h)
 	if _, err := h.Snapshot(t.Context()); err != nil {
 		t.Fatalf("warmup Snapshot: %v", err)
@@ -2706,15 +2704,15 @@ func TestLookWriteInvalidationAndLiveChecks(t *testing.T) {
 			{
 				name: "unix",
 				goos: "linux",
-				wantCmd: func(local *syncTestLocal, dir string) string {
-					return "cd -- " + local.Quote(dir) + " && claude\r"
+				wantCmd: func(_ *syncTestLocal, dir string) string {
+					return "cd -- " + shellQuote(dir) + " && claude\r"
 				},
 			},
 			{
 				name: "windows",
 				goos: "windows",
-				wantCmd: func(local *syncTestLocal, dir string) string {
-					return local.DirectoryCommand(dir, "claude") + "\r"
+				wantCmd: func(_ *syncTestLocal, dir string) string {
+					return windowsDirectoryCommand(dir, "claude") + "\r"
 				},
 			},
 		} {
@@ -2799,8 +2797,7 @@ func TestPinStartDialogBypassesInFlightSnapshot(t *testing.T) {
 	clk := newFakeClock()
 	local := &syncTestLocal{}
 	local.enableProcessCache(clk.Now)
-	h := New(&orcart.Client{MetaPath: fake.MetaPath}, local)
-	h.clock = clk.Now
+	h := newSyncTestHost(fake.MetaPath, local, clk.Now)
 	projDir := filepath.Join(t.TempDir(), "proj")
 	wtID := "repo::" + projDir
 	fake.SetWorktrees(orcarttest.Worktree(wtID, projDir, "refs/heads/main"))
@@ -2846,8 +2843,7 @@ func TestFreshTerminalListingSupersedesInFlightSnapshot(t *testing.T) {
 	clk := newFakeClock()
 	local := &syncTestLocal{}
 	local.enableProcessCache(clk.Now)
-	h := New(&orcart.Client{MetaPath: fake.MetaPath}, local)
-	h.clock = clk.Now
+	h := newSyncTestHost(fake.MetaPath, local, clk.Now)
 	projDir := filepath.Join(t.TempDir(), "proj")
 	wtID := "repo::" + projDir
 	fake.SetWorktrees(orcarttest.Worktree(wtID, projDir, "refs/heads/main"))

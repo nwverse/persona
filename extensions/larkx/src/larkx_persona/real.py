@@ -3103,7 +3103,9 @@ class RealBackend:
         if not hasattr(self._client, "api"):
             return {"complete": False, "reason": "sdk_api_unavailable"}
 
-        page_size = max(1, min(int(page_size or 100), 200))
+        requested_page_size = int(page_size or 100)
+        groups_page_size = max(1, min(requested_page_size, 49))
+        items_page_size = max(1, min(requested_page_size, 199))
         max_pages = max(1, min(int(max_pages or 20), 100))
 
         groups_by_id = {}
@@ -3111,7 +3113,7 @@ class RealBackend:
         cursor = ""
         seen_cursors = set()
         for page in range(max_pages):
-            params = {"count": page_size, "isRebuilding": True, "version": 1}
+            params = {"count": groups_page_size, "isRebuilding": True, "version": 1}
             if cursor:
                 params["cursor"] = cursor
             resp = self._api_call("feed.PullFeedGroupsRequest", params)
@@ -3146,7 +3148,7 @@ class RealBackend:
             icursor = ""
             seen_icursors = set()
             for page in range(max_pages):
-                item_args = {"count": page_size, "isRebuilding": True}
+                item_args = {"count": items_page_size, "isRebuilding": True}
                 if icursor:
                     item_args["cursor"] = icursor
                 resp = self._api_call("feed.PullFeedGroupItemsRequest", {

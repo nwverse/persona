@@ -1,0 +1,307 @@
+{
+  "extName": {
+    "message": "Persona Browser Session Sync"
+  },
+  "extDescription": {
+    "message": "Push one site's cookies and localStorage from your browser to a Persona remote browser profile, and revoke them per site."
+  },
+  "popupTitle": {
+    "message": "Browser Session Sync"
+  },
+  "signOut": {
+    "message": "Sign out"
+  },
+  "pairingHeading": {
+    "message": "Connect to Persona"
+  },
+  "pairingHint": {
+    "message": "Enter your Persona server address, then approve the sign-in from Persona Web or a signed-in Persona app."
+  },
+  "hubUrlLabel": {
+    "message": "Persona server address"
+  },
+  "hubUrlPlaceholder": {
+    "message": "https://persona.example.com"
+  },
+  "startSignIn": {
+    "message": "Start sign-in"
+  },
+  "pairingWaiting": {
+    "message": "Waiting for approval..."
+  },
+  "openWebAuth": {
+    "message": "Open Persona Web to approve"
+  },
+  "pairingConfirmHint": {
+    "message": "Enter the two-digit number shown on the approving device."
+  },
+  "confirmLabel": {
+    "message": "Two-digit number"
+  },
+  "confirmButton": {
+    "message": "Confirm"
+  },
+  "pairingDenied": {
+    "message": "The sign-in request was denied."
+  },
+  "pairingVoided": {
+    "message": "The sign-in request was voided."
+  },
+  "pairingExpired": {
+    "message": "The sign-in request expired. Start again."
+  },
+  "pairingNumberInvalid": {
+    "message": "Enter the two-digit number shown on the approving device."
+  },
+  "connectionLabel": {
+    "message": "Server: $HOST$",
+    "placeholders": {
+      "host": {
+        "content": "$1"
+      }
+    }
+  },
+  "currentSiteHeading": {
+    "message": "Current site"
+  },
+  "siteLabel": {
+    "message": "Site"
+  },
+  "originLabel": {
+    "message": "Origin"
+  },
+  "targetHeading": {
+    "message": "Target"
+  },
+  "machineLabel": {
+    "message": "Computer"
+  },
+  "machinePlaceholder": {
+    "message": "Select a computer"
+  },
+  "profileLabel": {
+    "message": "Browser profile"
+  },
+  "profilePlaceholder": {
+    "message": "Select a browser profile"
+  },
+  "profileRemoteStrict": {
+    "message": "Remote browser (strict)"
+  },
+  "profileRemotePrivateAllowed": {
+    "message": "Remote browser (private network allowed)"
+  },
+  "machineOption": {
+    "message": "$NAME$ ($STATE$)",
+    "placeholders": {
+      "name": {
+        "content": "$1"
+      },
+      "state": {
+        "content": "$2"
+      }
+    }
+  },
+  "onlineMachine": {
+    "message": "online"
+  },
+  "offlineMachine": {
+    "message": "offline"
+  },
+  "machinesEmpty": {
+    "message": "No computers are available on this Persona server."
+  },
+  "reviewButton": {
+    "message": "Grant site access and review"
+  },
+  "reviewingButton": {
+    "message": "Reading this site..."
+  },
+  "confirmHeading": {
+    "message": "Review before pushing"
+  },
+  "summarySite": {
+    "message": "Site: $SITE$",
+    "placeholders": {
+      "site": {
+        "content": "$1"
+      }
+    }
+  },
+  "summaryOrigin": {
+    "message": "Origin: $ORIGIN$",
+    "placeholders": {
+      "origin": {
+        "content": "$1"
+      }
+    }
+  },
+  "summaryTarget": {
+    "message": "Target: $MACHINE$ / $PROFILE$",
+    "placeholders": {
+      "machine": {
+        "content": "$1"
+      },
+      "profile": {
+        "content": "$2"
+      }
+    }
+  },
+  "summaryCookies": {
+    "message": "Cookies: $COUNT$",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "summaryLocalStorage": {
+    "message": "localStorage keys: $COUNT$",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "summarySkipped": {
+    "message": "Skipped cookies: $COUNT$",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "summaryNoValues": {
+    "message": "Only the site, origin, target and counts are shown. Cookie values, localStorage contents and tokens are never displayed."
+  },
+  "pushButton": {
+    "message": "Push to remote browser"
+  },
+  "pushingButton": {
+    "message": "Pushing..."
+  },
+  "discardButton": {
+    "message": "Discard"
+  },
+  "revokeButton": {
+    "message": "Revoke this site"
+  },
+  "revokingButton": {
+    "message": "Revoking..."
+  },
+  "pushSuccess": {
+    "message": "Pushed $COOKIES$ cookies and $KEYS$ localStorage keys to $MACHINE$ / $PROFILE$.",
+    "placeholders": {
+      "cookies": {
+        "content": "$1"
+      },
+      "keys": {
+        "content": "$2"
+      },
+      "machine": {
+        "content": "$3"
+      },
+      "profile": {
+        "content": "$4"
+      }
+    }
+  },
+  "revokeSuccess": {
+    "message": "Revoked $SITE$ with $ORIGINS$ cleared origins on $MACHINE$ / $PROFILE$.",
+    "placeholders": {
+      "site": {
+        "content": "$1"
+      },
+      "origins": {
+        "content": "$2"
+      },
+      "machine": {
+        "content": "$3"
+      },
+      "profile": {
+        "content": "$4"
+      }
+    }
+  },
+  "errorHubUrl": {
+    "message": "Enter a valid Persona server address starting with https:// or http://."
+  },
+  "errorAuth": {
+    "message": "Your Persona sign-in expired or was revoked. Sign out and connect again."
+  },
+  "errorForbidden": {
+    "message": "Only your own signed-in Persona app can sync browser sign-in state."
+  },
+  "errorCapabilityMissing": {
+    "message": "Persona on that computer does not support browser storage sync (remote_browser_storage_state_v1). Update Persona on that computer, then try again."
+  },
+  "errorRemoteCookiesUnsupported": {
+    "message": "Persona on that computer is too old to manage remote browser cookies. Update Persona on that computer, then try again."
+  },
+  "errorOffline": {
+    "message": "That computer is offline. Bring it online, then try again."
+  },
+  "errorQuota": {
+    "message": "This site exceeds the sync limits (8 MiB body, 20 origins, 500 localStorage entries and 1 MiB per origin, 20,000 cookies, 8,192 bytes per cookie). Nothing was sent."
+  },
+  "errorInvalidSite": {
+    "message": "This site cannot be synced. Open an HTTPS registrable site (or an explicit localhost, 127.0.0.1 or ::1 page) and try again."
+  },
+  "errorHttpsRequired": {
+    "message": "Open this site over HTTPS to sync sign-in state. HTTP origins are only accepted for localhost, 127.0.0.1 and ::1."
+  },
+  "errorUnsupportedScheme": {
+    "message": "This page is not an HTTP or HTTPS website, so there is nothing to sync."
+  },
+  "errorIpNotAllowed": {
+    "message": "IP address sites other than localhost, 127.0.0.1 and ::1 are not supported."
+  },
+  "errorPublicSuffix": {
+    "message": "This address is a public suffix, not a registrable site."
+  },
+  "errorInvalidHost": {
+    "message": "This site address is not valid for syncing."
+  },
+  "errorInvalidProfile": {
+    "message": "Choose a remote browser profile."
+  },
+  "errorInvalidRequest": {
+    "message": "The Persona server did not accept the request. Nothing was changed."
+  },
+  "errorNoData": {
+    "message": "This site has no cookies or localStorage entries to push."
+  },
+  "errorNotFound": {
+    "message": "The selected computer was not found, or this Persona server does not support site storage-state sync. Update the Persona server, then try again."
+  },
+  "errorHubPermissionDenied": {
+    "message": "Allow access to your Persona server address to connect, then try again."
+  },
+  "errorPermissionDenied": {
+    "message": "Site access was not granted. Click again and allow access to this site to read its cookies and localStorage."
+  },
+  "errorCookiesUnavailable": {
+    "message": "The browser did not allow reading cookies for this site. Allow site access and try again."
+  },
+  "errorLocalStorageUnavailable": {
+    "message": "The page did not allow reading its localStorage. Reload the page and try again."
+  },
+  "errorOriginMismatch": {
+    "message": "The page origin changed while reading it. Reload the page and try again."
+  },
+  "errorConflict": {
+    "message": "The remote browser refused the request. Make sure the computer is online and up to date, then try again."
+  },
+  "errorHubTooOld": {
+    "message": "This Persona server is too old for this step. Update the Persona server, then try again."
+  },
+  "errorNetwork": {
+    "message": "Could not reach the Persona server. Check the connection and try again."
+  },
+  "errorUnexpected": {
+    "message": "Something went wrong. Nothing was sent."
+  },
+  "errorSelectionRequired": {
+    "message": "Select a computer and a browser profile first."
+  }
+}

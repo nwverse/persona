@@ -70,7 +70,7 @@ PersonaCoreBytes persona_core_project_sort(const uint8_t *input, size_t length);
 // a refusal carries only a reason code and protocol key names. Pure function, no core handle or payload projection.
 PersonaCoreBytes persona_core_transport_frame(const uint8_t *input, size_t length);
 
-// The pure projections below share the sort contract: one UTF-8 JSON document in (except look_colors), one JSON document out, no
+// The pure projections below share the sort contract: UTF-8 JSON in (except look_colors and file_types), JSON out, no
 // core handle, and an empty buffer on any decode, projection or encode failure. The caller frees every returned
 // buffer with persona_core_bytes_free, including an empty one.
 
@@ -116,6 +116,11 @@ PersonaCoreBytes persona_core_project_card_actions(const uint8_t *input, size_t 
 PersonaCoreBytes persona_core_project_link_routing(const uint8_t *input, size_t length);
 // {tool_name?, command?} -> {key, values?: {what}}. An empty key is a successful result.
 PersonaCoreBytes persona_core_project_permission_title(const uint8_t *input, size_t length);
+// Off-thread replays only; no Android Release exports. {text} for eligible, unmarked user text
+// (<= 64 KiB UTF-8) returns the legacy notice or JSON null. An empty buffer means failure.
+PersonaCoreBytes persona_core_project_injected(const uint8_t *input, size_t length);
+// {state, now, event} -> {state, pill, card, toast}. Unix milliseconds, explicit null for no event.
+PersonaCoreBytes persona_core_project_star_prompt(const uint8_t *input, size_t length);
 
 // Display only, never model selection. JSON operation: display {id} -> {name,context},
 // same {picked,answered} -> boolean, compact {input} -> string (including ""). No Android Release export.
@@ -142,6 +147,24 @@ PersonaCoreBytes persona_core_project_navigation(const uint8_t *input, size_t le
 PersonaCoreBytes persona_core_project_usage_windows(const uint8_t *input, size_t length);
 // {kind,label?,display_name?} or {kinds}, with optional reader. JSON null is an unattributed usage row.
 PersonaCoreBytes persona_core_project_agent_names(const uint8_t *input, size_t length);
+// Off-thread host replays only. None of these three symbols ships in Android Release.
+// {operation: "budget" | "url" | "write" | "read", ...} -> limit, URL, message or {blocks, groups, rest}.
+PersonaCoreBytes persona_core_project_forward(const uint8_t *input, size_t length);
+// {at, now, calendar} -> relative form or local date. The caller supplies both RFC 3339 instants and the calendar.
+PersonaCoreBytes persona_core_project_time_rule(const uint8_t *input, size_t length);
+// {encoding: "go" | "sdk", json: string} -> bounded JSON bytes, not a quoted string. No changes to source bytes.
+PersonaCoreBytes persona_core_project_input_clip(const uint8_t *input, size_t length);
+// Off-thread host/debug replays, all excluded from Android Release.
+// One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
+// The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
+PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);
+// {enabled?, preference} -> resolution. For operation resolve_all or drift, use preferences -> {items}.
+PersonaCoreBytes persona_core_project_pref_scope(const uint8_t *input, size_t length);
+// {ext} -> JSON boolean; takes a lower-case extension including its dot, not a filename.
+PersonaCoreBytes persona_core_project_file_types_ext(const uint8_t *input, size_t length);
+// Borrow raw probe bytes (0..65536), not JSON -> JSON string "text/typescript", "video/mp2t" or "".
+// A non-null, zero-length probe is text. Null or oversized inputs return the empty failure buffer.
+PersonaCoreBytes persona_core_project_file_types(const uint8_t *head, size_t length);
 // Applies one question-answer operation (answer::Input) and returns the complete Transition JSON. An operation that
 // cannot produce a transition (invalid page, out-of-range option) returns an empty buffer.
 PersonaCoreBytes persona_core_project_answer(const uint8_t *input, size_t length);

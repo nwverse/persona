@@ -47,6 +47,17 @@ func WorktreeUnsupported(kind string) error {
 		host.ErrUnsupported)
 }
 
+// hostUnsupported marks a missing host capability while preserving the engine's
+// name, matching termhost.Unsupported without an upward dependency on agentexec.
+func hostUnsupported(h host.Host) error {
+	data, _ := json.Marshal(map[string]string{"reason": "engine_unsupported", "engine": h.Kind()})
+	return host.Mark(&rpc.Error{Code: "unsupported", Message: fmt.Sprintf("%v: %s cannot do this", host.ErrUnsupported, h.Kind()), Data: data}, host.ErrUnsupported)
+}
+
+// paneStreamPrefix prefixes a direct pane stream address ("pane:<pane_id>"),
+// matching scan.PanePrefix without an upward dependency on agentexec.
+const paneStreamPrefix = "pane:"
+
 // Repo is the repository a workspace is in.
 type Repo struct {
 	root, name, branch string
@@ -228,7 +239,7 @@ func (n *Service) CreateFixedWorktree(ctx context.Context, h host.Host, workspac
 	}
 	l, ok := h.(host.Launcher)
 	if !ok {
-		return proto.WorktreeCreateResult{}, n.host.Unsupported(h)
+		return proto.WorktreeCreateResult{}, hostUnsupported(h)
 	}
 	return n.createWorktreeOnce(ctx, in, true, func() (proto.WorktreeCreateResult, error) {
 		if err := RequireCommit(ctx, repo); err != nil {
@@ -333,8 +344,8 @@ func (n *Service) openedWorktree(ctx context.Context, h host.Host, repo Repo, cr
 	// git (herdr's, in its own environment) or worktreeByGit already wrote the home's spelling (worktree_links.go).
 	n.PortableWorktreeLinks(cmp.Or(created.Path, dest))
 	n.WorktreeLocalFiles(ctx, repo.root, cmp.Or(created.Path, dest))
-	if !checkoutOnly {
-		n.host.WorktreeOpened(ctx, h, created) // an Agent's worktree: its first shell is Persona's (finished_close.go)
+	if !checkoutOnly && n.worktrees != nil {
+		n.worktrees.WorktreeOpened(ctx, h, created) // an Agent's worktree: its first shell is Persona's (finished_close.go)
 		// the new workspace is in the layout the terminal page lists
 	}
 	res := proto.WorktreeCreateResult{WorkspaceID: proto.PaneWorkspaceID(created.SpaceID), TabID: proto.PaneTabID(created.SlotID), Path: dest, Branch: branch}
@@ -349,7 +360,7 @@ func (n *Service) openedWorktree(ctx context.Context, h host.Host, repo Repo, cr
 	}
 	if created.Pane.ID != "" {
 		res.Pane = created.Pane.String()
-		res.Terminal = n.host.PaneID(res.Pane)
+		res.Terminal = paneStreamPrefix + res.Pane
 	}
 	return res
 }
@@ -392,13 +403,15 @@ func (n *Service) WorktreeCreateAutomatic(ctx context.Context, h host.Host, work
 		n.PortableWorktreeLinks(created.Path)
 	}
 	n.WorktreeLocalFiles(ctx, repo.root, created.Path)
-	n.host.WorktreeOpened(ctx, h, created)
+	if n.worktrees != nil {
+		n.worktrees.WorktreeOpened(ctx, h, created)
+	}
 
 	res = proto.WorktreeCreateResult{WorkspaceID: proto.PaneWorkspaceID(created.SpaceID), TabID: proto.PaneTabID(created.SlotID), Path: created.Path,
 		Branch: created.Branch, ParentWorkspaceID: proto.PaneWorkspaceID(parent)}
 	if created.Pane.ID != "" {
 		res.Pane = created.Pane.String()
-		res.Terminal = n.host.PaneID(res.Pane)
+		res.Terminal = paneStreamPrefix + res.Pane
 	}
 	return res, nil
 }
@@ -409,7 +422,7 @@ func (n *Service) WorktreeCreateAutomatic(ctx context.Context, h host.Host, work
 func (n *Service) worktreeByGit(ctx context.Context, h host.Host, repo Repo, branch, dest string, open ...bool) (*host.Created, error) {
 	l, ok := h.(host.Launcher)
 	if !ok {
-		return nil, n.host.Unsupported(h)
+		return nil, hostUnsupported(h)
 	}
 	args := []string{"worktree", "add", "-b", branch, "--", dest}
 	if _, err := Git(ctx, repo.root, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); err == nil {

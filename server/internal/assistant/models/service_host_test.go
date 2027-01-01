@@ -164,7 +164,16 @@ func newComponentOn(tb testing.TB, f *serviceHost, st platform.Store) *Component
 	f.SetStore(st)
 	f.mux = http.NewServeMux()
 	f.prefs.Store(&settingsBook{})
-	c := New(f)
+	c := New(f, WithRuntimeConfig(
+		f.AssistantID,
+		f.Standalone,
+		nil,
+		func() (time.Duration, time.Duration, time.Duration) { return f.HistoryTimeout(), 0, 0 },
+		f.SecretRefs,
+		nil,
+		f.SavedLauncher,
+		f.AssistantDefaultLauncher,
+	))
 	liveComponents.add(c)
 	tb.Cleanup(func() {
 		waitGatewayRefreshes(c)

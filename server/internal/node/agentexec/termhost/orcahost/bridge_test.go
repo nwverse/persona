@@ -18,17 +18,27 @@ import (
 
 const orcaStartHubID = "0d000000-0000-4000-8000-00000000c0de"
 
-type startLocal struct{ BridgeLocal }
+type startLocal struct {
+	ChatBook
+	BridgeRuntime
+}
 
 func (startLocal) BotQuestions() []orcawire.BotQuestion    { return nil }
 func (startLocal) KeepBotQuestions([]orcawire.BotQuestion) {}
-func (startLocal) StartID(id string) string                { return id }
 func (startLocal) BotsChanged(map[string]proto.BotRef)     {}
-func (startLocal) StartPrefix() string                     { return "persona-" }
-func (startLocal) Images([]proto.Image) ([]string, error)  { return nil, nil }
+func (startLocal) StartID(id string) string                { return id }
 func (startLocal) NoteChat(e orcawire.BookEntry, _ time.Time) orcawire.BookEntry {
 	e.Persona = orcaStartHubID
 	return e
+}
+
+func startDeps() BridgeDeps {
+	l := startLocal{}
+	return NewBridgeDeps(l, l, nil)
+}
+
+func testBridgeDeps(book ChatBook, rt BridgeRuntime) BridgeDeps {
+	return NewBridgeDeps(book, rt, nil)
 }
 
 // On an Orca whose agent.launch has no chat surface, a start goes through agentSession.create, its envelope naming no
@@ -37,7 +47,7 @@ func TestOrcaBridgeStartCreatesOnAnOlderOrca(t *testing.T) {
 	fake := orcaisotest.NewChats(t).Fake
 	fake.SetStatus(map[string]any{"capabilities": orcaisotest.ControlsCaps})
 	fake.Handle("agentSession.create", func(map[string]any) any { return map[string]any{"ok": true, "value": map[string]any{}} })
-	bridge := NewBridge(&Runtime{MetaPath: fake.MetaPath}, nil, startLocal{}, t.Logf)
+	bridge := NewBridge(&Runtime{MetaPath: fake.MetaPath}, nil, startDeps(), t.Logf)
 	params, _ := json.Marshal(map[string]any{"cwd": "/w/app", "prompt": "Fix the flaky test", "launcher": "orca-claude",
 		"session_id": orcaStartHubID, "client_msg_id": "m-1"})
 	res, err := bridge.start(t.Context(), params)
@@ -86,7 +96,7 @@ func TestOrcaBridgeReadOvertakenDuringJournalRead(t *testing.T) {
 	fake := orcaisotest.NewChats(t).Fake
 	fake.SetStatus(map[string]any{"capabilities": []string{orcart.CapActivityMarks, orcart.CapAttentionAck}})
 	client := &orcart.Client{MetaPath: fake.MetaPath}
-	b := NewBridge(client, nil, startLocal{}, t.Logf)
+	b := NewBridge(client, nil, startDeps(), t.Logf)
 	_, snapshot, _, err := client.Worktrees(t.Context(), "")
 	if err != nil {
 		t.Fatal(err)
@@ -125,7 +135,7 @@ func TestOrcaBridgeWriteErrors(t *testing.T) {
 
 func TestOrcaBridgeWriteReplay(t *testing.T) {
 	// Sent again after all (a node that restarted, its log of sends gone): the same operation, which Orca replays.
-	bridge := NewBridge(nil, nil, nil, t.Logf)
+	bridge := NewBridge(nil, nil, BridgeDeps{}, t.Logf)
 	if a1, a2 := bridge.write(orcaisotest.ChatID, "k"), bridge.write(orcaisotest.ChatID, "k"); a1.OperationID != a2.OperationID {
 		t.Errorf("operation ids %s / %s", a1.OperationID, a2.OperationID)
 	}
@@ -158,10 +168,14 @@ func TestOrcaBridgeMissingLaunchSupport(t *testing.T) {
 
 type readLocal struct{ startLocal }
 
-func (readLocal) LauncherModelLimit() int        { return 20 }
 func (readLocal) PublishChats(map[string]string) {}
 func (readLocal) AppendClosed(rows []*orcawire.SessionRow, _ map[string]bool, _ map[string]string, _ map[string]bool, _ time.Time) []*orcawire.SessionRow {
 	return rows
+}
+
+func readDeps() BridgeDeps {
+	l := readLocal{}
+	return NewBridgeDeps(l, l, nil)
 }
 
 // An Orca chat can be read, then marked unread again without another turn or worktree snapshot.
@@ -186,7 +200,7 @@ func TestOrcaBridgeActivityReadBothWays(t *testing.T) {
 	}
 	list("done", end)
 	marks(1, end, nil)
-	b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, readLocal{}, t.Logf)
+	b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, readDeps(), t.Logf)
 	b.peer = rpc.New("test", io.Discard)
 	b.bots.at, b.botsPoll = time.Now(), time.Hour
 	poll := func(want string) proto.Session {

@@ -83,7 +83,7 @@ func (h *Host) front(ctx context.Context, paneKey string, prompt bool) (orcart.T
 	if err != nil {
 		return t, orcaInputErr(err)
 	}
-	procs, err := h.local.Processes(0)
+	procs, err := h.probes.Processes(0)
 	if err != nil {
 		return t, host.Mark(fmt.Errorf("orca: cannot tell what runs in %s: %w", paneKey, err), host.ErrNotDelivered)
 	}
@@ -174,7 +174,7 @@ func (h *Host) PinStartDialog(ctx context.Context, pane host.PaneRef, agent, res
 	if t.Handle != made.Handle || t.IncarnationID != made.IncarnationID || !t.Writable || !t.IsLocal() {
 		return nil, 0, ErrBoxUnfenced
 	}
-	procs, err := h.local.Processes(0)
+	procs, err := h.probes.Processes(0)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -224,7 +224,7 @@ func (h *Host) typeGate(ctx context.Context, pane host.PaneRef) (orcart.Terminal
 	if err == nil || !errors.Is(err, errNotInFront) {
 		return t, err
 	}
-	if h.local.TypingPane(ctx) == pane.String() && h.openedHere(t) {
+	if h.launch.TypingPane(ctx) == pane.String() && h.openedHere(t) {
 		return t, nil
 	}
 	if fg, ok := h.programInFront(ctx, pane.ID); ok && !host.ShellProgram(fg) {
@@ -343,7 +343,7 @@ func (h *Host) Prompt(ctx context.Context, pane host.PaneRef, text string) error
 	select {
 	case <-ctx.Done():
 		return fmt.Errorf("orca: the text was pasted into %s but not submitted: %v", pane.ID, ctx.Err())
-	case <-time.After(h.local.PasteGap(text)):
+	case <-time.After(h.launch.PasteGap(text)):
 	}
 	afterPaste := func(err error) error {
 		return fmt.Errorf("orca: the text was pasted into %s but not submitted: %v", pane.ID, err) // not marked: unknown
@@ -498,7 +498,7 @@ func (h *Host) GuardedClose(ctx context.Context, pane host.PaneRef, beforeClose 
 		delete(h.made, pane.ID)
 		h.clearFallbackLocked(pane.ID)
 		cancel := h.invalidateLookLocked()
-		h.local.ForgetOwner(pane.ID)
+		h.probes.ForgetOwner(pane.ID)
 		h.mu.Unlock()
 		if cancel != nil {
 			cancel()

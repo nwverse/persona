@@ -40,12 +40,17 @@ func (h *managedCacheTestHost) setStore(st platform.Store) {
 
 func (h *managedCacheTestHost) DeviceList(context.Context) []assistantwire.Device { return h.devices }
 func (h *managedCacheTestHost) DeviceLayer() DeviceLayer                          { return nil }
-func (h *managedCacheTestHost) GatewayPool(_ context.Context, launcher string) (GatewayQuotaPool, bool) {
-	p, ok := h.pools[launcher]
-	return p, ok
-}
 func (h *managedCacheTestHost) AdmissionLauncherGroups(context.Context) ([]LauncherGroup, bool) {
-	return h.groups, len(h.groups) > 0
+	out := append([]LauncherGroup(nil), h.groups...)
+	for launcher, pool := range h.pools {
+		p := pool
+		out = append(out, LauncherGroup{
+			Name:      launcher,
+			Launchers: []string{launcher},
+			QuotaPool: &p,
+		})
+	}
+	return out, len(out) > 0
 }
 func (h *managedCacheTestHost) Logf(string, ...any) {}
 

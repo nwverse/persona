@@ -97,7 +97,7 @@ func (c *Component) ChannelPaceKey(ctx context.Context, machine, launcher, scope
 		return assistantwire.ChannelPaceKey{}
 	}
 	if c.host != nil && launcher != "" {
-		pool, ok := c.host.GatewayPool(ctx, launcher)
+		pool, ok := c.GatewayPool(ctx, launcher)
 		var (
 			view        managedLaunchersView
 			haveView    bool

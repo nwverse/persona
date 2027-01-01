@@ -3,14 +3,13 @@
 
 #![forbid(unsafe_code)]
 
-use serde::de::{DeserializeOwned, IntoDeserializer};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 
 use crate::card_actions_wire::{
     PendingCard, PendingCardAction as Action, PendingCardActionKey as Key, PendingCardClass as Class,
 };
 use crate::ids_wire::ConversationID;
-use crate::projection_input::{Record, Time, word};
+use crate::projection_input::{Record, Time, optional_word, word};
 use crate::todo::ReviewState;
 
 #[derive(Debug, Deserialize)]
@@ -42,12 +41,6 @@ struct Facts {
     supervision: Option<Record<Supervision>>,
     direction_id: Option<ConversationID>,
     origin: Option<ConversationID>,
-}
-
-fn optional_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
-    Option::<String>::deserialize(d)?
-        .map(|s| T::deserialize(s.into_deserializer()))
-        .transpose()
 }
 
 #[derive(Debug, Deserialize)]

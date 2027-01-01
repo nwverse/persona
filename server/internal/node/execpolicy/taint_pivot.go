@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/breakerreg"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -1819,6 +1820,12 @@ func inlineEnvStaticKey(marker, rest string) (string, bool) {
 	} else {
 		rest = strings.TrimSpace(rest)
 	}
+	if chained, ok := strings.CutPrefix(rest, "?."); ok && marker == "process.env" {
+		// Optional chaining reads the same key: env?.KEY is env.KEY and env?.["KEY"] is env["KEY"].
+		if rest = strings.TrimSpace(chained); !strings.HasPrefix(rest, "[") {
+			rest = "." + rest
+		}
+	}
 	end := "]"
 	switch {
 	case marker == "process.env" && strings.HasPrefix(rest, "."):
@@ -1901,7 +1908,14 @@ func inlineCodeMentionsDotEnvFile(prog, lower string) bool {
 		switch ch := lower[i]; {
 		case ch == '"' || ch == '\'' || (ch == '`' && !isPy):
 			end := skipInlineQuote(lower, i, isPy)
-			if strings.Contains(lower[i:end], ".env") {
+			object, open := "", ""
+			switch {
+			case isJS && ch == '`':
+				object, open = "process.env", "${"
+			case isPy && (strings.HasSuffix(lower[:i], "f") || strings.HasSuffix(lower[:i], "fr")):
+				object, open = "os.environ", "{"
+			}
+			if inlineQuoteMentionsDotEnvFile(lower[i:end], object, open) {
 				return true
 			}
 			i = end
@@ -1909,7 +1923,7 @@ func inlineCodeMentionsDotEnvFile(prog, lower string) bool {
 		case isPy && strings.HasPrefix(lower[i:], "os.environ"):
 			i += len("os.environ")
 		case isJS && strings.HasPrefix(lower[i:], "process.env"):
-			i += len("process.env")
+			i = skipInlineEnvProperty(lower, i+len("process.env"))
 		case strings.HasPrefix(lower[i:], ".env"):
 			return true
 		default:
@@ -1917,6 +1931,44 @@ func inlineCodeMentionsDotEnvFile(prog, lower string) bool {
 		}
 	}
 	return false
+}
+
+// inlineQuoteMentionsDotEnvFile reports whether a string literal names a .env file. In a literal that interpolates
+// (open is its opening delimiter, empty for a plain literal), a leading environment object is code, not a file name;
+// inlineCodeAccessesSensitiveEnv still checks the key it reads.
+func inlineQuoteMentionsDotEnvFile(quoted, object, open string) bool {
+	for off := 0; ; {
+		idx := strings.Index(quoted[off:], ".env")
+		if idx < 0 {
+			return false
+		}
+		at := off + idx
+		start := -1
+		if open != "" {
+			start = strings.LastIndex(quoted[:at], open)
+		}
+		// A backslash or a doubled brace escapes the delimiter and leaves literal text.
+		if start < 1 || quoted[start-1] == '\\' || quoted[start-1] == '{' {
+			return true
+		}
+		expr := strings.TrimLeftFunc(quoted[start+len(open):], unicode.IsSpace)
+		lead := len(quoted) - len(expr)
+		if !strings.HasPrefix(expr, object) || lead+strings.Index(object, ".env") != at {
+			return true
+		}
+		off = skipInlineEnvProperty(quoted, lead+len(object))
+	}
+}
+
+// skipInlineEnvProperty returns the offset after a property read at i, so a key such as ENVIRONMENT is not taken for
+// a file extension. Like inlineEnvStaticKey, it allows spaces and newlines before the dot.
+func skipInlineEnvProperty(s string, i int) int {
+	property, ok := strings.CutPrefix(strings.TrimPrefix(strings.TrimLeftFunc(s[i:], unicode.IsSpace), "?"), ".")
+	if !ok {
+		return i
+	}
+	_, tail := inlineEnvIdentifier(property, true)
+	return len(s) - len(tail)
 }
 
 func inlineCodeTargetsExternal(code string) bool {
