@@ -36,9 +36,12 @@ type pagedKBServer struct {
 	hangPage      int // 1-based page index that blocks until release; 0 = none
 	peopleHang    bool
 	peopleEntries []wire.KBEntry
+	peopleTotal   int
 	recentEntries []wire.KBEntry
 	details       map[string]wire.KBDetail
 	dayMsgs       map[string][]wire.KBDayMessage
+	sentOrigin    string
+	dayCalls      map[string]int
 	convs         []map[string]any
 	convMsgs      map[string][]wire.AssistantMessage
 	convMsgPages  int
@@ -48,6 +51,7 @@ type pagedKBServer struct {
 	onPeopleList  func()
 	recentCalls   atomic.Int32
 	listPeopleCnt atomic.Int32
+	peopleGetCnt  atomic.Int32
 	convListCalls atomic.Int32
 	convMsgCalls  map[string]int
 	mu            sync.Mutex
@@ -155,6 +159,10 @@ func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
 						hangPage := srv.hangPage
 						pageDelay := srv.pageDelay
 						peopleEntries := slices.Clone(srv.peopleEntries)
+						peopleTotal := srv.peopleTotal
+						if peopleTotal == 0 {
+							peopleTotal = len(peopleEntries)
+						}
 						srv.mu.Unlock()
 						if onPeopleList != nil {
 							onPeopleList()
@@ -189,9 +197,9 @@ func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
 							if page == 1 {
 								items = peopleEntries
 							}
-							out.Result, _ = json.Marshal(wire.KBListResult{Items: items, NextOffset: next})
+							out.Result, _ = json.Marshal(wire.KBListResult{Items: items, Total: peopleTotal, NextOffset: next})
 						} else {
-							out.Result, _ = json.Marshal(wire.KBListResult{Items: peopleEntries})
+							out.Result, _ = json.Marshal(wire.KBListResult{Items: peopleEntries, Total: peopleTotal})
 						}
 					case "projects":
 						if srv.failProjects.Load() {
@@ -209,6 +217,9 @@ func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
 				case "kb.get":
 					var p wire.KBGetParams
 					_ = json.Unmarshal(f.Params, &p)
+					if p.Kind == "people" {
+						srv.peopleGetCnt.Add(1)
+					}
 					srv.mu.Lock()
 					d, ok := srv.details[p.Kind+"/"+p.ID]
 					srv.mu.Unlock()
@@ -221,9 +232,14 @@ func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
 					var p wire.KBDayParams
 					_ = json.Unmarshal(f.Params, &p)
 					srv.mu.Lock()
+					if srv.dayCalls == nil {
+						srv.dayCalls = map[string]int{}
+					}
+					srv.dayCalls[p.ID]++
 					ms := srv.dayMsgs[p.ID]
+					sentOrigin := srv.sentOrigin
 					srv.mu.Unlock()
-					out.Result, _ = json.Marshal(wire.KBDayResult{Day: p.Day, Messages: ms})
+					out.Result, _ = json.Marshal(wire.KBDayResult{Day: p.Day, SentOrigin: sentOrigin, Messages: ms})
 				case "assistant.conversations":
 					srv.convListCalls.Add(1)
 					srv.mu.Lock()
@@ -632,13 +648,14 @@ func TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch(t *testing.T) 
 
 	makeServer := func() *pagedKBServer {
 		return &pagedKBServer{
+			sentOrigin: "available",
 			convs: []map[string]any{
 				{"id": "spawn-keep", "title": "Supervisor Launch", "updated": dayStart.Add(2 * time.Hour), "origin": "spawned"},
 				{"id": "spawn-drop", "title": "Bot Heartbeat", "updated": dayStart.Add(2*time.Hour + time.Minute), "origin": "spawned"},
 			},
 			convMsgs: map[string][]wire.AssistantMessage{
 				"spawn-keep": {
-					{Seq: 1, At: dayStart.Add(2 * time.Hour), Role: wire.AssistantRoleUser, Text: "Approve launch window for Thursday."},
+					{Seq: 1, At: dayStart.Add(2 * time.Hour), Role: wire.AssistantRoleUser, Text: "Approve launch window for Thursday.", Origin: "human_direct"},
 					{Seq: 2, At: dayStart.Add(2*time.Hour + time.Minute), Role: wire.AssistantRoleAssistant, Text: "Launch window approved."},
 				},
 				"spawn-drop": {
@@ -675,6 +692,7 @@ func TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch(t *testing.T) 
 			Src:                         ss,
 			Collect:                     ss,
 			Hub:                         hh,
+			HubBuild:                    "test-build",
 			Model:                       cm,
 			Cfg:                         Defaults(),
 			Loc:                         time.UTC,
@@ -704,8 +722,7 @@ func TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch(t *testing.T) 
 	var baseS1SourcesRemoved bool
 	baseCur.DailyStageHook = func(stage string) {
 		if stage == DailyStageS1 {
-			_, err := os.Stat(filepath.Join(DailyCheckpointDir(baseDir, day), dailyStage1Sources))
-			baseS1SourcesRemoved = errors.Is(err, os.ErrNotExist)
+			baseS1SourcesRemoved = stage1SourceFilesRemoved(DailyCheckpointDir(baseDir, day))
 		}
 	}
 	if _, err := baseCur.RunDaily(context.Background(), day, false); err != nil {
@@ -772,8 +789,7 @@ func TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch(t *testing.T) 
 	c2.DailyStageHook = func(stage string) {
 		if stage == DailyStageS1 {
 			s1HookFired = true
-			_, err := os.Stat(ckptPath)
-			s1SourcesRemoved = errors.Is(err, os.ErrNotExist)
+			s1SourcesRemoved = stage1SourceFilesRemoved(filepath.Dir(ckptPath))
 			s1ConvListCnt = srv.convListCalls.Load()
 			s1TodoListCnt = todoListCnt.Load()
 			s1TodoDetCnt = todoDetCnt.Load()
@@ -804,9 +820,9 @@ func TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch(t *testing.T) 
 	if s1DropCalls != 0 {
 		t.Fatalf("expected 0 probe calls for excluded spawn-drop on retry, got %d", s1DropCalls)
 	}
-	if s1KeepCalls != 1 {
-		// 0 probe calls + 1 Day() read call for spawn-keep.
-		t.Fatalf("expected 1 total message call for spawn-keep (0 probe + 1 Day), got %d", s1KeepCalls)
+	if s1KeepCalls != 0 {
+		// The complete probe read is reused by Day without another Hub call.
+		t.Fatalf("expected 0 message calls for spawn-keep when its complete probe read is cached, got %d", s1KeepCalls)
 	}
 
 	retryUsers := collectDigestUsers(retryModel)
@@ -909,7 +925,7 @@ func TestStage1SourceCheckpointInvalidation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sc := cp.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset)
+			sc := cp.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset, "")
 			sc.save("assistant.conversations.probe", map[string]bool{"c1": true})
 
 			ckptPath := filepath.Join(cp.dir, dailyStage1Sources)
@@ -921,7 +937,7 @@ func TestStage1SourceCheckpointInvalidation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			sc2 := cp.openStage1Sources(tc.since, tc.until, tc.promptVer, tc.ruleset)
+			sc2 := cp.openStage1Sources(tc.since, tc.until, tc.promptVer, tc.ruleset, "")
 			var got map[string]bool
 			if sc2.load("assistant.conversations.probe", &got) {
 				t.Fatalf("expected checkpoint invalidated on %s, but load succeeded: %v", tc.name, got)
@@ -943,7 +959,7 @@ func TestStage1SourceCheckpointInvalidation(t *testing.T) {
 		if err := os.WriteFile(ckptPath, []byte("{corrupt json"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		sc := cp.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset)
+		sc := cp.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset, "")
 		var got map[string]bool
 		if sc.load("assistant.conversations.probe", &got) {
 			t.Fatalf("corrupt checkpoint must not load")
@@ -984,7 +1000,7 @@ func TestStage1SourceCheckpointInvalidation(t *testing.T) {
 		}
 		ctx := withDryRunContext(withStage1SourceCache(
 			withStage1ReadBudget(context.Background(), day, c.Stage1ReadTimeout),
-			cp.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset),
+			cp.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset, ""),
 		))
 		if _, _, _, err := c.unitsWithStatsAndRecordingResolutionsAllowingPastEnd(ctx, day, nil); err != nil {
 			t.Fatalf("dry-run read failed: %v", err)

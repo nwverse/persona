@@ -32,7 +32,9 @@ type recoveryCase struct {
 func modelCase(t *testing.T, id string, main, leader bool) *recoveryCase {
 	t.Helper()
 	rows := recordtest.New(map[string]recordtest.Row{id: {Launcher: "claude", Cwd: t.TempDir(), Model: "primary-model", IsMain: main, FollowsSetting: leader}})
-	return &recoveryCase{records: NewModelRecords(rows, func() {}), chains: NewRecoveries(), probe: func(context.Context, string, string) bool { return false }}
+	c := &recoveryCase{records: NewModelRecords(rows, func() {}), probe: func(context.Context, string, string) bool { return false }}
+	c.chains = c.owner.Recoveries()
+	return c
 }
 
 // Recreate a switch saved by a previous release.
@@ -82,11 +84,7 @@ func (c *recoveryCase) holdsTurn(p *Process, text string, kinds ...string) bool 
 	return held
 }
 func (c *recoveryCase) finish(p *Process, answered bool) {
-	r, save := c.chains.FinishModel(&c.owner, c.records, p, answered)
-	p.LeaveRecovery(r)
-	if save {
-		c.owner.RecordMark(c.records, p.ID())
-	}
+	(Seat{owner: &c.owner}).FinishRecovery(c.records, p, answered)
 }
 func (c *recoveryCase) kinds(t *testing.T, id, path string) []string {
 	t.Helper()

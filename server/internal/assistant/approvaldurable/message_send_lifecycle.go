@@ -14,6 +14,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -129,7 +130,7 @@ type logicalConversationReader interface {
 }
 
 type sentAsUserInteractionReader interface {
-	SentAsUsersForInteractions(ctx context.Context, ids []string, since time.Time) ([]db.SentAsUser, error)
+	SentAsUsersForInteractions(ctx context.Context, ids []string, since time.Time) ([]connectorwire.SentAsUser, error)
 }
 
 type logicalInteractionFinisher interface {
@@ -1599,7 +1600,7 @@ func (c *Component) lookupOutboundEventID(ctx context.Context, id string, row *d
 			}
 		}
 	}
-	sentStore, ok := c.host.Store().(sentAsUserInteractionReader)
+	sentStore, ok := c.sentStore().(sentAsUserInteractionReader)
 	if !ok {
 		return ""
 	}

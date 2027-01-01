@@ -32,11 +32,8 @@ func (n *Node) setSessionCategories(id string, cats *[]string, unknown bool) {
 		st.Value, st.Known = categoriesValue(*cats)
 	}
 	n.mu.Lock()
-	if n.assistantState.assistantCategories == nil {
-		n.assistantState.assistantCategories = map[string]agentexec.CategoriesState{}
-	}
-	n.assistantState.assistantCategories[id] = st
-	n.mu.Unlock()
+	defer n.mu.Unlock()
+	n.processes.SetSessionCategories(id, st)
 }
 
 // failClosedUnattestedSessionCategories marks conversation id's categories as unknown (PERSONA_CATEGORIES unset)
@@ -46,19 +43,14 @@ func (n *Node) failClosedUnattestedSessionCategories(id string) {
 		return
 	}
 	n.mu.Lock()
-	if n.assistantState.assistantCategories == nil {
-		n.assistantState.assistantCategories = map[string]agentexec.CategoriesState{}
-	}
-	if _, ok := n.assistantState.assistantCategories[id]; !ok {
-		n.assistantState.assistantCategories[id] = agentexec.CategoriesState{}
-	}
-	n.mu.Unlock()
+	defer n.mu.Unlock()
+	n.processes.FailClosedSessionCategories(id)
 }
 
 func (n *Node) processCategoriesLocked(cwd, session string) agentexec.CategoriesState {
 
 	if session != "" {
-		if st, ok := n.assistantState.assistantCategories[session]; ok {
+		if st, ok := n.processes.SessionCategories(session); ok {
 			return st
 		}
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/stoploss"
 )
 
 // SpareMaxAge is how long a process kept warm may be adopted, and is kept: what it loaded at its start (CLAUDE.md,
@@ -52,13 +53,31 @@ type Owner struct {
 	resident        atomic.Pointer[Resident]
 	recoveriesOnce  sync.Once
 	localRecoveries *Recoveries
+	warmOnce        sync.Once
+	localWarm       *WarmPool
+
+	connectionState
+	stops stoploss.NodeState
 }
+
+// StopLoss returns this connection's authoritative stop-loss gate and evaluator.
+func (o *Owner) StopLoss() *stoploss.NodeState { return &o.stops }
 
 // JoinResident binds the process-long handover owner before this connection starts serving.
 func (o *Owner) JoinResident(resident *Resident) { o.resident.Store(resident) }
 
 // Resident is the process-long handover owner, or nil for a standalone connection.
 func (o *Owner) Resident() *Resident { return o.resident.Load() }
+
+// WarmPool returns the resident-shared prompt cache pool, or this standalone
+// connection's single pool.
+func (o *Owner) WarmPool() *WarmPool {
+	if resident := o.Resident(); resident != nil {
+		return resident.warm
+	}
+	o.warmOnce.Do(func() { o.localWarm = NewWarmPool() })
+	return o.localWarm
+}
 
 // Recoveries returns the resident node's shared chains, or this generation's private table.
 // It does not take o.mu: detachment calls it while that lock is held.
@@ -211,31 +230,6 @@ func (o *Owner) Drain() map[string]*Process {
 	return active
 }
 
-// Take removes id's current process from the session index and from the provisional key it was registered under,
-// retires its runner and returns it. The caller holds the Node's mutex, so a check-then-remove sees the same tables.
-func (o *Owner) Take(id string) *Process {
-	p := o.Session(id)
-	if p == nil {
-		return nil
-	}
-	p.RetireRunner()
-	key := ""
-	if cx := p.Codex(); cx != nil {
-		key = cx.StartedWith().Key
-	}
-	o.Forget(id, key, p)
-	return p
-}
-
-// ReleaseIdle re-checks that p still has conversation id and asks p whether it may be let go now. A different process
-// under the id answers the zero release, whose LetGo is false. The Node's mutex is held by the caller.
-func (o *Owner) ReleaseIdle(id string, p *Process, now time.Time, subagent, held, skipped bool) IdleRelease {
-	if o.Session(id) != p {
-		return IdleRelease{}
-	}
-	return p.ReleaseIdle(now, subagent, held, skipped)
-}
-
 // TakeStaleSpare takes the warm spare when it has outlived SpareMaxAge; nil when there is none or it is still fresh.
 func (o *Owner) TakeStaleSpare(now time.Time) *Process {
 	o.mu.Lock()
@@ -376,18 +370,6 @@ func (o *Owner) TakeSpare() *Process {
 	p := o.spare
 	o.spare = nil
 	return p
-}
-
-// AdoptSpare gives the warm process its conversation. Whoever looks finds it before and after, and never in between.
-func (o *Owner) AdoptSpare() {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.spare == nil {
-		return
-	}
-	id, _ := ExitSnapshot(o.spare)
-	o.registerLocked(id, "", o.spare)
-	o.spare = nil
 }
 
 func identityOf(p *Process, key string) (agentexec.ProcessIdentity, bool) {
@@ -534,4 +516,23 @@ func (o *Owner) UpdateSet() ([]Ref, string) {
 	slices.Sort(keys)
 	slices.SortFunc(out, func(a, b Ref) int { return strings.Compare(fmt.Sprintf("%p", a.p), fmt.Sprintf("%p", b.p)) })
 	return out, doctor.UpdateDigest(keys)
+}
+
+// ResolveKey turns the key a Codex conversation's MCP server was started with into its session id (the
+// thread id, known only after thread/start). Anything else is returned as it is.
+func (o *Owner) ResolveKey(id string) string {
+	if !strings.HasPrefix(id, "proc-") {
+		return id
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if p := o.byKey[id]; p != nil {
+		if p.Codex() != nil && p.Codex().StartedWith().VisitorID != "" {
+			return string(p.Codex().StartedWith().VisitorID)
+		}
+		if named, _ := ExitSnapshot(p); named != "" {
+			return named
+		}
+	}
+	return id
 }

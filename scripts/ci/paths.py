@@ -373,7 +373,7 @@ _BASE_FILTERS = {
     "apple": ["apple/**", "native/app-core/**", "schema/**", "spec/**", "scripts/app/sim-boot.sh", "scripts/i18n/**", "scripts/ci/apple*", "scripts/test/isolation-lint*", "scripts/test/isolation-lint/**", "scripts/test/apple_isolation_baseline.json", "scripts/test/test_apple_no_callkit.py", "scripts/release/check_no_callkit.py", ".github/workflows/apple-test.yml"],
     "core": ["native/app-core/**", "spec/fixtures/continuity/**", "spec/fixtures/sync-driver/**", "android/core/rustcore/src/main/kotlin/**", "apple/Packages/PersonaCore/**", "harmony/entry/src/main/ets/core/rustcore/**", "harmony/entry/src/main/ets/core/PersonaCore.ts",
                    "harmony/entry/src/main/cpp/types/libpersona_core/**", "harmony/tests/rustcore-*.test.mjs", "harmony/tests/core-host/**",
-                   "scripts/ci/core.sh", ".github/workflows/core-test.yml"],
+                   "scripts/ci/core.sh", "scripts/ci/trim-cargo-cache.py", ".github/workflows/core-test.yml"],
     "runtimes": ["integrations/**", "sdk/ts/**", "schema/**", "spec/**", "scripts/ci/runtimes.sh", "scripts/ci/opencode-contract.mjs", "scripts/ci/node-test-shard-hook.mjs", ".github/workflows/runtimes-test.yml"],
     # The lane builds and loads the web client, drives the synthetic hub and compiles the shared bridge type. The hub
     # loads every module of mock_domains.DOMAINS as it starts.

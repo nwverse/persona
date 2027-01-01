@@ -144,7 +144,11 @@ func (n *Node) turnOwner(ctx context.Context, id string, route proto.SessionRout
 	const method = "session.interrupt"
 	none := agentexec.Binding{}
 	assistantTarget := func() (agentexec.Interrupter, agentexec.Binding, error) {
-		return n.resolveAssistant(ctx, id, n.assistantInput(hubAt))
+		target, err := n.processes.Bind(id, n.assistantInput(hubAt))
+		if err != nil {
+			return nil, none, err
+		}
+		return target, target.Binding(), nil
 	}
 	if n.codexServes(id, route, hasRoute) {
 		return n.codexPool, agentexec.SessionBinding(id), nil

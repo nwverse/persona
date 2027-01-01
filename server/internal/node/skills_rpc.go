@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
@@ -79,7 +81,7 @@ func (n *Node) fillSkillBranch(ctx context.Context, in localext.SkillRequest, f 
 		// discovery; inspection is read-only and never syncs.
 		f.PreparedDirectory = n.preparations.Prepared(in.Cwd)
 		if localext.ShouldSyncRuntimeSkills(in.ReadOnly, f.PreparedDirectory) {
-			n.assistantRuntimeSkills(in.Cwd)
+			nodeassistant.AssistantRuntimeSkills(runtimeSkillDeps{n}, in.Cwd)
 		}
 		return in, f, nil
 	}

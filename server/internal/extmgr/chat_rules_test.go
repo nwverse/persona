@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -163,7 +163,7 @@ const (
 )
 
 // githubRowOf is the ledger row a gated GitHub write makes.
-func githubRowOf(action, args string) db.SentAsUser {
+func githubRowOf(action, args string) connectorwire.SentAsUser {
 	return sentRow(connector.Sent{At: time.Now(), Connector: "github", Action: action, Args: json.RawMessage(args), Text: "ok",
 		Through: connector.LetThrough{Kind: connector.ThroughCard}}, nil)
 }
@@ -269,7 +269,7 @@ func TestChatRuleOfTheLedgersRows(t *testing.T) {
 		Match: map[string]any{"repo": "example-org/example-repo", "number": float64(12)}}
 	for _, c := range []struct {
 		name string
-		row  db.SentAsUser
+		row  connectorwire.SentAsUser
 		rule *connector.Rule
 		code string
 	}{
@@ -278,8 +278,8 @@ func TestChatRuleOfTheLedgersRows(t *testing.T) {
 		{"a review", githubRowOf("github_review", chatReview), nil, connector.NoChatReview},
 		{"mail", sentRow(connector.Sent{Connector: "mail", Action: "mail_send", Args: json.RawMessage(`{"to":[{"email":"a@example.com"}],"subject":"hi"}`)}, nil), nil, connector.NoChatMail},
 		{"another connector's write", sentRow(connector.Sent{Connector: "example", Action: "example_send", Args: json.RawMessage(`{"chat":"u1","text":"hi"}`)}, nil), nil, connector.NoChatUnknown},
-		{"an extension's own record", db.SentAsUser{Connector: "example", Action: sentRecordAction, Target: json.RawMessage(`{"chat":"u1"}`)}, nil, connector.NoChatRecorded},
-		{"an extension's record under Lark's id", db.SentAsUser{Connector: "lark", Action: sentRecordAction, Target: json.RawMessage(`{"conversation":"oc_1"}`)}, nil, connector.NoChatRecorded},
+		{"an extension's own record", connectorwire.SentAsUser{Connector: "example", Action: sentRecordAction, Target: json.RawMessage(`{"chat":"u1"}`)}, nil, connector.NoChatRecorded},
+		{"an extension's record under Lark's id", connectorwire.SentAsUser{Connector: "lark", Action: sentRecordAction, Target: json.RawMessage(`{"conversation":"oc_1"}`)}, nil, connector.NoChatRecorded},
 	} {
 		got, err := h.chatRuleOfRow(c.row)
 		var no *connector.NoChatRuleError
@@ -300,8 +300,8 @@ func TestChatRuleOfALarkRowThatNamesNoLarkGateCommand(t *testing.T) {
 	h := newTestManager(t)
 	withLarkGates(t, h, chatLarkCommand)
 	const action = "POST /conversations/oc_1/messages"
-	gated := func(target string) db.SentAsUser {
-		return db.SentAsUser{Connector: connector.Lark, Action: action, Target: json.RawMessage(target)}
+	gated := func(target string) connectorwire.SentAsUser {
+		return connectorwire.SentAsUser{Connector: connector.Lark, Action: action, Target: json.RawMessage(target)}
 	}
 	// What the reason says: the row says no command (data that cannot be read), or says one that is not the gate's.
 	const saysNone, notTheGates = "does not say which command", "which is not the Lark gate's"
@@ -328,7 +328,7 @@ func TestChatRuleOfALarkRowThatNamesNoLarkGateCommand(t *testing.T) {
 		if !errors.As(err, &no) || no.Code != connector.NoChatCommand || !strings.Contains(no.Reason, c.reason) {
 			t.Errorf("%s: %v, want a refusal with reason %s saying %q", name, err, connector.NoChatCommand, c.reason)
 		}
-		if st := h.chatRuleStates(ctx, []db.SentAsUser{row})[0]; st.Can || st.Reason != connector.NoChatCommand {
+		if st := h.chatRuleStates(ctx, []connectorwire.SentAsUser{row})[0]; st.Can || st.Reason != connector.NoChatCommand {
 			t.Errorf("%s: the ledger page says %+v", name, st)
 		}
 	}
@@ -338,19 +338,19 @@ func TestChatRuleOfALarkRowThatNamesNoLarkGateCommand(t *testing.T) {
 	}
 	// The check comes first: a reply or an image row that names no command says so, before it says what it is.
 	for _, action := range []string{"POST /messages/om_1/replies", "POST /conversations/oc_1/reactions"} {
-		if _, err := h.chatRuleOfRow(db.SentAsUser{Connector: connector.Lark, Action: action, Target: json.RawMessage(`{}`)}); !errors.As(err, new(*connector.NoChatRuleError)) ||
+		if _, err := h.chatRuleOfRow(connectorwire.SentAsUser{Connector: connector.Lark, Action: action, Target: json.RawMessage(`{}`)}); !errors.As(err, new(*connector.NoChatRuleError)) ||
 			err.(*connector.NoChatRuleError).Code != connector.NoChatCommand {
 			t.Errorf("%s with no command: %v", action, err)
 		}
 	}
 	// What is no gated call keeps its own reason, command or not.
 	for name, c := range map[string]struct {
-		row  db.SentAsUser
+		row  connectorwire.SentAsUser
 		code string
 	}{
-		"an extension's own record": {db.SentAsUser{Connector: connector.Lark, Action: sentRecordAction, Target: json.RawMessage(`{}`)}, connector.NoChatRecorded},
-		"a name that is no call":    {db.SentAsUser{Connector: connector.Lark, Action: "lark_send", Target: json.RawMessage(`{}`)}, connector.NoChatRoute},
-		"a method in lower case":    {db.SentAsUser{Connector: connector.Lark, Action: "post /conversations/oc_1/messages", Target: json.RawMessage(`{}`)}, connector.NoChatRoute},
+		"an extension's own record": {connectorwire.SentAsUser{Connector: connector.Lark, Action: sentRecordAction, Target: json.RawMessage(`{}`)}, connector.NoChatRecorded},
+		"a name that is no call":    {connectorwire.SentAsUser{Connector: connector.Lark, Action: "lark_send", Target: json.RawMessage(`{}`)}, connector.NoChatRoute},
+		"a method in lower case":    {connectorwire.SentAsUser{Connector: connector.Lark, Action: "post /conversations/oc_1/messages", Target: json.RawMessage(`{}`)}, connector.NoChatRoute},
 	} {
 		if _, err := h.chatRuleOfRow(c.row); !errors.As(err, new(*connector.NoChatRuleError)) || err.(*connector.NoChatRuleError).Code != c.code {
 			t.Errorf("%s: %v, want reason %s", name, err, c.code)
@@ -497,8 +497,8 @@ func TestServedLarkRulesKeepTheHandWrittenOnesFirst(t *testing.T) {
 		t.Fatalf("with no user rule: %+v", served().Rules)
 	}
 
-	larkRow := func(conv string) db.SentAsUser {
-		return db.SentAsUser{Connector: "lark", Action: "POST /conversations/" + conv + "/messages", Target: json.RawMessage(`{"command":"` + chatLarkCommand + `","conversation":"` + conv + `"}`)}
+	larkRow := func(conv string) connectorwire.SentAsUser {
+		return connectorwire.SentAsUser{Connector: "lark", Action: "POST /conversations/" + conv + "/messages", Target: json.RawMessage(`{"command":"` + chatLarkCommand + `","conversation":"` + conv + `"}`)}
 	}
 	for _, conv := range []string{"oc_1", "oc_3"} {
 		if _, _, err := h.addChatRule(ctx, larkRow(conv)); err != nil {
@@ -783,7 +783,7 @@ func TestChatRuleOfEveryRouteTheLedgerKnows(t *testing.T) {
 	h := newTestManager(t)
 	withLarkGates(t, h, chatLarkCommand)
 	for _, route := range nodeCreationRoutes {
-		row := db.SentAsUser{Connector: connector.Lark, Action: "POST /conversations/oc_1/" + route, Target: json.RawMessage(`{"command":"` + chatLarkCommand + `","conversation":"oc_1"}`)}
+		row := connectorwire.SentAsUser{Connector: connector.Lark, Action: "POST /conversations/oc_1/" + route, Target: json.RawMessage(`{"command":"` + chatLarkCommand + `","conversation":"oc_1"}`)}
 		if got, err := h.chatRuleOfRow(row); err != nil || got.ID() != "lark:oc_1" {
 			t.Errorf("%s: %+v, %v", route, got, err)
 		}

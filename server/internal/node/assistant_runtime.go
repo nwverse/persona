@@ -457,7 +457,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 	_, guided, supervision := n.preparations.OpeningReferences(cwd)
 	resolvedPolicy := runtimeextras.RuntimeMainPolicy(main && isAgy && supportsPolicy, cmp.Or(supervision, guided), role, policy)
 	if !noOwnerData {
-		n.assistantRuntimeSkillsForSend(cwd) // before the opening record lists them
+		nodeassistant.AssistantRuntimeSkillsForSend(runtimeSkillDeps{n}, cwd) // before the opening record lists them
 	}
 	effFixed, policy, role, roleKnown, style, customPrompt, prevFixed, prevPolicy, nextOpening := nodeassistant.ResolveRuntimeOpening(
 		startedNew, st.Opening(), noOwnerData, cwd, h.Agent() != "claude", resolvedPolicy, role, roleKnown, style, customPrompt, st.SupervisionInstructions())
@@ -891,7 +891,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 		// The new native session has none of the conversation: this input carries the full context and the
 		// compaction recovery, as the first input after a compaction does.
 		n.logf("assistant %s: the runtime starts a new session for its changed supervision policy: the message carries the full context", short(id))
-		n.contextCompacted(id)
+		n.processes.ContextCompacted(n.recoveryRecords(), newUUID, id)
 	}
 	live, commit := "", func() {}
 	if !command {
@@ -1065,7 +1065,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 		// The runtime started a new session although the node expected none (its record of the policy differed): the
 		// next input carries everything again, so nothing the model needs stays lost.
 		n.logf("assistant %s: the runtime reported a new session the node did not expect: the next message carries the full context", short(id))
-		n.contextCompacted(id)
+		n.processes.ContextCompacted(n.recoveryRecords(), newUUID, id)
 	}
 	if sent := turn.Mode; err == nil && !isGuest && sent != "" && !n.enforceRuntimeDispatchReadonly(h, n.readonlySessionIDs(h, id)...) {
 		n.setRuntimeModeAck(id, h, cmp.Or(said.PermissionMode, sent)) // the mode the runtime took this turn in (#25843)
@@ -1159,28 +1159,10 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 // nil: this send cannot tell, left out), queued_durable, duplicate (a repeat answered with its first send's receipt:
 // nothing new went in), and the permission_mode a runtime may have degraded to.
 func (n *Node) assistantSendResult(id string, queued *sessionexec.QueueReceipt) map[string]any {
-	res := map[string]any{"session_id": id}
-	if queued != nil {
-		res["queued"] = queued.Queued()
-		if queued.Durable() {
-			res["queued_durable"] = true
-		}
-		if queued.Replayed() {
-			res["duplicate"] = true
-		}
+	if id == "" {
+		return nodeassistant.SendReceipt(id, queued, false, "", false)
 	}
-	if id != "" {
-		if n.codexAssistantTitle(id) != nil {
-			res["codex_title"] = true
-		}
-		if m := n.assistantModeOf(id); m != "" {
-			res["permission_mode"] = m
-		}
-		if runtimeowner.SessionID(id) && n.guests(nil).Tools(id) != nil {
-			res["guest_runtime"] = true
-		}
-	}
-	return res
+	return nodeassistant.SendReceipt(id, queued, n.codexAssistantTitle(id) != nil, n.assistantModeOf(id), runtimeowner.SessionID(id) && n.guests(nil).Tools(id) != nil)
 }
 
 // assistantModeOf is the permission mode the conversation was last set to (session.modes, or a message's),
@@ -1338,38 +1320,6 @@ func (n *Node) runtimeInstructionsWithTools(cwd, memDir string, memoryTools bool
 	return nodeassistant.RuntimeInstructionsWithTools(gateCatalogDeps{n}, cwd, memDir, memoryTools, nodeassistant.OneMemory(cwd) && n.primaryMemoryWriter(context.Background()))
 }
 
-// assistantRuntimeSkillsForSend refreshes skills only while this process still has the prepare's connector state.
-// After a restart, disk state can prove only the instruction fallback; running a full sync then would treat forgotten
-// connectors as signed out and remove their skills before the manager's next prepare.
-func (n *Node) assistantRuntimeSkillsForSend(cwd string) {
-	nodeassistant.AssistantRuntimeSkillsForSend(runtimeSkillDeps{n}, cwd)
-}
-
-// assistantRuntimeSkills puts the assistant's skills where agent runtimes look for a project's (<cwd>/.agents/skills),
-// beside Claude's (.claude/skills, assistantLarkEnv).
-func (n *Node) assistantRuntimeSkills(cwd string) {
-	nodeassistant.AssistantRuntimeSkills(runtimeSkillDeps{n}, cwd)
-}
-
-// gateTool is the command gate offering the runtime tool name, nil when none does.
-func (n *Node) gateTool(name string) *proto.CommandGate {
-	return nodeassistant.GateTool(gateCatalogDeps{n}, name)
-}
-
-// gateTools are the runtime tools of the command gates whose skill is on this machine (the user's skills, or already
-// in the assistant's directory).
-func (n *Node) gateTools() []proto.Tool {
-	return nodeassistant.GateTools(gateCatalogDeps{n})
-}
-
-// assistantGateTool runs a gated command for an assistant conversation on a runtime: the gate decides first, as for a
-// Bash call of Claude's or a local assistant_environment runtime's (larkCheckOutcome: reads go, writes are confirmed on
-// the phone with editable text for eligible proxy-authenticated send/reply calls, the configured rules deny), then the
-// skill's script runs here with the gate's credentials in its environment only.
-func (n *Node) assistantGateTool(ctx context.Context, g *proto.CommandGate, session string, raw json.RawMessage) proto.ToolResult {
-	return nodeassistant.AssistantGateTool(ctx, gateExecDeps{gateCatalogDeps: gateCatalogDeps{n}}, g, session, raw)
-}
-
 func fileExists(p string) bool {
 	return runtimeextras.FileExists(p, nil)
 }
@@ -1377,7 +1327,7 @@ func transcriptFileExistsIn(p string, pass *listFS) bool {
 	return runtimeextras.FileExists(p, pass.pathPresence)
 }
 
-// runtimeSkillDeps adapts the node's prepared skill state and skills mutex to
+// runtimeSkillDeps adapts the node's prepared skill state to
 // nodeassistant.RuntimeSkillDeps.
 type runtimeSkillDeps struct{ n *Node }
 
@@ -1386,14 +1336,11 @@ func (d runtimeSkillDeps) InstructionPrepared(cwd string) bool {
 	return d.n.assistantInstructionDirectoryPrepared(cwd)
 }
 func (d runtimeSkillDeps) SyncSkillDir(cwd, target string) {
-	d.n.preparations.SyncRuntime(cwd, target, &d.n.assistantState.assistantSkillsMu, d.n.logger)
+	d.n.preparations.SyncRuntime(cwd, target, d.n.logger)
 }
-func (d runtimeSkillDeps) WithSkills(fn func()) {
-	d.n.assistantState.assistantSkillsMu.Lock()
-	defer d.n.assistantState.assistantSkillsMu.Unlock()
-	fn()
+func (d runtimeSkillDeps) RestoreInstructions(cwd string) {
+	d.n.preparations.RestoreInstructions(cwd, d.n.logger)
 }
-func (d runtimeSkillDeps) Logf(format string, args ...any) { d.n.logger.Printf(format, args...) }
 
 // gateCatalogDeps adapts the node's Lark config and skill-script lookup to
 // nodeassistant.GateCatalogDeps.

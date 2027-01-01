@@ -130,6 +130,18 @@ export function hostPromptCache(input) {
   return project(12, 'prompt_cache', input);
 }
 
+export function hostSessionInfo(input) {
+  return project(12, 'session_info', input);
+}
+
+export function hostProviderImportLink(input) {
+  return project(12, 'provider_import_link', input);
+}
+
+export function hostInboxSources(input) {
+  return project(12, 'inbox_sources', input);
+}
+
 export function hostDueGroups(input) {
   return project(12, 'due_groups', input);
 }

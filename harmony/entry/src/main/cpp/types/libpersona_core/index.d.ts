@@ -50,6 +50,9 @@ export interface PersonaCoreNative {
   coreProjectGraphLayout(input: string): string;
   coreProjectMinutesWait(input: string): string;
   coreProjectPromptCache(input: string): string;
+  coreProjectSessionInfo(input: string): string;
+  coreProjectProviderImportLink(input: string): string;
+  coreProjectInboxSources(input: string): string;
   coreProjectDueGroups(input: string): string;
   coreProjectAttentionDecay(input: string): string;
   coreProjectScreenInput(input: string): string;
