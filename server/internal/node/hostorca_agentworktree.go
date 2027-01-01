@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -56,7 +57,7 @@ func (n *Node) orcaAgentWorktreeAdd(ctx context.Context, o *orcaHost, repo local
 		}
 		n.localWorkspace().PortableWorktreeLinks(created.Path)
 		n.localWorkspace().WorktreeLocalFiles(ctx, repo.Root(), created.Path)
-		n.markWorktreeShell(withAgentWorktree(ctx, true), o, created)
+		n.reclaimer().MarkWorktreeShell(reclaim.WithAgentWorktree(ctx, true), o, created)
 		_ = n.refreshHosts(ctx, o) // the new worktree is a workspace the start finds
 		return proto.WorktreeAdded{Path: created.Path, Branch: created.Branch, Root: repo.Root(), WorkspaceID: proto.PaneWorkspaceID(created.SpaceID)}, true, nil
 	}

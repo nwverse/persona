@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -361,11 +362,11 @@ func TestHerdrCoreOldCoreHasNoTerminalStream(t *testing.T) {
 // another machine's.
 func TestHerdrCoreEventsKickARefresh(t *testing.T) {
 	n, _, hc, _ := hcNode(t)
-	sig := newWatcherSignals()
-	n.hostSig = map[string]*watcherSignals{host.HerdrCore: sig}
+	n.eng.watchers = termherdr.NewWatchers(host.HerdrCore)
+	sig, _ := n.watcherSignal(host.HerdrCore)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go n.watchHost(ctx, n.hosts.Get(host.HerdrCore).(host.Watcher), sig)
+	go termherdr.RunHostWatch(ctx, n.hosts.Get(host.HerdrCore).(host.Watcher), sig)
 	select {
 	case <-hc.subbed:
 	case <-time.After(3 * time.Second):

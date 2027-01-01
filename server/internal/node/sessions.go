@@ -736,7 +736,8 @@ func (n *Node) pollAgents(ctx context.Context) {
 			if backoff.Skip(h.Kind(), now, kicked[h.Kind()]) {
 				continue
 			}
-			if n.hostDue(h.Kind(), last[h.Kind()], kicked[h.Kind()]) {
+			sig, _ := n.watcherSignal(h.Kind())
+			if termherdr.Due(n.hosts, &n.panes, sig, h.Kind(), last[h.Kind()], kicked[h.Kind()]) {
 				due = append(due, h)
 			}
 		}

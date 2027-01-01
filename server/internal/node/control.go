@@ -623,7 +623,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 			dir, known := n.launcherClaudeDir(ctx, launcher)
 			return n.claudeConfigPathForDir(dir), known && dir != ""
 		})
-	spec := claudeLaunch{Source: execution.Source, Launcher: launcher, ConfigDir: execution.ConfigDir, Settings: settings, Hooks: hooks, Model: modelArg, Effort: effort, Managed: managedRestart,
+	spec := termherdr.Launch{Source: execution.Source, Launcher: launcher, ConfigDir: execution.ConfigDir, Settings: settings, Hooks: hooks, Model: modelArg, Effort: effort, Managed: managedRestart,
 		Plugins: n.claudeLoadsPlugins(ctx) && !visitor, Visitor: visitor, TaskInstructionFile: instructionFile, Cwd: cwd, MCPPolicy: mcpPolicy}
 	// A managed Space task runs in a sibling isolation directory: authorize its Space data root and exclude the
 	// Space assistant instructions and control tree. Ordinary cwds return unchanged.
@@ -1004,8 +1004,6 @@ func (n *Node) tabLabels(ctx context.Context, launch host.Launcher, ws string) m
 	return taken
 }
 
-func tabLabel(name string, taken map[string]bool) string { return nodekit.TabLabel(name, taken) }
-
 // workspaceFor reuses the workspace named after the project directory (the user keeps one workspace per project).
 func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd string) (string, error) {
 	if _, ok := launch.(*termherdr.CoreHost); ok {
@@ -1015,11 +1013,11 @@ func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd strin
 	}
 	var startErr error
 	if _, ok := launch.(*herdrHost); ok {
-		startErr = n.ensureHerdr(ctx, "start or resume a session") // herdrstart.go
+		startErr = n.ensureHerdr(ctx, "start or resume a session")
 	}
 	wss, err := launch.Spaces(ctx)
 	if _, orca := launch.(*orcaHost); orca && err != nil && orcahost.Unreachable(err) {
-		return "", orcaMissing(err) // Orca's words, not herdr's (orcaengine.go)
+		return "", orcaMissing(err) // Orca's words, not herdr's (termhost/orca/errors.go)
 	}
 	if err != nil {
 		// Nothing was started or typed: say so, and what to do, instead of herdr's own words (the app showed
@@ -1030,12 +1028,12 @@ func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd strin
 			name, kind = proto.EngineNames[k], k // a start that named its host
 		}
 		reason := engineUnavailable
-		if startErr != nil && !errors.Is(startErr, errHerdrNotInstalled) {
+		if startErr != nil && !errors.Is(startErr, termherdr.ErrNotInstalled) {
 			reason = engineStartFailed
 		}
 		detail := name + ": " + err.Error()
 		if _, ok := launch.(*herdrHost); ok {
-			detail = herdrMissingDetail(err, startErr)
+			detail = termherdr.MissingDetail(err, startErr)
 		}
 		data := map[string]any{"detail": detail, "engine": kind, "reason": reason}
 		key, args := "rpc-errors.engine_"+reason, i18n.Args{"engine": name}

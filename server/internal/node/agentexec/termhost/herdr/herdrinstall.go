@@ -1,4 +1,4 @@
-package node
+package herdr
 
 import (
 	"context"
@@ -9,11 +9,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
-	herdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // The node installs a pinned herdr release into ~/.local/bin (no sudo) on request or at start when hub.json machines[].herdr_autoinstall is on (#2847).
-// Download/checksum/install mechanics are in node/agentexec/termhost; this file keeps release config, the single-flight Installer binding and start-after-install orchestration.
+// Download/checksum/install mechanics are in node/agentexec/termhost; Server owns the release, installation and subsequent start.
 // A slow download runs in the background; Start waits herdrInstallWait then reports errHerdrInstalling while the install finishes and starts herdr itself.
 
 // herdrRelease is the pinned release: version, per-target binary URL and sha256 digests (from release assets); tests replace it.
@@ -51,12 +50,9 @@ var herdrInstallDir = func() (string, error) {
 // errHerdrInstalling: "Start" waited and the download still runs; the node starts herdr when it finishes.
 var errHerdrInstalling = errors.New("正在安装 herdr " + herdrRelease.Version + "（从 GitHub 下载），装好后会自动启动，稍等一会儿再看")
 
-// herdrInstaller is the single-flight install state machine (termhost/herdr/installer.go); the node keeps release config and install/start callbacks.
-type herdrInstaller = herdr.Installer
-
 // herdrInstalling says whether an install runs now and why the last one failed ("" when it did not): herdr.server.status.
-func (n *Node) herdrInstalling() (bool, string) {
-	running, err := n.hinstall.Status()
+func (n *Server) herdrInstalling() (bool, string) {
+	running, err := n.installer.Status()
 	msg := ""
 	if err != nil {
 		msg = err.Error()
@@ -65,9 +61,9 @@ func (n *Node) herdrInstalling() (bool, string) {
 }
 
 // startOrInstallHerdr is startHerdr; when herdr is absent and install is allowed, install it then start it.
-func (n *Node) startOrInstallHerdr(ctx context.Context, h *herdrHost, why string, install bool) error {
+func (n *Server) startOrInstallHerdr(ctx context.Context, h classicServer, why string, install bool) error {
 	err := n.startHerdr(ctx, h, why)
-	if !install || !errors.Is(err, errHerdrNotInstalled) {
+	if !install || !errors.Is(err, ErrNotInstalled) {
 		return err
 	}
 	if err := n.installHerdrFor(ctx, h); err != nil {
@@ -77,15 +73,15 @@ func (n *Node) startOrInstallHerdr(ctx context.Context, h *herdrHost, why string
 }
 
 // installHerdrFor installs unless present, waiting at most herdrInstallWait (errHerdrInstalling if still running); the install continues in the background and starts h's server when done.
-func (n *Node) installHerdrFor(ctx context.Context, h *herdrHost) error {
-	if findHerdr(ctx, h.Client().Bin) != "" {
+func (n *Server) installHerdrFor(ctx context.Context, h classicServer) error {
+	if Find(ctx, h.Client().Bin) != "" {
 		return nil
 	}
 	started := time.Now()
-	err := n.hinstall.Ensure(ctx, herdrInstallWait, func(jobCtx context.Context) error {
+	err := n.installer.Ensure(ctx, herdrInstallWait, func(jobCtx context.Context) error {
 		n.logf("herdr: not installed, installing herdr %s", herdrRelease.Version)
 		path, err := installHerdr(jobCtx)
-		if err == nil && findHerdr(jobCtx, h.Client().Bin) == "" {
+		if err == nil && Find(jobCtx, h.Client().Bin) == "" {
 			err = fmt.Errorf("装好了 %s，可这台电脑上的 Persona 还是找不到 herdr 命令", path)
 		}
 		if err != nil {
@@ -100,14 +96,11 @@ func (n *Node) installHerdrFor(ctx context.Context, h *herdrHost) error {
 			n.logf("herdr: installed but not started: %v", err)
 		}
 	})
-	if errors.Is(err, herdr.ErrInstalling) {
+	if errors.Is(err, ErrInstalling) {
 		return errHerdrInstalling
 	}
 	return err
 }
-
-// herdrTarget/installHerdr delegate to the execution-domain mechanics; these wrappers supply node release config and test seams.
-func herdrTarget(goos, goarch string) (string, bool) { return termhost.HerdrTarget(goos, goarch) }
 
 func installHerdr(ctx context.Context) (string, error) {
 	return termhost.InstallHerdr(ctx, herdrRelease.Version, herdrRelease.SHA256, herdrRelease.URL,

@@ -1,6 +1,7 @@
 package classic
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -425,4 +426,17 @@ const SessionLabelSep = " · "
 func (s *Sessions) candidateLocked(info herdr.SessionInfo) bool {
 	return !info.Default && info.Running && info.Name != "" && !s.blocked[info.Name] &&
 		!herdr.IsOwnSession(info.Name) && (info.Socket == "" || !sameSocket(info.Socket, s.Own.Socket))
+}
+
+// PaneShellName returns the original program, including a login shell's argv0.
+func (h *Host) PaneShellName(ctx context.Context, pane host.PaneRef) string {
+	t, err := h.Target(ctx, pane.ID)
+	if err != nil {
+		return ""
+	}
+	p, err := t.Client().PaneShell(ctx, t.PaneID())
+	if err != nil {
+		return ""
+	}
+	return cmp.Or(p.Argv0, p.Name)
 }

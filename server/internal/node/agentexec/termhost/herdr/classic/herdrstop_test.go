@@ -1,9 +1,9 @@
-//go:build !node_shard || node_host
-
-package node
+package classic
 
 import (
 	"testing"
+
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // A stdio node stops, as it ends, the herdr server it started itself when nothing is open in it (#10114); a server
@@ -23,16 +23,16 @@ func TestStopUnusedHerdr(t *testing.T) {
 			f := newFakeHerdr(t)
 			f.reply("pane.list", map[string]any{"panes": tc.panes})
 			f.reply("server.stop", map[string]any{"type": "ok"})
-			n, _ := testNode(t)
+			var server termherdr.Starter
 			if tc.started {
-				n.hstart.SetStartedSocket(f.sock)
+				server.SetStartedSocket(f.sock)
 			}
-			n.StopUnusedHerdr(t.Context())
+			server.StopUnused(t.Context(), t.Logf)
 			if got := len(f.trace("server.stop")); (got == 1) != tc.stop {
 				t.Fatalf("server.stop calls = %d, want stop %v (trace %q)", got, tc.stop, f.trace())
 			}
-			if tc.stop && n.hstart.StartedSocket() != "" {
-				t.Errorf("still recorded as started: %q", n.hstart.StartedSocket())
+			if tc.stop && server.StartedSocket() != "" {
+				t.Errorf("still recorded as started: %q", server.StartedSocket())
 			}
 		})
 	}
@@ -40,10 +40,10 @@ func TestStopUnusedHerdr(t *testing.T) {
 
 // A server that does not answer is left alone.
 func TestStopUnusedHerdrLeavesSilentServer(t *testing.T) {
-	n, _ := testNode(t)
-	n.hstart.SetStartedSocket("/tmp/persona-no-such-herdr.sock")
-	n.StopUnusedHerdr(t.Context())
-	if n.hstart.StartedSocket() == "" {
+	var server termherdr.Starter
+	server.SetStartedSocket("/tmp/persona-no-such-herdr.sock")
+	server.StopUnused(t.Context(), t.Logf)
+	if server.StartedSocket() == "" {
 		t.Fatal("forgot a server it could not check")
 	}
 }

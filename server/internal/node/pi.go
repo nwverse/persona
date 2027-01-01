@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -85,16 +86,16 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 	var created *host.Created
 	if ws == "" { // a start's tab, as newTab's (startenv.go)
 		if created, err = createStartSpaceWithDir(ctx, launch, n.dir, cwd, filepath.Base(cwd)); err == nil && created.SlotID != "" {
-			_ = renameSlot(ctx, launch, created.SlotID, tabLabel("", nil))
+			_ = renameSlot(ctx, launch, created.SlotID, scan.TabLabel("", nil))
 		}
 	} else {
-		created, err = createStartSlotWithDir(ctx, launch, n.dir, ws, cwd, tabLabel("", n.tabLabels(ctx, launch, ws)))
+		created, err = createStartSlotWithDir(ctx, launch, n.dir, ws, cwd, scan.TabLabel("", n.tabLabels(ctx, launch, ws)))
 	}
 	if err != nil {
-		return nil, hostFailure(ctx, "terminal_open_failed", err)
+		return nil, scan.HostFailure(ctx, "terminal_open_failed", err)
 	}
 	pane := created.Pane.String()
-	n.forgetPane(pane) // a new tab, as newTab's: no older session's binding of its id stays
+	n.bindings().Forget(pane) // a new tab, as newTab's: no older session's binding of its id stays
 	if err := n.settleShell(ctx, pane); err != nil {
 		return nil, n.startTabFailed(ctx, launch, created, ws, id, err)
 	}
