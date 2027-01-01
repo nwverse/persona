@@ -120,7 +120,8 @@ func (m *roundHandover) transfer(t rapid.TB, race bool) {
 		}
 	}
 	stopped := s.HandOver()
-	taken, failed := next.TakeOver()
+	taken := next.TakeOver()
+	failed := next.owner.TakeCarried()
 	if result != nil && <-result {
 		if m.chain != nil {
 			t.Fatal("settlement displaced a recovery")

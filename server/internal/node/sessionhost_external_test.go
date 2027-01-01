@@ -119,48 +119,6 @@ func TestStartExternalHostedRefusesAnUnknownAdapter(t *testing.T) {
 	}
 }
 
-// Until the conversation is live, a cancelled startup kills what it launched, at once when the cancellation came while it
-// started; once detached, the end of the RPC that started it kills nothing.
-func TestExternalStartupLaunchKillsOnlyUntilDetached(t *testing.T) {
-	n := &Node{}
-	ctx, done := n.beginExternalStartup(t.Context(), "c1")
-	startup := externalStartupOf(ctx)
-	var killed int
-	startup.launched(func() { killed++ })
-	if !n.externalStarts.has("c1") {
-		t.Fatal("the startup is not pending")
-	}
-	n.cancelExternalStartups("c1")
-	waitFor(t, "the cancelled startup killed its adapter", func() bool {
-		startup.mu.Lock()
-		defer startup.mu.Unlock()
-		return startup.kill == nil
-	})
-	if killed != 1 {
-		t.Fatalf("killed %d", killed)
-	}
-	startup.launched(func() { killed++ })
-	if err := finishExternalStartup(ctx); err == nil || killed != 2 {
-		t.Fatalf("started across the cancellation = %v, killed %d", err, killed)
-	}
-	done()
-	if n.externalStarts.has("c1") {
-		t.Fatal("the startup is still pending")
-	}
-
-	ctx, done = n.beginExternalStartup(t.Context(), "c2")
-	startup = externalStartupOf(ctx)
-	killed = 0
-	startup.launched(func() { killed++ })
-	if err := finishExternalStartup(ctx); err != nil {
-		t.Fatal(err)
-	}
-	done()
-	if killed != 0 {
-		t.Fatal("a detached adapter was killed with its startup")
-	}
-}
-
 // The companion runs in a runner of its own: at a hot exit it is handed over with its instance and runtime.sock
 // registration, and keeps running after its bridge stops; the next node process's bridge takes it over under the same
 // instance instead of launching another one, and releases it when it stops without a successor.

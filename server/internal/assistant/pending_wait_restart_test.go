@@ -33,7 +33,7 @@ func testScheduledUsageLimitRetryRestoredAfterRestart(t *testing.T, st Store) {
 	t.Helper()
 	n := newFakeHub().withMachine()
 	first := newServiceOn(t, n, st)
-	first.runRetry = time.Hour
+	first.schedule().SchedState().RunRetry = time.Hour
 	first.schedule().SchedState().LimitWait = func(time.Time, time.Time) time.Duration { return 0 } // already overdue
 
 	// Hold the old watcher after its original wait but before it can claim or send the retry. This models losing the
@@ -102,7 +102,7 @@ func testScheduledUsageLimitRetryRestoredAfterRestart(t *testing.T, st Store) {
 	runCtx, stop := context.WithCancel(context.Background())
 	t.Cleanup(stop)
 	second := newServiceOn(t, n, st)
-	second.runRetry = time.Hour
+	second.schedule().SchedState().RunRetry = time.Hour
 	go second.Run(runCtx)
 
 	select {
@@ -120,7 +120,7 @@ func testScheduledUsageLimitRetryRestoredAfterRestart(t *testing.T, st Store) {
 
 	// Constructing another manager from the same database must not restore an already claimed retry a second time.
 	third := newServiceOn(t, n, st)
-	third.runRetry = time.Hour
+	third.schedule().SchedState().RunRetry = time.Hour
 	go third.Run(runCtx)
 	select {
 	case got := <-sent:

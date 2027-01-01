@@ -151,6 +151,7 @@ func newPagedStateHarness(t *testing.T, taskID string, store platform.Store) (*C
 	c, baseHost, base := newTransientHarness(t, taskID, t.Context())
 	host := &pagedStateTestHost{transientTestHost: baseHost, storeOverride: store}
 	c.host = host
+	c.lastTurnFn = host.LastTurnItems
 	return c, host, base
 }
 

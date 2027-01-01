@@ -71,6 +71,8 @@ SIGNATURES = {
     "coreProjectCountsViews": [("input", "string")],
     "coreProjectTokenCount": [("input", "string")],
     "coreProjectToolNames": [("input", "string")],
+    "coreProjectReplyLanguage": [("input", "string")],
+    "coreProjectLookColors": [("rgba", "Uint8Array")],
     "coreProjectAnswer": [("input", "string")],
     "coreDisplayAnswer": [("label", "string")],
     "coreProjectStreamChunks": [("input", "string")],

@@ -61,7 +61,8 @@ func TestExternalInventoryCapabilityIsDynamicAndReadOnly(t *testing.T) {
 	if slices.Contains(nodeproto.Announced, nodeproto.ExternalLauncherInventory) || slices.Contains(nodeproto.Required, nodeproto.ExternalLauncherInventory) {
 		t.Fatal("an optional local registration became a default or required capability")
 	}
-	for _, node := range []*Node{{}, {handsOn: newResidentShare().kept}} {
+	resident := joinTestResident(&Node{}, newResidentShare())
+	for _, node := range []*Node{{}, resident} {
 		if slices.Contains(node.capabilities(), nodeproto.ExternalLauncherInventory) {
 			t.Fatal("a node without a trusted registration advertised external inventory")
 		}

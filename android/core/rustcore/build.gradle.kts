@@ -113,7 +113,6 @@ tasks.withType<Test>().configureEach {
         jvmArgumentProviders.add(FileContentProperty("persona.core.library", files(buildHostCore.flatMap { it.library })))
     }
     if (name == "test") {
-        // Exercise conversion failures and the non-null failure sentinel under checked JNI.
         jvmArgs("-Xcheck:jni")
         inputs.file(coreWorkspace.file("tests/entries_manifest.json"))
             .withPropertyName("entriesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
@@ -147,6 +146,8 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("linkRoutingPermissionTitleManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/tool_names_manifest.json"))
             .withPropertyName("toolNamesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/reply_language_look_colors_manifest.json"))
+            .withPropertyName("replyLanguageLookColorsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/injected_star_prompt_manifest.json"))
             .withPropertyName("injectedStarPromptManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         filter {

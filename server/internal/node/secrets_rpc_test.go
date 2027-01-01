@@ -58,7 +58,8 @@ func TestSecretEnvOnlyFromAResidentNode(t *testing.T) {
 	if _, err := single.handle(context.Background(), proto.MethodSecretStage, json.RawMessage(`{"check":true}`)); err == nil || !strings.Contains(err.Error(), "resident") {
 		t.Fatalf("one connection's node took a hand-off: %v", err)
 	}
-	if caps := (&Node{handsOn: newResidentShare().kept}).capabilities(); !slices.Contains(caps, nodeproto.SecretEnv) {
+	resident := joinTestResident(&Node{}, newResidentShare())
+	if caps := resident.capabilities(); !slices.Contains(caps, nodeproto.SecretEnv) {
 		t.Fatalf("a resident node: %v", caps)
 	}
 }
