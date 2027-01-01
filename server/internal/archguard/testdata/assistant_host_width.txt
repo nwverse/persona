@@ -15,7 +15,7 @@
 # interface that is gone. Nothing raises them, and nothing but a reviewed change adds a line.
 schedule              36   # embeds platform.Base, platform.Routes, platform.SessionLookup, platform.Request
 models                25   # embeds platform.Base, platform.Routes, platform.SessionLookup, platform.Request
-views                 29   # embeds platform.Base, platform.Routes, platform.SessionLookup
+views                 18   # embeds platform.Base, platform.Routes, platform.SessionLookup
 knowledge             12   # embeds platform.Base
 topics                26   # embeds platform.Base, platform.Routes
 webpublishadapt       15   # embeds nothing
