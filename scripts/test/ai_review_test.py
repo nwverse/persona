@@ -59,6 +59,7 @@ class FakeGitHubClient:
         threads: list[dict] | None = None,
         reviews: list[dict] | None = None,
         latest_pr: dict | None = None,
+        merge_base_sha: str | None = None,
     ):
         self.repo = "example/repo"
         self.owner = "example"
@@ -66,6 +67,7 @@ class FakeGitHubClient:
         self.token = "ghs_fake_installation_token_secret_value"
         self._pr = pr
         self._latest_pr = latest_pr
+        self._merge_base_sha = merge_base_sha
         self._diff = diff_text
         self.comments = list(comments or [])
         self.threads = list(threads or [])
@@ -77,6 +79,7 @@ class FakeGitHubClient:
         self.created_reviews: list[tuple[int, dict]] = []
         self.dismissed_reviews: list[tuple[int, int, str]] = []
         self.resolved_threads: list[tuple[str, str | None]] = []
+        self.merge_base_queries: list[tuple[str, str]] = []
         self._get_pr_calls = 0
 
     def get_pull_request(self, pr_number: int) -> dict:
@@ -84,6 +87,10 @@ class FakeGitHubClient:
         if self._get_pr_calls >= 2 and self._latest_pr is not None:
             return self._latest_pr
         return self._pr
+
+    def get_merge_base(self, base_sha: str, head_sha: str) -> str:
+        self.merge_base_queries.append((base_sha, head_sha))
+        return self._merge_base_sha or base_sha
 
     def get_pull_request_diff(self, pr_number: int) -> str:
         return self._diff
@@ -392,6 +399,60 @@ class DiffParsingAndAnchoringTests(unittest.TestCase):
             },
         )
 
+        # Real top-level a/ and b/ directories must be preserved; diff prefixes stripped only as fallback.
+        ab_diff = (
+            "diff --git a/a/config.py b/a/config.py\n"
+            "--- a/a/config.py\n"
+            "+++ b/a/config.py\n"
+            "@@ -1,1 +1,2 @@\n"
+            " x = 1\n"
+            "+y = 2\n"
+            "diff --git a/b/utils.py b/b/utils.py\n"
+            "--- a/b/utils.py\n"
+            "+++ b/b/utils.py\n"
+            "@@ -1,1 +1,2 @@\n"
+            " u = 1\n"
+            "+v = 2\n"
+        )
+        ab_added, ab_hunk = ai_review.parse_unified_diff_lines(ab_diff)
+        self.assertEqual(ab_added, {"a/config.py": {2}, "b/utils.py": {2}})
+        self.assertEqual(ai_review.normalize_rel_path("/workspace/repo/a/config.py"), "a/config.py")
+        self.assertEqual(ai_review.normalize_rel_path("./b/utils.py"), "b/utils.py")
+
+        finding_real_a = ai_review.NormalizedFinding(
+            fingerprint="real-a",
+            fp_hash="77777777777777777771",
+            title="[P1] Bug in a/config.py",
+            body="Body",
+            severity="P1",
+            priority=1,
+            confidence_score=0.9,
+            path="a/config.py",
+            start_line=2,
+            end_line=2,
+        )
+        self.assertEqual(
+            ai_review.anchor_finding_to_diff(finding_real_a, ab_added, ab_hunk),
+            {"path": "a/config.py", "line": 2, "side": "RIGHT"},
+        )
+        # Model-emitted git diff prefix "b/server/app.py" still resolves via fallback when not a real root dir.
+        finding_prefixed = ai_review.NormalizedFinding(
+            fingerprint="prefixed",
+            fp_hash="77777777777777777772",
+            title="[P1] Prefixed path",
+            body="Body",
+            severity="P1",
+            priority=1,
+            confidence_score=0.9,
+            path="b/server/app.py",
+            start_line=12,
+            end_line=12,
+        )
+        self.assertEqual(
+            ai_review.anchor_finding_to_diff(finding_prefixed, added_lines, hunk_right),
+            {"path": "server/app.py", "line": 12, "side": "RIGHT"},
+        )
+
 
 class JsonExtractionAndNormalizationTests(unittest.TestCase):
     def test_extract_json_handles_strict_fenced_and_wrapped_prose(self):
@@ -572,6 +633,30 @@ class CheckRunAndAnnotationTests(unittest.TestCase):
             for i in range(65)
         )
         self.assertEqual(len(ai_review.build_check_annotations(many_findings)), 50)
+
+        # Oversized model line range is clamped to the validated diff anchor for Check Runs annotations.
+        oversized = (
+            ai_review.NormalizedFinding(
+                fingerprint="huge-ann",
+                fp_hash="88888888888888888888",
+                title="[P1] Oversized range",
+                body="Body",
+                severity="P1",
+                priority=1,
+                confidence_score=0.9,
+                path="b/server/app.py",
+                start_line=1,
+                end_line=10**9,
+            ),
+        )
+        clamped = ai_review.build_check_annotations(
+            oversized,
+            added_lines={"server/app.py": {12, 13}},
+            hunk_right_lines={"server/app.py": {11, 12, 13, 14}},
+        )
+        self.assertEqual(len(clamped), 1)
+        self.assertEqual(clamped[0]["path"], "server/app.py")
+        self.assertEqual((clamped[0]["start_line"], clamped[0]["end_line"]), (12, 13))
 
 
 class ThreadDedupAndResolveTests(unittest.TestCase):
@@ -764,17 +849,26 @@ class EndToEndDriverFlowTests(unittest.TestCase):
                 "overall_confidence_score": 0.9,
             }
         )
-        gh = FakeGitHubClient(pr=make_pr(private=True))
+        merge_base_sha = "d" * 40
+        gh = FakeGitHubClient(pr=make_pr(private=True), merge_base_sha=merge_base_sha)
         ark = FakeArkClient(agent_json)
+        captured_bundle_args: list[tuple] = []
+
+        def fake_bundle_builder(repo, base, head, token, *, merge_base_sha=None):
+            captured_bundle_args.append((repo, base, head, merge_base_sha))
+            return b"BUNDLE_BYTES"
+
         outcome = ai_review.run_review(
             make_config(pr_number=42),
             gh_factory=lambda *a, **kw: gh,
             ark_factory=lambda *a, **kw: ark,
-            bundle_builder=lambda repo, base, head, token: b"BUNDLE_BYTES",
+            bundle_builder=fake_bundle_builder,
         )
         self.assertEqual(outcome["status"], "completed")
         self.assertEqual(outcome["conclusion"], "action_required")
         self.assertEqual(outcome["review_event"], "REQUEST_CHANGES")
+        self.assertEqual(gh.merge_base_queries, [("a" * 40, "b" * 40)])
+        self.assertEqual(captured_bundle_args, [("example/repo", "a" * 40, "b" * 40, merge_base_sha)])
         self.assertEqual(len(ark.uploaded_files), 1)
         self.assertEqual(ark.uploaded_files[0][2], "agent")
         self.assertEqual(ark.deleted_files, ["file-1"])
@@ -783,11 +877,12 @@ class EndToEndDriverFlowTests(unittest.TestCase):
         self.assertEqual(session["vault_ids"], [])
         self.assertEqual(session["resources"][0]["type"], "file")
         self.assertEqual(session["resources"][0]["file_id"], "file-1")
-        # Prompt must not contain GitHub installation token.
+        # Prompt must not contain GitHub installation token, and uses refs/review/target-base for guides.
         _, prompt_text, use_byok = ark.sent_messages[0]
         self.assertTrue(use_byok)
         self.assertNotIn(gh.token, prompt_text)
         self.assertIn("/mnt/session/uploads/", prompt_text)
+        self.assertIn("git show refs/review/target-base:REVIEW.md", prompt_text)
 
     def test_select_agent_routing_and_fallback(self):
         self.assertEqual(ai_review.select_agent(4, "byok", "ds"), ("ds", False))
@@ -1114,40 +1209,60 @@ class GitHubAppJwtAndSecurityTests(unittest.TestCase):
             # Build >55 commits to simulate a deep private repository history.
             for idx in range(56):
                 (origin / "app.txt").write_text(f"v{idx}\n", encoding="utf-8")
-                run_git(origin, "add", "app.txt")
+                (origin / "REVIEW.md").write_text("guide-v1\n", encoding="utf-8")
+                run_git(origin, "add", "app.txt", "REVIEW.md")
                 run_git(origin, "commit", "-q", "-m", f"commit {idx}")
-            base_sha = run_git(origin, "rev-parse", "HEAD")
+            merge_base_sha = run_git(origin, "rev-parse", "HEAD")
 
+            # Branch PR from merge_base_sha.
+            run_git(origin, "checkout", "-q", "-b", "pr-branch")
             (origin / "app.txt").write_text("v55\nadded-in-pr\n", encoding="utf-8")
             run_git(origin, "add", "app.txt")
             run_git(origin, "commit", "-q", "-m", "pr change")
             head_sha = run_git(origin, "rev-parse", "HEAD")
 
-            bundle_bytes = ai_review.build_private_repo_bundle(
-                "example/private-repo",
-                base_sha,
-                head_sha,
-                "ghs_unused",
-                remote_url=origin.as_uri(),
-            )
-            bundle_file.write_bytes(bundle_bytes)
+            # Advance main independently AFTER merge_base_sha (updating an unrelated file and REVIEW.md).
+            run_git(origin, "checkout", "-q", "main")
+            (origin / "unrelated_main.txt").write_text("main-advanced\n", encoding="utf-8")
+            (origin / "REVIEW.md").write_text("guide-v2-on-main\n", encoding="utf-8")
+            run_git(origin, "add", "unrelated_main.txt", "REVIEW.md")
+            run_git(origin, "commit", "-q", "-m", "advance main")
+            base_sha = run_git(origin, "rev-parse", "HEAD")
 
-            # Unpack into a brand-new empty repo using the exact commands given to the MA sandbox.
-            consumer.mkdir()
-            run_git(consumer, "init", "-q")
-            run_git(
-                consumer,
-                "fetch",
-                "-q",
-                str(bundle_file),
-                "refs/review/base:refs/review/base",
-                "refs/review/head:refs/review/head",
-            )
-            run_git(consumer, "checkout", "-q", "--detach", "refs/review/head")
-            diff_out = run_git(consumer, "diff", "refs/review/base...refs/review/head")
-            self.assertIn("+added-in-pr", diff_out)
-            base_content = run_git(consumer, "show", "refs/review/base:app.txt")
-            self.assertEqual(base_content, "v55")
+            # Verify both explicit merge_base_sha (Compare API path) and local fallback (merge_base_sha=None).
+            for supplied_mb in (merge_base_sha, None):
+                bundle_bytes = ai_review.build_private_repo_bundle(
+                    "example/private-repo",
+                    base_sha,
+                    head_sha,
+                    "ghs_unused",
+                    merge_base_sha=supplied_mb,
+                    remote_url=origin.as_uri(),
+                )
+                bundle_file.write_bytes(bundle_bytes)
+
+                # Unpack into a brand-new empty repo using the exact commands given to the MA sandbox.
+                if consumer.exists():
+                    shutil.rmtree(consumer)
+                consumer.mkdir()
+                run_git(consumer, "init", "-q")
+                run_git(
+                    consumer,
+                    "fetch",
+                    "-q",
+                    str(bundle_file),
+                    "refs/review/base:refs/review/base",
+                    "refs/review/head:refs/review/head",
+                    "refs/review/target-base:refs/review/target-base",
+                )
+                run_git(consumer, "checkout", "-q", "--detach", "refs/review/head")
+                diff_out = run_git(consumer, "diff", "refs/review/base..refs/review/head")
+                self.assertIn("+added-in-pr", diff_out)
+                # Advancing main must NOT leak unrelated_main.txt reversals into the PR diff.
+                self.assertNotIn("unrelated_main.txt", diff_out)
+                # Trusted review guides on refs/review/target-base reflect the latest main tip.
+                self.assertEqual(run_git(consumer, "show", "refs/review/target-base:REVIEW.md"), "guide-v2-on-main")
+                self.assertEqual(run_git(consumer, "show", "refs/review/base:app.txt"), "v55")
 
 
 if __name__ == "__main__":

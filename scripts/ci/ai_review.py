@@ -347,6 +347,16 @@ class GitHubAppClient:
     def get_pull_request(self, pr_number: int) -> dict[str, Any]:
         return self.rest("GET", f"repos/{self.repo}/pulls/{pr_number}")
 
+    def get_merge_base(self, base_sha: str, head_sha: str, *, pr_number: int | None = None) -> str:
+        """Resolve the actual merge-base SHA between base_sha and head_sha via GitHub Compare API."""
+        data = self.rest("GET", f"repos/{self.repo}/compare/{base_sha}...{head_sha}")
+        merge_base = str(((data.get("merge_base_commit") or {}).get("sha")) or "")
+        if not SHA_RE.match(merge_base):
+            raise ReviewError(
+                f"GitHub compare {base_sha[:12]}...{head_sha[:12]} did not return a valid merge_base_commit SHA"
+            )
+        return merge_base
+
     def get_pull_request_diff(self, pr_number: int) -> str:
         return str(
             self.rest(
@@ -869,10 +879,23 @@ def parse_unified_diff_right_lines(diff_text: str) -> dict[str, set[int]]:
 
 def normalize_rel_path(path: str) -> str:
     cleaned = path.strip().replace("\\", "/")
-    for prefix in ("/workspace/repo/", "/workspace/", "/mnt/session/uploads/", "./", "a/", "b/"):
+    # Strip only sandbox checkout prefixes and leading "./"; preserve real top-level a/ and b/
+    # repository directories (diff prefixes are stripped only as a fallback in resolve_diff_path).
+    for prefix in ("/workspace/repo/", "/workspace/", "/mnt/session/uploads/", "./"):
         if cleaned.startswith(prefix):
             cleaned = cleaned[len(prefix):]
     return cleaned.lstrip("/")
+
+
+def resolve_diff_path(path: str, known_paths: dict[str, set[int]]) -> str | None:
+    """Resolve a finding path against parsed diff keys, stripping a/ or b/ only as a fallback."""
+    if not path:
+        return None
+    if path in known_paths:
+        return path
+    if (path.startswith("a/") or path.startswith("b/")) and path[2:] in known_paths:
+        return path[2:]
+    return None
 
 
 def compute_fingerprint_hash(fingerprint: str) -> str:
@@ -1078,19 +1101,30 @@ def decide_check_conclusion(review: NormalizedReview) -> str:
 def build_check_annotations(
     findings: tuple[NormalizedFinding, ...],
     *,
+    added_lines: dict[str, set[int]] | None = None,
+    hunk_right_lines: dict[str, set[int]] | None = None,
     max_annotations: int = DEFAULT_MAX_ANNOTATIONS,
 ) -> list[dict[str, Any]]:
     annotations: list[dict[str, Any]] = []
     for finding in findings:
         if not finding.path or finding.start_line is None:
             continue
-        start_line = finding.start_line
-        end_line = finding.end_line if finding.end_line is not None else start_line
-        if end_line < start_line:
-            start_line, end_line = end_line, start_line
+        if added_lines is not None:
+            anchor = anchor_finding_to_diff(finding, added_lines, hunk_right_lines)
+            if anchor is None:
+                continue
+            ann_path = str(anchor["path"])
+            start_line = int(anchor.get("start_line", anchor["line"]))
+            end_line = int(anchor["line"])
+        else:
+            ann_path = finding.path
+            start_line = finding.start_line
+            end_line = finding.end_line if finding.end_line is not None else start_line
+            if end_line < start_line:
+                start_line, end_line = end_line, start_line
         annotations.append(
             {
-                "path": finding.path,
+                "path": ann_path,
                 "start_line": start_line,
                 "end_line": end_line,
                 "annotation_level": SEVERITY_TO_ANNOTATION_LEVEL.get(finding.severity, "warning"),
@@ -1117,10 +1151,13 @@ def anchor_finding_to_diff(
     """
     if not finding.path or finding.start_line is None:
         return None
-    changed = added_lines.get(finding.path)
+    resolved_path = resolve_diff_path(finding.path, added_lines)
+    if resolved_path is None:
+        return None
+    changed = added_lines.get(resolved_path)
     if not changed:
         return None
-    valid_hunk = (hunk_right_lines or added_lines).get(finding.path) or changed
+    valid_hunk = (hunk_right_lines or added_lines).get(resolved_path) or changed
     start = finding.start_line
     end = finding.end_line if finding.end_line is not None else start
     if end < start:
@@ -1133,14 +1170,14 @@ def anchor_finding_to_diff(
         return None
 
     if start == end:
-        return {"path": finding.path, "line": start, "side": "RIGHT"}
+        return {"path": resolved_path, "line": start, "side": "RIGHT"}
 
     # Check contiguity in O(|valid_hunk|) without iterating an unbounded [start, end] span:
     # [start, end] is fully covered iff the count of hunk lines inside [start, end] equals (end - start + 1).
     span_len = end - start + 1
     if span_len <= len(valid_hunk) and sum(1 for line in valid_hunk if start <= line <= end) == span_len:
         return {
-            "path": finding.path,
+            "path": resolved_path,
             "start_line": start,
             "start_side": "RIGHT",
             "line": end,
@@ -1157,9 +1194,9 @@ def anchor_finding_to_diff(
     in_hunk_changed = [line for line in changed_hits if anchor_start <= line <= anchor_end]
     narrow_start, narrow_end = in_hunk_changed[0], in_hunk_changed[-1]
     if narrow_start == narrow_end:
-        return {"path": finding.path, "line": narrow_end, "side": "RIGHT"}
+        return {"path": resolved_path, "line": narrow_end, "side": "RIGHT"}
     return {
-        "path": finding.path,
+        "path": resolved_path,
         "start_line": narrow_start,
         "start_side": "RIGHT",
         "line": narrow_end,
@@ -1415,23 +1452,29 @@ def build_private_repo_bundle(
     head_sha: str,
     token: str,
     *,
+    merge_base_sha: str | None = None,
     remote_url: str | None = None,
     max_bytes: int = DEFAULT_BUNDLE_MAX_BYTES,
 ) -> bytes:
-    """Create a self-contained read-only git bundle holding base and head snapshots on the trusted runner.
+    """Create a self-contained read-only git bundle holding merge-base and head snapshots on the trusted runner.
 
     `git bundle create` cannot preserve shallow boundaries (`--depth=N`), so fetching a shallow
     history directly into a bundle fails with `did not send all necessary objects` when unpacked
-    into an empty repository. Instead, we fetch only the exact `base_sha` and `head_sha` trees
-    (`--depth=1`), synthesize a clean self-contained two-commit history (`refs/review/base` as a
-    root commit with `base_sha`'s exact tree, and `refs/review/head` as its child commit with
-    `head_sha`'s exact tree), and verify the resulting bundle before returning it.
+    into an empty repository. Instead, we fetch only the exact `merge_base_sha` (falling back to
+    resolving `git merge-base` locally when not supplied, or `base_sha` if linear) and `head_sha`
+    trees, synthesize a clean self-contained two-commit history (`refs/review/base` as a root
+    commit with the merge-base tree, and `refs/review/head` as its child commit with `head_sha`'s
+    exact tree), and optionally also package `refs/review/target-base` when `base_sha` has
+    advanced past `merge_base_sha` so trusted review guides can always be read from the latest
+    trusted target base while `refs/review/base..refs/review/head` stays strictly the PR diff.
 
-    Uses HTTP Basic auth passed via `git -c http.extraheader=...` (never stored in git config or
-    remote URLs) and never checks out or executes any file from the PR.
+    Uses HTTP Basic auth passed via `GIT_CONFIG_*` env vars (never stored in git config, remote
+    URLs, or argv) and never checks out or executes any file from the PR.
     """
     if not SHA_RE.match(base_sha) or not SHA_RE.match(head_sha):
         raise ReviewError("Base and head SHAs must be full 40-char hex commit IDs")
+    if merge_base_sha is not None and not SHA_RE.match(merge_base_sha):
+        raise ReviewError("merge_base_sha must be a full 40-char hex commit ID")
     basic = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
     auth_header = f"AUTHORIZATION: basic {basic}"
     source_url = remote_url or f"https://github.com/{repo}.git"
@@ -1475,17 +1518,64 @@ def build_private_repo_bundle(
             return proc.stdout.strip()
 
         run_git("init", "--bare", "-q", str(repo_dir))
-        run_git(
-            "-C",
-            str(repo_dir),
-            "fetch",
-            "--no-tags",
-            "--depth=1",
-            source_url,
-            f"{base_sha}:refs/fetched/base",
-            f"{head_sha}:refs/fetched/head",
-            with_auth=True,
-        )
+        effective_merge_base = merge_base_sha
+        if effective_merge_base is None:
+            # Local fallback: fetch commit graph (blobless) to compute the real merge-base.
+            run_git(
+                "-C",
+                str(repo_dir),
+                "fetch",
+                "--no-tags",
+                "--filter=blob:none",
+                source_url,
+                f"{base_sha}:refs/fetched/target_base",
+                f"{head_sha}:refs/fetched/head",
+                with_auth=True,
+            )
+            effective_merge_base = run_git(
+                "-C",
+                str(repo_dir),
+                "merge-base",
+                "refs/fetched/target_base",
+                "refs/fetched/head",
+            )
+            if not SHA_RE.match(effective_merge_base):
+                raise ReviewError("Unable to resolve local git merge-base for bundle")
+            # Now materialize trees/blobs for merge-base, target-base, and head.
+            fetch_specs = [
+                f"{effective_merge_base}:refs/fetched/base",
+                f"{head_sha}:refs/fetched/head",
+            ]
+            if base_sha != effective_merge_base:
+                fetch_specs.append(f"{base_sha}:refs/fetched/target_base")
+            run_git(
+                "-C",
+                str(repo_dir),
+                "fetch",
+                "--no-tags",
+                "--depth=1",
+                source_url,
+                *fetch_specs,
+                with_auth=True,
+            )
+        else:
+            fetch_specs = [
+                f"{effective_merge_base}:refs/fetched/base",
+                f"{head_sha}:refs/fetched/head",
+            ]
+            if base_sha != effective_merge_base:
+                fetch_specs.append(f"{base_sha}:refs/fetched/target_base")
+            run_git(
+                "-C",
+                str(repo_dir),
+                "fetch",
+                "--no-tags",
+                "--depth=1",
+                source_url,
+                *fetch_specs,
+                with_auth=True,
+            )
+
         base_tree = run_git("-C", str(repo_dir), "rev-parse", "refs/fetched/base^{tree}")
         head_tree = run_git("-C", str(repo_dir), "rev-parse", "refs/fetched/head^{tree}")
         synth_base = run_git(
@@ -1493,7 +1583,7 @@ def build_private_repo_bundle(
             str(repo_dir),
             "commit-tree",
             base_tree,
-            stdin_text=f"PR review base snapshot ({base_sha})\n",
+            stdin_text=f"PR review merge-base snapshot ({effective_merge_base})\n",
         )
         synth_head = run_git(
             "-C",
@@ -1506,14 +1596,32 @@ def build_private_repo_bundle(
         )
         run_git("-C", str(repo_dir), "update-ref", "refs/review/base", synth_base)
         run_git("-C", str(repo_dir), "update-ref", "refs/review/head", synth_head)
+
+        bundle_refs = ["refs/review/base", "refs/review/head"]
+        if base_sha != effective_merge_base:
+            target_base_tree = run_git("-C", str(repo_dir), "rev-parse", "refs/fetched/target_base^{tree}")
+            synth_target_base = run_git(
+                "-C",
+                str(repo_dir),
+                "commit-tree",
+                target_base_tree,
+                "-p",
+                synth_base,
+                stdin_text=f"PR review target-base snapshot ({base_sha})\n",
+            )
+            run_git("-C", str(repo_dir), "update-ref", "refs/review/target-base", synth_target_base)
+            bundle_refs.append("refs/review/target-base")
+        else:
+            run_git("-C", str(repo_dir), "update-ref", "refs/review/target-base", synth_base)
+            bundle_refs.append("refs/review/target-base")
+
         run_git(
             "-C",
             str(repo_dir),
             "bundle",
             "create",
             str(bundle_path),
-            "refs/review/base",
-            "refs/review/head",
+            *bundle_refs,
         )
         data = bundle_path.read_bytes()
         if len(data) > max_bytes:
@@ -1529,36 +1637,43 @@ def build_review_prompt(
     head_sha: str,
     pr_title: str,
     pr_body: str,
+    target_base_sha: str | None = None,
     bundle_mount_path: str | None = None,
 ) -> str:
     """Build strict read-only code review instructions for the Ark MA Agent."""
     safe_title = pr_title.strip()[:300]
     safe_body = (pr_body or "").strip()[:2000]
+    guide_sha = target_base_sha or base_sha
     if bundle_mount_path:
-        base_ref = "refs/review/base"
+        base_ref = "refs/review/target-base"
         fetch_instructions = (
             f"A read-only git bundle for this PR is mounted at `/mnt/session/uploads/{bundle_mount_path}`.\n"
             "Inspect it strictly read-only without executing any code from the repository:\n"
             "```bash\n"
             "mkdir -p /workspace/repo && cd /workspace/repo\n"
             f"git init -q && git fetch -q /mnt/session/uploads/{bundle_mount_path} "
-            "refs/review/base:refs/review/base refs/review/head:refs/review/head\n"
+            "refs/review/base:refs/review/base refs/review/head:refs/review/head "
+            "refs/review/target-base:refs/review/target-base\n"
             "git checkout -q --detach refs/review/head\n"
             "```\n"
-            "Then diff `refs/review/base...refs/review/head` (or `refs/review/base..refs/review/head` if shallow).\n"
+            "Then inspect the exact PR diff with `git diff refs/review/base..refs/review/head` "
+            "(where `refs/review/base` is the PR merge base and `refs/review/target-base` is the trusted base branch tip).\n"
         )
     else:
-        base_ref = base_sha
+        base_ref = guide_sha
+        fetch_shas = [base_sha, head_sha]
+        if guide_sha != base_sha:
+            fetch_shas.append(guide_sha)
         fetch_instructions = (
             f"Clone and inspect the public repository `https://github.com/{repo}.git` strictly read-only:\n"
             "```bash\n"
             f"git clone --filter=blob:none --no-checkout --no-tags https://github.com/{repo}.git /workspace/repo\n"
             "cd /workspace/repo\n"
-            f"git fetch --no-tags --depth=50 origin {base_sha} {head_sha}\n"
+            f"git fetch --no-tags --depth=1 origin {' '.join(fetch_shas)}\n"
             f"git checkout -q --detach {head_sha}\n"
             "```\n"
-            f"Then inspect the diff between `{base_sha}` and `{head_sha}` (`git diff {base_sha}...{head_sha}` or "
-            f"`git diff {base_sha}..{head_sha}`).\n"
+            f"Then inspect the exact PR diff between merge-base `{base_sha}` and head `{head_sha}` "
+            f"(`git diff {base_sha}..{head_sha}`).\n"
         )
 
     return f"""You are a senior engineer performing a strict, read-only code review of pull request #{pr_number} in `{repo}`.
@@ -1798,7 +1913,11 @@ def publish_review_outputs(
                 dismissed_reviews += 1
 
         if check_run_id is not None:
-            annotations = build_check_annotations(effective_review.findings)
+            annotations = build_check_annotations(
+                effective_review.findings,
+                added_lines=added_lines,
+                hunk_right_lines=hunk_right_lines,
+            )
             gh.update_check_run(
                 check_run_id,
                 {
@@ -1925,11 +2044,23 @@ def run_review(
     uploaded_file_id: str | None = None
     session_id: str | None = None
     try:
+        # Resolve the true merge-base between pr.base.sha and pr.head.sha so advancing the base
+        # branch never makes the bundle or prompt diff reverse/include unrelated base commits.
+        review_base_sha = gh.get_merge_base(base_sha, head_sha)
         resources: list[dict[str, Any]] = []
         bundle_mount_path: str | None = None
         if use_bundle:
-            log(f"Building read-only git bundle for PR #{config.pr_number} ({base_sha[:12]}..{head_sha[:12]})")
-            bundle_bytes = bundle_builder(config.repo, base_sha, head_sha, gh.token)
+            log(
+                f"Building read-only git bundle for PR #{config.pr_number} "
+                f"(merge-base {review_base_sha[:12]}..{head_sha[:12]}, target base {base_sha[:12]})"
+            )
+            bundle_bytes = bundle_builder(
+                config.repo,
+                base_sha,
+                head_sha,
+                gh.token,
+                merge_base_sha=review_base_sha,
+            )
             bundle_mount_path = f"pr-{config.pr_number}-{head_sha[:12]}.bundle"
             uploaded_file_id = ark.upload_file(bundle_mount_path, bundle_bytes, purpose="agent")
             ark.wait_file_active(uploaded_file_id)
@@ -1954,10 +2085,11 @@ def run_review(
         prompt = build_review_prompt(
             repo=config.repo,
             pr_number=config.pr_number,
-            base_sha=base_sha,
+            base_sha=review_base_sha,
             head_sha=head_sha,
             pr_title=str(pr.get("title") or ""),
             pr_body=str(pr.get("body") or ""),
+            target_base_sha=base_sha,
             bundle_mount_path=bundle_mount_path,
         )
         ark.send_user_message(session_id, prompt, use_byok=use_byok)
