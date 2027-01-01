@@ -20,10 +20,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: ai-review-${{ github.repository }}-${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
   review:
     name: MA Review
@@ -46,6 +42,9 @@ jobs:
           || contains(github.event.pull_request.labels.*.name, 'ai-review')
         )
       )
+    concurrency:
+      group: ai-review-${{ github.repository }}-${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: persona-linux-fast
     timeout-minutes: 20
     permissions:

@@ -936,6 +936,10 @@ class GitHubAppJwtAndSecurityTests(unittest.TestCase):
         self.assertIn("contains(github.event.pull_request.labels.*.name, 'ai-review')", job["if"])
         self.assertIn("github.event.pull_request.draft != true", job["if"])
         self.assertIn("!contains(github.event.pull_request.labels.*.name, 'ma-skip')", job["if"])
+        # Concurrency must be job-level so skipped unrelated label events never cancel an active review.
+        self.assertNotIn("concurrency", wf)
+        self.assertIn("concurrency", job)
+        self.assertEqual(job["concurrency"]["cancel-in-progress"], "true")
 
         checkout_steps = [s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
         self.assertEqual(len(checkout_steps), 1)
@@ -943,6 +947,29 @@ class GitHubAppJwtAndSecurityTests(unittest.TestCase):
         self.assertEqual(checkout_with["ref"], "${{ github.event.repository.default_branch }}")
         self.assertEqual(checkout_with["persist-credentials"], "false")
         self.assertIn("scripts/ci/ai_review.py", checkout_with["sparse-checkout"])
+
+    def test_private_repo_bundle_timeout_never_leaks_credentials(self):
+        secret_tok = "ghs_super_secret_install_token_123456"
+        basic_b64 = base64.b64encode(f"x-access-token:{secret_tok}".encode("utf-8")).decode("ascii")
+        real_run = subprocess.run
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            if "fetch" in cmd:
+                # Ensure auth header is passed via env (GIT_CONFIG_VALUE_0), never in argv.
+                self.assertNotIn(basic_b64, " ".join(cmd))
+                self.assertIn(basic_b64, (kwargs.get("env") or {}).get("GIT_CONFIG_VALUE_0", ""))
+                raise subprocess.TimeoutExpired(cmd, 180)
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(ai_review.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(ai_review.ReviewError) as ctx:
+                ai_review.build_private_repo_bundle("example/private", "a" * 40, "b" * 40, secret_tok)
+        msg = str(ctx.exception)
+        self.assertIn("timed out", msg)
+        self.assertNotIn(secret_tok, msg)
+        self.assertNotIn(basic_b64, msg)
 
     def test_private_repo_bundle_is_self_contained_for_deep_history(self):
         with tempfile.TemporaryDirectory() as tmp:

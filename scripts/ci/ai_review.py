@@ -1426,22 +1426,32 @@ def build_private_repo_bundle(
         env["GIT_COMMITTER_NAME"] = "personaside-bot"
         env["GIT_COMMITTER_EMAIL"] = "personaside-bot@example.invalid"
 
-        def run_git(*args: str, stdin_text: str | None = None) -> str:
+        def run_git(*args: str, stdin_text: str | None = None, with_auth: bool = False) -> str:
             cmd = ["git", "-c", "core.hooksPath=/dev/null"]
-            if remote_url is None:
-                cmd.extend(["-c", f"http.extraheader={auth_header}"])
+            run_env = env
+            if with_auth and remote_url is None:
+                # Pass HTTP Basic auth via GIT_CONFIG_* environment variables rather than argv so
+                # subprocess.TimeoutExpired or ps/cmd diagnostics can never echo credentials.
+                run_env = dict(env)
+                run_env["GIT_CONFIG_COUNT"] = "1"
+                run_env["GIT_CONFIG_KEY_0"] = "http.extraheader"
+                run_env["GIT_CONFIG_VALUE_0"] = auth_header
             cmd.extend(args)
-            proc = subprocess.run(
-                cmd,
-                input=stdin_text,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
+            git_subcmd = next((a for a in args if not a.startswith("-") and a != str(repo_dir)), args[0])
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input=stdin_text,
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+            except subprocess.TimeoutExpired:
+                raise ReviewError(f"git {git_subcmd} timed out after 180s while building bundle") from None
             if proc.returncode != 0:
                 err = redact_secrets(proc.stderr[:400], (token, basic))
-                raise ReviewError(f"git {args[0]} failed while building bundle: {err}")
+                raise ReviewError(f"git {git_subcmd} failed while building bundle: {err}")
             return proc.stdout.strip()
 
         run_git("init", "--bare", "-q", str(repo_dir))
@@ -1454,6 +1464,7 @@ def build_private_repo_bundle(
             source_url,
             f"{base_sha}:refs/fetched/base",
             f"{head_sha}:refs/fetched/head",
+            with_auth=True,
         )
         base_tree = run_git("-C", str(repo_dir), "rev-parse", "refs/fetched/base^{tree}")
         head_tree = run_git("-C", str(repo_dir), "rev-parse", "refs/fetched/head^{tree}")
@@ -1954,9 +1965,10 @@ def run_review(
                 pass
         return {"status": "skipped", "reason": skipped.reason}
     except Exception as err:
+        basic_token = base64.b64encode(f"x-access-token:{gh.token}".encode("utf-8")).decode("ascii")
         safe_err = redact_secrets(
             str(err),
-            (config.private_key_pem, config.ark_api_key, config.byok_model_key, gh.token),
+            (config.private_key_pem, config.ark_api_key, config.byok_model_key, gh.token, basic_token),
         )
         if check_run_id is not None and not config.dry_run:
             try:
