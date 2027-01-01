@@ -3,20 +3,20 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 
 // The runtime owns this loopback MCP endpoint; no hub credentials are passed to Grok. Each path belongs to one chat.
 export function createMcpProxy({ tools, call }) {
-  const token = randomBytes(32).toString('hex')
   const sessions = new Map()
   const pathFor = (session) => `/mcp/${encodeURIComponent(session.id)}`
   let starting
   let abortStarting
   let closed = false
   const server = createServer(async (req, res) => {
-    const supplied = Buffer.from(String(req.headers.authorization || ''))
-    const expected = Buffer.from(`Bearer ${token}`)
-    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) { res.writeHead(401).end(); return }
     let pathname = req.url || '/'
     try { pathname = new URL(pathname, 'http://127.0.0.1').pathname } catch { res.writeHead(400).end(); return }
-    const session = sessions.get(pathname)
-    if (!session) { res.writeHead(404).end(); return }
+    const route = sessions.get(pathname)
+    if (!route) { res.writeHead(404).end(); return }
+    const { session } = route
+    const supplied = Buffer.from(String(req.headers.authorization || ''))
+    const expected = Buffer.from(`Bearer ${route.token}`)
+    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) { res.writeHead(401).end(); return }
     if (req.method === 'DELETE') { res.writeHead(204).end(); return }
     if (req.method !== 'POST') { res.writeHead(405).end(); return }
     let size = 0
@@ -28,7 +28,7 @@ export function createMcpProxy({ tools, call }) {
         if (size > 2 * 1024 * 1024) { res.writeHead(413).end(); req.destroy(); return }
         chunks.push(chunk)
       }
-      if (closed || sessions.get(pathname) !== session) { res.writeHead(404).end(); return }
+      if (closed || sessions.get(pathname) !== route) { res.writeHead(404).end(); return }
       let msg
       try {
         msg = JSON.parse(Buffer.concat(chunks).toString())
@@ -111,13 +111,14 @@ export function createMcpProxy({ tools, call }) {
     async forSession(session) {
       const port = await ensureListening()
       const path = pathFor(session)
-      sessions.set(path, session)
+      const token = sessions.get(path)?.token ?? randomBytes(32).toString('hex')
+      sessions.set(path, { session, token })
       return [{ type: 'http', name: 'persona', url: `http://127.0.0.1:${port}${path}`, headers: [{ name: 'Authorization', value: `Bearer ${token}` }] }]
     },
     release(session) {
       if (!session?.id) return
       const path = pathFor(session)
-      if (sessions.get(path) === session) sessions.delete(path)
+      if (sessions.get(path)?.session === session) sessions.delete(path)
     },
     stop() {
       closed = true

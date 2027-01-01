@@ -201,7 +201,7 @@ func (n *Node) shareProjection(ctx context.Context, params json.RawMessage) (dev
 	}
 	// Runtime-native Claude transcripts use the same complete schema-backed
 	// source. Runtime Item streams alone have no complete checkpoint contract.
-	path := n.transcriptPath(sessionID)
+	path := n.TranscriptPath(sessionID)
 	if path == "" {
 		return deny("source_incomplete")
 	}

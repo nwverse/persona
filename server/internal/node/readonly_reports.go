@@ -129,7 +129,7 @@ func (n *Node) readonlyReportRPC(ctx context.Context, req sockRequest) any {
 			func(ctx context.Context, input json.RawMessage, session string, guest bool) (assistantwire.MCPToolsReply, error) {
 				params := localext.Query(input, session, false, guest)
 				params.ToolSet = assistantwire.ReadonlyReportsToolSet
-				return n.discoverMCP(ctx, params)
+				return n.catalog().Discover(ctx, params)
 			},
 			func(session string) bool { return n.guests(nil).Tools(session) != nil },
 			func(ctx context.Context, session, pane, opID string, args json.RawMessage, guest bool) any {

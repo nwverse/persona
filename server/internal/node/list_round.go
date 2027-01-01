@@ -114,7 +114,7 @@ func (p *listRound) ownPersona(n *Node) ownPersona {
 		return n.ownPersonaOf()
 	}
 	if p.persona == nil {
-		homeReal := n.codexHomeAlias.Resolve(n.home, time.Now(), realHome)
+		homeReal := n.codexHomeAlias.Resolve(n.home, time.Now(), localpath.RealHome)
 		o := ownPersonaWithHome(n.home, homeReal, p.files(), sessionassistant.GuestPathFold(), n.dir, identity.DataDir(n.home))
 		p.persona = &o
 	}

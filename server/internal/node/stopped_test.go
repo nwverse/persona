@@ -121,7 +121,7 @@ func TestStoppedAgentTerminalIsTheKeptShell(t *testing.T) {
 	if pane, err := n.terminalPane(t.Context(), sidA); err != nil || pane != "w1:p1" {
 		t.Fatalf("terminal pane = %q, %v", pane, err)
 	}
-	if _, err := n.paneFor(t.Context(), sidA); err == nil {
+	if _, err := n.terminalRoutes().PaneFor(t.Context(), sidA); err == nil {
 		t.Error("send would type into the kept shell")
 	}
 }

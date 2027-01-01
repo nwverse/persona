@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -46,7 +47,7 @@ func RunCodexHook(ctx context.Context, args []string, stdin io.Reader, getenv fu
 		if id := getenv("ORCA_PANE_ID"); id != "" {
 			pane = host.PaneRef{Kind: host.Orca, ID: id}.String()
 		} else {
-			pane = tmuxPaneOf(getenv(tmuxPaneEnv), tmuxSocket(getenv(tmuxEnv)))
+			pane = termhost.TmuxPaneOf(getenv(tmuxPaneEnv), termhost.TmuxSocket(getenv(tmuxEnv)))
 		}
 	}
 	if body, err := json.Marshal(report); err == nil {

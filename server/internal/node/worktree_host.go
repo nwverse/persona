@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -82,7 +83,7 @@ func spaceHoldingDirectory(ctx context.Context, h host.Host, dir string) (localw
 			return out, true, nil
 		}
 	}
-	return localws.HostHoldingSpace(ctx, h, dir, directorySpaces, unsupported)
+	return localws.HostHoldingSpace(ctx, h, dir, directorySpaces, termhost.Unsupported)
 }
 
 // worktreePrepare is what the dialog starts from: the repository, the branch the workspace is on, and the directory

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
@@ -218,7 +219,7 @@ func TestTaskInstructionsClaudeStartKeepsFirstMessage(t *testing.T) {
 	const rules = "Keep this assignment's scope.\nUse one closeout."
 	_, err := request(t, n, "session.start", map[string]any{"session_id": startID, "workspace_id": "w1", "async": true, "client_msg_id": "rules-echo", "cwd": cwd, "launcher": "forward", "prompt": "fix the build", "task_instructions": rules})
 	if err == nil {
-		err = n.starts.wait(t.Context(), startID)
+		err = n.starts.Wait(t.Context(), startID)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -227,7 +228,7 @@ func TestTaskInstructionsClaudeStartKeepsFirstMessage(t *testing.T) {
 	if rec, ok := n.echoes.Record(startID, "rules-echo"); !ok || rec.Text != "fix the build" {
 		t.Fatalf("dedicated instructions entered echo: %+v", rec)
 	}
-	raw, readErr := os.ReadFile(n.transcriptPath(startID))
+	raw, readErr := os.ReadFile(n.TranscriptPath(startID))
 	if readErr != nil || !strings.Contains(string(raw), "fix the build") || strings.Contains(string(raw), rules) {
 		t.Fatalf("first message=%s %v", raw, readErr)
 	}
@@ -274,7 +275,7 @@ func TestTaskInstructionsResumeFallbackDoesNotDropPolicy(t *testing.T) {
 	if err != nil || got != "Continue the assignment\n\n"+rules {
 		t.Fatalf("continuation=%q %v", got, err)
 	}
-	if _, err = nodekit.TaskResumeFallback(t.Context(), "", rules, true, "claude"); rpcCode(err) != "task_instructions_resume" {
+	if _, err = nodekit.TaskResumeFallback(t.Context(), "", rules, true, "claude"); runtimeextras.RPCCode(err) != "task_instructions_resume" {
 		t.Fatalf("bare Resume=%v", err)
 	}
 	if got, err = nodekit.TaskResumeFallback(t.Context(), "Continue", rules, true, ""); err != nil || got != "Continue" {
@@ -291,7 +292,7 @@ func TestTaskInstructionsBareResumeRefusesBeforeCreatingATerminal(t *testing.T) 
 	writeUserLine(t, home, cwd, startID, "Original assignment")
 	recordtest.Put(n.state, startID, recordtest.Row{Launcher: "fallback", Cwd: cwd, TaskInstructions: "Keep the scope", TaskInstructionChannel: "claude"})
 	_, err := request(t, n, "session.start", map[string]any{"resume_session_id": startID, "launcher": "fallback"})
-	if rpcCode(err) != "task_instructions_resume" {
+	if runtimeextras.RPCCode(err) != "task_instructions_resume" {
 		t.Fatalf("resume=%v", err)
 	}
 	if calls := f.trace("tab.create", "workspace.create", "pane.send_input"); len(calls) != 0 {

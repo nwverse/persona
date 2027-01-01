@@ -17,18 +17,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
-	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
-
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
 
 func testCodexControlSocket(t *testing.T) (home, socket string) {
@@ -560,7 +561,7 @@ func TestCodexStartsWithEffortOnSharedDaemon(t *testing.T) {
 				return
 			}
 			if tc.refuse {
-				if rpcCode(err) != proto.CodeCodexEffortTerminal || rf.Count("thread/unsubscribe") != 1 || rf.Count("turn/start") != 0 || len(f.trace("tab.create")) != 0 {
+				if runtimeextras.RPCCode(err) != proto.CodeCodexEffortTerminal || rf.Count("thread/unsubscribe") != 1 || rf.Count("turn/start") != 0 || len(f.trace("tab.create")) != 0 {
 					t.Fatalf("unexpected failed preparation: %v", err)
 				}
 				return
@@ -609,7 +610,7 @@ func TestCodexEffortFallbackWaitsForTaskCard(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": argv})
 	n, f, cwd, _ := codexStartHerdr(t, 0)
 	p := map[string]any{"cwd": cwd, "launcher": "cx", "effort": "high", "prompt": "first", "codex_effort_fallback": proto.CodexFallbackNotify}
-	if _, err := request(t, n, "session.start", p); rpcCode(err) != proto.CodeCodexEffortTerminal || len(f.trace("tab.create", "pane.send_input")) != 0 {
+	if _, err := request(t, n, "session.start", p); runtimeextras.RPCCode(err) != proto.CodeCodexEffortTerminal || len(f.trace("tab.create", "pane.send_input")) != 0 {
 		t.Fatalf("start proceeded before notice: %v", err)
 	}
 	p["codex_effort_fallback"] = proto.CodexFallbackAnnounced
@@ -987,7 +988,7 @@ func TestCodexPreparedBackendLaunchFailureRecoveryAndFailClosed(t *testing.T) {
 				})
 			}
 			out, err := start(false)
-			if rpcCode(err) != want || strings.Contains(fmt.Sprint(err), remoteRaw) != stays {
+			if runtimeextras.RPCCode(err) != want || strings.Contains(fmt.Sprint(err), remoteRaw) != stays {
 				t.Fatalf("stays %v: answered %v, %v; want %s", stays, out, err, want)
 			}
 			if launch := workspaceCall(t, n, "inspect", req).Launch; launch != nil {
@@ -997,7 +998,7 @@ func TestCodexPreparedBackendLaunchFailureRecoveryAndFailClosed(t *testing.T) {
 			rf.Reject = ""
 			rf.Mu.Unlock()
 			if stays { // its message never went in, so the session is no answer to a retry
-				if again, err := start(true); rpcCode(err) != proto.CodeWorkspaceSessionActive {
+				if again, err := start(true); runtimeextras.RPCCode(err) != proto.CodeWorkspaceSessionActive {
 					t.Fatalf("started again beside the session: %v, %v", again, err)
 				}
 				continue
@@ -1132,7 +1133,7 @@ func TestCodexFirstMessageGoesOverItsOwnConnection(t *testing.T) {
 			}
 			if tc.over == "" || tc.over == "none of them" { // with several there is nothing to wait for
 				// The thread has no rollout here, so nobody can tell whether it was used: it stays, and is named.
-				if rpcCode(err) != proto.CodeAgentStartStalled || !strings.Contains(err.Error(), remoteRaw) || sent != 0 || (took < wait) != (tc.over != "") {
+				if runtimeextras.RPCCode(err) != proto.CodeAgentStartStalled || !strings.Contains(err.Error(), remoteRaw) || sent != 0 || (took < wait) != (tc.over != "") {
 					t.Fatalf("refused with %v after %v; the message went in %d times", err, took, sent)
 				}
 				return
@@ -1260,11 +1261,11 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 			}
 			_, err := start()
 			if tc.code == "" {
-				if code, data := refusalOf(t, err); data["delivered"] != deliveredUnknown {
+				if code, data := refusalOf(t, err); data["delivered"] != sessionexec.DeliveredUnknown {
 					t.Fatalf("answered %s %v: %v", code, data, err)
 				}
-			} else if named := strings.Contains(fmt.Sprint(err), remoteRaw); rpcCode(err) != tc.code || named != (tc.code == proto.CodeAgentStartStalled) {
-				t.Fatalf("refused with %s, the session named %v: %v", rpcCode(err), named, err)
+			} else if named := strings.Contains(fmt.Sprint(err), remoteRaw); runtimeextras.RPCCode(err) != tc.code || named != (tc.code == proto.CodeAgentStartStalled) {
+				t.Fatalf("refused with %s, the session named %v: %v", runtimeextras.RPCCode(err), named, err)
 			}
 			if closes := len(f.trace("tab.close")); archiveIn(t, home, remoteRaw) != tc.gone || closes != tc.closes {
 				t.Fatalf("archived %v after %d tries to close its tab", archiveIn(t, home, remoteRaw), closes)

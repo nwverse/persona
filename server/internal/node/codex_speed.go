@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -17,7 +18,7 @@ func (n *Node) setSessionSpeed(ctx context.Context, id, tier string) error {
 	if !codex.ValidSpeedTier(tier) {
 		return speedUnsupported()
 	}
-	unlock, err := n.inputTurn(ctx, id)
+	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
 	if err != nil {
 		return err
 	}
@@ -70,7 +71,7 @@ func (n *Node) setCodexTerminalSpeed(ctx context.Context, id, tier string) error
 	if errors.As(err, &outcome) {
 		switch outcome.Code {
 		case proto.CodeModesCodexRefused:
-			return refusal("session_speed_refused", outcome.Message, nil)
+			return sessionexec.Refusal("session_speed_refused", outcome.Message, nil)
 		case proto.CodeModesCodexUnconfirmed:
 			return terminalSpeedUnconfirmed()
 		}

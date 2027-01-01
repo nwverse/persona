@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/startplan"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -130,9 +131,9 @@ func heldStartHub(t *testing.T, connected bool) (*Hub, *Machine, *heldStartTestM
 		}
 		return map[string]any{}, nil
 	})
-	h.devices.mu.Lock()
-	h.devices.upOpen = map[string]bool{devicesOwner: true}
-	h.devices.mu.Unlock()
+
+	h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true})
+
 	return h, m, mgr, gm
 }
 
@@ -351,7 +352,7 @@ func TestBusReplayHeldStartFullPathAndOutcomes(t *testing.T) {
 		return map[string]any{"session": proto.Session{SessionID: "sess-replayed-1", Launcher: "claude", Cwd: "/work/repo", Agent: "claude"}}, nil
 	}
 
-	params, _ := json.Marshal(sessionStartRequest{
+	params, _ := json.Marshal(startplan.Request{
 		MachineID: "box", Cwd: "/work/repo", Launcher: "claude", Prompt: "build feature", TodoID: "todo-42",
 	})
 	var reply devicewire.ReplayHeldStartReply
@@ -382,7 +383,7 @@ func TestBusReplayHeldStartFullPathAndOutcomes(t *testing.T) {
 		p.Params["launcher"] = "other-launcher"
 		return map[string]any{"params": p.Params}, nil
 	}
-	workParams, _ := json.Marshal(sessionStartRequest{
+	workParams, _ := json.Marshal(startplan.Request{
 		MachineID: "box", Cwd: "/work/repo", Launcher: "claude", AgentType: "claude", WorkSession: true,
 	})
 	reply = devicewire.ReplayHeldStartReply{}
@@ -422,7 +423,7 @@ func TestBusReplayHeldStartFullPathAndOutcomes(t *testing.T) {
 		nodeCalled.Add(1)
 		return nil, nil
 	}
-	emptyTodoParams, _ := json.Marshal(sessionStartRequest{
+	emptyTodoParams, _ := json.Marshal(startplan.Request{
 		MachineID: "box", Cwd: "/work/repo", Launcher: "claude", TodoID: "todo-99",
 	})
 	reply = devicewire.ReplayHeldStartReply{}

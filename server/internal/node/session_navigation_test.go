@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -39,7 +40,7 @@ func TestTranscriptSessionNavigationRPC(t *testing.T) {
 		t.Fatalf("exclusive bound on transcript preview %s, %v", raw, err)
 	}
 	p.History = "older-generation"
-	if _, err := nodeCall(t, n, proto.MethodSessionInputPreviews, p); rpcCode(err) != proto.CodeNavigationChanged {
+	if _, err := nodeCall(t, n, proto.MethodSessionInputPreviews, p); runtimeextras.RPCCode(err) != proto.CodeNavigationChanged {
 		t.Fatalf("stale generation: %v", err)
 	}
 	win := proto.ItemsWindowRequest{SessionID: sid, FromSeq: 2, ThroughSeq: 2, History: index.History}
@@ -50,7 +51,7 @@ func TestTranscriptSessionNavigationRPC(t *testing.T) {
 		t.Fatalf("transcript window %s, %v", raw, err)
 	}
 	win.ThroughSeq = 500
-	if _, err := nodeCall(t, n, proto.MethodSessionItemsWindow, win); rpcCode(err) != "bad_request" {
+	if _, err := nodeCall(t, n, proto.MethodSessionItemsWindow, win); runtimeextras.RPCCode(err) != "bad_request" {
 		t.Fatalf("unbounded RPC window: %v", err)
 	}
 }

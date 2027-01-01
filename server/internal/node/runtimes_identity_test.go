@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -228,7 +229,7 @@ func TestRuntimeHandoverNobodyTakesItNothingSent(t *testing.T) {
 	}
 	_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": "session-h3", "text": "hi", "client_msg_id": "m-h3"})
 	var re *rpc.Error
-	if !errors.As(err, &re) || re.Code != "not_running" || maybeDelivered(err) {
+	if !errors.As(err, &re) || re.Code != "not_running" || sessionexec.MaybeDelivered(err) {
 		t.Fatalf("nobody took it: %v", err)
 	}
 	// Not delivered: the same message may be sent again (it reaches the companion again).

@@ -30,7 +30,7 @@ func trustHub(t *testing.T, machines ...MachineConfig) (*Hub, *db.DB) {
 	entries := []map[string]any{}
 	for _, mc := range machines {
 		m := newMachine(h, mc)
-		h.machines, h.byID[mc.ID] = append(h.machines, m), m
+		h.reg().AddRosterMachine(mc.ID, m)
 		h.cfg.Machines = append(h.cfg.Machines, mc)
 		entries = append(entries, map[string]any{"id": mc.ID, "name": mc.Name, "kind": mc.Kind})
 		if err := database.ForgetMachineTrust(ctx, mc.ID); err != nil {
@@ -64,7 +64,7 @@ func trustIDs(t *testing.T, h *Hub) []string {
 }
 
 func listed(h *Hub, id string) (proto.Machine, bool) {
-	for _, m := range h.machineList() {
+	for _, m := range h.reg().MachineList() {
 		if m.ID == id {
 			return m, true
 		}

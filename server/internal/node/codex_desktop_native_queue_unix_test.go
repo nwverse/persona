@@ -16,16 +16,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
 
 func TestCodexDesktopUserChatWithoutLegacySidebarEntry(t *testing.T) {
@@ -144,7 +142,7 @@ func TestCodexNativeQueueUsesSourceHomeAndCLIFallback(t *testing.T) {
 				}
 				return ""
 			})
-			ctx, queued := withSendQueued(sessionexec.WithSendTrace(t.Context(), clientID))
+			ctx, queued := sessionexec.WithQueuedFlag(sessionexec.WithSendTrace(t.Context(), clientID))
 			if handled, err := n.codexPool.SendCreatedApp(ctx, id, "hello\nsecond line", nil, false); !handled || err != nil || !*queued {
 				t.Fatalf("handled=%t queued=%t err=%v", handled, *queued, err)
 			}
@@ -237,7 +235,7 @@ func TestCodexAppNativeQueueFailurePreservesCreatedSession(t *testing.T) {
 		t.Fatalf("created session or failure lost: session=%+v err=%v seeds=%d", s, err, seeded)
 	}
 	code, data := refusalOf(t, err)
-	if code != "desktop_start_incomplete" || data["session_id"] != s.SessionID || data["first_message_delivered"] != deliveredUnknown || !strings.Contains(err.Error(), i18n.T(i18n.Default, codexDesktopDeliveryUnknownKey)) {
+	if code != "desktop_start_incomplete" || data["session_id"] != s.SessionID || data["first_message_delivered"] != sessionexec.DeliveredUnknown || !strings.Contains(err.Error(), i18n.T(i18n.Default, codexDesktopDeliveryUnknownKey)) {
 		t.Fatalf("creation swallowed queue delivery failure: %v, %v", err, data)
 	}
 }
@@ -273,12 +271,12 @@ func TestCodexDesktopHeldDeliveryFailureReplacesQueuedSuccess(t *testing.T) {
 				t.Fatal(err)
 			}
 			err := n.codexApp.DeliverHeldCodexDesktop(thread)
-			if err == nil || maybeDelivered(err) == timeout {
+			if err == nil || sessionexec.MaybeDelivered(err) == timeout {
 				t.Fatalf("held failure=%v", err)
 			}
 			for _, id := range []string{clientID, secondID} {
 				retryErr := n.execution().Deliveries().Once(id, func() error { t.Fatal("held failure lost from original send receipt"); return nil })
-				if retryErr == nil || maybeDelivered(retryErr) == timeout {
+				if retryErr == nil || sessionexec.MaybeDelivered(retryErr) == timeout {
 					t.Fatalf("held receipt for %s: %v", id, retryErr)
 				}
 			}
@@ -286,7 +284,7 @@ func TestCodexDesktopHeldDeliveryFailureReplacesQueuedSuccess(t *testing.T) {
 				write(turnComplete)
 			}
 			cli = fakeNativeQueueCLI(t, home, "", `{"id":3,"result":{"queuedSubmission":{"id":"ack","clientUserMessageId":"`+nextID+`"}}}`, false)
-			ctx, queued := withSendQueued(sessionexec.WithSendTrace(t.Context(), nextID))
+			ctx, queued := sessionexec.WithQueuedFlag(sessionexec.WithSendTrace(t.Context(), nextID))
 			if err := n.codexApp.SendOrHoldCodexDesktop(ctx, src.Desktop(), codexdesktop.NewMessage("", "next", nil, "", "")); err != nil || !*queued {
 				t.Fatalf("unrelated send after recovery: queued=%t err=%v", *queued, err)
 			}
@@ -346,14 +344,14 @@ func TestCodexDesktopSendWithMissingFollowerBus(t *testing.T) {
 			if codexdesktop.CodexDesktopBusAvailable(home) {
 				t.Fatal("native queue falsely advertised legacy follower bus")
 			}
-			ctx, queued := withSendQueued(sessionexec.WithSendTrace(t.Context(), clientID))
+			ctx, queued := sessionexec.WithQueuedFlag(sessionexec.WithSendTrace(t.Context(), clientID))
 			src := codexdaemon.NewSource(home, thread, "")
 			if tc.stale {
 				path, _ := appRollout(t, `{"type":"event_msg","payload":{"type":"task_started","turn_id":"busy"}}`)
 				src = src.WithPath(path)
 			}
 			err := codexdesktop.NewDriver(&Node{}, codexdaemon.NewRegistry(), t.Logf).Send(ctx, src.Desktop(), "hello\n世界", nil, false, &Node{})
-			if *queued != tc.wantQueued || (err == nil) != tc.wantQueued || maybeDelivered(err) != tc.wantUnknown {
+			if *queued != tc.wantQueued || (err == nil) != tc.wantQueued || sessionexec.MaybeDelivered(err) != tc.wantUnknown {
 				t.Fatalf("queued=%t err=%v", *queued, err)
 			}
 			wire, err := os.ReadFile(filepath.Join(home, "requests"))
@@ -467,7 +465,7 @@ func TestCodexDesktopNativeQueueCapabilitiesAndControls(t *testing.T) {
 		"settings":  func() error { return modesCall(t, n, id, map[string]any{"effort": "high"}) },
 	} {
 		err := run()
-		if code, data := refusalOf(t, err); code != "codex_read_only" || data["delivered"] != deliveredNone || err.Error() != wantReason {
+		if code, data := refusalOf(t, err); code != "codex_read_only" || data["delivered"] != sessionexec.DeliveredNone || err.Error() != wantReason {
 			t.Fatalf("%s: %v, data %v", name, err, data)
 		}
 	}
@@ -546,7 +544,7 @@ done
 		wg.Add(1)
 		go func(idx int, cid string) {
 			defer wg.Done()
-			ctx, queued := withSendQueued(sessionexec.WithSendTrace(context.Background(), cid))
+			ctx, queued := sessionexec.WithQueuedFlag(sessionexec.WithSendTrace(context.Background(), cid))
 			err := n.codexApp.Send(ctx, src.Desktop(), cid, nil, false, n)
 			if err == nil && !*queued {
 				err = errors.New("expected queued receipt")
@@ -599,7 +597,7 @@ func TestCodexDesktopHeldMessageFallbackPreservesClientIDAndOrder(t *testing.T) 
 	src := codexdaemon.NewSource(home, thread, path)
 
 	// First send while bus is listening and turn is running: held in order with firstID.
-	ctx1, q1 := withSendQueued(sessionexec.WithSendTrace(context.Background(), firstID))
+	ctx1, q1 := sessionexec.WithQueuedFlag(sessionexec.WithSendTrace(context.Background(), firstID))
 	if err := n.codexApp.Send(ctx1, src.Desktop(), "first held", nil, false, n); err != nil || !*q1 {
 		t.Fatalf("first send: err=%v queued=%v", err, *q1)
 	}
@@ -608,7 +606,7 @@ func TestCodexDesktopHeldMessageFallbackPreservesClientIDAndOrder(t *testing.T) 
 	<-acceptDone
 
 	// Second send while first is still held must stay behind it instead of overtaking into native queue.
-	ctx2, q2 := withSendQueued(sessionexec.WithSendTrace(context.Background(), "held-trace-id-2"))
+	ctx2, q2 := sessionexec.WithQueuedFlag(sessionexec.WithSendTrace(context.Background(), "held-trace-id-2"))
 	if err := n.codexApp.Send(ctx2, src.Desktop(), "second held", nil, false, n); err != nil || !*q2 {
 		t.Fatalf("second send: err=%v queued=%v", err, *q2)
 	}

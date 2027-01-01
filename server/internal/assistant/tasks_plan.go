@@ -191,7 +191,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	modelLed := s.autonomousOrchestration(ctx)
 	// Inspect the original fields before goal clipping or any workspace/brief side effects.
-	policyWarnings, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, a.Tasks, modelLed)
+	policyWarnings, err := s.checkPlanRepositoryDuplicateWarnings(ctx, a.Tasks, nil)
 	if err != nil {
 		return "", err
 	}
@@ -371,7 +371,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if t.Continues == "" || t.ExpectMinutes > 0 {
 			t.ExpectMinutes, t.EstimateSource = briefs.AutomaticEstimate(t.ExpectMinutes, "")
 		}
-		if advisory, err := briefRequiredForPolicy(t, modelLed); err != nil && !(s.briefsOptional && t.Continues == "") {
+		if advisory, err := briefRequiredForPolicy(t); err != nil {
 			return "", fmt.Errorf("task %d (%s): %w", i+1, t.Title, err)
 		} else if advisory != "" {
 			policyWarnings = append(policyWarnings, advisory)
@@ -775,7 +775,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			}
 		}
 		for i, task := range p.Tasks {
-			if err := s.checkDispatchReuseAt(preflight, p.Conversation, p.ID, i, task, task.Brief.Request, true, false); err != nil {
+			if err := s.checkDispatchReuseAt(preflight, p.Conversation, p.ID, i, task, task.Brief.Request, true); err != nil {
 				return "", err
 			}
 		}

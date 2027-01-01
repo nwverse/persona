@@ -242,8 +242,10 @@ An empty ID is refused by the code that writes it, not by a constraint, which wo
 ([N-1 rules](../operations/n1-compatibility.md#1-migration-gap-rules)).
 
 The sync is `lark.sync`, the Inbox `lark.inbox` and the bot `lark.bot`. `HandOver` and `TakeBack` of the sync service
-(`service_switch.go`), `Manager.SwitchInbox` and `Manager.SwitchBot` change their owners. Nothing calls them, and they refuse
-unless the host has a verified successor, which it does not have while the candidate is not registered.
+(`service_switch.go`), `Manager.SwitchInbox` and `Manager.SwitchBot` change their owners. The bot and sync use separate
+capability rows and share the transaction that locks and compares each row; the bot change has no public entry point and
+the sync service keeps its own switch. Nothing calls them, and they refuse unless the host has a verified successor,
+which it does not have while the candidate is not registered.
 
 Every write to the sync's tables names the owner and generation its run began under. The database compares them in the
 same transaction and holds the row, so a change of owner waits for a commit under way, and a later one is refused. A run
@@ -264,6 +266,54 @@ The steps below are for one capability. The others go on as they were.
 
 A send with an unknown outcome is never sent again, by either writer. The new writer sees it as unknown and tells the
 owner, who can check the chat and decide.
+
+### Moving the bot in isolation
+
+The candidate is unregistered. Its program opens the socket only when initialization explicitly activates the
+channel and its private storage contains the host's current app, pairing and generation. The installed program
+must be verified and enabled. Its app, domain, token provider and chat storage grant must match. Probe identity
+and endpoint discovery before stopping the old connection.
+
+Installing this candidate also declares the Inbox connector delivered by the separate Lark inbox migration. Its
+successor admission therefore depends on that migration's signed-feed exemption in `extmgr/syncsucc` (`Rule.FeedsInbox`),
+which recognizes the verified inbox-supplying successor. Builds without that change reject the package with
+`400 invalid_plugin (triage_rules)` until the inbox change is present. A usable message-sorting model is also required
+by the existing Inbox setup gate; do not add placeholder `triage_rules` to this package to bypass that requirement.
+
+The manager stops admitting bot work, waits for the connection to close and drains the package. The host holds
+the channel book and native chat locks while the existing capability transaction checks the owner generation,
+locks the settings and writes the replacement. Nothing calls the platform in this transaction. A pending delivery,
+meeting, unsupported route, conflicting binding or full receipt window refuses the change. The current writer
+continues with its original state. A failed read leaves the owner unknown.
+
+Private replies, group topics, reply roots, targets, feature selections and seen message IDs move together.
+An answer-only group without a space keeps its topic reply anchors even though it has no topic-session binding.
+Handback reads the current channel bindings and receipts. The inactive native record preserves titles, agent
+kinds and older reply roots. The transaction discards obsolete button locations in both directions. Questions
+that were already posted in the chat but remain unanswered are not posted there again during the switch. Their
+old card buttons stop working because the switch clears the button records; this is handover behavior, not a
+behavior of v0.30.0, which has no handover. The questions themselves are not lost: answer them in the Persona App.
+Existing approvals and uncertain delivery receipts remain with the host. The bot change leaves the sync and Inbox
+owners alone.
+
+If the extension holds the bot, downgrading directly to an older formal release leaves the bot offline. The records
+are not lost and come back after upgrading to a release that can read them. Before returning to the older formal
+release, hand the bot back to the built-in implementation, then fill in the App Secret again in the built-in's bot
+settings; the host no longer keeps a copy after the secret moves to the extension.
+
+### Rehearsing the bot handover
+
+Run the manager's `TestBotRehearsal` in the `syncsucc` package with an isolated test database. The test
+uses the actual candidate program and a local HTTP and WebSocket service. The host keeps the pairing and
+the approval state. A test turn ends at the assistant queue without calling a model. Compare the owner and
+generation on each side of the change, the number of connected sockets and the receipts after handback.
+
+Run `bash scripts/ci/verify_lark_removal.sh` from a committed checkout with a test database. It exports the
+commit to a temporary directory, removes the native module and both composition files there, and builds
+the four commands in the default and core editions. Dependency checks keep both implementations out of
+the binaries. A second rehearsal opens a database already assigned to the installed program, restarts it
+and checks the send receipt again. The reserved channel belongs to the host even if the native package is
+absent. The reservation neither installs an extension nor authorizes it.
 
 ### When something fails
 

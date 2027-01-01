@@ -10,7 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/localpath"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
-
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -127,7 +127,7 @@ func TestUnpackRefusesProtectedAncestorsAndSecrets(t *testing.T) {
 				params["path"] = tc.path
 			}
 			_, begin, err := callTransferUpload(t, n, params, data)
-			if rpcCode(err) != proto.CodeReadOnly {
+			if runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 				t.Fatalf("unpack %s = %v, want %s", tc.name, err, proto.CodeReadOnly)
 			}
 			if begin != nil {
@@ -222,7 +222,7 @@ func TestUnpackRefusesForbiddenEntriesAtomically(t *testing.T) {
 				if begin == nil {
 					t.Fatalf("unpack (%s, conflict=%q) unexpectedly failed at begin: %v", tc.name, conflict, err)
 				}
-				if tc.wantCode != "" && rpcCode(err) != tc.wantCode {
+				if tc.wantCode != "" && runtimeextras.RPCCode(err) != tc.wantCode {
 					t.Fatalf("unpack (%s, conflict=%q) = %v, want code %s", tc.name, conflict, err, tc.wantCode)
 				}
 				if tc.wantError != nil && !errors.Is(err, tc.wantError) {
@@ -249,7 +249,7 @@ func TestUnpackRefusesForbiddenEntriesAtomically(t *testing.T) {
 	if _, _, err := callTransferUpload(t, n, map[string]any{
 		"name": "work", "dest": proto.UploadDestDir, "dir": "~",
 		"conflict": proto.UploadConflictReplace, "sha256": sha(mergeMgrZip), "unpack": true,
-	}, mergeMgrZip); rpcCode(err) != proto.CodeReadOnly {
+	}, mergeMgrZip); runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 		t.Fatalf("merge into manager subdir = %v, want %s", err, proto.CodeReadOnly)
 	}
 	notThere(t, filepath.Join(work, "a.txt"))
@@ -279,7 +279,7 @@ func TestUnpackRefusesForbiddenEntriesAtomically(t *testing.T) {
 		if _, _, err := callTransferUpload(t, n, map[string]any{
 			"name": "symwork", "dest": proto.UploadDestPath, "path": "~/",
 			"conflict": proto.UploadConflictReplace, "sha256": sha(symZip), "unpack": true,
-		}, symZip); rpcCode(err) != proto.CodeExists {
+		}, symZip); runtimeextras.RPCCode(err) != proto.CodeExists {
 			t.Fatalf("merge through symlink = %v, want %s", err, proto.CodeExists)
 		}
 		notThere(t, filepath.Join(symWork, "a.txt"))
@@ -353,7 +353,7 @@ func TestUploadHardeningEdgeCases(t *testing.T) {
 		if _, begin, err := callTransferUpload(t, symNode, map[string]any{
 			"name": "evil", "dest": proto.UploadDestPath, "path": "~/custom-parent/state/extensions/",
 			"make_dirs": true, "sha256": sha(benign), "unpack": true,
-		}, benign); rpcCode(err) != proto.CodeReadOnly || begin != nil {
+		}, benign); runtimeextras.RPCCode(err) != proto.CodeReadOnly || begin != nil {
 			t.Fatalf("symlinked-home unpack into non-existent PERSONA_HOME = %v (begin=%v), want read_only at begin", err, begin)
 		}
 		notThere(t, filepath.Join(realHome, "custom-parent"))
@@ -374,7 +374,7 @@ func TestUploadHardeningEdgeCases(t *testing.T) {
 	if _, begin, err := callTransferUpload(t, n, map[string]any{
 		"name": "evil", "dest": proto.UploadDestPath, "path": "~/custom-parent/state/extensions/",
 		"make_dirs": true, "sha256": sha(benignZip), "unpack": true,
-	}, benignZip); rpcCode(err) != proto.CodeReadOnly || begin != nil {
+	}, benignZip); runtimeextras.RPCCode(err) != proto.CodeReadOnly || begin != nil {
 		t.Fatalf("unpack into non-existent PERSONA_HOME = %v (begin=%v), want read_only at begin", err, begin)
 	}
 	notThere(t, filepath.Join(home, "custom-parent"))
@@ -414,7 +414,7 @@ func TestUploadHardeningEdgeCases(t *testing.T) {
 	if _, begin, err := callTransferUpload(t, n, map[string]any{
 		"name": "manager.json", "dest": proto.UploadDestInbox, "dir": "~/new-inbox",
 		"sha256": sha([]byte("{}")),
-	}, []byte("{}")); rpcCode(err) != proto.CodeReadOnly || begin != nil {
+	}, []byte("{}")); runtimeextras.RPCCode(err) != proto.CodeReadOnly || begin != nil {
 		t.Fatalf("inbox manager.json = %v (begin=%v), want read_only at begin", err, begin)
 	}
 	notThere(t, filepath.Join(home, "new-inbox"))
@@ -423,13 +423,13 @@ func TestUploadHardeningEdgeCases(t *testing.T) {
 	if _, _, err := callTransferUpload(t, n, map[string]any{
 		"name": "pkg", "dest": proto.UploadDestInbox, "dir": "~/Downloads/InboxTest",
 		"sha256": sha(mgrZip), "unpack": true,
-	}, mgrZip); rpcCode(err) != proto.CodeReadOnly {
+	}, mgrZip); runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 		t.Fatalf("inbox unpack with nested manager.json = %v, want read_only", err)
 	}
 	notThere(t, filepath.Join(home, "Downloads", "InboxTest", "pkg"))
 
 	// 2. Single-file squatting on protected ancestor (~/.claude) is refused, while non-protected sibling succeeds.
-	if _, err := dirUpload(t, n, "~", "", "", ".claude", []byte("not-a-dir")); rpcCode(err) != proto.CodeReadOnly {
+	if _, err := dirUpload(t, n, "~", "", "", ".claude", []byte("not-a-dir")); runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 		t.Fatalf("single-file squat ~/.claude = %v, want read_only", err)
 	}
 	notThere(t, filepath.Join(home, ".claude"))
@@ -451,7 +451,7 @@ func TestUploadHardeningEdgeCases(t *testing.T) {
 		if _, begin, err := callTransferUpload(t, n, map[string]any{
 			"name": "p", "dest": proto.UploadDestPath, "path": startup,
 			"make_dirs": true, "sha256": sha(benignZip), "unpack": true,
-		}, benignZip); rpcCode(err) != proto.CodeReadOnly || begin != nil {
+		}, benignZip); runtimeextras.RPCCode(err) != proto.CodeReadOnly || begin != nil {
 			t.Fatalf("dest=path unpack %s = %v (begin=%v), want read_only at begin", startup, err, begin)
 		}
 	}
@@ -474,7 +474,7 @@ func TestUploadHardeningEdgeCases(t *testing.T) {
 		if _, _, err := callTransferUpload(t, n, map[string]any{
 			"name": "no-dir-entry", "dest": proto.UploadDestDir, "dir": "~",
 			"conflict": proto.UploadConflictReplace, "sha256": sha(noDirZip), "unpack": true,
-		}, noDirZip); rpcCode(err) != proto.CodeExists {
+		}, noDirZip); runtimeextras.RPCCode(err) != proto.CodeExists {
 			t.Fatalf("zip without dir entry through symlink = %v, want exists", err)
 		}
 		notThere(t, filepath.Join(work, "a.txt"))
@@ -521,7 +521,7 @@ func TestUploadHardeningEdgeCases(t *testing.T) {
 	}
 	defer os.RemoveAll(staging)
 	makeFile(t, filepath.Join(home, "raced"), "already-a-file")
-	if _, err := workspace.PlaceUnpacked(staging, home, "raced", "", filelocal.UploadPathCheck(n.home, filesHost{n: n}, true, nil)); rpcCode(err) != proto.CodeExists {
+	if _, err := workspace.PlaceUnpacked(staging, home, "raced", "", filelocal.UploadPathCheck(n.home, n.filesHost(), true, nil)); runtimeextras.RPCCode(err) != proto.CodeExists {
 		t.Fatalf("taken-meanwhile regular file = %v, want %s", err, proto.CodeExists)
 	}
 
@@ -606,7 +606,7 @@ func TestUploadHardeningEdgeCases(t *testing.T) {
 		}
 		if _, begin, err := callTransferUpload(t, n, map[string]any{
 			"name": "evil.desktop", "dest": proto.UploadDestPath, "path": "~/sym-cfg/autostart/", "make_dirs": true, "sha256": sha([]byte("x")),
-		}, []byte("x")); rpcCode(err) != proto.CodeReadOnly || begin != nil {
+		}, []byte("x")); runtimeextras.RPCCode(err) != proto.CodeReadOnly || begin != nil {
 			t.Fatalf("parent symlink to ~/.config/autostart = %v (begin=%v), want read_only at begin", err, begin)
 		}
 		notThere(t, filepath.Join(home, ".config", "autostart"))
@@ -625,14 +625,14 @@ func TestUploadHardeningEdgeCases(t *testing.T) {
 		if err := os.Symlink(outside, filepath.Join(mergeTarget, "mid")); err != nil {
 			t.Fatal(err)
 		}
-		if err := workspace.VerifyMergeParents(mergeTarget, filepath.Join(mergeTarget, "mid", "leaf.txt")); rpcCode(err) != proto.CodeExists {
+		if err := workspace.VerifyMergeParents(mergeTarget, filepath.Join(mergeTarget, "mid", "leaf.txt")); runtimeextras.RPCCode(err) != proto.CodeExists {
 			t.Fatalf("verifyMergeParents with symlinked intermediate dir = %v, want %s", err, proto.CodeExists)
 		}
 		symTarget := filepath.Join(home, "sym-target")
 		if err := os.Symlink(outside, symTarget); err != nil {
 			t.Fatal(err)
 		}
-		if err := workspace.VerifyMergeParents(symTarget, filepath.Join(symTarget, "leaf.txt")); rpcCode(err) != proto.CodeExists {
+		if err := workspace.VerifyMergeParents(symTarget, filepath.Join(symTarget, "leaf.txt")); runtimeextras.RPCCode(err) != proto.CodeExists {
 			t.Fatalf("verifyMergeParents with symlinked target = %v, want %s", err, proto.CodeExists)
 		}
 	}

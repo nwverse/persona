@@ -33,7 +33,7 @@ func TestPlannedSwitchRequiresReportedEmptyFleet(t *testing.T) {
 	if h.verifyIdleRoster(true) == nil {
 		t.Fatal("no inventory report")
 	}
-	h.devices.upOpen = map[string]bool{h.devicesOwner(): true}
+	h.reg().ReplaceUpOpen(map[string]bool{h.devicesOwner(): true})
 	if h.verifyIdleRoster(true) != nil {
 		t.Fatal("stable, explicitly empty fleet blocked")
 	}
@@ -45,7 +45,7 @@ func TestPlannedSwitchRequiresReportedEmptyFleet(t *testing.T) {
 
 func TestPlannedSwitchMissingEntryKeepsAnEmptyIDInTheRosterScan(t *testing.T) {
 	h := newTestHub(t)
-	h.devices.upOpen = map[string]bool{h.devicesOwner(): true}
+	h.reg().ReplaceUpOpen(map[string]bool{h.devicesOwner(): true})
 	h.cfg.Machines = []MachineConfig{{ID: ""}, {ID: "missing-after-empty"}}
 	for _, reserve := range []bool{false, true} {
 		err := h.verifyIdleOf(reserve, func(string) bool { return true })
@@ -590,7 +590,7 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 	m.mu.Unlock()
 	// One added since, never connected: it has not reported its os and arch yet.
 	fresh := newMachine(h, MachineConfig{ID: "fresh", Name: "Fresh", Kind: "ssh"})
-	h.machines, h.byID["fresh"] = append(h.machines, fresh), fresh
+	h.reg().AddRosterMachine("fresh", fresh)
 
 	if _, err := h.upd.Check(context.Background()); err != nil {
 		t.Fatal(err)

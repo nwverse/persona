@@ -66,7 +66,7 @@ func (n *Node) sourceClaudeSettingsFor(ctx context.Context, launcher, cwd, setti
 		}
 		probe = mprobe.Probe{Env: modelswitch.ProviderEnv(managed, "", "", false), Args: managed.Args}
 	} else {
-		if nativeHerdrCoreHost(n.startKind(ctx)) {
+		if nativeHerdrCoreHost(n.StartKind(ctx)) {
 			return settings, nil // no verified profile endpoint; never probe a POSIX rc file for this launch
 		}
 		var err error

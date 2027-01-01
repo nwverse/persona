@@ -149,13 +149,13 @@ func (n *Node) readonlyAgentBinding(pid int, req sockRequest) (session, pane, th
 			if root.pid != ancestor || root.start == "" || procStartMarkOf(root.pid) != root.start {
 				continue
 			}
-			id := n.paneCaller(root.pane)
+			id := n.PaneCaller(root.pane)
 			if id == "" || n.isAssistantSession(id) ||
-				(req.CodexThreadID != "" && !n.codexSessionMatchesThread(id, req.CodexThreadID)) ||
+				(req.CodexThreadID != "" && !n.agentCallers().CodexSessionMatchesThread(id, req.CodexThreadID)) ||
 				(req.Pane != "" && req.Pane != root.pane) {
 				return "", "", ""
 			}
-			if req.CodexThreadID != "" && n.taskCodexCaller(req.CodexThreadID) == id {
+			if req.CodexThreadID != "" && n.agentCallers().TaskCodexCaller(req.CodexThreadID) == id {
 				return id, "", req.CodexThreadID
 			}
 			return id, root.pane, ""
@@ -165,5 +165,5 @@ func (n *Node) readonlyAgentBinding(pid int, req sockRequest) (session, pane, th
 }
 
 func (n *Node) serveReadonlyTool(ctx context.Context, c net.Conn) {
-	nodeclient.ServeReadonlyToolConn(ctx, c, n.ownPane, ccPluginPeerPID, n.readonlyAgentBinding, n.acceptWorkerReport, n.cliCall)
+	nodeclient.ServeReadonlyToolConn(ctx, c, n.ownPane, ccPluginPeerPID, n.readonlyAgentBinding, n.acceptWorkerReport, n.toolCLI().Call)
 }

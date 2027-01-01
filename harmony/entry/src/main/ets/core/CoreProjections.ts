@@ -14,10 +14,19 @@ export interface CoreProjectionHooks {
   coreProjectEntries?: (input: string) => string;
   /** Optional replay only. Never overrides the manager's To-do list or counts. */
   coreProjectTriage?: (input: string) => string;
-  /** Optional replay only. Empty string means unavailable, while '[]' is a successful search. */
+  /** Optional host replay. Empty string signals failure, not an empty sidebar. */
+  coreProjectSidebarChats?: (input: string) => string;
+  /** Optional unfolded-run replays. Empty string is failure, never a summary with no matches. */
+  coreProjectFoldChanges?: (input: string) => string;
+  coreProjectFoldSources?: (input: string) => string;
+  /** Optional local ranking. Empty string is failure, not a successful search with no hits. */
   coreProjectSessionSearch?: (input: string) => string;
-  /** Replay only. An absent hook or empty string leaves the existing Inbox reader in control. */
+  /** Optional per-item replay. An empty string signals failure, not an item with no fields. */
+  coreProjectChatSearch?: (input: string) => string;
+  /** The section bar can consume this projection after client-specific filtering. */
   coreProjectInbox?: (input: string) => string;
+  /** Replay only. An empty string signals unavailability, never a rejected URL. */
+  coreProjectDeepLinks?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -45,8 +54,13 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectNeedsYou) next.coreProjectNeedsYou = source.coreProjectNeedsYou;
   if (source.coreProjectEntries) next.coreProjectEntries = source.coreProjectEntries;
   if (source.coreProjectTriage) next.coreProjectTriage = source.coreProjectTriage;
+  if (source.coreProjectSidebarChats) next.coreProjectSidebarChats = source.coreProjectSidebarChats;
+  if (source.coreProjectFoldChanges) next.coreProjectFoldChanges = source.coreProjectFoldChanges;
+  if (source.coreProjectFoldSources) next.coreProjectFoldSources = source.coreProjectFoldSources;
   if (source.coreProjectSessionSearch) next.coreProjectSessionSearch = source.coreProjectSessionSearch;
+  if (source.coreProjectChatSearch) next.coreProjectChatSearch = source.coreProjectChatSearch;
   if (source.coreProjectInbox) next.coreProjectInbox = source.coreProjectInbox;
+  if (source.coreProjectDeepLinks) next.coreProjectDeepLinks = source.coreProjectDeepLinks;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -86,8 +100,13 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectNeedsYou) merged.coreProjectNeedsYou = hooks.coreProjectNeedsYou;
   if (hooks.coreProjectEntries) merged.coreProjectEntries = hooks.coreProjectEntries;
   if (hooks.coreProjectTriage) merged.coreProjectTriage = hooks.coreProjectTriage;
+  if (hooks.coreProjectSidebarChats) merged.coreProjectSidebarChats = hooks.coreProjectSidebarChats;
+  if (hooks.coreProjectFoldChanges) merged.coreProjectFoldChanges = hooks.coreProjectFoldChanges;
+  if (hooks.coreProjectFoldSources) merged.coreProjectFoldSources = hooks.coreProjectFoldSources;
   if (hooks.coreProjectSessionSearch) merged.coreProjectSessionSearch = hooks.coreProjectSessionSearch;
+  if (hooks.coreProjectChatSearch) merged.coreProjectChatSearch = hooks.coreProjectChatSearch;
   if (hooks.coreProjectInbox) merged.coreProjectInbox = hooks.coreProjectInbox;
+  if (hooks.coreProjectDeepLinks) merged.coreProjectDeepLinks = hooks.coreProjectDeepLinks;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;

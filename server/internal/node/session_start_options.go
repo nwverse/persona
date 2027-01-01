@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,12 +34,12 @@ type workStartOptions struct {
 func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, host string, configured, readCatalog bool) (workStartOptions, error) {
 	opts := workStartOptions{ModelMode: "default"}
 	if !launchers.ValidName(name) && n.runtimeOf(name) == nil {
-		return opts, workStartRefused("work_launcher_unavailable", "Choose an available launcher on this computer.")
+		return opts, sessionexec.Refusal("work_launcher_unavailable", "Choose an available launcher on this computer.", nil)
 	}
 	ctx = withStartHost(ctx, host)
 	if strings.HasPrefix(name, agyProfilePrefix) {
 		if _, err := n.agyChannelFor(ctx, name); err != nil || n.runtimeOf(name) == nil {
-			return opts, workStartRefused("work_launcher_unavailable", "Choose an available Antigravity profile on this computer.")
+			return opts, sessionexec.Refusal("work_launcher_unavailable", "Choose an available Antigravity profile on this computer.", nil)
 		}
 		configuredAgent = agyAgent
 	}
@@ -64,22 +65,22 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 		opts.InlinePrompt = runtimePolicy.InlinePrompt
 		return opts, nil
 	}
-	kind := n.startKind(ctx)
+	kind := n.StartKind(ctx)
 	opts.host = kind
 	if err := n.checkStartHost(kind); err != nil {
-		return opts, workStartRefused("work_launcher_unavailable", "The session host cannot start this launcher.")
+		return opts, sessionexec.Refusal("work_launcher_unavailable", "The session host cannot start this launcher.", nil)
 	}
 	if _, isRuntime := engineRuntimes[kind]; isRuntime {
 		// A launcher the engine does not have would run on another of its providers (one of the same kind, said on the
 		// answer, or its default): not the selected harness.
-		return opts, workStartRefused("work_launcher_unavailable", "Choose a launcher offered by the active runtime.")
+		return opts, sessionexec.Refusal("work_launcher_unavailable", "Choose a launcher offered by the active runtime.", nil)
 	}
 	if _, err := n.launcherFor(kind); err != nil {
-		return opts, workStartRefused("work_launcher_unavailable", "No session host can start this launcher.")
+		return opts, sessionexec.Refusal("work_launcher_unavailable", "No session host can start this launcher.", nil)
 	}
 	managed, isManaged := n.managed.Launcher(name)
 	if isManaged && managed.AgentType() == "agy" {
-		return opts, workStartRefused("work_launcher_unavailable", "The launcher runtime is offline.")
+		return opts, sessionexec.Refusal("work_launcher_unavailable", "The launcher runtime is offline.", nil)
 	}
 	list, err := n.launchers(ctx)
 	found := slices.IndexFunc(list, func(l proto.Launcher) bool { return l.Name == name })
@@ -89,7 +90,7 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 	// this shell has it (#7425).
 	plainClaude := name == "claude"
 	if !configured && !isManaged && !plainClaude && (err != nil || found < 0) {
-		return opts, workStartRefused("work_launcher_unavailable", "This computer does not offer that launcher.")
+		return opts, sessionexec.Refusal("work_launcher_unavailable", "This computer does not offer that launcher.", nil)
 	}
 
 	opts.AgentType = configuredAgent
@@ -108,7 +109,7 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 	}
 	family := agentexec.Family(opts.AgentType)
 	if !agentexec.WorkStartSupported(family, name, codex) {
-		return opts, workStartRefused("work_launcher_unavailable", "This harness cannot start through the selected launcher.")
+		return opts, sessionexec.Refusal("work_launcher_unavailable", "This harness cannot start through the selected launcher.", nil)
 	}
 	command := name
 	if isManaged {
@@ -119,7 +120,7 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 		check = hostproc.LocalProgramCommand(proto.ExpandHome(cmp.Or(managed.Program, "claude"), n.home))
 	}
 	if err := oneShot(loginShell(ctx, check)).Run(); err != nil {
-		return opts, workStartRefused("work_launcher_unavailable", "The launcher command is missing on this computer.")
+		return opts, sessionexec.Refusal("work_launcher_unavailable", "The launcher command is missing on this computer.", nil)
 	}
 	// A Codex in a terminal starts with no first message too: it waits in its box for one (codex_waiting.go).
 	policy := agentexec.WorkStartPolicyFor(family, false, false, false)
@@ -143,7 +144,7 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 			probe = mprobe.Probe{Agent: "claude", Args: []string{"--model", modelCheckProbe}}
 		}
 		if probe.Agent != "claude" {
-			return opts, workStartRefused("work_launcher_unavailable", "The launcher does not start the advertised harness.")
+			return opts, sessionexec.Refusal("work_launcher_unavailable", "The launcher does not start the advertised harness.", nil)
 		}
 		if fixed := fixedWorkModel(probe.Args); fixed != "" {
 			opts.ModelMode, opts.FixedModel = "fixed", fixed
@@ -201,18 +202,16 @@ func fixedWorkModel(args []string) string {
 
 func (o workStartOptions) validate(agent, model, prompt string, async bool) error {
 	if agent != o.AgentType {
-		return workStartRefused("work_harness_changed", "The selected launcher no longer starts that harness.")
+		return sessionexec.Refusal("work_harness_changed", "The selected launcher no longer starts that harness.", nil)
 	}
 	if model != "" && (o.ModelMode != "selectable" || !slices.ContainsFunc(o.Models, func(m proto.AgentModel) bool { return m.ID == model })) {
-		return workStartRefused("work_model_unavailable", "The selected launcher cannot start that model.")
+		return sessionexec.Refusal("work_model_unavailable", "The selected launcher cannot start that model.", nil)
 	}
 	if o.PromptRequired && strings.TrimSpace(prompt) == "" {
 		if async && o.AgentType == "codex" {
-			return workStartRefused("codex_needs_prompt", "Codex needs the first message to start a session.")
+			return sessionexec.Refusal("codex_needs_prompt", "Codex needs the first message to start a session.", nil)
 		}
-		return workStartRefused("work_prompt_required", "This harness needs a first message.")
+		return sessionexec.Refusal("work_prompt_required", "This harness needs a first message.", nil)
 	}
 	return nil
 }
-
-func workStartRefused(code, message string) error { return refusal(code, message, nil) }

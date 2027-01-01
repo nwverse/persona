@@ -11,6 +11,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -77,7 +80,7 @@ func (n *Node) dropCodexStart(ctx context.Context, key string, start codexAbando
 // names it, and is one that nobody repeats by itself. A message that may have gone in leaves everything as it is.
 func (n *Node) firstMessageFailed(ctx context.Context, key string, start codexAbandonedStart, prepared *codexdaemon.PreparedThread, err error) error {
 	var refused *rpc.Error
-	if adoptedPane(ctx) != nil || !errors.As(err, &refused) || deliveredOf(refused) == deliveredUnknown {
+	if adoptedPane(ctx) != nil || !errors.As(err, &refused) || sessionexec.DeliveredOf(refused) == sessionexec.DeliveredUnknown {
 		return err
 	}
 	lang, words := i18n.From(ctx), i18n.Args{"reason": refused.Message, "session": prepared.Public(), "pane": start.created.Pane.String()}
@@ -89,7 +92,7 @@ func (n *Node) firstMessageFailed(ctx context.Context, key string, start codexAb
 	if errors.Is(dropErr, codexstart.ErrUsed) {
 		words["why"] = i18n.T(lang, "node-codex-start.first_message_used")
 	}
-	return refusal(proto.CodeAgentStartStalled, i18n.T(lang, "node-codex-start.first_message_left", words), nil)
+	return sessionexec.Refusal(proto.CodeAgentStartStalled, i18n.T(lang, "node-codex-start.first_message_left", words), nil)
 }
 
 // closeAbandonedCodex serializes cleanup only when failed panes are pending. Independent starts do not hold
@@ -142,7 +145,7 @@ func (n *Node) failedCodexSession(ctx context.Context, pane string, began time.T
 	} else if len(threads) > 1 {
 		return "" // no unique writer identity
 	} else {
-		a, err := n.paneAgent(ctx, pane)
+		a, err := n.paneIO().PaneAgent(ctx, pane)
 		if err != nil || a == nil || a.Agent != "codex" || !validID(a.SessionID()) {
 			return ""
 		}
@@ -193,7 +196,7 @@ func (f failedCodexStart) Stopped() { f.n.state.Stopped(f.session, proto.StopExi
 
 func (f failedCodexStart) Archive(ctx context.Context) (bool, error) {
 	_, err := f.n.nativeArchive(ctx, f.session, true)
-	return rpcCode(err) == nativeArchiveBusy, err
+	return runtimeextras.RPCCode(err) == nativeArchiveBusy, err
 }
 
 func (f failedCodexStart) RunsElsewhere() bool {
@@ -223,7 +226,7 @@ func (f failedCodexStart) PaneGone(ctx context.Context) bool {
 		return false
 	}
 	// Host.Snapshot can substitute a cached named-session layout; only query this pane's actual server.
-	layout, err := layoutOf(ctx, target.Client(), target.SessionName())
+	layout, err := classic.LayoutOf(ctx, target.Client(), target.SessionName())
 	if err != nil || layout == nil {
 		return false
 	}

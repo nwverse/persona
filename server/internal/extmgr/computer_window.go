@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/extmgr/computerpersona"
 	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -250,19 +251,10 @@ func (h *Manager) computerTarget(ctx context.Context, m *Machine, session, conve
 		return "", 0, fmt.Errorf("no window %d on %s: read the screen again (computer_state without app lists them)", windowID, m.name())
 	case name == "":
 		return "", 0, fmt.Errorf("no app with pid %d on %s", pid, m.name())
-	case app != "" && !sameApp(app, name, pid, known):
+	case app != "" && !computerpersona.SameApp(app, name, pid, known):
 		return "", 0, fmt.Errorf("pid %d is %s, not %s", pid, name, app)
 	}
 	return name, pid, nil
-}
-
-// sameApp: app (a name or bundle id as the model gave it) is the app named name running as pid.
-func sameApp(app, name string, pid int, known []protectedapps.App) bool {
-	if strings.EqualFold(app, name) {
-		return true
-	}
-	a, ok := protectedapps.AppOf(known, pid)
-	return ok && (strings.EqualFold(app, a.BundleID) || strings.EqualFold(app, a.Name))
 }
 
 // pinSteps sets run_steps' default window in in: the pid (and window) given, the process chosen of an app with
@@ -302,7 +294,7 @@ func (h *Manager) pinSteps(ctx context.Context, m *Machine, session, conversatio
 			in["app"] = app
 		}
 	}
-	for _, named := range stepTargets(steps) {
+	for _, named := range computerpersona.StepTargets(steps) {
 		if pick, err := pickOf(named); err == nil && pick.Processes > 1 { // not read: the step's own run says what is wrong
 			if len(pick.Candidates) == 0 { // chosen, but a step naming it would have Cua Driver choose again
 				pick, _ = h.everyProcess(ctx, m, session, conversation, named)
@@ -340,36 +332,4 @@ func (h *Manager) scriptProcesses(ctx context.Context, m *Machine, session, conv
 		return &res
 	}
 	return nil
-}
-
-// stepTargets are the apps run_steps steps name as their own target ({"tool": …, "args": {"app": …}} or
-// {"click": {"app": …}}), case aside; not an app a launch_app step opens.
-func stepTargets(steps json.RawMessage) []string {
-	var list []map[string]json.RawMessage
-	_ = json.Unmarshal(steps, &list)
-	var out []string
-	add := func(raw json.RawMessage) {
-		var args struct {
-			App string `json:"app"`
-		}
-		_ = json.Unmarshal(raw, &args)
-		if a := strings.TrimSpace(args.App); a != "" && !slices.ContainsFunc(out, func(o string) bool { return strings.EqualFold(o, a) }) {
-			out = append(out, a)
-		}
-	}
-	for _, s := range list {
-		if _, launch := protectedapps.LaunchTarget(s); launch {
-			continue
-		}
-		if raw, ok := s["args"]; ok {
-			add(raw)
-			continue
-		}
-		for k, raw := range s {
-			if k != "tool" && k != "wait_for" && k != "expect" && k != "timeout_ms" {
-				add(raw)
-			}
-		}
-	}
-	return out
 }

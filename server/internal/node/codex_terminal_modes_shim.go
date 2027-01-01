@@ -24,6 +24,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/shellcmd"
@@ -89,10 +91,10 @@ func (n *Node) codexOnTerminalCtx(ctx context.Context, id string, fresh bool) (t
 	}
 	path := n.codexPath(id)
 	if path == "" {
-		return codexTerminal{}, refusal(proto.CodeModesCodexNoRollout, i18n.T(i18n.Default, "rpc-errors.modes_codex_no_rollout"), nil), true
+		return codexTerminal{}, sessionexec.Refusal(proto.CodeModesCodexNoRollout, i18n.T(i18n.Default, "rpc-errors.modes_codex_no_rollout"), nil), true
 	}
 	if !versionAtLeast(n.codexTerminalVersion(ctx, a, path, fresh), codexModelArgsMinVersion) {
-		return codexTerminal{}, refusal(proto.CodeModesCodexVersion, i18n.T(i18n.Default, "rpc-errors.modes_codex_version"), nil), true
+		return codexTerminal{}, sessionexec.Refusal(proto.CodeModesCodexVersion, i18n.T(i18n.Default, "rpc-errors.modes_codex_version"), nil), true
 	}
 	return codexTerminal{pane: a.PaneID, rollout: path, home: codexHomeOf(path)}, nil, true
 }
@@ -188,7 +190,7 @@ func (n *Node) setCodexTerminalSettings(ctx context.Context, id string, t codexT
 	if model != "" && !proto.ValidModelID(model) {
 		return false, fmt.Errorf("invalid model %q", model)
 	}
-	n.forgetMeta(n.transcriptPath(id)) // a change made at the computer a moment ago counts
+	n.forgetMeta(n.TranscriptPath(id)) // a change made at the computer a moment ago counts
 	now := n.codexTerminalSettingsOf(id, t, n.metaOf(id))
 	target, listed := codexModelEffortsIn(t.home, cmp.Or(model, now.model))
 	effort, err := codex.EffortsOf(target).TerminalEffort(listed, effort, now.effort)
@@ -217,18 +219,18 @@ func (n *Node) applyCodexTerminalSettings(ctx context.Context, id string, t code
 				if target.model != "" {
 					n.noteModel(id, target.model, "")
 				}
-				n.forgetMeta(n.transcriptPath(id)) // the row shows what Codex just recorded, not a read from before it
+				n.forgetMeta(n.TranscriptPath(id)) // the row shows what Codex just recorded, not a read from before it
 				n.notifySessions()
 				return true, nil
 			}
 			return false, err
 		}
 		if try > 0 {
-			return false, refusal(proto.CodeModesCodexRefused, starting.Words, nil)
+			return false, sessionexec.Refusal(proto.CodeModesCodexRefused, starting.Words, nil)
 		}
 		select { // nothing was applied: typed once more after a moment
 		case <-ctx.Done():
-			return false, refusal(proto.CodeModesCodexRefused, starting.Words, nil)
+			return false, sessionexec.Refusal(proto.CodeModesCodexRefused, starting.Words, nil)
 		case <-time.After(codexStartingRetry):
 		}
 	}
@@ -254,11 +256,11 @@ func (n *Node) typeCodexSettings(ctx context.Context, id string, t codexTerminal
 	if st, err := os.Stat(t.rollout); err == nil {
 		from = st.Size()
 	}
-	if err := n.prompt(ctx, t.pane, cmd); err != nil {
-		if r := deliveryRefusal(err); r != nil {
+	if err := n.terminalInput().Prompt(ctx, t.pane, cmd); err != nil {
+		if r := termflow.Botmux(botmuxRejection).Refusal(err); r != nil {
 			return r
 		}
-		return uncertain(err)
+		return sessionexec.Uncertain(err)
 	}
 	if err := n.codexSubmitted(ctx, t.pane); err != nil {
 		return err // the command may still be in the box: never typed again
@@ -327,7 +329,7 @@ func codexTerminalOutcome(before, after string, target codexTerminalSettings) er
 	case codexmodel.OutcomeStarting:
 		return codexStarting{Words: out.Words}
 	case codexmodel.OutcomeRefused:
-		return refusal(proto.CodeModesCodexRefused, out.Words, nil)
+		return sessionexec.Refusal(proto.CodeModesCodexRefused, out.Words, nil)
 	}
 	return nil
 }
@@ -342,7 +344,7 @@ func codexSettingsRecorded(path string, from int64, target codexTerminalSettings
 // codexSettingsUnconfirmed is the answer when the command went in and the rollout did not show the change in time: it
 // may yet take, so it is not called a failure, and nothing is typed again.
 func codexSettingsUnconfirmed() error {
-	data, _ := json.Marshal(map[string]any{"delivered": deliveredUnknown})
+	data, _ := json.Marshal(map[string]any{"delivered": sessionexec.DeliveredUnknown})
 	return &rpc.Error{Code: proto.CodeModesCodexUnconfirmed, Message: i18n.T(i18n.Default, "rpc-errors.modes_codex_unconfirmed"), Data: data}
 }
 

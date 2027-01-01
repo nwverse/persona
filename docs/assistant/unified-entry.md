@@ -955,32 +955,20 @@ overrun checkpoint (below).
 - `task_plan.continues` (with `continues_why`) continues earlier work on the **same original to-do id**: a retry on another computer, a rework round, or a replacement Agent. It keeps the original brief, criteria and clock; its prompt is task-specific and does not replace that brief. The replacement prompt supplies the goal, authorization boundaries and new information; the manager adds the effective criteria once. For an owner-authorized change, call `task_scope` first and pass its `scope_revision` with `continues`. A stale revision is refused at planning, and the manager rechecks the planned revision at Start and before dispatch. Replan a refused continuation from the current brief. At Start, still-active prior Agents on that to-do are stopped and released, and a closed to-do is reopened before the replacement starts. The original request, scope log and to-do survive a failed start. No successor to-do is created, so there is no `superseded_by` link and no second card. Unauthorized takeovers, an unreachable prior Agent that cannot be stopped, and an open legacy successor duplicate are refused rather than worked around.
 - Explicit `agent_supervise` adoption of a stopped or replacement Agent after a closed card creates a new to-do linked to the old one: the old card exposes `superseded_by`, the new card exposes `continues`, and both navigate to each other in the clients. Reusing an existing Agent link does not duplicate the card. For these adoption chains, a to-do's `lineage` is the chain, oldest first: to-do id, title, Agent, machine, session, `started`, `ended`, `why` it stopped, `continues`, `superseded_by`. The to-do that joined the brief last carries the work: the clock, result and briefing go by it, so closing a superseded to-do ends nothing.
 
-**Repository-linked duplicates.** A new task with neither `continues` nor `todo_id` is refused when a GitHub issue/PR
-or GitLab issue/MR URL in its `title`, `goal` or `prompt` matches an explicit repository link of an open to-do.
-The comparison uses canonical URLs, including provider, host, repository, link kind and number; comment anchors and
-tracking queries do not change that identity. Issue/PR URLs with credentials or invalid query parameters are refused
-before canonicalization, including for continuations and reused to-dos; errors never repeat the unsafe URL.
-Closed to-dos do not block planning. Notes, legacy PR metadata, bare
-numbers, similar titles and Agent activity are not evidence for this refusal, and admission reads do not import links.
-The refusal names the existing to-do and link: use `continues` with `continues_why`, or `todo_id`, for the same work.
-For separate work, supply `distinct_from: [{"todo_id": "<existing to-do>", "reason": "<why this is different work>"}]`
-for every conflicting to-do. Each entry needs a unique to-do ID and a nonempty reason; declarations do not replace
-continuation/reuse authorization. The reasons are kept in the new task's brief, including after restart.
-Task leaders use the same check and may explain separate worker scopes with `distinct_from`.
-The manager checks before saving a plan and again at Start, before creating any to-do or dispatching any Agent, so a
-waiting card cannot bypass newly added associations or a conflicting prompt edit. An unavailable association store
-refuses admission rather than assuming no match. Other "Possible duplicates" hints remain advisory.
+**Repository-linked duplicates.** A new task whose `title`, `goal` or `prompt` contains a GitHub issue/PR or
+GitLab issue/MR URL that matches an explicit repository link of an open to-do is dispatched: the match is written
+into the receipt as an advisory hint, never a refusal. The comparison still uses canonical URLs, including provider,
+host, repository, link kind and number; comment anchors and tracking queries do not change that identity. Issue/PR
+URLs with credentials or invalid query parameters are refused before canonicalization, including for continuations
+and reused to-dos; errors never repeat the unsafe URL. Closed to-dos and notes or legacy PR metadata do not create a
+link. The manager reads saved associations when planning and at Start, and a store read failure only omits the hint.
+Similar titles, Agent activity and other "Possible duplicates" signals remain advisory too.
 
 **Scope changes are events.** After a task started, `done_when` and `expect_minutes` change in one way: `task_scope
 {todo_id, change, why, done_when?, expect_minutes?}`, from the task's supervisor only (the main conversation also for a
 task an earlier main conversation supervised). It appends to the brief's `log` (`kind: "scope"`, with `added`,
 `dropped`, the criteria it leaves) and applies them to the ledger of every open to-do on the brief. `agent_supervise`
-and `agent_send` with a `task` on one's own task go through the same code. A change whose words or added criteria name
-a step from the hub's risky words (deploy, merge, release, send, comment, delete, pay, production: `riskyWords`; the
-Agent's own pushes aside) that the work did not name before is refused, with a pointer to ask the owner. It is taken
-when the owner's own message started the turn that makes it, and that message is kept on the entry (`approval`). At
-most 40 scope changes per brief. The response distinguishes the original brief, effective criteria and dropped
-criteria, and reports the new revision.
+and `agent_send` with a `task` on one's own task go through the same code. Scope edits are no longer refused by wording or by how long a card-less review has waited; the brief revision, supervisor ownership and the real action boundaries remain: a privilege expansion needs the recorded `decision_id` grant, and outward, money or irreversible steps keep their owner confirmation cards and delivery-mode validation. At most 40 scope changes per brief. The response distinguishes the original brief, effective criteria and dropped criteria, and reports the new revision.
 
 **The estimate review clock.** Every automatic dispatch appends a `dispatch` event to the brief's log with its plan,
 round id, estimate and source, and exposes passive `estimate_due_at = estimate_clock_at + expect_minutes_now`.

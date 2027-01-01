@@ -5,6 +5,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 )
 
 // CheckGoalInput uses the same write lease and screen admission as a message.
@@ -13,7 +15,7 @@ func (n *Node) CheckGoalInput(ctx context.Context, id string) error {
 		n.paneOf,
 		n.execution().Writes().Enter,
 		func(ctx context.Context, pane string) error {
-			return n.checkPaneFor(ctx, pane, "codex", sendOpts{})
+			return n.terminalInput().Check(ctx, pane, n.cli("codex"), inputwire.SendOptions{})
 		},
 	))
 }
@@ -27,10 +29,12 @@ func (n *Node) TypeGoal(ctx context.Context, id, path, cmd, want string) (bool, 
 	// ownership proof is recorded by the sync after the command succeeds.
 	if _, err := codexhome.TypeGoalCommand(ctx, id, pane, path, cmd, want, codexhome.NewGoalCommandPorts(
 		func(id string) (func(), bool) { return n.execution().Writes().TryTake(id) },
-		func(ctx context.Context, pane string) error { return n.checkPaneFor(ctx, pane, "codex", sendOpts{}) },
-		n.prompt,
+		func(ctx context.Context, pane string) error {
+			return n.terminalInput().Check(ctx, pane, n.cli("codex"), inputwire.SendOptions{})
+		},
+		n.terminalInput().Prompt,
 		func(pane, cmd string) { n.execution().Input().Typed(pane, cmd) },
-		uncertain,
+		sessionexec.Uncertain,
 		codexConfirm,
 		codexStep,
 	)); err != nil {

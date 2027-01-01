@@ -6,8 +6,8 @@ import (
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistant/tui"
-
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -88,7 +88,7 @@ func (n *Node) assistantSendNow(ctx context.Context, id string) error {
 func (n *Node) assistantSendNowRPC(ctx context.Context, id string) error {
 	sent, err := n.assistantSendNowResult(ctx, id)
 	if err == nil && !sent {
-		return refusal("queue_reconciled", "Only the previous delivery was checked. No new message was sent.", nil)
+		return sessionexec.Refusal("queue_reconciled", "Only the previous delivery was checked. No new message was sent.", nil)
 	}
 	return err
 }

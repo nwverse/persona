@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/startplan/startplantest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -82,6 +83,10 @@ func TestTodoImageHandoffCarriesStoredBytes(t *testing.T) {
 	data := hubTodoPNG(t)
 	var calls []string
 	m := capturingNode(t, h, "remote-machine", func(method string, params json.RawMessage) any {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(params, &fields) == nil && startplantest.NodeFeaturesBroadcast(method, fields) {
+			return map[string]any{}
+		}
 		calls = append(calls, method)
 		switch method {
 		case "session.start":

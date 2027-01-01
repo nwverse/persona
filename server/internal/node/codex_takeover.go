@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -161,10 +162,10 @@ func (n *Node) codexEncryptedFailed(id string, m quickMeta) bool {
 // terminal engine for it.
 func (n *Node) takeoverHost(ctx context.Context) (context.Context, error) {
 	if n == nil || n.hosts == nil {
-		return ctx, noEngineRefusal()
+		return ctx, termflow.NoEngineRefusal()
 	}
 	var candidates []string
-	if start := n.startKind(ctx); start != "" && !proto.RuntimeEngine(start) {
+	if start := n.StartKind(ctx); start != "" && !proto.RuntimeEngine(start) {
 		candidates = append(candidates, start)
 	}
 	for _, kind := range n.engineChoice().Hosts {
@@ -192,7 +193,7 @@ func (n *Node) takeoverHost(ctx context.Context) (context.Context, error) {
 	if firstErr != nil {
 		return ctx, firstErr
 	}
-	return ctx, noEngineRefusal()
+	return ctx, termflow.NoEngineRefusal()
 }
 
 // canContinueCodex reports whether this node can at least start a fresh session for continuation.
@@ -200,7 +201,7 @@ func (n *Node) canContinueCodex(ctx context.Context) bool {
 	if n == nil || n.hosts == nil {
 		return false
 	}
-	kind := n.startKind(ctx)
+	kind := n.StartKind(ctx)
 	if kind == "" {
 		return false
 	}
@@ -506,7 +507,7 @@ func (n *Node) takeOverCold(ctx context.Context, shared *codexdaemon.Remote, id 
 
 // takeOverInTab resumes the thread in a new tab: the source terminal is neither adopted nor typed into.
 func (n *Node) takeOverInTab(ctx context.Context, id string, src codexdaemon.Source, cwd string, argv []string) (*proto.Session, error) {
-	launch, err := n.launcherFor(n.startKind(ctx))
+	launch, err := n.launcherFor(n.StartKind(ctx))
 	if err != nil {
 		return nil, err
 	}

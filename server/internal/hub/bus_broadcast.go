@@ -286,7 +286,7 @@ func (h *Hub) rewriteMessageWith(from string, raw []byte, allow func(string) boo
 		}
 	}
 	for _, ref := range d.refs {
-		if !h.ownsRef(from, ref[0], ref[1]) || !h.ownsRef(from, "", ref[2]) {
+		if !h.reg().OwnsRef(from, ref[0], ref[1]) || !h.reg().OwnsRef(from, "", ref[2]) {
 			d.refErr = errors.New("about another manager's machine, session or conversation")
 			break
 		}
@@ -785,7 +785,7 @@ func (h *Hub) relayConversationWriter(w http.ResponseWriter, r *http.Request, ow
 	mid, sid := r.PathValue("mid"), r.PathValue("sid")
 	var machines []*Machine
 	if mid != "" && sid != "" {
-		machines = []*Machine{h.localMachine(mid)}
+		machines = []*Machine{h.reg().MachineByID(mid)}
 	} else {
 		var child string
 		sid, child, _ = strings.Cut(path, "/")
@@ -793,13 +793,13 @@ func (h *Hub) relayConversationWriter(w http.ResponseWriter, r *http.Request, ow
 			return w
 		}
 		if r.Method == http.MethodGet && child == "delete-preview" {
-			machines = []*Machine{h.localMachine(r.URL.Query().Get("machine_id"))}
+			machines = []*Machine{h.reg().MachineByID(r.URL.Query().Get("machine_id"))}
 		} else {
-			machines = h.machinesNow()
+			machines = h.reg().MachinesNow()
 		}
 	}
 	for _, m := range machines {
-		if m != nil && h.machineOwner(m.cfg.ID) == owner {
+		if m != nil && h.reg().MachineOwner(m.cfg.ID) == owner {
 			if _, known := m.session(sid); known {
 				return m.conversations.Writer(w, sid, m.conversationDeleted)
 			}

@@ -39,22 +39,19 @@ type State struct {
 // Host supplies node policy, live observations and terminal operations.
 type Host interface {
 	RealPath(string) (string, error)
-	VisiblePath(string) string
 	OffLimits(string) error
 	OffLimitsResolved(string) error
 	GuardRepoPath(string, string) error
 	GitIdentity(context.Context, string) (proto.RepositoryIdentity, error)
 	ProcessBusy(context.Context, string) (bool, error)
 	AgentRunningIn(string) (string, string, bool)
-	WorkspaceTerminalIn(string) bool
-	CheckoutOwner(string) string
+	WorkspacePaneCwds() []string
+	WorkspaceAgent(at string) (id, name string)
 	Refresh(context.Context) error
 	RuntimeSessions() []proto.Session
-	Sessions(context.Context) []proto.Session
+	Sessions(context.Context, bool) []proto.Session
 	AgentCwd(context.Context, string, string) (string, bool)
 	DesktopLauncher(string) bool
-	StartFailed(error) bool
-	LaunchStopped(context.Context, string, string, bool, bool) bool
 	StartSession(context.Context, json.RawMessage) (*proto.Session, any, error)
 	GitCall(context.Context, string, json.RawMessage) (any, error)
 	LocalStatus(context.Context, string) (proto.WorktreeStatus, error)
@@ -75,6 +72,7 @@ type Service struct {
 	logger               *log.Logger
 	sessionScoped        bool
 	host                 Host
+	launch               *launchPorts
 }
 
 func New(state *State, home, dir string, logger *log.Logger, sessionScoped bool, host Host) *Service {

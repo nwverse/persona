@@ -121,12 +121,12 @@ func TestHubRelayedBodyOutlivesTheAnswer(t *testing.T) {
 			relayCase{"a member passes a request on to its center" + where, memberHeld.URL, memberTok, "/api/v1/extensions/voice/stream", 64, nil},
 			// federation.ServeMemberVoiceRoute keeps /speak bodies up to that limit; a larger one streams.
 			relayCase{"a member passes a large /speak on to its center" + where, memberHeld.URL, memberTok, "/api/v1/extensions/voice/speak", federation.VoiceSpeakBodyLimit + 1, nil},
-			// relayTo (extensions_link.go) keeps bodies up to relayRetryBodyLimit for a retry; a larger one streams.
-			relayCase{"a hub relays a large body to its manager" + where, centerHeld.URL, centerTok, "/api/v1/extensions/voice/stream", relayRetryBodyLimit + 1, nil})
+			// relayTo (extensions_link.go) keeps bodies up to federation.RelayRetryBodyLimit for a retry; a larger one streams.
+			relayCase{"a hub relays a large body to its manager" + where, centerHeld.URL, centerTok, "/api/v1/extensions/voice/stream", federation.RelayRetryBodyLimit + 1, nil})
 	}
 	// relayTo again, for a request a member passed on: through the center's peer chain, not its listeners'.
 	cases = append(cases, relayCase{"a center relays a large body a member passed on", peerHeld.URL, centerTok,
-		"/api/v1/extensions/voice/stream", relayRetryBodyLimit + 1, fromMember})
+		"/api/v1/extensions/voice/stream", federation.RelayRetryBodyLimit + 1, fromMember})
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			for i := range 2 {

@@ -2,7 +2,6 @@ package codexdesktop
 
 import (
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/localpath"
@@ -52,26 +51,13 @@ func SlotSessions(list []proto.Session) {
 	}
 }
 
-// FolderKey normalizes a project folder for comparison: Windows paths do not
-// tell case apart, and the verbatim prefix is stripped before the key is taken.
-func FolderKey(p string) string {
-	p = localpath.StripWinExtendedPath(p)
-	if p != "" {
-		p = filepath.Clean(p)
-	}
-	if runtime.GOOS == "windows" {
-		return strings.ToLower(p)
-	}
-	return p
-}
-
 // PathWithin reports whether dir is inside root (or equal to it).
 func PathWithin(dir, root string) bool { return localpath.Within(dir, root) }
 
 // ResolvedFolderKey resolves p's symlinks as far as they exist and keys the
 // result for folder comparison, so two spellings of one place compare equal.
 func ResolvedFolderKey(p string) string {
-	return FolderKey(localpath.ResolveExisting(filepath.Clean(p), filepath.EvalSymlinks))
+	return localpath.FolderKey(localpath.ResolveExisting(filepath.Clean(p), filepath.EvalSymlinks))
 }
 
 // MatchProject names the App project a thread is listed under: the one it was
@@ -154,7 +140,7 @@ func (x FolderIndex) Name(root string) string {
 	if root == "" {
 		return ""
 	}
-	return x.names[FolderKey(root)]
+	return x.names[localpath.FolderKey(root)]
 }
 
 // Place returns the folder's 1-based place in the App's project order, 0 when
@@ -163,5 +149,5 @@ func (x FolderIndex) Place(root string) int {
 	if root == "" {
 		return 0
 	}
-	return x.places[FolderKey(root)]
+	return x.places[localpath.FolderKey(root)]
 }

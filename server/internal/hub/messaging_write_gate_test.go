@@ -43,7 +43,7 @@ func TestMessagingWriteGate(t *testing.T) {
 	f.mu.Unlock()
 
 	var reached []string
-	gate := h.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	gate := h.requestAuth().Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reached = append(reached, r.Method+" "+r.URL.Path+" "+principalOf(r.Context()).ID)
 		w.WriteHeader(http.StatusNoContent)
 	}))

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,15 +63,10 @@ func runtimeRouteID(runtimeID, sessionID string) proto.SessionRouteID {
 	return proto.SessionRouteID(runtimeID + "/" + sessionID)
 }
 
-func terminalRouteID(paneID string) proto.SessionRouteID {
-	ref := host.ParsePane(paneID)
-	return proto.SessionRouteID(ref.Kind + ":" + ref.ID)
-}
-
 func terminalAgentRoute(a host.Agent) proto.SessionRoute {
 	return proto.SessionRoute{
 		Kind:       proto.SessionRouteTerminal,
-		ID:         terminalRouteID(a.PaneID),
+		ID:         sessionexec.TerminalRouteID(a.PaneID),
 		Live:       a.AgentStatus != proto.StatusOffline,
 		LastActive: utcOrZero(a.LastTextAt),
 	}

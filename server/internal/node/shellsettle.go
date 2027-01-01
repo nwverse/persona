@@ -8,8 +8,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -58,7 +61,7 @@ func (d settleShellDeps) ShellBackOrUnknown(ctx context.Context, pane string) bo
 
 // settleShell waits until the shell of the tab a start made, pane, is at rest before the start types into it.
 func (n *Node) settleShell(ctx context.Context, pane string) error {
-	if n.shellSettled || herdrCoreProgramIn(ctx) != nil {
+	if n.shellSettled || termherdr.CoreProgramFromContext(ctx) != nil {
 		return nil
 	}
 	settle, quiet, ask := n.shellWaits()
@@ -81,7 +84,7 @@ func shellWaiting(question, screen string, wait time.Duration) error {
 	for k, v := range termhost.QuestionChoices(question).Args() {
 		data[k] = v
 	}
-	return refusal(proto.CodeShellWaiting, "the new tab's shell is waiting for an answer: "+question+
+	return sessionexec.Refusal(proto.CodeShellWaiting, "the new tab's shell is waiting for an answer: "+question+
 		" (on screen for "+wait.String()+"; nothing was typed, and the tab is kept open)\n"+lastLines(screen, 12), data)
 }
 
@@ -133,7 +136,7 @@ func (n *Node) expireKeptStart(pane string, until time.Time) {
 	if bound {
 		return
 	}
-	n.closeNewTab(context.Background(), k.launch, k.created, k.ws)
+	termflow.CloseNewTab(context.Background(), adoptedPane(context.Background()) != nil, k.launch, k.created, k.ws)
 }
 
 // withKeptTab is err, a start's refusal, saying where its tab is kept and until when (pane, kept_until), for whoever
