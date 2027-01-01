@@ -22,6 +22,8 @@ import type * as ReplyModelMod from "./chat/ReplyModel";
 import type * as SentMod from "./assistant/Sent";
 import type * as SideReq from "./chat/SideRequestLabel";
 import type * as Peer from "./chat/PeerMessages";
+import { splitQuotes } from "../lib/drafts";
+import { parseUserText } from "../lib/turns";
 import { ENGINE_DIVIDER_HEIGHT, MODEL_DIVIDER_HEIGHT } from "./chat/virtual/estimate";
 import type * as NavHistory from "./NavHistoryMenu";
 
@@ -140,20 +142,26 @@ export function ForwardCards(props: ComponentProps<typeof LazyForwardCards>) {
 }
 
 /** Outbox send/failure bubbles (chat/OutboxBubbles.tsx), prefetched after the first paint (including under Data Saver)
- *  so failed-send controls and their 13 strings stay off the first screen; keeps a plain placeholder bubble with
- *  `data-outbox` until the chunk resolves. */
+ *  so failed-send controls and their 13 strings stay off the first screen; keeps a parsed placeholder bubble with
+ *  `data-outbox` and the user-bubble tokens until the chunk resolves without pulling `lib/outbox` here. */
 export function OutboxBubbles(props: ComponentProps<typeof LazyOutboxBubbles>) {
   const fallback = props.entries.length ? (
     <>
-      {props.entries.map((entry) => (
-        <div key={entry.id} data-outbox={entry.id} className="flex flex-col gap-1.5">
-          <div className="flex justify-end">
-            <div className="max-w-[88%] rounded-bubble bg-bubble-user px-3.5 py-2 text-body whitespace-pre-wrap text-ink [overflow-wrap:anywhere]">
-              {entry.text}
+      {props.entries.map((entry) => {
+        const parsed = parseUserText(entry.text).text;
+        const text = splitQuotes(parsed)?.rest ?? parsed;
+        return (
+          <div key={entry.id} data-outbox={entry.id} className="flex flex-col gap-1.5">
+            <div className="flex justify-end">
+              {text ? (
+                <div className="max-w-[88%] rounded-card bg-user-bubble px-4 py-2.5 text-[length:var(--chat-body)] leading-[1.6] whitespace-pre-wrap text-ink [overflow-wrap:anywhere]">
+                  {text}
+                </div>
+              ) : null}
             </div>
           </div>
-        </div>
-      ))}
+        );
+      })}
     </>
   ) : null;
   return <AfterPaintBoundary fallback={fallback}><LazyOutboxBubbles {...props} /></AfterPaintBoundary>;

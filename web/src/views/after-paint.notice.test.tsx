@@ -282,4 +282,41 @@ describe("the items-load error notice and hint, prefetched after the first rende
     expect(host.querySelector("[data-testid=shell-down]")).toBeNull();
     vi.unstubAllGlobals();
   });
+
+  it("renders a parsed, token-styled OutboxBubbles placeholder while the deferred chunk cannot load", async () => {
+    vi.doMock("./chat/OutboxBubbles", () => ({
+      get OutboxBubbles() {
+        throw new TypeError("Failed to fetch dynamically imported module: https://persona.example/assets/OutboxBubbles.js");
+      },
+    }));
+    const parts = await import("./after-paint");
+    await act(async () => {
+      root.render(
+        <Shell>
+          <parts.OutboxBubbles
+            mid="m"
+            sid="s"
+            entries={[
+              {
+                id: "o1",
+                text: '<persona-context kind="context" title="Notes" url="">hidden</persona-context>\n\n> quoted line\n\nVisible reply',
+                images: [],
+                at: 1,
+                state: "sending",
+              },
+            ]}
+          />
+        </Shell>,
+      );
+    });
+    await settle(() => host.querySelector('[data-outbox="o1"]') !== null);
+    const row = host.querySelector('[data-outbox="o1"]');
+    expect(row).not.toBeNull();
+    expect(row?.textContent).toBe("Visible reply");
+    expect(row?.textContent).not.toContain("<persona-context");
+    expect(row?.textContent).not.toContain("> quoted line");
+    expect(row?.querySelector(".bg-user-bubble.rounded-card")).not.toBeNull();
+    expect(host.querySelector("[data-testid=shell-down]")).toBeNull();
+    vi.doUnmock("./chat/OutboxBubbles");
+  });
 });
