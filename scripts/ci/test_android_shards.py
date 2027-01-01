@@ -245,15 +245,28 @@ class ShardTests(unittest.TestCase):
         self.assertIn("-gradle-cc-base-v3-", workflow)
         self.assertNotIn("-gradle-cc-base-v1-", workflow)
         self.assertNotIn("-gradle-cc-base-v2-", workflow)
+        # gradle-cc-base-v3 uses a prefix restore-keys fallback to warm accessors/transforms/jars-9/build-logic on
+        # cold build-script edits; actions/cache/restore@v4 reports cache-hit='false' on prefix fallbacks, so
+        # exact-hit gating on gradle-cc-v3 and main cache saves remain intact (#52936).
+        gradle_cc_base_restore = workflow.split("- name: Restore Gradle configuration-time base cache", 1)[1].split("- name: Restore per-lane Gradle Configuration Cache", 1)[0]
+        self.assertIn("restore-keys: |\n            ${{ runner.os }}-gradle-cc-base-v3-\n", gradle_cc_base_restore)
         self.assertIn("id: gradle-cc", workflow)
         self.assertIn("-gradle-cc-v3-${{ matrix.lane }}-", workflow)
         self.assertNotIn("-gradle-cc-v1-", workflow)
         self.assertNotIn("-gradle-cc-v2-", workflow)
         # Configuration Cache restoration requires exact primary hits on BOTH gradle-deps-v3 and gradle-cc-base-v3
-        # so an incomplete fallback modules-2 archive can never be paired with a deserialized CC task graph (#52827).
+        # so an incomplete fallback modules-2 or gradle-cc-base archive can never be paired with a deserialized CC task graph (#52827, #52936).
         gradle_cc_restore = workflow.split("- name: Restore per-lane Gradle Configuration Cache", 1)[1].split("uses: gradle/actions/setup-gradle", 1)[0]
         self.assertIn("steps.gradle-deps.outputs.cache-hit == 'true'", gradle_cc_restore)
         self.assertIn("steps.gradle-cc-base.outputs.cache-hit == 'true'", gradle_cc_restore)
+        self.assertNotIn("restore-keys:", gradle_cc_restore)
+        gradle_cc_base_save = workflow.split("- name: Save Gradle configuration-time base cache", 1)[1].split("- name: Clean per-lane Gradle Configuration Cache locks before saving", 1)[0]
+        self.assertIn("steps.gradle-cc-base.outputs.cache-hit != 'true'", gradle_cc_base_save)
+        self.assertIn("key: ${{ steps.gradle-cc-base.outputs.cache-primary-key }}", gradle_cc_base_save)
+        rustcore_build = (ANDROID_ROOT / "core/rustcore/build.gradle.kts").read_text()
+        self.assertIn('fileTree(coreWorkspace.dir("tests")) { include("*_manifest.json", "*_cases.py") }', rustcore_build)
+        self.assertIn('.withPropertyName("coreTestManifests").withPathSensitivity(PathSensitivity.RELATIVE)', rustcore_build)
+        self.assertNotIn('coreWorkspace.file("tests/', rustcore_build)
         self.assertIn("GRADLE_ENCRYPTION_KEY:", android_job)
         self.assertIn("matrix.lane == 'test-platform-spacepro' || matrix.lane == 'lint-spacepro'", workflow)
         self.assertIn("spacepro-v3", workflow)

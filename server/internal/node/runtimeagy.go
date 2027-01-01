@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
@@ -209,11 +210,12 @@ func (agyRuntime) localPromptFiles(n *Node, h *runtimeowner.Conn) bool {
 		at := h.Facts()
 		inst := at.Hello().Instance
 		peer := at.PID()
-		cur := n.runtimeHost.builtinAgyInstance()
+		status := n.runtimeHost.companions.AgyStatus()
+		cur := status.Instance()
 		if cur == "" || cur != inst {
 			return false
 		}
-		if spawned := n.runtimeHost.builtinAgyPID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+		if spawned := status.PID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
 			if peer <= 0 || (peer != spawned && !toolgate.StrictDescendant(peer, spawned, parentPID)) {
 				return false
 			}
@@ -235,7 +237,7 @@ func (agyRuntime) startOptions(ctx context.Context, n *Node, h *runtimeowner.Con
 	}
 	sandbox, _ := params["readonly_sandbox"].([]string)
 	account.sandboxed = len(sandbox) > 0
-	if ch, ok := params["channel"].(*agyChannelSpec); ok && ch != nil {
+	if ch, ok := params["channel"].(*panebind.ChannelSpec); ok && ch != nil {
 		account.scope = ch.Scope
 	}
 	return account, nil
@@ -247,7 +249,7 @@ func (agyRuntime) limitTurn(ctx context.Context, n *Node, h *runtimeowner.Conn, 
 		return termflow.ReadonlyStartUnsupported()
 	}
 	ctx = n.withSessionAgySource(ctx, sid)
-	var ch *agyChannelSpec
+	var ch *panebind.ChannelSpec
 	if launcher != "" && (setChannel || enforceRO) {
 		if ch, err = n.agyChannelForRuntime(ctx, h, launcher); err != nil {
 			return err

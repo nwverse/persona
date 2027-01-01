@@ -273,12 +273,12 @@ func ShellLauncherNames() map[string]bool {
 // The ids in daemons.json (reserved) are the daemons' (daemons.go): a runtime on the socket may not take one, and a
 // daemon whose id a runtime on the socket already has stays out until that one leaves (it is dialed again). A daemon's
 // link says hello with the config's id and an instance of its own, so its next connection is its own again.
-func (b *Directory) Hello(h *Conn, hello runtimewire.Hello, reserved func(string) bool, preempt func(was runtimewire.Hello, daemon bool) bool) (stale []*Conn, err error) {
-	stale, _, err = b.RegisterHello(h, hello, reserved, preempt)
+func (b *Directory) Hello(h *Conn, hello runtimewire.Hello, reserved func(string) bool, claim *HelloClaim) (stale []*Conn, err error) {
+	stale, _, err = b.RegisterHello(h, hello, reserved, claim)
 	return stale, err
 }
 
-func (b *Directory) RegisterHello(h *Conn, hello runtimewire.Hello, reserved func(string) bool, preempt func(was runtimewire.Hello, daemon bool) bool) (stale []*Conn, replacedSessions []string, err error) {
+func (b *Directory) RegisterHello(h *Conn, hello runtimewire.Hello, reserved func(string) bool, claim *HelloClaim) (stale []*Conn, replacedSessions []string, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.memberLocked(h) {
@@ -293,6 +293,9 @@ func (b *Directory) RegisterHello(h *Conn, hello runtimewire.Hello, reserved fun
 	case daemon == "" && reserved != nil && reserved(hello.Runtime):
 		return nil, nil, &rpc.Error{Code: "runtime_conflict", Message: fmt.Sprintf("runtime id %q is reserved by a daemon in daemons.json; give this runtime another id", hello.Runtime)}
 	}
+	if claim == nil {
+		claim = &HelloClaim{}
+	}
 	prevInstance := b.lastInstance[hello.Runtime]
 	prevDataDir := b.lastDataDir[hello.Runtime]
 	cleanHelloDir := ""
@@ -306,7 +309,8 @@ func (b *Directory) RegisterHello(h *Conn, hello runtimewire.Hello, reserved fun
 		}
 		o.mu.Lock()
 		same := o.ready && o.hello.Runtime == hello.Runtime
-		said, instance := o.hello, o.hello.Instance
+		replaces := claim.replacesLocked(o)
+		instance := o.hello.Instance
 		oDir := strings.TrimSpace(o.hello.DataDir)
 		onSocket, was, agent := o.daemon == "", o.proc, o.hello.Agent
 		o.mu.Unlock()
@@ -317,7 +321,7 @@ func (b *Directory) RegisterHello(h *Conn, hello runtimewire.Hello, reserved fun
 		if daemon != "" && onSocket {
 			return nil, nil, &rpc.Error{Code: "runtime_conflict", Message: fmt.Sprintf("runtime id %q is in use by a runtime on this machine's socket", hello.Runtime)}
 		}
-		if preempt != nil && preempt(said.Clone(), !onSocket) {
+		if replaces {
 			if instance != "" {
 				prevInstance = instance
 			}
@@ -338,7 +342,22 @@ func (b *Directory) RegisterHello(h *Conn, hello runtimewire.Hello, reserved fun
 		}
 		stale = append(stale, o)
 	}
-	// The admission callbacks can overlap a peer closing. Commit no changes
+	for _, p := range claim.yielded {
+		old := p.conn
+		if old == h || !b.readyMemberLocked(old) {
+			return nil, nil, &rpc.Error{Code: "runtime_conflict", Message: "runtime connection is no longer active"}
+		}
+		old.mu.Lock()
+		valid := p.matchesLocked(old)
+		old.mu.Unlock()
+		if !valid {
+			return nil, nil, &rpc.Error{Code: "runtime_conflict", Message: "runtime connection is no longer active"}
+		}
+		if !slices.Contains(stale, old) {
+			stale = append(stale, old)
+		}
+	}
+	// A peer can close during admission. Commit no changes
 	// to existing owners if the new connection ended during arbitration.
 	if h.Ended() {
 		return nil, nil, &rpc.Error{Code: "runtime_conflict", Message: "runtime connection is no longer active"}
@@ -387,6 +406,19 @@ func (b *Directory) RegisterHello(h *Conn, hello runtimewire.Hello, reserved fun
 			}
 		}
 	}
+	if old := claim.desktop; old != nil {
+		for sid, owner := range b.owner {
+			if owner == old {
+				drop[sid] = struct{}{}
+			}
+		}
+		for sid, k := range b.known {
+			if k.Runtime == agyDesktopRuntimeID && (b.owner[sid] == nil || b.owner[sid] == old) {
+				drop[sid] = struct{}{}
+				delete(b.known, sid)
+			}
+		}
+	}
 	if len(drop) > 0 {
 		replacedSessions = make([]string, 0, len(drop))
 		for sid := range drop {
@@ -412,6 +444,7 @@ func (b *Directory) RegisterHello(h *Conn, hello runtimewire.Hello, reserved fun
 	b.drainConnWorkersLocked(h)
 	h.mu.Lock()
 	h.acceptHello(hello)
+	h.builtinAgy, h.localAgy = claim.builtin, claim.local
 	h.ready, h.proc = true, proc
 	h.updateOnly, h.updatePackage, h.updateRuntime = false, "", ""
 	if h.daemon == "" {
@@ -2383,6 +2416,7 @@ func (h *Conn) Facts() Facts {
 		builtinAgy: h.builtinAgy,
 		localAgy:   h.localAgy,
 		profileGen: h.profileGen,
+		helloGen:   h.helloGen,
 		capGen:     h.capGen,
 	}
 }
@@ -2781,83 +2815,6 @@ func (h *Conn) AcquireBackfill(ctx context.Context, node *runtimereg.ReadGate) (
 	return runtimereg.AcquireBackfillPaired(ctx, &h.readSched, runtimereg.RuntimeBackfillLimit, node, runtimereg.NodeBackfillLimit)
 }
 
-// Peers are the active connections that said hello and have not ended.
-func (b *Directory) Peers() []Peer {
-	if b == nil {
-		return nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	out := make([]Peer, 0, len(b.conns))
-	for _, h := range b.conns {
-		if !b.readyMemberLocked(h) {
-			continue
-		}
-		h.mu.Lock()
-		out = append(out, Peer{conn: h, hello: h.hello.Clone(), daemon: h.daemon != ""})
-		h.mu.Unlock()
-	}
-	return out
-}
-
-// Retire immediately revokes p's authority and ownership under b.mu if it is still the active connection that said p's hello.
-// The connection stays in b.conns until Remove runs on disconnect so per-connection cleanup still executes.
-func (b *Directory) Retire(p Peer) bool {
-	if b == nil || p.conn == nil {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.memberLocked(p.conn) {
-		return false
-	}
-	p.conn.mu.Lock()
-	if !p.conn.ready || p.conn.hello.Instance != p.hello.Instance || p.conn.hello.CompanionHash != p.hello.CompanionHash {
-		p.conn.mu.Unlock()
-		return false
-	}
-	rtID := p.conn.hello.Runtime
-	isDesktop := IsAgyDesktopRuntimeHello(p.conn.hello)
-	// Revocation removes the live owner now. Only disconnect releases its
-	// leases, after checking whether someone took them over in between.
-	p.conn.retiredLeases = b.ownedLocked(p.conn)
-	p.conn.ready = false
-	p.conn.superseded = true
-	p.conn.mu.Unlock()
-	b.drainConnWorkersLocked(p.conn)
-	b.leftUnlisted(rtID)
-	b.leftCodexClaims(rtID)
-	if isDesktop {
-		b.desktopMembershipRev++
-	}
-	b.recomputeOwners()
-	return true
-}
-
-const (
-	UnrelatedPeer int = iota
-	BuiltinPeer       // the node's own companion
-	ExternalPeer      // a runtime that takes its place
-	OutdatedPeer      // an external one that is to go
-)
-
-// SplitPeers is the newest built-in connection among peers, whether an external one is there, and those that are to go.
-func SplitPeers(peers []Peer, role func(Peer) int) (builtin *Conn, external bool, outdated []Peer) {
-	for _, p := range peers {
-		switch role(p) {
-		case BuiltinPeer:
-			if builtin == nil || p.conn.serial > builtin.serial {
-				builtin = p.conn
-			}
-		case ExternalPeer:
-			external = true
-		case OutdatedPeer:
-			outdated = append(outdated, p)
-		}
-	}
-	return builtin, external, outdated
-}
-
 // ended: its socket is closed, also before the node has let go of it.
 func (h *Conn) Ended() bool {
 	if h.peer == nil {
@@ -3120,13 +3077,6 @@ func (h *Conn) StopNotifying() {
 	h.stopLiveness()
 }
 
-// MarkAgy keeps what the node verified of the Antigravity companion behind h until its next hello.
-func (h *Conn) MarkAgy(builtin, local bool) {
-	h.mu.Lock()
-	h.builtinAgy, h.localAgy = builtin, local
-	h.mu.Unlock()
-}
-
 func (b *Directory) ownedLocked(h *Conn) []string {
 	var ids []string
 	for sid, owner := range b.owner {
@@ -3255,7 +3205,7 @@ func (b *Directory) memberLocked(h *Conn) bool {
 	return h != nil && b.conns[h.serial] == h && !h.superseded && !h.Ended()
 }
 
-// RegisterHello and Retire both change ready under b.mu and h.mu. A first
+// RegisterHello and RetireOutdated both change ready under b.mu and h.mu. A first
 // hello needs membership alone. Session writes require a completed hello.
 func (b *Directory) readyMemberLocked(h *Conn) bool {
 	return b.memberLocked(h) && h.ready
@@ -3966,41 +3916,6 @@ func (b *Directory) MarkArchivedAtGen(h *Conn, id string, expectGen uint64, chec
 		h.closeGen[id]++
 		return true
 	})
-}
-
-func (b *Directory) PurgeReplacedDesktop(h *Conn) []string {
-	if b == nil || h == nil {
-		return nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	h.superseded = true
-	b.drainConnWorkersLocked(h)
-	h.mu.Lock()
-	rt := h.hello.Runtime
-	h.mu.Unlock()
-	drop := map[string]struct{}{}
-	for sid, owner := range b.owner {
-		if owner == h {
-			drop[sid] = struct{}{}
-		}
-	}
-	for sid, k := range b.known {
-		if k.Runtime == rt && (b.owner[sid] == nil || b.owner[sid] == h) {
-			drop[sid] = struct{}{}
-			delete(b.known, sid)
-		}
-	}
-	b.desktopMembershipRev++
-	b.recomputeOwners()
-	if len(drop) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(drop))
-	for sid := range drop {
-		out = append(out, sid)
-	}
-	return out
 }
 
 func (b *Directory) MarkClosedAtGen(h *Conn, id string, expectGen uint64, checkGen bool) bool {

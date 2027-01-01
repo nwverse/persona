@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -52,6 +53,12 @@ import (
 	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
+)
+
+const (
+	agyRuntimeID      = "agy"
+	opencodeRuntimeID = "opencode"
+	kiroRuntimeID     = "kiro"
 )
 
 // The assistant (the app's "Chat" tab) runs Claude Code headless — `<launcher> -p --input-format stream-json
@@ -214,7 +221,7 @@ func (n *Node) isManagedRuntimeLauncher(name string) bool {
 // this node supervises the built-in companions; it does not say whether that companion is connected now.
 func (n *Node) pendingAutoCompanionRuntime(id string) (string, bool) {
 	if runtimeowner.IsAgyDesktopSessionID(id) {
-		if n.runtimeHost != nil && n.runtimeHost.agyDesktopStarting() {
+		if n.runtimeHost != nil && n.runtimeHost.companions.DesktopStarting() {
 			return agyDesktopRuntimeID, true
 		}
 		return "", false

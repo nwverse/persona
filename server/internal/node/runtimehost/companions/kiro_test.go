@@ -1,4 +1,4 @@
-package node
+package companions
 
 import (
 	"context"
@@ -20,23 +20,22 @@ import (
 
 // Pure Kiro companion discovery, argv, and backoff state-machine tests live in
 // server/internal/node/agentexec/light/{discovery_test.go,companion_test.go,supervisor_test.go}.
-// The tests below cover RuntimeHost wiring, peer-registry takeover, and root executable lookup.
-
+// The tests below cover companion supervision, peer-registry takeover, and root executable lookup.
 // configureKiroBridge configures per-host Kiro companion test hooks without package-level globals.
-func configureKiroBridge(t *testing.T, host *RuntimeHost, findBin func() string, cmd func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error), opts ...light.CompanionOption) {
+func configureKiroBridge(t *testing.T, host *fixture, findBin func() string, cmd func(context.Context, Run, string, string) (*exec.Cmd, error), opts ...light.CompanionOption) {
 	t.Helper()
 	t.Setenv("PERSONA_BUILTIN_KIRO", "")
-	b := host.kiro()
-	b.mu.Lock()
+	b := host.kiro
+
 	b.findBin = findBin
 	b.command = cmd
 	b.opts = opts
-	b.mu.Unlock()
+
 }
 
-func kiroHello(t *testing.T, ctx context.Context, host *RuntimeHost, instance string) (func(), <-chan error) {
+func kiroHello(t *testing.T, ctx context.Context, host *fixture, instance string) (func(), <-chan error) {
 	t.Helper()
-	client, hello := startOpencodeHello(t, ctx, host, kiroRuntimeID, instance)
+	client, hello := startOpencodeHello(t, ctx, host, "kiro", instance)
 	return func() { _ = client.Close() }, hello
 }
 
@@ -61,40 +60,40 @@ func TestFindKiroExecutable(t *testing.T) {
 	t.Setenv("PATH", filepath.Join(dir, "empty-path"))
 	t.Setenv("PERSONA_KIRO_BIN", envBin)
 	t.Setenv("KIRO_BIN", altBin)
-	if got := findKiroExecutable(); got != envBin {
+	if got := light.FindKiroExecutable(nil, home); got != envBin {
 		t.Fatalf("PERSONA_KIRO_BIN: got %q, want %q", got, envBin)
 	}
 	t.Setenv("PERSONA_KIRO_BIN", "")
-	if got := findKiroExecutable(); got != altBin {
+	if got := light.FindKiroExecutable(nil, home); got != altBin {
 		t.Fatalf("KIRO_BIN: got %q, want %q", got, altBin)
 	}
 	t.Setenv("KIRO_BIN", "")
-	if got := findKiroExecutable(); got != localBin {
+	if got := light.FindKiroExecutable(nil, home); got != localBin {
 		t.Fatalf("~/.local/bin/kiro-cli: got %q, want %q", got, localBin)
 	}
 }
 
 // Without kiro-cli, or with PERSONA_BUILTIN_KIRO=0, the node starts nothing.
 func TestKiroBridgeStartsNothingWithoutKiroOrWhenSwitchedOff(t *testing.T) {
-	for name, setup := range map[string]func(t *testing.T, host *RuntimeHost){
-		"no kiro-cli": func(t *testing.T, host *RuntimeHost) {
-			host.kiro().mu.Lock()
-			host.kiro().findBin = func() string { return "" }
-			host.kiro().mu.Unlock()
+	for name, setup := range map[string]func(t *testing.T, host *fixture){
+		"no kiro-cli": func(t *testing.T, host *fixture) {
+
+			host.kiro.findBin = func() string { return "" }
+
 		},
-		"switch off": func(t *testing.T, _ *RuntimeHost) { t.Setenv("PERSONA_BUILTIN_KIRO", "0") },
+		"switch off": func(t *testing.T, _ *fixture) { t.Setenv("PERSONA_BUILTIN_KIRO", "0") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			started := make(chan struct{}, 1)
 			synctest.Test(t, func(t *testing.T) {
-				host := testRuntimeHost(t, "test", "runtime.sock")
-				configureKiroBridge(t, host, func() string { return "kiro-cli" }, func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
+				host := newFixture(t, "runtime.sock")
+				configureKiroBridge(t, host, func() string { return "kiro-cli" }, func(context.Context, Run, string, string) (*exec.Cmd, error) {
 					started <- struct{}{}
 					return nil, errors.New("should not start")
 				})
 				setup(t, host)
-				host.setKiroBridge(true)
-				defer host.setKiroBridge(false)
+				host.kiro.enable(true)
+				defer host.kiro.enable(false)
 				synctest.Wait()
 				select {
 				case <-started:
@@ -112,8 +111,8 @@ func TestKiroBridgeLeavesExternalCompanionAlone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		host := testRuntimeHost(t, "test", "runtime.sock")
-		configureKiroBridge(t, host, func() string { return "kiro-cli" }, func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
+		host := newFixture(t, "runtime.sock")
+		configureKiroBridge(t, host, func() string { return "kiro-cli" }, func(context.Context, Run, string, string) (*exec.Cmd, error) {
 			start <- struct{}{}
 			return nil, errors.New("test companion")
 		})
@@ -121,8 +120,8 @@ func TestKiroBridgeLeavesExternalCompanionAlone(t *testing.T) {
 		if err := <-hello; err != nil {
 			t.Fatal(err)
 		}
-		host.setKiroBridge(true)
-		defer host.setKiroBridge(false)
+		host.kiro.enable(true)
+		defer host.kiro.enable(false)
 		synctest.Wait()
 		select {
 		case <-start:
@@ -148,20 +147,20 @@ func TestKiroBridgeSupervisesAndYieldsToExternal(t *testing.T) {
 	instances := make(chan string, 4)
 	var probes atomic.Int32
 
-	n, _ := runtimeNode(t)
-	configureKiroBridge(t, n.runtimeHost,
+	n := newFixture(t, "runtime.sock")
+	configureKiroBridge(t, n,
 		func() string {
 			probes.Add(1)
 			return "/opt/agent/bin/kiro-cli"
 		},
-		func(ctx context.Context, rh *RuntimeHost, kiroBin, instance string) (*exec.Cmd, error) {
+		func(ctx context.Context, rh Run, kiroBin, instance string) (*exec.Cmd, error) {
 			instances <- instance
 			return markedUntilTerm(marks, kiroBin), nil
 		},
 		light.WithCompanionTimings(10*time.Millisecond, 0, 0, 10*time.Millisecond, 0, 0),
 	)
-	n.runtimeHost.setKiroBridge(true)
-	defer n.runtimeHost.setKiroBridge(false)
+	n.kiro.enable(true)
+	defer n.kiro.enable(false)
 
 	builtinInstance := <-instances
 	waitFor(t, "built-in Kiro companion started", func() bool { return len(starts(marks)) == 1 })
@@ -172,9 +171,7 @@ func TestKiroBridgeSupervisesAndYieldsToExternal(t *testing.T) {
 	builtin := dialRuntime(t, n, map[string]any{"runtime": "kiro", "name": "Kiro CLI", "launcher": "kiro", "instance": builtinInstance, "caps": caps})
 	defer builtin.conn.Close()
 	waitFor(t, "built-in hello noted", func() bool {
-		n.runtimeHost.kiro().mu.Lock()
-		defer n.runtimeHost.kiro().mu.Unlock()
-		return n.runtimeHost.kiro().hello.received
+		return n.kiro.connected(builtinInstance)
 	})
 
 	external := dialRuntime(t, n, map[string]any{"runtime": "kiro", "name": "Kiro CLI", "launcher": "kiro", "instance": "external-1", "caps": caps})
@@ -190,7 +187,7 @@ func TestKiroBridgeSupervisesAndYieldsToExternal(t *testing.T) {
 			return false
 		}
 	})
-	if active, ok := n.runtimeHost.reg.ActiveInstance(kiroRuntimeID); !ok || active != "external-1" {
+	if active, ok := n.reg.ActiveInstance("kiro"); !ok || active != "external-1" {
 		t.Fatalf("active Kiro instance %q, want the external one", active)
 	}
 	before := probes.Load()
@@ -201,7 +198,7 @@ func TestKiroBridgeSupervisesAndYieldsToExternal(t *testing.T) {
 
 	_ = external.conn.Close()
 	waitFor(t, "built-in Kiro companion resumed", func() bool { return len(starts(marks)) == 3 })
-	n.runtimeHost.setKiroBridge(false)
+	n.kiro.enable(false)
 	if got := starts(marks); len(got) != 4 || got[3] != "stopped" {
 		t.Fatalf("resumed Kiro companion was not stopped cleanly: %v", got)
 	}
@@ -237,13 +234,10 @@ func TestKiroBridgeCommandExtractsAndPassesFlags(t *testing.T) {
 	t.Setenv(runtimepkg.OverrideEnv, filepath.Join(dir, "pkgs"))
 	t.Setenv("PERSONA_NODEJS", fakeNode)
 	program := filepath.Join(dir, "home", ".persona", "bin", "persona-node")
-	oldSelf := selfProgram
-	selfProgram = func(string, string) (string, string, error) { return program, program, nil }
-	t.Cleanup(func() { selfProgram = oldSelf })
-
 	sock := filepath.Join(dir, "state", "runtime.sock")
-	rh := testRuntimeHost(t, "test", sock)
-	cmd, err := kiroBridgeCommand(context.Background(), rh, "/usr/local/bin/kiro-cli", "builtin-kiro-1-1")
+	rh := newFixture(t, sock)
+	rh.kiro.program = program
+	cmd, err := rh.kiro.command(context.Background(), rh.run, "/usr/local/bin/kiro-cli", "builtin-kiro-1-1")
 	if err != nil {
 		t.Fatalf("kiroBridgeCommand: %v", err)
 	}
@@ -257,7 +251,7 @@ func TestKiroBridgeCommandExtractsAndPassesFlags(t *testing.T) {
 	if _, err := os.Stat(cmd.Args[1]); err != nil {
 		t.Fatalf("unpacked companion.mjs missing: %v", err)
 	}
-	for _, flag := range []string{"--socket", rh.dialPath(), "--kiro-bin", "/usr/local/bin/kiro-cli", "--parent-stdin", "--instance", "builtin-kiro-1-1"} {
+	for _, flag := range []string{"--socket", rh.run.dial, "--kiro-bin", "/usr/local/bin/kiro-cli", "--parent-stdin", "--instance", "builtin-kiro-1-1"} {
 		if !slices.Contains(cmd.Args, flag) {
 			t.Fatalf("cmd.Args %v missing %q", cmd.Args, flag)
 		}
@@ -265,7 +259,7 @@ func TestKiroBridgeCommandExtractsAndPassesFlags(t *testing.T) {
 	if i := slices.Index(cmd.Args, "--personad-bin"); i < 0 || i+1 >= len(cmd.Args) || cmd.Args[i+1] != program {
 		t.Fatalf("cmd.Args %v: want --personad-bin %s", cmd.Args, program)
 	}
-	if !slices.Contains(cmd.Env, "PERSONA_RUNTIME_SOCKET="+rh.dialPath()) {
+	if !slices.Contains(cmd.Env, "PERSONA_RUNTIME_SOCKET="+rh.run.dial) {
 		t.Fatal("PERSONA_RUNTIME_SOCKET not set for the companion")
 	}
 }
@@ -275,13 +269,13 @@ func TestKiroPeersIgnoreOtherRuntimes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		host := testRuntimeHost(t, "test", "runtime.sock")
+		host := newFixture(t, "runtime.sock")
 		client, hello := startOpencodeHello(t, ctx, host, "opencode", "x")
 		defer client.Close()
 		if err := <-hello; err != nil {
 			t.Fatal(err)
 		}
-		if host.kiroConnected() {
+		if host.kiro.peers("").external {
 			t.Fatal("an opencode runtime counted as a Kiro companion")
 		}
 	})
