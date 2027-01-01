@@ -11,4 +11,4 @@ import cdxspare "github.com/nwverse/persona/server/internal/node/agentexec/codex
 type Port = cdxspare.Port
 
 var BeforeColdStart = cdxspare.BeforeColdStart
-var LockFor = cdxspare.LockFor
+var FinalLockTarget = cdxspare.FinalLockTarget
