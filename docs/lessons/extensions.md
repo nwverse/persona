@@ -1,5 +1,11 @@
 # Lessons: extension settings lifecycle
 
+- History status crosses the host/program boundary before the program can repair
+  it (#52860). Normalize known timestamp fields on the host read path as well as
+  in the program's decoder, preserve counters and unknown fields, and log only
+  repair counts. Exercise the installed program against a malformed persisted
+  status file; a fixture-only decoder test misses host-side validation failures.
+
 - An uninstall receipt is not proof of legacy data ownership (#51181). A disabled stop shell must not inherit the compiled built-in's owner bit; a default-on Mail successor's verified true bit survives another uninstall, while default-off slots keep their rowless uninstall contract. Test these through Registry and PostgreSQL, including global mail visibility, same-process reinstall and secret writes.
 
 - A historical package can match its signed checksum and still report the wrong version

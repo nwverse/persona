@@ -309,7 +309,7 @@ cannot use this owner path.
     log-<n>.log             # The files read since the last segment was written
 ```
 
-Beside the data directory, `kb-backups/kb-YYYYMMDDHHMMSS.tar.gz` are the backups taken before each history import run ("History import", "Backups").
+Beside the data directory, `kb-backups/kb-YYYYMMDDHHMMSS.tar.gz` are the history import recovery points ("History import", "Backups").
 
 ## Tags
 
@@ -951,6 +951,16 @@ The owner's `slow` request remains in the existing status file. Its two hours st
 authorized connector read. The program applies the slow variant of the configured profile.
 Set `media: false` to skip attachment downloads for the source.
 
+For a self-hosted source with short-lived cursors, the existing advanced
+`kb.history.sources.<source>` settings accept `very_slow_rest_seconds` as a ceiling
+on the profile's rest after a very slow call. For example, `120` caps a steady
+profile's fifteen-minute rest at two minutes. Omitted or zero keeps the profile's
+default; negative values are rejected and values above 1800 are clamped to 1800
+before duration conversion. The ceiling never lengthens a shorter local rest.
+It applies to both pacing tracks and refreshes at the next gate. It does not
+shorten source-requested pauses or change any remote default without an explicit
+source override. Remove the override or set it to zero to restore the default.
+
 #### Errors and stops
 
 A chat-specific refusal ends that chat. A missing conversation becomes unreadable. A deferred chat
@@ -970,10 +980,23 @@ The import holds `history/run.lock` for a round. It honors a prior manager's lea
 The log records call counts, timings, result codes and control events in `history/log-YYYY-MM-DD.jsonl`.
 The status tool and supervised jobs read the same plan, STOP and per-chat checkpoints. Source pauses
 and historical pace records remain in `history/status.json`. Unknown fields survive updates.
+Empty or invalid known timestamp fields fall back to zero time when status is
+read and are repaired on the next successful status update. Valid timestamps,
+counters, control markers and unknown fields survive. Warnings contain only a
+repair count; source content and invalid timestamp values are never logged.
+Malformed JSON and non-time structural errors remain failures rather than
+silently discarding the status document.
 
 #### Backups
 
-The import rewrites day files, so once per active import round before the first authorized read the data directory is archived to `<parent of the data directory>/kb-backups/kb-YYYYMMDDHHMMSS.tar.gz`
+The import rewrites day files, so before the first authorized read each active
+round requires a recovery point. A complete nonempty backup no older than six
+hours can be reused, including after a restart. Reuse verifies the tar stream,
+expected data-directory prefix and gzip checksum/trailer, without walking the
+live data directory or recompressing it. The window is measured from the UTC
+filename timestamp and is never extended by reuse. Future-dated, temporary,
+linked, empty, truncated or corrupt archives cannot satisfy this check. Without
+a reusable recovery point, the data directory is archived to `<parent of the data directory>/kb-backups/kb-YYYYMMDDHHMMSS.tar.gz`
 (UTC; written to a temporary name and renamed; the file 0600, the directory 0700). Every `attachments/` directory is left out (never rewritten by the import, and possibly tens
 of gigabytes), and so are the search index (`.search/`: built again from the files wherever they are restored), the lock files and anything that is not a regular file or a directory. A data directory that is a link is archived where it leads, and a
 backup that would hold no file fails (the import's own plan is there at least), so an empty archive never counts as one of the three. If the backup fails, the run does not

@@ -468,7 +468,7 @@ func (r *session) answer(op engineOp) (any, error) {
 		if r.lock == nil || r.backed {
 			return nil, errStep
 		}
-		_, err := backupKB(r.assets.DataDir(), r.now())
+		_, err := ensureKBBackup(r.assets.DataDir(), r.now())
 		r.backed = err == nil
 		return struct{}{}, err
 	case "beginCall":

@@ -186,6 +186,7 @@ func localPaceFor(src history.KBHistorySource) historyPace {
 		return PaceFor(src)
 	}
 	p := historyProfile(historyProfileLocal)
+	p.VerySlowRest = historyRestLimit(src.VerySlowRestSeconds, p.VerySlowRest)
 	if src.SwitchChatPages != nil {
 		p.SwitchPages = *src.SwitchChatPages
 	}
@@ -195,6 +196,15 @@ func localPaceFor(src history.KBHistorySource) historyPace {
 		}
 	}
 	return p
+}
+
+func historyRestLimit(seconds int64, fallback time.Duration) time.Duration {
+	if seconds <= 0 {
+		return fallback
+	}
+	// Clamp before conversion to avoid overflowing time.Duration. An override
+	// is a ceiling, so it never lengthens a shorter local profile's rest.
+	return min(fallback, time.Duration(min(seconds, 1800))*time.Second)
 }
 
 func historyThreshold(ms int64, fallback time.Duration) time.Duration {
@@ -214,6 +224,7 @@ func historyLimit(override, fallback int) int {
 // PaceFor is src's profile with its overrides.
 func PaceFor(src history.KBHistorySource) historyPace {
 	p := historyProfile(src.Profile)
+	p.VerySlowRest = historyRestLimit(src.VerySlowRestSeconds, p.VerySlowRest)
 	p.SlowFloor = historyThreshold(src.SlowFloorMS, p.SlowFloor)
 	p.VerySlow = historyThreshold(src.VerySlowMS, p.VerySlow)
 	set := func(dst *history.KBRange, v *history.KBRange) {

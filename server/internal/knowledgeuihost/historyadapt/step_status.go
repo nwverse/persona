@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,8 +65,9 @@ type historyPaceState struct {
 
 func readStatus(data string) map[string]lineStatus {
 	var st map[string]lineStatus
-	b, err := os.ReadFile(filepath.Join(data, "history", "status.json"))
+	fields, err := sourceStatus(data)
 	if err == nil {
+		b, _ := json.Marshal(fields)
 		_ = json.Unmarshal(b, &st)
 	}
 	return st
@@ -156,6 +158,20 @@ func sourceStatus(data string) (map[string]map[string]json.RawMessage, error) {
 	}
 	if all == nil {
 		all = map[string]map[string]json.RawMessage{}
+	}
+	for source, fields := range all {
+		raw, _ := json.Marshal(fields)
+		fixed, count, err := history.RepairStatusTimes(raw)
+		if err != nil {
+			return nil, err
+		}
+		if count > 0 {
+			slog.Warn("history status timestamps repaired", "count", count)
+			if err := json.Unmarshal(fixed, &fields); err != nil {
+				return nil, err
+			}
+			all[source] = fields
+		}
 	}
 	return all, nil
 }
