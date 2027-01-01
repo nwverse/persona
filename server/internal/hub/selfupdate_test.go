@@ -30,15 +30,15 @@ import (
 
 func TestPlannedSwitchRequiresReportedEmptyFleet(t *testing.T) {
 	h := newTestHub(t)
-	if h.verifyIdleRoster(true) == nil {
+	if (hubActivity{h}).CheckIdle(true, time.Time{}) == nil {
 		t.Fatal("no inventory report")
 	}
 	h.reg().ReplaceUpOpen(map[string]bool{h.devicesOwner(): true})
-	if h.verifyIdleRoster(true) != nil {
+	if (hubActivity{h}).CheckIdle(true, time.Time{}) != nil {
 		t.Fatal("stable, explicitly empty fleet blocked")
 	}
 	h.cfg.Machines = []MachineConfig{{ID: "missing"}}
-	if h.verifyIdleRoster(true) == nil {
+	if (hubActivity{h}).CheckIdle(true, time.Time{}) == nil {
 		t.Fatal("missing configured peer")
 	}
 }
@@ -48,7 +48,7 @@ func TestPlannedSwitchMissingEntryKeepsAnEmptyIDInTheRosterScan(t *testing.T) {
 	h.reg().ReplaceUpOpen(map[string]bool{h.devicesOwner(): true})
 	h.cfg.Machines = []MachineConfig{{ID: ""}, {ID: "missing-after-empty"}}
 	for _, reserve := range []bool{false, true} {
-		err := h.verifyIdleOf(reserve, func(string) bool { return true })
+		err := h.verifyIdleOf(reserve, time.Time{}, func(string) bool { return true })
 		device, reason, ok := updateprogram.IdleRefusalParts(err)
 		if !ok || device != "" || reason != "missing_from_device_roster" {
 			t.Fatalf("reserve=%v: refusal = %v (%q, %q, %v), want the empty first missing entry preserved", reserve, err, device, reason, ok)
@@ -56,7 +56,7 @@ func TestPlannedSwitchMissingEntryKeepsAnEmptyIDInTheRosterScan(t *testing.T) {
 	}
 }
 
-func TestUpdateWithoutEdgeNeedsNativeProof(t *testing.T) {
+func TestUpdateWithoutEdgeBoundsMissingProof(t *testing.T) {
 	for _, stage := range []string{"before install", "at watchdog start"} {
 		t.Run(stage, func(t *testing.T) {
 			p := newPublisher(t, "v2-202611021700", 202611021700)
@@ -74,25 +74,18 @@ func TestUpdateWithoutEdgeNeedsNativeProof(t *testing.T) {
 				return nil
 			}
 			ctx := context.Background()
-			h.upd.ManualIdle = 300 * time.Millisecond
-			if _, err := h.upd.Check(ctx); err != nil {
+			h.upd.IdleGrace = time.Second // includes the watchdog's 500ms notification window
+			requireNoError(t, resultError(h.upd.Check(ctx)))
+			requireNoError(t, h.upd.Begin(ctx, false))
+			waitFor(t, "standalone restart", func() bool { return len(execs()) != 0 })
+			if !watched.Load() || h.upd.ForceRequested() {
+				t.Fatal("missed watchdog or forged forced update")
+			}
+			if b, _ := os.ReadFile(target); string(b) != string(p.script) {
+				t.Fatal("new binary not installed")
+			}
+			if _, err := os.Stat(update.PendingPath(h.upd.Dir)); err != nil {
 				t.Fatal(err)
-			}
-			if err := h.upd.Begin(ctx, false); err != nil {
-				t.Fatal(err)
-			}
-			waitFor(t, "deferred or exec", func() bool { return h.upd.View().State == "failed" || len(execs()) != 0 })
-			if len(execs()) != 0 {
-				t.Fatal("standalone restart accepted a display-only list without a native check")
-			}
-			if watched.Load() != (stage == "at watchdog start") {
-				t.Fatalf("unexpected watchdog state %v", watched.Load())
-			}
-			if b, _ := os.ReadFile(target); string(b) != "#!/bin/sh\necho old\n" {
-				t.Fatal("replaced the serving program")
-			}
-			if _, err := os.Stat(update.PendingPath(h.upd.Dir)); !os.IsNotExist(err) {
-				t.Fatalf("pending marker after refusal: %v", err)
 			}
 		})
 	}
@@ -597,7 +590,7 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 	}
 	// A never-connected machine cannot prove idle. Exercise the platform
 	// download contract with the operator-confirmed path instead.
-	if h.verifyIdleRoster(true) == nil {
+	if (hubActivity{h}).CheckIdle(true, time.Time{}) == nil {
 		t.Fatal("a never-connected node authorized a planned restart")
 	}
 	if err := h.upd.Begin(context.Background(), true); err != nil {

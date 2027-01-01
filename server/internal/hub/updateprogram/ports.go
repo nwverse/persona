@@ -21,9 +21,9 @@ type Activity interface {
 	// RefusalBusy is what to show for a computer that refused, nil when refusal is not one's.
 	RefusalBusy(refusal error, shown []BusyItem) []BusyItem
 	// CheckIdle asks every computer. reserve: they take no new work once they have agreed.
-	CheckIdle(reserve bool) error
+	CheckIdle(reserve bool, deadline time.Time) error
 	// CheckAssistantIdle asks the built-in assistant's own computers, right before the update stops it.
-	CheckAssistantIdle() error
+	CheckAssistantIdle(deadline time.Time) error
 	OnlineNodes() []string
 	// NodeConnection is how a computer is connected now; false when it is no longer in the configuration.
 	NodeConnection(id string) (NodeConnection, bool)

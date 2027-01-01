@@ -72,8 +72,7 @@ func (h *Hub) layerInputs() ([]updatelayers.ManagerInput, []updatelayers.NodeInp
 // lock is released before the next machine is read; no node RPC happens here.
 func (h *Hub) busyFleet() updateprogram.BusyFleet {
 	pendingCards, _ := h.reported.cards.Snapshot()
-	f := updateprogram.BusyFleet{Cards: pendingCards, LocalSlot: h.slot != nil,
-		HubOnly: h.slot != nil && !h.upd.nodesEnabled(), Lang: h.userLang()}
+	f := updateprogram.BusyFleet{Cards: pendingCards, Lang: h.userLang()}
 	for _, m := range h.reg().MachinesNow() {
 		deploying := m.snapshot().Deploying
 		m.mu.Lock()
@@ -81,7 +80,7 @@ func (h *Hub) busyFleet() updateprogram.BusyFleet {
 		m.mu.Unlock()
 		list, archived := m.keptWhole()
 		f.Machines = append(f.Machines, updateprogram.MachineActivity{
-			ID: m.cfg.ID, Name: m.name(), Info: info, Local: m.cfg.Kind == "local", Deploying: deploying,
+			ID: m.cfg.ID, Name: m.name(), Info: info, LocalSlot: h.slot != nil, Local: m.cfg.Kind == "local", Deploying: deploying,
 			Sessions: list, Archived: archived,
 		})
 	}
@@ -112,15 +111,9 @@ func (h *Hub) idleRefusalBusy(err error, shown []busyItem) []busyItem {
 	return updateprogram.ActivityRefusalBusy(err, shown, name, sessions, lang)
 }
 
-// verifyIdleRoster checks the live fleet. Only the final check reserves admission. The computers of a built-in
-// assistant that this update stopped have answered before (AssistantGate.Asked) and are left out.
-func (h *Hub) verifyIdleRoster(reserve bool) error {
-	return h.verifyIdleOf(reserve, func(owner string) bool { return owner != busAssistant || !h.assistantProc.Asked() })
-}
-
 // verifyIdleOf supplies the Hub's roster and connection facts to updateprogram's idle checker. Source is called under
 // m.mu and only constructs an IdleSource; the checker performs every RPC after releasing that lock.
-func (h *Hub) verifyIdleOf(reserve bool, asked func(owner string) bool) error {
+func (h *Hub) verifyIdleOf(reserve bool, until time.Time, asked func(owner string) bool) error {
 	f := updateprogram.IdleFleet[*Machine]{
 		Machines: h.reg().MachinesNow,
 		MissingEntry: func() (string, bool) {
@@ -139,10 +132,11 @@ func (h *Hub) verifyIdleOf(reserve bool, asked func(owner string) bool) error {
 			cards := updateprogram.UnwaitedCards(pendingCards)
 			m.mu.Lock()
 			defer m.mu.Unlock()
-			return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.info, m.owner, m.cfg.ID, m.sessions, cards,
-				m.online, m.listedOnce && !time.Now().Before(m.warmUntil))
+			activity := updateprogram.MachineActivity{ID: m.cfg.ID, Info: m.info, Local: m.cfg.Kind == "local", LocalSlot: h.slot != nil, Sessions: m.sessions}
+			return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.owner, activity, cards,
+				m.online, m.listedOnce && !time.Now().Before(m.warmUntil), !until.IsZero())
 		},
 		Busy: h.updateBusy,
 	}
-	return updateprogram.VerifyIdleOf(f, asked, reserve)
+	return updateprogram.VerifyIdleOf(until, f, asked, reserve)
 }

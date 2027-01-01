@@ -19,8 +19,8 @@ var (
 // installDeps are the updater's state and the running hub's effects that Install needs.
 type installDeps struct {
 	Prepare PrepareDeps
-	Switch  func(started time.Time, auto bool) SwitchDeps // for one try
-	Version string                                        // of the running hub
+	Switch  func(started time.Time, auto bool, deadline time.Time) SwitchDeps // for one try
+	Version string                                                            // of the running hub
 	Lang    func() i18n.Lang
 	// SigningConfig is where macOS signing is set up.
 	SigningConfig      string
@@ -45,7 +45,7 @@ type installDeps struct {
 	Check       func(ctx context.Context, r *update.Published, program string) PreflightResult
 	Busy        func() []BusyItem // what a restart would interrupt
 	RefusalBusy func(refusal error, busy []BusyItem) []BusyItem
-	CheckIdle   func() error // asks every computer, reserving none
+	CheckIdle   func(deadline time.Time) error // checks activity without reserving admission
 	Backup      func(ctx context.Context, r *update.Published, target string) (*update.DevelopmentBackup, error)
 }
 
@@ -80,9 +80,8 @@ type pipeline struct {
 	started  time.Time
 
 	artifacts Artifacts
-	waitSince time.Time
 	waited    bool                       // the first wait is over, or has begun
-	refusal   error                      // why the last try found the hub busy, until every computer is idle
+	refusal   error                      // why the last switch attempt stopped
 	retry     bool                       // look again only after a pause, even when nothing seems busy
 	signed    bool                       // macOS: once per update
 	cutover   installupgrade.CutoverPlan // of the last check
@@ -106,7 +105,6 @@ func (p *pipeline) run() *ending {
 	if end := p.prepare(); end != nil {
 		return end
 	}
-	p.waitSince = time.Now()
 	for {
 		end := p.waitForIdle()
 		if end == nil {
@@ -140,6 +138,7 @@ func (p *pipeline) prepare() *ending {
 	if p.artifacts, err = Prepare(p.ctx, p.selected, p.policy, p.auto, p.deps.Prepare); err != nil {
 		return failure(err)
 	}
+	p.deps.Prepare.Logf("update: program ready at %s", p.artifacts.ready.UTC().Format(time.RFC3339Nano))
 	if p.policy.development {
 		p.deps.Built(p.release())
 	}
@@ -170,8 +169,19 @@ func (p *pipeline) check() *ending {
 	return nil
 }
 
-// waitForIdle waits until nothing the restart would interrupt is going on, or the user said "Update now". A try that
-// found the hub busy comes back here, under the same limits.
+// The build (or download) starts a single grace period. A migration still
+// requires positive proof, including when the last preflight changes the plan.
+func (p *pipeline) deadline() time.Time {
+	if !p.cutover.Empty() {
+		return time.Time{}
+	}
+	return p.artifacts.ready.Add(p.deps.MaxWait)
+}
+
+func graceOver(until time.Time) bool { return !until.IsZero() && !time.Now().Before(until) }
+
+// waitForIdle gives interruptible work the rest of the grace period. A
+// refusal at handover comes back here without renewing that period.
 func (p *pipeline) waitForIdle() *ending {
 	for {
 		if err := p.ctx.Err(); err != nil {
@@ -199,16 +209,20 @@ func (p *pipeline) waitForIdle() *ending {
 		if p.auto && !autoOn {
 			return failure(errAutoOff)
 		}
-		// One ceiling for automatic and manual updates: past it, give up this round with the busy notice instead of
-		// waiting forever. The next check tries again.
-		if time.Since(p.waitSince) > p.deps.MaxWait {
+		delay := p.deps.IdleEvery
+		if until := p.deadline(); !until.IsZero() {
+			if graceOver(until) {
+				return nil
+			}
+			delay = min(delay, time.Until(until))
+		} else if time.Since(p.artifacts.ready) >= controlledIdleLimit {
 			return failure(WaitEnded(shown, ErrUpdateBusy))
 		}
 		p.deps.Waiting(p.backup != nil)
 		select {
 		case <-p.ctx.Done():
 			return failure(p.ctx.Err())
-		case <-time.After(p.deps.IdleEvery):
+		case <-time.After(delay):
 		}
 	}
 }
@@ -264,19 +278,17 @@ func (p *pipeline) recheck() (SwitchPlan, *ending) {
 
 // Ask without reserving the computers. Work can start during the snapshot, so check again before switching.
 func (p *pipeline) checkIdle() *ending {
-	if err := p.deps.CheckIdle(); err != nil {
+	if err := p.deps.CheckIdle(p.deadline()); err != nil {
 		return &ending{waitsAgain, err}
 	}
-	if p.refusal != nil {
-		// The fleet is quiet again: drop the projected refusal before the switch proceeds.
-		p.refusal = nil
-		p.deps.ShowBusy(nil)
-	}
+	p.refusal = nil
+	p.deps.ShowBusy(nil)
 	return nil
 }
 
 func (p *pipeline) switchOver(plan SwitchPlan) *ending {
-	txn := NewSwitch(p.deps.Switch(p.started, p.auto), plan)
+	p.deps.Prepare.Logf("update: starting switch %s after program ready", time.Since(p.artifacts.ready).Round(time.Millisecond))
+	txn := NewSwitch(p.deps.Switch(p.started, p.auto, p.deadline()), plan)
 	again, err := txn.Run(p.parent)
 	switch {
 	case again:

@@ -168,7 +168,7 @@ func (u *coordinator) Install(ctx context.Context, auto bool) {
 func (u *coordinator) InstallDeps() InstallDeps {
 	return InstallDeps{
 		Prepare: u.PrepareDeps(), Switch: u.switchDeps, Version: u.hub.Version(), Lang: u.hub.Lang,
-		SigningConfig: u.nodeSigningConfigPath(), IdleEvery: u.IdleEvery, MaxWait: u.ManualIdle,
+		SigningConfig: u.nodeSigningConfigPath(), IdleEvery: u.IdleEvery, MaxWait: u.IdleGrace,
 		Cancellable: func(parent context.Context) context.Context {
 			u.Mu.Lock()
 			defer u.Mu.Unlock()
@@ -195,12 +195,7 @@ func (u *coordinator) InstallDeps() InstallDeps {
 		},
 		Failed: u.installFailed,
 		Admit:  u.AdmitUpdate, Check: u.CandidatePreflight, Busy: u.hub.Activity.Busy, RefusalBusy: u.hub.Activity.RefusalBusy, Backup: u.backupDevelopment,
-		CheckIdle: func() error {
-			if u.ForceRequested() {
-				return nil
-			}
-			return u.hub.Activity.CheckIdle(false)
-		},
+		CheckIdle: func(until time.Time) error { return u.checkIdle(false, until) },
 	}
 }
 
@@ -256,7 +251,7 @@ func (u *coordinator) installFailed(ctx context.Context, r *update.Published, re
 }
 
 // switchDeps is what a switch needs from the updater and the running hub.
-func (u *coordinator) switchDeps(started time.Time, auto bool) SwitchDeps {
+func (u *coordinator) switchDeps(started time.Time, auto bool, deadline time.Time) SwitchDeps {
 	d := SwitchDeps{
 		Rollback: u.RollbackDeps(), Self: u.Self,
 		From: update.Pending{FromVersion: u.hub.Version(), FromBuild: u.hub.Build().Number, Started: started, Online: u.hub.Activity.OnlineNodes(), Auto: auto,
@@ -264,18 +259,13 @@ func (u *coordinator) switchDeps(started time.Time, auto bool) SwitchDeps {
 		Claim: u.claimDevelopmentAdoption, Recorded: u.BroadcastStatus,
 		PrepareControlled: u.PrepareControlled, ClearProgress: u.clearControlledProgress,
 		QuiesceWait: DevelopmentQuiesceWait, PauseWriters: u.hub.Writers.PauseForSwitch, PauseAll: u.hub.Writers.PauseAll,
-		AskAssistant: u.askBeforeAssistantStops, Resume: u.hub.Writers.Resume, DetachWeb: u.DetachDevelopmentWeb,
+		AskAssistant: func() error { return u.idleCheck(deadline, u.hub.Activity.CheckAssistantIdle) }, Resume: u.hub.Writers.Resume, DetachWeb: u.DetachDevelopmentWeb,
 		SwitchControlled: u.switchControlled, Restarting: func() { u.Set("restarting", "", "") }, StartWatch: u.StartWatch,
-		ConfirmIdle: func() error {
-			if !u.ForceRequested() && u.hub.Activity.CheckIdle(true) != nil {
-				return ErrUpdateBusy
-			}
-			return nil
-		},
+		ConfirmIdle: func() error { return u.checkIdle(true, deadline) },
 	}
 	if u.Handover != nil {
 		d.Handover = func(ctx context.Context, run string, build int64) (refusal, err error) {
-			return u.FrontWait.Handover(func() error { return u.Handover(ctx, run, build) })
+			return u.FrontWait.Handover(deadline, func() error { return u.Handover(ctx, run, build) })
 		}
 	}
 	return d
@@ -331,12 +321,21 @@ func (u *coordinator) nodeSigningConfigPath() string {
 	return update.MacSignPath()
 }
 
-// askBeforeAssistantStops is the last question to the built-in assistant's own computers, before the update stops it.
-func (u *coordinator) askBeforeAssistantStops() error {
-	if u.ForceRequested() {
+// The grace period limits only activity checks. It never authorizes a
+// migration or changes the user's choice of Update Now.
+func (u *coordinator) idleCheck(until time.Time, probe func(time.Time) error) error {
+	if graceOver(until) || u.ForceRequested() {
 		return nil
 	}
-	return u.hub.Activity.CheckAssistantIdle()
+	err := probe(until)
+	if graceOver(until) {
+		return nil
+	}
+	return err
+}
+
+func (u *coordinator) checkIdle(reserve bool, until time.Time) error {
+	return u.idleCheck(until, func(t time.Time) error { return u.hub.Activity.CheckIdle(reserve, t) })
 }
 
 func (u *coordinator) NodesEnabled() bool {

@@ -22,6 +22,7 @@ type FrontWait struct {
 	logf func(string, ...any)
 
 	mu      sync.Mutex
+	until   time.Time // the ordinary update in Handover, zero for an Edge refresh
 	refusal error     // the last answer of a check (Watch)
 	since   time.Time // when the wait was first refused; zero: nothing waits
 	what    frontRefusal
@@ -58,24 +59,32 @@ type idleSlot interface {
 }
 
 // WatchSlot gives slot its two idle checks, watched.
-func (w *FrontWait) WatchSlot(slot idleSlot, idle, release func() error) {
-	slot.SetIdle(w.Watch(idle))
-	slot.SetReleaseCheck(w.Watch(release))
+func (w *FrontWait) WatchSlot(slot idleSlot, check func(reserve bool) error) {
+	slot.SetIdle(w.Watch(func() error { return check(false) }))
+	slot.SetReleaseCheck(w.Watch(func() error { return check(true) }))
+}
+
+// Deadline is the activity deadline for the switch that is asking the slot.
+func (w *FrontWait) Deadline() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.until
 }
 
 // Handover runs an update's switch, which asks the slot's checks. refusal is the check's own answer, which names the
 // computer, when the switch was refused for that; the edge passes it on as text only.
-func (w *FrontWait) Handover(switchTo func() error) (refusal, err error) {
+func (w *FrontWait) Handover(until time.Time, switchTo func() error) (refusal, err error) {
 	if w == nil {
 		return nil, switchTo()
 	}
-	w.trying()
-	if err = switchTo(); err == nil {
-		return nil, nil
-	}
+	w.mu.Lock()
+	w.refusal, w.until = nil, until
+	w.mu.Unlock()
+	err = switchTo()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if _, _, ok := IdleRefusalParts(w.refusal); ok {
+	w.until = time.Time{}
+	if _, _, ok := IdleRefusalParts(w.refusal); err != nil && ok {
 		refusal = w.refusal
 	}
 	return refusal, err

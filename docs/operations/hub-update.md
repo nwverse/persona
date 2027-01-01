@@ -164,13 +164,11 @@ The [deployment script](../../scripts/deploy/deploy.sh) writes the local deploym
 
 ### Runner nodes and Hub self-update
 
-The [Hub restart check](../../server/internal/hub/updateprogram/switch_idle.go) skips sessions on remote nodes
-that advertise `session_host_v1` with a positive protocol version. The sessions survive a Hub restart even if
-the node cannot update itself. Older nodes advertising `node_runner_v1` get that exemption only for a remote
-resident node (`node_update: true`) during a blue-green switch. A Hub-only slot switch has additional exemptions
-for remote resident nodes and terminals hosted by herdr, Herdr App or Orca.
-
-A planned Edge switch checks native activity separately. Updating the node binary itself follows the
+The [Hub restart check](../../server/internal/hub/updateprogram/switch_idle.go) uses the same rule for the
+activity list, precheck and handover. A node advertising a session host or a resident connection keeps its
+sessions over a Hub disconnect. Older remote supervisors on a blue-green switch can also establish residency
+through their node update support. Panes in herdr, Herdr App and Orca belong to the terminal application.
+Publishing new node packages does not change this decision. Installing one on a computer follows the
 [node handover rules](node-update.md#hot-update).
 
 ## Automatic private Hub releases
@@ -305,7 +303,7 @@ installation user's existing HTTPS credential mechanism, with interactive prompt
 Updates execute build code from this project's repository.
 Docker Hubs and Windows Hubs retain their original update paths.
 
-In Settings › Hub the development pipeline runs **Build → Waiting for idle → Backup → Restart**.
+In Settings › Hub the development pipeline runs **Build → Check activity → Backup → Restart**.
 Build includes staging and verifying the programs. For a saved version, **Prepare backup** takes
 the place of Build. Before these stages, the hub checks the backup settings. Choose **Cancel update** and confirm to stop before binary adoption. Cancelling during this first check stops the attempt before the build.
 The hub interrupts resolution or a running build, or stops at a safe staging or idle boundary.
@@ -409,29 +407,29 @@ operation. Explicit Update now for an already accepted waiting attempt still req
 The install script's independent release-checksum refresh loads the saved source first;
 a late release response cannot overwrite a development selection or active install progress.
 
-Ordinary automatic/manual updates wait for the shared Hub idle check before backup and switching:
-working turns, conversations awaiting blocking user input, and active redeploys can hold the update.
-The hub asks each computer without reserving it before taking a development snapshot. It asks again after
-the snapshot and still confirms at handover. If work starts in between, the update waits again and reuses
-that snapshot. In this wait, the status response and event include `waiting_after_backup: true` so Settings
-keeps Backup checked even after a reload. The regular `backup` receipt can belong to an earlier update.
-A local runtime can report `capabilities.independent_turn` on a working session when it observes a turn
-that runs independently of Persona. The session still shows as working. An update can proceed only when the runtime
-confirms that observation again during the native idle check. A missing launch record alone cannot clear a blocker.
-Assistant turns, Persona launches, queued input, outstanding approvals and separate background work still hold the update.
-The companion, node and Hub must all support this check. Older versions continue to wait.
-Non-waiting `ask_user` cards and persistent exact owner-action proposal cards alone do not hold it;
-running turns, blocked terminals and other approvals still do.
-A computer whose terminal app is not running, or not installed, has no terminals to wait for; one whose terminal app
-runs but cannot be asked (no answer, no permission, a truncated reply) has not confirmed that it is idle and holds the update.
-A manual attempt stops waiting after two hours; it does not force a restart at that deadline.
-When only computers were in the way at that deadline, the message names the computer and the reason instead of saying
-the assistant and Agents were busy.
-A refusal at the last moment, when the new program is already in place, puts the old one back and waits again; the status
-then names the computer and the reason too.
+Ordinary automatic and manual updates give work that a restart may interrupt **up to 30 seconds**.
+The clock starts when the local build finishes or a downloaded release is ready. Staging, backup and
+any repeated checks use the same deadline. A backup must finish successfully even when it takes longer.
+After the deadline, there is no more waiting for sessions, including at handover. A database migration
+still requires the controlled upgrade checks. Compatibility, recovery and backup failures still block installation.
+
+For a connection-owned process, the Hub checks activity at the node even if the list looks quiet.
+An offline computer, incomplete list, old node or unanswered probe means activity is unknown. The Hub
+shows the reason while it waits. A last-minute refusal restores the old program before trying again.
+Running turns, blocking questions and local queued input count. Messages relayed from another conversation
+and persistent cards with no waiting turn survive a restart. A temporary SSH process can end. After the
+existing three-minute delivery window, the conversation shows an undelivered input with its recorded
+text when available. A question that lost its caller expires. The user can retry the input. The Hub
+does not replay an uncertain write.
+
+Before taking a development snapshot, the Hub checks activity without reserving the computers.
+It checks again after the snapshot and at handover with the remaining time. If it waits again,
+it reuses the snapshot. During that wait, the status response and event include `waiting_after_backup: true`
+so Settings keeps Backup checked even after a reload. The regular `backup` receipt can belong to an earlier update.
+
 **Apply backup** for a version from before backup policy version 11 also puts the tool links back into the layout that
 version reads, with the built-in assistant stopped so that nothing writes there. The assistant's own computers can only be
-asked through it, so they confirm that they are idle, and take no new work for six seconds, right before it stops. The last
+asked through it, so the Hub asks them for their idle reservation right before it stops, within the same time limit. The last
 question before the switch then goes to the other managers' computers only. If anything fails after that, the assistant is
 started again.
 After a confirmed update the hub also replaces its front process (`hub edge`), which holds the port. It asks for that
@@ -847,11 +845,8 @@ it does not reconnect and replay the remote publication. Keepalives reduce idle
 connection loss but do not prove a broken route has recovered. Preserve the failed
 run and let its sole runtime owner decide a subsequent explicit retry.
 
-A Hub-only edge switch may proceed while sessions on proven resident nodes or remote herdr, herdr-core or Orca hosts
-run: their processes belong to the terminal host (Orca's terminals to the Orca app) and survive the transport reconnect
-(`hub/selfupdate_check.go` `updateBusy`, via `hub/updateprogram/activity.go`).
-Local and unknown/direct assistant sessions still wait for idle. Fleet upgrades
-retain the conservative wait for every working session.
+A Hub update can proceed while sessions on resident nodes or in terminal hosts run. See
+[Runner nodes and Hub self-update](#runner-nodes-and-hub-self-update) for the hosting rule.
 
 This private automatic publication mode supersedes the manual-only publishing
 restriction below for configured private installations. Public `publish.sh`
@@ -902,9 +897,9 @@ releases retain their separate publishing workflow.
 
 1. **Only one binary**: user and extension skills live outside the binary; the four registered redistributable built-in skills are embedded in the one release build, and every hub (ours included) runs the same build and can update automatically.
 2. The user's skills live in their own space, and updates never touch them.
-3. The publisher releases manually (`publish.sh`); each hub (ours included) updates itself when idle, then updates its own nodes only when `auto_update_nodes` is explicitly enabled. When a change on `main` is urgently needed, it can be deployed directly and will not be downgraded by an older public release.
+3. The publisher releases manually (`publish.sh`); each hub (ours included) updates itself, then updates its own nodes only when `auto_update_nodes` is explicitly enabled. When a change on `main` is urgently needed, it can be deployed directly and will not be downgraded by an older public release.
 4. Check sha256 before installing and have the new binary self-test; if any step fails, the current binary is left alone.
-5. Do not restart while a chat is running or waiting for an answer.
+5. Ordinary manual and automatic updates give work a restart could interrupt at most 30 seconds after the build or verified release download completes; when that deadline is reached the update continues. Controlled database upgrade proof, a successful backup, compatibility checks and rollback stay mandatory.
 6. If the new version does not start or machines cannot connect, automatically go back to the previous version; a version that was rolled back is not retried automatically.
 7. No staged rollout: every gate before release must pass; after release all hubs update at once, and each rolls back on its own if it has problems.
 
@@ -1174,7 +1169,7 @@ The existing path of building from the default branch and deploying directly (`d
 - **Update a hub with `deploy.sh <hub machine id>`, not by copying a binary and running `personad hub switch` by hand.** `deploy.sh` first puts this build's node packages for every platform in the hub's `bin/nodes/`, then switches the hub blue-green (no restart while the socket units are unchanged, `docs/operations/hub-restart.md`).
   A hand switch leaves `bin/nodes/` on the previous build. The manager takes an unlabelled `personad-<os>-<arch>` there for its own version only when the hub's version string is in the file (the node's self-check would refuse it otherwise, #12958), so the old builds are no longer sent as the new version; the computers fall back to the release of the hub's version, or wait until the right builds are in place (a changed file is looked at again at once). Before that check, the new hub pushed the old builds to every computer the moment they reconnected.
   To check: every `bin/nodes/persona-node-*.version` on the hub machine equals the hub's `/api/v1/health` version.
-- No staged rollout: after a release all hubs (ours included) update at the same time when idle; problems are handled by each hub's own rollback and bad-version marking.
+- No staged rollout: after a release all hubs (ours included) update at the same time; problems are handled by each hub's own rollback and bad-version marking.
 
 ### No regression (2026-11-02, #454)
 
@@ -1308,9 +1303,9 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
    - Before replacing any program on an ordinary release, save the preimages for every swapped program and sync
      `~/.persona/update/pending.json`. The installer marks the installation complete after all replacements. A restart
      before that point uses the saved preimages to recover the previous program set. Update history and bad versions live in Postgres.
-4. **Wait for idle** (check every 30 seconds; also do not restart while redeploying a machine): automatic and manual are the same: **restart only when the assistant and every Agent are idle**, with no time-of-day restriction (user, 2026-11-02).
-   - Idle = no session working or waiting for the user's answer (both assistant chats and Agents in herdr count). If they never become idle, never install; keep the download ready.
-   - A chat that waits only on the assistant's `ask_user` cards asked without waiting (`wait: false`, or a question that let go of its turn) or on persistent exact owner-action batch/item proposals is idle for this: no turn waits on those cards and restart recovery restores them, so they do not hold the update (`hub/selfupdate_check.go` `updateBusy`, via `hub/updateprogram/activity.go`, #7392, #30725; `docs/assistant/assistant.md`, "Asking without holding the turn"). A running turn, a blocked terminal, any other card of that chat, or a card the hub was not shown still holds it.
+4. **Check activity**. For ordinary updates the Hub waits only for potentially interrupted or uncertain work,
+   for up to 30 seconds from build or download completion. All checks share this deadline, including the
+   final check if a turn started while the backup ran. A controlled migration still requires idle proof.
    - For a manual update, the App shows "what is still busy" (which chats, on which machine), and offers **Update Now** in a second confirmation:
      the confirmation states, "This interrupts anything waiting on the hub (the assistant's current turn, uploads in progress, terminal connections). Agents in herdr aren't affected and reconnect on their own."
      After confirmation, skip waiting for idle; all other steps (verification, rollback) stay the same.
@@ -1461,7 +1456,7 @@ The journal stays on the installation when an upgrade snapshot is restored.
   2. Hub too old (`protocol` below what the App requires; old hubs that do not report it count as 0): "The hub is out of date; some features won't work", dismissed with × and not shown again;
   3. Updating: e.g. "Hub updating: waiting for 2 busy chats to finish";
   4. Rolled back: reason, × to dismiss (remembered for this version);
-  5. First-time notice: "The hub updates itself when idle", with **Turn Off** (disables automatic updates) and **OK**; tapping either makes the hub record `auto_notice_seen`, and it does not appear again;
+  5. First-time notice: "The hub updates itself automatically", with **Turn Off** (disables automatic updates) and **OK**; tapping either makes the hub record `auto_notice_seen`, and it does not appear again;
   6. New version with automatic updates off: "Hub update available: X", with **Update** and × (not shown again for this version). Not shown with automatic updates on; it will install itself;
      Docker hubs show "New hub image: X", with only ×. After dismissing one, the next appears as usual; the App remembers the most recently dismissed notices.
   Tapping elsewhere in the row opens the hub page (sheet). No popup or blocked interaction; button labels stay single-line, and each button handles only its own action (`.borderless`, `HubNoticeUITests`).

@@ -25,6 +25,7 @@
   "answer_again_failed": "The Assistant did not give an answer. Try sending your message again.",
   "refused": "Persona stopped an action. Nothing ran.",
   "restart_continued": "Continued automatically after a restart",
+  "restart_undelivered": "Your message didn’t reach the conversation history after the restart. Check the conversation before sending it again.",
   "restart_interrupted": "This turn was interrupted by a restart. Try sending your message again.",
   "approval_approved": "Approved tool retry",
   "approval_applied": "Approved change applied",

@@ -208,7 +208,7 @@ func TestNodePolicyBroadcastAndExplicitPackageRecheck(t *testing.T) {
 	}
 }
 
-func TestNodePolicyPersistedEnableKeepsBusyProtection(t *testing.T) {
+func TestNodePolicyPersistedEnableDoesNotHoldHubSwitch(t *testing.T) {
 	p := newPublisher(t, "v2-202611021700", 202611021700)
 	h, m, _, _ := updatingHub(t, p, "release")
 	h.slot = &hubedge.Slot{}
@@ -219,8 +219,8 @@ func TestNodePolicyPersistedEnableKeepsBusyProtection(t *testing.T) {
 	if w := nodePolicyRequest(t, h.upd, http.MethodPut, `{"auto_update_nodes":true}`); w.Code != http.StatusOK {
 		t.Fatalf("enable: %d %s", w.Code, w.Body)
 	}
-	if h.cfg.AutoUpdateNodes || len(h.updateBusy()) != 1 {
-		t.Fatal("persisted enable failed to protect the working remote agent")
+	if h.cfg.AutoUpdateNodes || !h.upd.nodesEnabled() || len(h.updateBusy()) != 0 {
+		t.Fatal("persisted node updates should leave the Hub free to restart")
 	}
 }
 

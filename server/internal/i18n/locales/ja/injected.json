@@ -24,6 +24,7 @@
   "answer_again_failed": "アシスタントから回答がありませんでした。メッセージをもう一度送ってください。",
   "refused": "Persona が操作を止めました。実行されていません",
   "restart_continued": "再起動後に自動で回答を続けました",
+  "restart_undelivered": "再起動後、メッセージが会話履歴に届いていません。再送する前に会話を確認してください。",
   "restart_interrupted": "このターンは再起動で中断されました。メッセージをもう一度送ってください。",
   "approval_approved": "ツールの再試行を承認",
   "approval_applied": "承認した操作を適用済み",

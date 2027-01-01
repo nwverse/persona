@@ -13,10 +13,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistantshare"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // SettledSession resolves an end event and classifies its failure without
@@ -158,8 +160,34 @@ func RestartNotice(h platform.Base, publish func(context.Context, string, assist
 		if itemID == "" {
 			id = replyNoticeID(turn.Machine, turn.Session, "restart:"+turn.ClientMsgID)
 		}
+		text := i18n.T(h.Lang(ctx), "injected.restart_interrupted")
+		if reason == transcript.TurnResumeNoOwner {
+			// After the input grace period, show the owner's own words in the
+			// existing notice. Never send the missing input to the runtime again.
+			text = i18n.T(h.Lang(ctx), "injected.restart_undelivered")
+			if receipts, ok := store.(interface {
+				AssistantShareReceipts(context.Context, string, string) ([]db.AssistantShareReceipt, error)
+			}); ok {
+				key := turn.ClientMsgID
+				if turn.FirstOwnerInput && key == "first-start:"+turn.SegmentSession {
+					key = assistantshare.FirstTurnReceiptKey
+				}
+				rows, err := receipts.AssistantShareReceipts(ctx, turn.SegmentMachine, turn.SegmentSession)
+				if err != nil {
+					return false, err
+				}
+				for _, receipt := range rows {
+					if receipt.ClientMsgID == key {
+						if receipt.OwnerTypedText != "" {
+							text += "\n" + receipt.OwnerTypedText
+						}
+						break
+					}
+				}
+			}
+		}
 		settled, _, err := finishTurnNotice(ctx, store, publish, turn, reason, id, itemID,
-			assistantwire.FeedNoticeBody{Text: i18n.T(h.Lang(ctx), "injected.restart_interrupted"), Cause: assistantwire.NoticeCauseRestart})
+			assistantwire.FeedNoticeBody{Text: text, Cause: assistantwire.NoticeCauseRestart})
 		return settled, err
 	}
 }

@@ -254,7 +254,7 @@ func (t *SwitchTxn) handOver(ctx context.Context) setback {
 	// No Edge: a node may have started work or gone away while the
 	// watchdog was starting. Restoring removes its pending marker.
 	if err := t.deps.ConfirmIdle(); err != nil {
-		return setback{err: err}
+		return setback{err: err, held: err, shown: err}
 	}
 	return setback{err: t.deps.Rollback.Exec(p.RunPath())}
 }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/update"
@@ -19,6 +20,7 @@ import (
 // The zero Artifacts holds none.
 type Artifacts struct {
 	selection        Selection
+	ready            time.Time         // build completion, or the end of a release download
 	hub, nodes       string            // the personad binary; the computers' packages, "" when none are staged
 	programs         map[string]string // the programs beside personad: name -> binary
 	preflightProgram string
@@ -66,9 +68,13 @@ func Prepare(ctx context.Context, s Selection, p SourcePolicy, auto bool, d Prep
 		if err := a.makeFiles(ctx, p, auto, d); err != nil {
 			return Artifacts{}, err
 		}
+		a.ready = time.Now()
 	}
 	if err := a.stage(ctx, p, d); err != nil {
 		return Artifacts{}, err
+	}
+	if !p.development {
+		a.ready = time.Now()
 	}
 	return a, nil
 }

@@ -415,7 +415,7 @@ func TestSavedVersionAsksBeforeTheAssistantStops(t *testing.T) {
 			u := h.upd
 			u.Client = newUpdater(h).Client
 			u.Loaded, u.Settings.Source, h.build.Commit = true, "web-dev", strings.Repeat("a", 40)
-			u.ManualIdle = 30 * time.Second // the waits below end by themselves, also on a busy machine
+			u.IdleGrace = 30 * time.Second // the waits below end by themselves, also on a busy machine
 			h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
 			t.Setenv("PERSONA_NODE_BINARIES", t.TempDir())
 			var mu sync.Mutex
@@ -467,7 +467,8 @@ func TestSavedVersionAsksBeforeTheAssistantStops(t *testing.T) {
 			answers(box, runs.Load, &boxBusy)
 			answers(other, func() bool { return true }, &otherBusy)
 
-			idle, release := u.FrontWait.Watch(u.CanHandoverIdle), u.FrontWait.Watch(func() error { return h.verifyIdleRoster(true) })
+			idle := u.FrontWait.Watch(func() error { return u.CanHandoverIdle(false) })
+			release := u.FrontWait.Watch(func() error { return u.CanHandoverIdle(true) })
 			u.Handover = func(context.Context, string, int64) error {
 				say("switch")
 				if name == "the switch fails" {

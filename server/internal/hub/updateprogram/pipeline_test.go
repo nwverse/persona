@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"pgregory.net/rapid"
@@ -72,7 +73,7 @@ func newInstalling(t *testing.T, source string) *installing {
 	}
 	s.deps = InstallDeps{
 		Prepare: s.staging.deps, Version: "1.0.0", Lang: func() i18n.Lang { return i18n.En }, IdleEvery: time.Millisecond, MaxWait: time.Minute,
-		Switch: func(started time.Time, auto bool) SwitchDeps {
+		Switch: func(started time.Time, auto bool, _ time.Time) SwitchDeps {
 			d := s.switching.deps
 			d.From.Started, d.From.Auto = started, auto
 			return d
@@ -112,7 +113,7 @@ func newInstalling(t *testing.T, source string) *installing {
 		RefusalBusy: func(refusal error, _ []BusyItem) []BusyItem {
 			return []BusyItem{{MachineID: "box", Machine: "Box", Title: refusal.Error()}}
 		},
-		CheckIdle: func() error { return s.step("idle") },
+		CheckIdle: func(time.Time) error { return s.step("idle") },
 		Backup: func(ctx context.Context, _ *update.Published, target string) (*update.DevelopmentBackup, error) {
 			if target != s.target {
 				t.Errorf("snapshot of %s", target)
@@ -210,7 +211,7 @@ func TestInstallStopsWaiting(t *testing.T) {
 		handOver bool
 	}{
 		"cancelled":                           {onWait: func(s *installing) { s.cancel() }, want: context.Canceled},
-		"too long for a conversation":         {edit: func(s *installing) { s.deps.MaxWait = 0 }, want: ErrUpdateBusy},
+		"too long for a conversation":         {edit: func(s *installing) { s.deps.MaxWait = 0 }, handOver: true},
 		"automatic updates went off":          {auto: true, onWait: func(s *installing) { s.autoOn = false }, want: errAutoOff},
 		"they were off for a manual one":      {edit: func(s *installing) { s.autoOn = false }, onWait: func(s *installing) { s.busy = nil }, handOver: true},
 		"the user does not want to wait":      {onWait: func(s *installing) { s.now = true }, handOver: true},
@@ -354,13 +355,83 @@ func TestInstallCancelledAfterARefusalDoesNotLookAgain(t *testing.T) {
 	s.requireFailed(t, context.Canceled, false)
 }
 
-// Time spent on tries counts: a hub that is always busy at the last moment does not keep the update waiting forever.
-func TestInstallGivesUpOnRefusals(t *testing.T) {
-	s := newInstalling(t, "stable")
+// Waiting on either side of the snapshot and a refusal from the Edge
+// all consume the same budget, including the time spent taking the snapshot.
+func TestInstallSharesOneDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		before, backup time.Duration
+		late           bool
+	}{
+		{"offline throughout", time.Minute, time.Second, false},
+		{"slow snapshot", 0, 35 * time.Second, false},
+		{"busy before and after", 10 * time.Second, 7 * time.Second, false},
+		{"busy at handover", 10 * time.Second, 7 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newInstalling(t, "development") // keep the release server outside the virtual clock
+			synctest.Test(t, func(t *testing.T) {
+				s.deps.MaxWait, s.deps.IdleEvery = updateGrace, 2*time.Second
+				u := &coordinator{}
+				start := time.Now()
+				checkDeadline := func(until time.Time) {
+					if !until.Equal(start.Add(updateGrace)) {
+						t.Fatalf("activity deadline %v, want %v", until, start.Add(updateGrace))
+					}
+				}
+				s.deps.CheckIdle = func(until time.Time) error {
+					checkDeadline(until)
+					return u.idleCheck(until, func(time.Time) error {
+						if time.Since(start) < tc.before {
+							return IdleRefusal("box", "device_offline")
+						}
+						if s.counts["snapshot"] != 0 && !tc.late {
+							return IdleRefusal("box", "session_busy_or_unknown")
+						}
+						return nil
+					})
+				}
+				s.hooks["snapshot"] = func(int) error {
+					<-time.After(tc.backup)
+					return nil
+				}
+				switchDeps := s.deps.Switch
+				s.deps.Switch = func(at time.Time, auto bool, until time.Time) SwitchDeps {
+					checkDeadline(until)
+					return switchDeps(at, auto, until)
+				}
+				s.hooks["hand over"] = func(int) error {
+					if tc.late && time.Since(start) < updateGrace {
+						return hubedge.ErrBusy
+					}
+					return nil
+				}
+				Install(t.Context(), s.deps, s.release, false, nil)
+				want := max(updateGrace, min(tc.before, updateGrace)+tc.backup)
+				if s.failure != nil || time.Since(start) != want || s.counts["snapshot"] != 1 || s.counts["hand over"] == 0 {
+					t.Fatalf("elapsed %v, want %v, steps %q, failure %v", time.Since(start), want, s.steps, s.failure)
+				}
+				if slices.Contains(s.waits, true) != (tc.before+tc.backup < updateGrace) || s.now {
+					t.Fatalf("waits after backup: %v, forced: %v", s.waits, s.now)
+				}
+			})
+		})
+	}
+}
+
+func TestMigrationStillNeedsProofAfterGrace(t *testing.T) {
+	s := newInstalling(t, "development")
 	s.deps.MaxWait = 0
-	s.hooks["idle"] = func(int) error { return errors.New("fixture refusal") }
-	s.install(t, "busy", "target", "admit", "check", "admit", "idle", "busy", "failed")
-	s.requireFailed(t, i18n.Err("hub-selfupdate.err_waited_computer", i18n.Args{"computer": i18n.Verbatim("Box"), "reason": "fixture refusal"}), false)
+	s.found = PreflightResult{}.WithPlan(seedCutoverPlan(t))
+	s.deps.CheckIdle = func(until time.Time) error {
+		if !until.IsZero() {
+			t.Fatal("ordinary update deadline reached a migration")
+		}
+		s.cancel()
+		return IdleRefusal("box", "device_offline")
+	}
+	Install(t.Context(), s.deps, s.release, false, nil)
+	s.requireFailed(t, context.Canceled, false)
 }
 
 // The switch follows the last check, not an earlier one.

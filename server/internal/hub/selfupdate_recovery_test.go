@@ -599,7 +599,7 @@ func TestDevelopmentCannotBeCancelledAfterGoingBackToWaiting(t *testing.T) {
 		close(handed)
 		return nil
 	}
-	u.ManualIdle = 30 * time.Second
+	u.IdleGrace = 30 * time.Second
 	u.Mu.Lock()
 	u.Running, u.Release = true, r
 	u.ReserveDevelopmentLocked(context.Background())

@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/turnresume"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -264,12 +266,24 @@ func TestRestartReportsLostInput(t *testing.T) {
 	earlier := proto.Item{ID: "u0#0", Seq: 1, Role: "user", Kind: proto.KindText, ClientMsgID: "owner-0", Text: "start the long job", TS: now.Add(-time.Hour)}
 	run := func(t *testing.T, age time.Duration) {
 		f := newRecovery(t, age, now, earlier, useItem("t1", "Bash", now.Add(-50*time.Minute)))
+		for _, row := range [][3]string{{testMachine, testChat, "original words"}, {testMachine, "other", "wrong chat"}, {"other", testChat, "wrong machine"}} {
+			if !sharedelegation.RecordAssistantOwnerText(t.Context(), f.d, row[0], row[1], testInput, row[2]) {
+				t.Fatal("failed to record input")
+			}
+		}
 		f.sweep()
+		if _, _, count := f.state(); count != 0 {
+			t.Fatal("reported loss before the grace period")
+		}
 		f.exec(`UPDATE conversation_turn_executions SET updated_at=updated_at-interval '4 minutes'`)
 		for range 3 {
 			f.sweep()
 		}
 		f.visible("scans before and after the wait")
+		var text string
+		if err := f.sql.QueryRow(t.Context(), `SELECT body->>'text' FROM assistant_feed WHERE kind='notice'`).Scan(&text); err != nil || !strings.Contains(text, "didn’t reach") || !strings.HasSuffix(text, "\noriginal words") || strings.Contains(text, "wrong") {
+			t.Fatalf("undelivered input notice %q: %v", text, err)
+		}
 	}
 	t.Run("sent 10 minutes before", func(t *testing.T) { run(t, 10*time.Minute) })
 	t.Run("sent 40 minutes before", func(t *testing.T) { run(t, 40*time.Minute) })

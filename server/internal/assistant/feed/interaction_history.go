@@ -110,6 +110,13 @@ func (s *Component) ServeInteractionHistory(w http.ResponseWriter, r *http.Reque
 		if ext {
 			rec.AnsweredVia = cardanswer.ForExtension(rec.AnsweredVia)
 		}
+		// Once a non-resumable question loses its caller there is no
+		// destination for an answer. Show that in history while keeping
+		// the recorded withdrawal and any explicit cancellation intact.
+		if rec.Status == "cancelled" && rec.Resolution == nil && rec.Interaction.Kind == proto.IxQuestion &&
+			!rec.Interaction.Resumable && (rec.EndedBy == db.EndedByWithdrawn || rec.EndedBy == db.EndedByCleared) {
+			rec.Status = "expired"
+		}
 		list = append(list, historyRecord{InteractionRecord: rec, Reanswerable: reanswerable(rec)})
 	}
 	out["interactions"] = list
