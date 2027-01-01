@@ -8,35 +8,31 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -70,9 +66,8 @@ import persona.core.designsystem.AppStyle
 import persona.core.designsystem.InWindowLayerHost
 import persona.core.designsystem.InWindowLayers
 import persona.core.designsystem.LocalInWindowLayers
-import persona.core.designsystem.LocalViewBlocks
 import persona.core.designsystem.PersonaTheme
-import persona.core.designsystem.ViewBlocks
+import persona.core.designsystem.Status
 import java.io.File
 
 /**
@@ -265,6 +260,7 @@ class TaskWorkspaceUiAndShotsTest {
                 WorkspaceRepositoryItem(id = "repo_persona", name = "nwverse/persona"),
             ),
             taskSummaries = summaries,
+            activeTaskSummaries = summaries,
             historyExpanded = historyExpanded,
             historyItems = if (historyExpanded) {
                 listOf(
@@ -590,325 +586,571 @@ class TaskWorkspaceUiAndShotsTest {
         }
     }
 
-    private fun sampleOkrBoard(
-        directionId: String = "dir_mobile",
-        presentation: OkrPresentationViewWire? = null,
-    ): OkrBoardWire = OkrBoardWire(
-        directionId = directionId,
-        tenureId = "ten_1",
-        controls = OkrControlsWire(uiVisible = true, targetAccepted = true, collectionAuthorized = true),
-        controlsRevision = 2L,
-        cycle = OkrCycleSnapshotWire(
-            cycle = OkrCycleWire(
-                id = "cyc_q4",
+    private fun sampleOkrSnapshot(directionId: String = "dir_mobile"): DirectionOkrSnapshot {
+        val wire = DirectionOkrSnapshotWire(
+            directionId = directionId,
+            legacyChanged = true,
+            okr = DirectionOkrWire(
                 directionId = directionId,
-                tenureId = "ten_1",
-                title = "Q4 Mobile Latency",
-                rawPhase = "tracking",
-                periodStart = "2026-10-01T00:00:00Z",
-                periodEnd = "2026-12-31T00:00:00Z",
-                rawStatus = "active",
-            ),
-            revision = 1L,
-        ),
-        metrics = listOf(
-            OkrMetricBoardWire(
-                metric = OkrMetricSpecWire(
-                    id = "m_p95",
-                    directionId = directionId,
-                    title = "Cold start P95",
-                    unit = "ms",
-                    rawDirection = "lower_is_better",
-                    baseline = 640.0,
-                    target = 400.0,
-                    budgetLimit = 500.0,
-                    definitionVersion = "v1",
-                ),
-                primarySeriesId = "s_prod",
-                series = listOf(
-                    OkrSeriesStateWire(
-                        series = OkrMetricSeriesWire(id = "s_prod", metricId = "m_p95", rawRole = "primary"),
-                        baseline = 640.0,
-                        current = 448.0,
-                        netChange = -192.0,
-                        progressRatio = 0.8,
-                        rawMeasurementTrust = "trusted",
-                        rawTargetStatus = "not_achieved",
-                        rawBudgetStatus = "within",
-                        lastMeasuredAt = "2026-12-25T10:30:00Z",
-                        rawFreshnessState = "fresh",
-                        rawCollectionState = "active",
+                revision = 4L,
+                enabled = true,
+                objective = "Make the mobile app feel instant and trustworthy.",
+                guardrails = listOf("No blocking work on the main thread"),
+                outOfScope = listOf("Tablet-only layouts in this quarter"),
+                keyResults = listOf(
+                    OkrKeyResultWire(
+                        id = "kr_startup",
+                        title = "Cold start under 400 ms on high-end phones",
+                        scale = "0-100%",
+                        status = "met",
+                        criteria = listOf(
+                            "P95 cold start measured on CI devices",
+                            "No regression on mid-range devices",
+                        ),
+                        linkedTaskIds = listOf("t_epic", "task_missing_12345678"),
+                    ),
+                    OkrKeyResultWire(
+                        id = "kr_scroll",
+                        title = "Feed scroll stays at 60 fps",
+                        scale = "frame drops",
+                        status = "partial",
+                        criteria = listOf("Frame timeline review passes"),
+                        linkedTaskIds = listOf("t_decision"),
+                    ),
+                    OkrKeyResultWire(
+                        id = "kr_crash",
+                        title = "Crash-free sessions above 99.9%",
+                        status = "not_met",
+                        criteria = listOf("Crash rate below 0.1%"),
                     ),
                 ),
             ),
-        ),
-        presentation = presentation,
-    )
-
-    private fun sampleTablePresentation(
-        page: Int = 1,
-        unsupported: Boolean = false,
-    ): OkrPresentationViewWire {
-        val rawView = TaskWorkspaceJson.parseToJsonElement(
-            if (unsupported) {
-                """
-                {
-                  "title": "Latency breakdown",
-                  "fallback": "Cold start breakdown: Home 410ms · Feed 448ms (rows 1-16 of 144)",
-                  "sections": [
-                    {"items": [{"type": "future_unsupported_widget", "text": "N/A"}]}
-                  ]
-                }
-                """.trimIndent()
-            } else {
-                """
-                {
-                  "title": "Latency breakdown",
-                  "fallback": "Cold start breakdown: Home 410ms · Feed 448ms (rows 1-16 of 144)",
-                  "sections": [
-                    {
-                      "key": "facts",
-                      "title": "Latency breakdown",
-                      "items": [
-                        {
-                          "type": "table",
-                          "columns": [{"title": "Screen"}, {"title": "P95 (ms)"}],
-                          "rows": [["Home", "410"], ["Feed", "448"]]
-                        }
-                      ]
-                    }
-                  ]
-                }
-                """.trimIndent()
-            },
-        ) as JsonObject
-        return OkrPresentationViewWire(
-            status = OkrPresentationStatus.Active,
-            layoutRevision = 3L,
-            schemaVersion = "v1",
-            contractFingerprint = "fp_1",
-            observationId = "obs_42",
-            factDigest = "dig_42",
-            measuredAt = "2026-12-25T10:30:00Z",
-            freshnessState = OkrFreshnessState.Fresh,
-            kind = OkrPresentationKind.Table,
-            page = page,
-            pageSize = 16,
-            totalRows = 144,
-            hasMore = page < 9,
-            view = rawView,
-        )
-    }
-
-    private fun testViewBlocks(): ViewBlocks = ViewBlocks(
-        parse = { _, _ -> null },
-        draw = {},
-        contextView = { view, _, _ ->
-            Column(Modifier.testTag("stub-context-view-rendered")) {
-                Text(view.title ?: "OKR View")
-                Text("Sections: ${view.sections.size}")
-            }
-        },
-    )
-
-    @Config(sdk = [35], qualifiers = "en-w360dp-h780dp-xhdpi")
-    @Test
-    fun okrBoardDegradationRecompositionAccessibilityAndScopeSwitching() {
-        val board = sampleOkrBoard()
-        val pv = sampleTablePresentation(page = 1)
-        var provideBlocks by mutableStateOf(true)
-        var recomposeTick by mutableIntStateOf(0)
-        var expandedCalls = 0
-        var pagedTargets = mutableListOf<Int>()
-        var reloadedLatest = 0
-        var uiState by mutableStateOf(
-            sampleState().copy(
-                scopeKey = "acct_a\u0000mgr_1",
-                selectedDirectionId = "dir_mobile",
-                okr = DirectionOkrUiState(
-                    directionId = "dir_mobile",
-                    boardOutcome = TaskWorkspaceOutcome.Loaded(board),
-                    lastBoard = board,
-                    selectedMetricId = "m_p95",
+            notes = mapOf(
+                "kr_startup" to OkrNotePageWire(
+                    items = listOf(
+                        OkrProgressNoteWire(
+                            id = "n_3", krId = "kr_startup", text = "Startup trace cut by 180 ms after lazy module load.",
+                            at = "2026-12-28T10:15:00Z",
+                        ),
+                        OkrProgressNoteWire(
+                            id = "n_2", krId = "kr_startup", text = "Moved JSON parsing off the main thread.",
+                            at = "2026-12-20T09:00:00Z",
+                        ),
+                        OkrProgressNoteWire(
+                            id = "n_1", krId = "kr_startup", text = "Baseline recorded at 640 ms P95.",
+                            at = "2026-12-02T08:30:00Z",
+                        ),
+                    ),
+                    nextCursor = "cursor_notes_startup",
+                ),
+                "kr_scroll" to OkrNotePageWire(
+                    items = listOf(
+                        OkrProgressNoteWire(id = "n_4", krId = "kr_scroll", text = "Recycler prefetch enabled.", at = "2026-12-22T11:00:00Z"),
+                    ),
+                ),
+            ),
+            metrics = DirectionMetricsWire(
+                directionId = directionId,
+                enabled = true,
+                metrics = listOf(
+                    OkrMetricWire(id = "m_p95", title = "Cold start P95", unit = "ms", baseline = 640.0, target = 400.0),
+                    OkrMetricWire(id = "m_crash", title = "Crash-free sessions", unit = "%", baseline = 99.2, target = 99.9),
+                ),
+                table = OkrMetricTableWire(
+                    title = "Daily cold start (ms)",
+                    columns = listOf("Day", "P95"),
+                    rows = listOf(listOf("Mon", "520"), listOf("Tue", "498"), listOf("Wed", "471")),
+                ),
+            ),
+            points = mapOf(
+                "m_p95" to OkrPointPageWire(
+                    items = listOf(
+                        520.0, 540.0, 560.0, 590.0, 612.0, 640.0, 655.0, 680.0,
+                    ).mapIndexed { index, value ->
+                        OkrMetricPointWire(
+                            id = "p_${index + 1}",
+                            metricId = "m_p95",
+                            value = value,
+                            // Server pages are newest-first: index 0 is the newest reading.
+                            at = "2026-12-${(27 - index).toString().padStart(2, '0')}T09:00:00Z",
+                        )
+                    },
+                ),
+                "m_crash" to OkrPointPageWire(
+                    items = listOf(99.7, 99.6, 99.5, 99.4).mapIndexed { index, value ->
+                        OkrMetricPointWire(
+                            id = "c_${index + 1}",
+                            metricId = "m_crash",
+                            value = value,
+                            at = "2026-12-${(28 - index).toString().padStart(2, '0')}T09:00:00Z",
+                        )
+                    },
                 ),
             ),
         )
+        return OkrMapper.snapshot(wire, fallbackDirectionId = directionId)
+    }
+
+    private fun sampleOkrUiState(
+        directionId: String = "dir_mobile",
+        expanded: Set<String> = setOf("kr_startup"),
+        unavailable: Boolean = false,
+    ): DirectionOkrUiState {
+        val snapshot = sampleOkrSnapshot(directionId)
+        return DirectionOkrUiState(
+            directionId = directionId,
+            unavailable = unavailable,
+            snapshot = snapshot,
+            expandedKrIds = expanded,
+            notesByKr = snapshot.notes.mapValues { it.value.items },
+            noteCursorsByKr = snapshot.notes.mapNotNull { (kr, page) ->
+                page.nextCursor?.let { kr to it }
+            }.toMap(),
+            pointsByMetric = snapshot.points.mapValues { it.value.items },
+            pointCursorsByMetric = snapshot.points.mapNotNull { (metric, page) ->
+                page.nextCursor?.let { metric to it }
+            }.toMap(),
+        )
+    }
+
+    private fun sampleOverviewState(): OkrOverviewState = OkrOverviewState(
+        items = listOf(
+            OkrOverviewItem(
+                directionId = "dir_mobile",
+                directionName = "Mobile Clients",
+                objective = "Make the mobile app feel instant and trustworthy.",
+                keyResults = listOf(
+                    OkrOverviewKeyResult("kr_startup", "Cold start under 400 ms", "0-100%", OkrKrStatus.Met),
+                    OkrOverviewKeyResult("kr_scroll", "Feed scroll stays at 60 fps", "frame drops", OkrKrStatus.Partial),
+                    OkrOverviewKeyResult("kr_crash", "Crash-free sessions above 99.9%", null, OkrKrStatus.NotMet),
+                ),
+                legacyChanged = true,
+            ),
+            OkrOverviewItem(
+                directionId = "dir_web",
+                directionName = "Web Console",
+                objective = "Ship the new task board without layout regressions.",
+                keyResults = listOf(
+                    OkrOverviewKeyResult("w1", "Board loads under 1 s", "seconds", OkrKrStatus.Partial),
+                    OkrOverviewKeyResult("w2", "Keyboard flow covers 100% of actions", null, OkrKrStatus.Unknown),
+                ),
+            ),
+            OkrOverviewItem(
+                directionId = "dir_hub",
+                directionName = "Hub Reliability",
+                objective = "Keep the hub reachable through rolling upgrades.",
+                keyResults = listOf(
+                    OkrOverviewKeyResult("h1", "Zero dropped messages during upgrades", null, OkrKrStatus.Paused),
+                ),
+                legacyChanged = true,
+            ),
+        ),
+    )
+
+    @Composable
+    private fun OkrShotHost(
+        dark: Boolean,
+        content: @Composable () -> Unit,
+    ) {
+        val layers = remember { InWindowLayers() }
+        PersonaTheme(darkTheme = dark, reduceMotion = true) {
+            CompositionLocalProvider(LocalInWindowLayers provides layers) {
+                Box(
+                    Modifier
+                        .testTag("shot")
+                        .width(360.dp)
+                        .background(PersonaTheme.palette.background),
+                ) {
+                    content()
+                }
+                InWindowLayerHost(layers)
+            }
+        }
+    }
+
+    private val okrTaskResolver: (String) -> OkrLinkedTask? = { id ->
+        when (id) {
+            "t_epic" -> OkrLinkedTask(id, "Android Task Workspace module", Status.Working)
+            "t_decision" -> OkrLinkedTask(id, "Approve merge strategy for PR #412", Status.NeedsYou)
+            else -> null
+        }
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
+    @Test
+    fun directionOkrCardExpandsThreeZonesAndResolvesLiveTasks() {
+        var okrState by mutableStateOf(sampleOkrUiState(expanded = emptySet()))
+        val openedTasks = mutableListOf<String>()
+        val loadedNotes = mutableListOf<String>()
+        val loadedPoints = mutableListOf<String>()
 
         rule.setContent {
-            val tick = recomposeTick
-            val blocks = if (provideBlocks) remember { testViewBlocks() } else null
-            PersonaTheme(darkTheme = false, reduceMotion = true) {
-                CompositionLocalProvider(LocalViewBlocks provides blocks) {
-                    Box(
-                        Modifier
-                            .width(360.dp)
-                            .height(780.dp)
-                            .background(PersonaTheme.palette.background)
-                            .testTag("okr-host-tick-$tick"),
-                    ) {
-                        TaskWorkspaceContent(
-                            state = uiState,
-                            active = true,
-                            onBack = {},
-                            onRefresh = {},
-                            onSelectTab = {},
-                            onSelectGrouping = {},
-                            onUpdateSearch = {},
-                            onSelectDirection = {},
-                            onToggleRepository = {},
-                            onSetStaleOnly = {},
-                            onClearFilters = {},
-                            onToggleHistory = {},
-                            onSelectHistoryStatus = {},
-                            onLoadMoreHistory = {},
-                            onRetryHistory = {},
-                            onOpenTask = {},
-                            onLoadHierarchy = {},
-                            onReorganizeTask = { _, _, _, _ -> },
-                            onSetParent = { _, _, _ -> },
-                            onDetachParent = { _, _ -> },
-                            onSplitTask = { _, _, _ -> },
-                            onMergeTask = { _, _, _ -> },
-                            onDismissMutationFeedback = {},
-                            onToggleDecisionItem = {},
-                            onToggleDecisionGroup = {},
-                            onSubmitDecisionBatch = { _, _ -> },
-                            onQuickDecisionOption = { _, _ -> },
-                            onDismissDecisionReceipt = {},
-                            onToggleOkrPresentation = {
-                                expandedCalls += 1
-                                uiState = uiState.copy(
-                                    okr = uiState.okr.copy(
-                                        presentationExpanded = !uiState.okr.presentationExpanded,
-                                        presentationLoaded = true,
-                                        presentation = pv,
-                                    ),
-                                )
-                            },
-                            onGoToOkrPresentationPage = { target ->
-                                pagedTargets += target
-                                uiState = uiState.copy(
-                                    okr = uiState.okr.copy(
-                                        presentation = sampleTablePresentation(page = target),
-                                    ),
-                                )
-                            },
-                            onReloadLatestOkrPresentation = {
-                                reloadedLatest += 1
-                                uiState = uiState.copy(
-                                    okr = uiState.okr.copy(
-                                        presentationDrift = null,
-                                        presentation = pv,
-                                    ),
-                                )
+            OkrShotHost(dark = false) {
+                DirectionOkrBoardCard(
+                    okr = okrState,
+                    resolveTask = okrTaskResolver,
+                    onOpenTask = { openedTasks += it },
+                    onRefresh = {},
+                    onToggleKr = { id ->
+                        okrState = okrState.copy(
+                            expandedKrIds = if (id in okrState.expandedKrIds) {
+                                okrState.expandedKrIds - id
+                            } else {
+                                okrState.expandedKrIds + id
                             },
                         )
-                    }
-                }
+                    },
+                    onLoadMoreNotes = { loadedNotes += it },
+                    onLoadMorePoints = { loadedPoints += it },
+                )
             }
         }
 
-        // Default collapsed: scalar header visible, custom presentation panel hidden.
-        rule.onNodeWithTag("task-workspace-okr-panel").assertIsDisplayed()
-        rule.onNodeWithTag("task-workspace-okr-scalar-header").assertIsDisplayed()
-        rule.onNodeWithTag("task-workspace-okr-presentation-toggle")
-            .assertIsDisplayed()
-            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Collapsed"))
-        rule.onNodeWithTag("task-workspace-okr-presentation-panel").assertDoesNotExist()
+        // Collapsed: objective, context and KR titles are visible, detail zones are not.
+        rule.onNodeWithText("Make the mobile app feel instant and trustworthy.").assertIsDisplayed()
+        rule.onNodeWithText("No blocking work on the main thread").assertIsDisplayed()
+        rule.onNodeWithText("Tablet-only layouts in this quarter").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-kr-kr_startup").assertIsDisplayed()
+        rule.onNodeWithText("Acceptance criteria").assertDoesNotExist()
 
-        // Explicit expand renders LocalViewBlocks read-only view and accessible pagination.
-        rule.onNodeWithTag("task-workspace-okr-presentation-toggle").performClick()
-        rule.onNodeWithTag("task-workspace-okr-presentation-toggle")
-            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Expanded"))
-        rule.onNodeWithTag("task-workspace-okr-presentation-view").assertIsDisplayed()
-        rule.onNodeWithTag("stub-context-view-rendered").assertIsDisplayed()
-        rule.onNodeWithTag("task-workspace-okr-presentation-page-info")
-            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
-        assertEquals(1, expandedCalls)
-
-        // Unrelated recomposition stays stable without resetting view or re-triggering expand.
-        recomposeTick += 1
+        rule.onNodeWithTag("task-workspace-okr-kr-kr_startup").performClick()
         rule.waitForIdle()
-        rule.onNodeWithTag("stub-context-view-rendered").assertIsDisplayed()
-        assertEquals(1, expandedCalls)
 
-        // Paging button requests next page.
-        rule.onNodeWithTag("task-workspace-okr-presentation-next").performClick()
-        assertEquals(listOf(2), pagedTargets)
+        // Zone 1: criteria.
+        rule.onNodeWithText("Acceptance criteria").assertIsDisplayed()
+        rule.onNodeWithText("P95 cold start measured on CI devices").assertIsDisplayed()
+        // Zone 2: newest-first notes with pagination.
+        rule.onNodeWithText("Startup trace cut by 180 ms after lazy module load.").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-notes-load-more-kr_startup").assertIsDisplayed().performClick()
+        assertEquals(listOf("kr_startup"), loadedNotes)
+        // Zone 3: live known task + non-interactive short-ID placeholder.
+        rule.onNodeWithText("Android Task Workspace module").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-task-t_epic").performClick()
+        assertEquals(listOf("t_epic"), openedTasks)
+        rule.onNodeWithText("Task 12345678").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-task-placeholder-task_missing_12345678").assertIsDisplayed()
 
-        // Drift banner renders with one-click reload latest.
-        uiState = uiState.copy(okr = uiState.okr.copy(presentationDrift = OkrPresentationDriftKind.SnapshotChanged))
-        rule.waitForIdle()
-        rule.onNodeWithTag("task-workspace-okr-presentation-drift").assertIsDisplayed()
-        rule.onNodeWithText("Load latest").performClick()
-        assertEquals(1, reloadedLatest)
+        // Independent observations are rendered without any OKR coupling.
+        rule.onNodeWithText("Independent observations").assertIsDisplayed()
+        rule.onNodeWithText("Cold start P95").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-metric-latest-m_p95").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-spark-m_p95").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-table").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-points-load-more-m_p95").assertDoesNotExist()
 
-        // Missing LocalViewBlocks degrades atomically to fallback plain-text summary.
-        provideBlocks = false
-        rule.waitForIdle()
-        rule.onNodeWithTag("task-workspace-okr-presentation-view").assertDoesNotExist()
-        rule.onNodeWithTag("task-workspace-okr-presentation-degraded").assertIsDisplayed()
-        rule.onNodeWithTag("task-workspace-okr-presentation-fallback").assertIsDisplayed()
+        // Expand the metrics-only path state via a second state swap is covered by model tests.
+        // The second KR can also expand and load its notes.
+        rule.onNodeWithTag("task-workspace-okr-kr-kr_scroll").performClick()
+        rule.onNodeWithText("Recycler prefetch enabled.").assertIsDisplayed()
+    }
 
-        // Unsupported component degrades atomically even when LocalViewBlocks is provided.
-        provideBlocks = true
-        uiState = uiState.copy(okr = uiState.okr.copy(presentation = sampleTablePresentation(unsupported = true)))
-        rule.waitForIdle()
-        rule.onNodeWithTag("task-workspace-okr-presentation-view").assertDoesNotExist()
-        rule.onNodeWithTag("task-workspace-okr-presentation-degraded").assertIsDisplayed()
-        rule.onNodeWithTag("task-workspace-okr-presentation-fallback").assertIsDisplayed()
-
-        // Switching account/direction clears stale OKR view so old direction never bleeds.
-        uiState = uiState.copy(
-            scopeKey = "acct_b\u0000mgr_2",
-            selectedDirectionId = "dir_server",
-            okr = DirectionOkrUiState(directionId = "dir_server"),
+    @Config(sdk = [35], qualifiers = "en-w360dp-h1000dp-xhdpi")
+    @Test
+    fun linkedTasksRequestLazyDetailsAndRenderWhenHydrated() {
+        val ensureCalls = mutableListOf<List<String>>()
+        val missingId = "task_missing_12345678"
+        val hydrated = sampleOkrUiState().copy(
+            linkedTaskDetails = mapOf(
+                missingId to OkrLinkedTask(missingId, "Closed task title", Status.Muted),
+            ),
         )
+        rule.setContent {
+            OkrShotHost(dark = false) {
+                DirectionOkrBoardCard(
+                    okr = hydrated,
+                    resolveTask = { id -> hydrated.linkedTaskDetails[id] },
+                    onOpenTask = {},
+                    onRefresh = {},
+                    onToggleKr = {},
+                    onLoadMoreNotes = {},
+                    onLoadMorePoints = {},
+                    onEnsureLinkedTasks = { ids -> ensureCalls += ids },
+                )
+            }
+        }
+
+        rule.onNodeWithTag("task-workspace-okr-kr-kr_startup").performClick()
         rule.waitForIdle()
-        rule.onNodeWithTag("task-workspace-okr-presentation-panel").assertDoesNotExist()
-        rule.onNodeWithTag("task-workspace-okr-scalar-header").assertDoesNotExist()
+        assertTrue(ensureCalls.any { missingId in it })
+
+        // The detail-backed row becomes a real clickable link; the placeholder disappears.
+        rule.onNodeWithText("Closed task title").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-task-$missingId").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-task-placeholder-$missingId").assertDoesNotExist()
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
+    @Test
+    fun interactiveOkrRowsMeetMinimumTouchTarget() {
+        val state = sampleOkrUiState()
+        rule.setContent {
+            OkrShotHost(dark = false) {
+                DirectionOkrBoardCard(
+                    okr = state,
+                    resolveTask = { id ->
+                        if (id == "t_epic") OkrLinkedTask(id, "Android Task Workspace module", Status.Working) else null
+                    },
+                    onOpenTask = {},
+                    onRefresh = {},
+                    onToggleKr = {},
+                    onLoadMoreNotes = {},
+                    onLoadMorePoints = {},
+                )
+            }
+        }
+        val minPx = with(rule.density) { persona.core.designsystem.Tokens.MinTouch.android.toPx() }
+        val krHeight = rule.onNodeWithTag("task-workspace-okr-kr-kr_startup")
+            .fetchSemanticsNode().boundsInRoot.height
+        assertTrue("KR row height $krHeight < $minPx", krHeight >= minPx - 1f)
+
+        rule.onNodeWithTag("task-workspace-okr-kr-kr_startup").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("task-workspace-okr-kr-kr_startup")
+            .assert(
+                androidx.compose.ui.test.SemanticsMatcher.expectValue(
+                    androidx.compose.ui.semantics.SemanticsProperties.StateDescription,
+                    "Expanded",
+                ),
+            )
+        val taskHeight = rule.onNodeWithTag("task-workspace-okr-task-t_epic")
+            .fetchSemanticsNode().boundsInRoot.height
+        assertTrue("Task row height $taskHeight < $minPx", taskHeight >= minPx - 1f)
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h1000dp-xhdpi")
+    @Test
+    fun overviewRowsMeetMinimumTouchTarget() {
+        rule.setContent {
+            OkrShotHost(dark = false) {
+                DirectionOkrOverviewCard(state = sampleOverviewState(), onSelectDirection = {})
+            }
+        }
+        val minPx = with(rule.density) { persona.core.designsystem.Tokens.MinTouch.android.toPx() }
+        val height = rule.onNodeWithTag("task-workspace-okr-overview-dir-dir_mobile")
+            .fetchSemanticsNode().boundsInRoot.height
+        assertTrue("Overview row height $height < $minPx", height >= minPx - 1f)
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
+    @Test
+    fun captureDirectionOkrLightDarkFullBoardShots() {
+        var dark by mutableStateOf(false)
+        val state = sampleOkrUiState()
+        rule.setContent {
+            OkrShotHost(dark = dark) {
+                DirectionOkrBoardCard(
+                    okr = state,
+                    resolveTask = okrTaskResolver,
+                    onOpenTask = {},
+                    onRefresh = {},
+                    onToggleKr = {},
+                    onLoadMoreNotes = {},
+                    onLoadMorePoints = {},
+                )
+            }
+        }
+        dark = false
+        rule.waitForIdle()
+        saveShot("okr-en-direction-light.png")
+        dark = true
+        rule.waitForIdle()
+        saveShot("okr-en-direction-dark.png")
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h1000dp-xhdpi")
+    @Test
+    fun overviewRowsSelectDirection() {
+        var selected by mutableStateOf<String?>(null)
+        rule.setContent {
+            OkrShotHost(dark = false) {
+                DirectionOkrOverviewCard(
+                    state = sampleOverviewState(),
+                    onSelectDirection = { selected = it },
+                )
+            }
+        }
+        rule.onNodeWithTag("task-workspace-okr-overview").assertIsDisplayed()
+        rule.onNodeWithText("Objectives across directions").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-overview-dir-dir_web").assertIsDisplayed().performClick()
+        assertEquals("dir_web", selected)
     }
 
     @Config(sdk = [35], qualifiers = "en-w360dp-h780dp-xhdpi")
     @Test
-    fun captureOkrBoardLightDarkDegradedAndLargeFontShots() {
-        var dark by mutableStateOf(false)
-        var fontScale by mutableStateOf(1.0f)
-        var provideBlocks by mutableStateOf(true)
-        var expanded by mutableStateOf(false)
-        var drift by mutableStateOf<OkrPresentationDriftKind?>(null)
-
-        val board = sampleOkrBoard()
-        val pv = sampleTablePresentation(page = 1)
-
+    fun emptyOverviewRendersNoCard() {
         rule.setContent {
-            val baseDensity = LocalDensity.current
-            val blocks = if (provideBlocks) remember { testViewBlocks() } else null
-            PersonaTheme(style = AppStyle.Glass, darkTheme = dark, reduceMotion = true) {
-                CompositionLocalProvider(
-                    LocalDensity provides Density(baseDensity.density, fontScale),
-                    LocalViewBlocks provides blocks,
-                ) {
+            OkrShotHost(dark = false) {
+                DirectionOkrOverviewCard(state = OkrOverviewState(items = emptyList()), onSelectDirection = {})
+            }
+        }
+        rule.onNodeWithTag("task-workspace-okr-overview").assertDoesNotExist()
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h780dp-xhdpi")
+    @Test
+    fun unavailableDirectionRendersNoCard() {
+        rule.setContent {
+            OkrShotHost(dark = false) {
+                DirectionOkrBoardCard(
+                    okr = DirectionOkrUiState(directionId = "dir_mobile", unavailable = true),
+                    resolveTask = { null },
+                    onOpenTask = {},
+                    onRefresh = {},
+                    onToggleKr = {},
+                    onLoadMoreNotes = {},
+                    onLoadMorePoints = {},
+                )
+            }
+        }
+        rule.onNodeWithTag("task-workspace-okr-panel").assertDoesNotExist()
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h780dp-xhdpi")
+    @Test
+    fun disabledDirectionRendersNoCard() {
+        rule.setContent {
+            OkrShotHost(dark = false) {
+                DirectionOkrBoardCard(
+                    okr = DirectionOkrUiState(
+                        directionId = "dir_mobile",
+                        snapshot = DirectionOkrSnapshot(directionId = "dir_mobile"),
+                    ),
+                    resolveTask = { null },
+                    onOpenTask = {},
+                    onRefresh = {},
+                    onToggleKr = {},
+                    onLoadMoreNotes = {},
+                    onLoadMorePoints = {},
+                )
+            }
+        }
+        rule.onNodeWithTag("task-workspace-okr-panel").assertDoesNotExist()
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h1000dp-xhdpi")
+    @Test
+    fun captureOverviewThreeDirectionsLightDarkShots() {
+        var dark by mutableStateOf(false)
+        val overview = sampleOverviewState()
+        rule.setContent {
+            OkrShotHost(dark = dark) {
+                DirectionOkrOverviewCard(state = overview, onSelectDirection = {})
+            }
+        }
+        dark = false
+        rule.waitForIdle()
+        saveShot("okr-en-overview-light.png")
+        dark = true
+        rule.waitForIdle()
+        saveShot("okr-en-overview-dark.png")
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
+    @Test
+    fun workspaceContentWiresOverviewSelectionAndLiveTaskTitle() {
+        val opened = mutableListOf<String>()
+        var selectedDirection by mutableStateOf<String?>(null)
+        var uiState by mutableStateOf(
+            sampleState().copy(
+                selectedDirectionId = "dir_mobile",
+                okr = sampleOkrUiState(expanded = emptySet()),
+            ),
+        )
+        rule.setContent {
+            val layers = remember { InWindowLayers() }
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
+                CompositionLocalProvider(LocalInWindowLayers provides layers) {
                     Box(
                         Modifier
                             .testTag("shot")
                             .width(360.dp)
-                            .height(780.dp)
+                            .height(2400.dp)
                             .background(PersonaTheme.palette.background),
                     ) {
-                        val uiState = sampleState().copy(
-                            selectedDirectionId = "dir_mobile",
-                            okr = DirectionOkrUiState(
-                                directionId = "dir_mobile",
-                                boardOutcome = TaskWorkspaceOutcome.Loaded(board),
-                                lastBoard = board,
-                                selectedMetricId = "m_p95",
-                                presentationExpanded = expanded,
-                                presentationLoaded = expanded,
-                                presentation = if (expanded) pv else null,
-                                presentationDrift = drift,
-                            ),
+                        TaskWorkspaceContent(
+                            state = uiState,
+                            active = true,
+                            onBack = {},
+                            onRefresh = {},
+                            onSelectTab = {},
+                            onSelectGrouping = {},
+                            onUpdateSearch = {},
+                            onSelectDirection = { selectedDirection = it },
+                            onToggleRepository = {},
+                            onSetStaleOnly = {},
+                            onClearFilters = {},
+                            onToggleHistory = {},
+                            onSelectHistoryStatus = {},
+                            onLoadMoreHistory = {},
+                            onRetryHistory = {},
+                            onOpenTask = { opened += it },
+                            onLoadHierarchy = {},
+                            onReorganizeTask = { _, _, _, done -> done() },
+                            onSetParent = { _, _, done -> done() },
+                            onDetachParent = { _, done -> done() },
+                            onSplitTask = { _, _, done -> done() },
+                            onMergeTask = { _, _, done -> done() },
+                            onDismissMutationFeedback = {},
+                            onToggleDecisionItem = {},
+                            onToggleDecisionGroup = {},
+                            onSubmitDecisionBatch = { _, _ -> },
+                            onQuickDecisionOption = { _, _ -> },
+                            onDismissDecisionReceipt = {},
+                            onToggleKr = { id ->
+                                uiState = uiState.copy(
+                                    okr = uiState.okr.copy(
+                                        expandedKrIds = uiState.okr.expandedKrIds + id,
+                                    ),
+                                )
+                            },
+                            onLoadMoreNotes = {},
+                            onLoadMorePoints = {},
                         )
+                        InWindowLayerHost(layers)
+                    }
+                }
+            }
+        }
+
+        // The board resolves t_epic from its live projection rather than OKR-cached titles.
+        rule.onNodeWithTag("task-workspace-okr-kr-kr_startup").performClick()
+        rule.waitForIdle()
+        rule.onNode(
+            hasText("Android Task Workspace module") and
+                hasAnyAncestor(hasTestTag("task-workspace-okr-panel")),
+        ).assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-task-t_epic").performClick()
+        assertEquals(listOf("t_epic"), opened)
+        // The all-directions overview is absent while a direction is selected.
+        rule.onNodeWithTag("task-workspace-okr-overview").assertDoesNotExist()
+
+        selectedDirection = null
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
+    @Test
+    fun okrLinkedTaskIgnoresAccumulatedSummaryWithoutActiveSnapshot() {
+        val ensureCalls = mutableListOf<List<String>>()
+        var uiState by mutableStateOf(
+            sampleState().copy(
+                selectedDirectionId = "dir_mobile",
+                // The accumulated board cache still carries the title, but this round's active
+                // task page no longer includes the linked task.
+                activeTaskSummaries = emptyMap(),
+                okr = sampleOkrUiState(expanded = setOf("kr_startup")),
+            ),
+        )
+        rule.setContent {
+            val layers = remember { InWindowLayers() }
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
+                CompositionLocalProvider(LocalInWindowLayers provides layers) {
+                    Box(
+                        Modifier
+                            .testTag("shot")
+                            .width(360.dp)
+                            .height(2400.dp)
+                            .background(PersonaTheme.palette.background),
+                    ) {
                         TaskWorkspaceContent(
                             state = uiState,
                             active = true,
@@ -927,289 +1169,198 @@ class TaskWorkspaceUiAndShotsTest {
                             onRetryHistory = {},
                             onOpenTask = {},
                             onLoadHierarchy = {},
-                            onReorganizeTask = { _, _, _, _ -> },
-                            onSetParent = { _, _, _ -> },
-                            onDetachParent = { _, _ -> },
-                            onSplitTask = { _, _, _ -> },
-                            onMergeTask = { _, _, _ -> },
+                            onReorganizeTask = { _, _, _, done -> done() },
+                            onSetParent = { _, _, done -> done() },
+                            onDetachParent = { _, done -> done() },
+                            onSplitTask = { _, _, done -> done() },
+                            onMergeTask = { _, _, done -> done() },
                             onDismissMutationFeedback = {},
                             onToggleDecisionItem = {},
                             onToggleDecisionGroup = {},
                             onSubmitDecisionBatch = { _, _ -> },
                             onQuickDecisionOption = { _, _ -> },
                             onDismissDecisionReceipt = {},
+                            onToggleKr = { id ->
+                                uiState = uiState.copy(
+                                    okr = uiState.okr.copy(
+                                        expandedKrIds = uiState.okr.expandedKrIds + id,
+                                    ),
+                                )
+                            },
+                            onLoadMoreNotes = {},
+                            onLoadMorePoints = {},
+                            onEnsureLinkedTasks = { ids -> ensureCalls += ids },
                         )
+                        InWindowLayerHost(layers)
                     }
                 }
             }
         }
 
-        // 1. Default collapsed OKR board in Light & Dark
-        expanded = false
-        dark = false
-        saveShot("okr-en-collapsed-light.png")
-        dark = true
-        saveShot("okr-en-collapsed-dark.png")
-
-        // 2. Expanded OKR presentation with LocalViewBlocks + drift banner in Light & Dark
-        expanded = true
-        provideBlocks = true
-        drift = OkrPresentationDriftKind.SnapshotChanged
-        dark = false
-        saveShot("okr-en-expanded-drift-light.png")
-        dark = true
-        saveShot("okr-en-expanded-drift-dark.png")
-
-        // 3. Degraded fallback (LocalViewBlocks missing)
-        drift = null
-        provideBlocks = false
-        dark = false
-        saveShot("okr-en-degraded-light.png")
-
-        // 4. Large font accessibility (1.6x) on 360dp narrow screen
-        provideBlocks = true
-        fontScale = 1.6f
-        dark = false
-        saveShot("okr-en-largefont-light.png")
+        rule.waitForIdle()
+        assertTrue(ensureCalls.flatten().contains("t_epic"))
+        // The stale accumulated title must not leak into the OKR zone; it renders the
+        // non-interactive short-ID placeholder until a live detail arrives.
+        rule.onNode(
+            hasText("Android Task Workspace module") and
+                hasAnyAncestor(hasTestTag("task-workspace-okr-panel")),
+        ).assertDoesNotExist()
+        rule.onNodeWithTag("task-workspace-okr-task-placeholder-t_epic").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-task-t_epic").assertDoesNotExist()
     }
 
-    @Config(sdk = [35], qualifiers = "en-w360dp-h780dp-xhdpi")
+    @Config(sdk = [35], qualifiers = "en-w360dp-h1000dp-xhdpi")
     @Test
-    fun okrScreenClearsStateOnAccountSwitchAndSupportsParseDrawFallback() {
-        val boardA = sampleOkrBoard(directionId = "dir_mobile")
-        val boardB = sampleOkrBoard(directionId = "dir_mobile").copy(
-            cycle = OkrCycleSnapshotWire(
-                cycle = OkrCycleWire(
-                    id = "cyc_b",
-                    directionId = "dir_mobile",
-                    tenureId = "ten_b",
-                    title = "Account B Q1",
-                    rawPhase = "review",
-                    periodStart = "2027-01-01T00:00:00Z",
-                    periodEnd = "2027-03-31T00:00:00Z",
-                    rawStatus = "active",
-                ),
-            ),
-        )
-        val pvA = sampleTablePresentation(page = 1)
-        var currentAccount by mutableStateOf("acct_a")
-        var parseReturnsBlock by mutableStateOf(true)
-        val fakeApi = FakeTaskWorkspaceApi(board = sampleState().effectiveBoard!!).apply {
-            okrHandler = { _, query, _ ->
-                val base = if (currentAccount == "acct_a") boardA else boardB
-                if (query.presentation) base.copy(presentation = pvA) else base
-            }
-        }
-
+    fun okrInitialLoadErrorRendersCompactRetry() {
+        var retries = 0
         rule.setContent {
-            val allowParse = parseReturnsBlock
-            val blocks = remember(allowParse) {
-                ViewBlocks(
-                    parse = { lang, code -> if (allowParse && lang == "persona-view" && code.isNotBlank()) code else null },
-                    draw = {
-                        Text("Parsed fallback renderer", modifier = Modifier.testTag("stub-parse-draw-rendered"))
-                    },
-                    contextView = null,
+            OkrShotHost(dark = false) {
+                DirectionOkrBoardCard(
+                    okr = DirectionOkrUiState(directionId = "dir_mobile", loadError = true),
+                    resolveTask = { null },
+                    onOpenTask = {},
+                    onRefresh = { retries += 1 },
+                    onToggleKr = {},
+                    onLoadMoreNotes = {},
+                    onLoadMorePoints = {},
                 )
             }
+        }
+
+        rule.onNodeWithTag("task-workspace-okr-panel").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-load-error").assertIsDisplayed()
+        rule.onNodeWithText("Could not load OKR right now. Check your connection and try again.").assertIsDisplayed()
+        rule.onNodeWithText("Retry").performClick()
+        rule.waitForIdle()
+        assertEquals(1, retries)
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h1000dp-xhdpi")
+    @Test
+    fun notesLoadMoreDisabledWhileSnapshotRefreshing() {
+        val state = sampleOkrUiState(expanded = setOf("kr_startup")).copy(refreshing = true)
+        rule.setContent {
+            OkrShotHost(dark = false) {
+                DirectionOkrBoardCard(
+                    okr = state,
+                    resolveTask = { null },
+                    onOpenTask = {},
+                    onRefresh = {},
+                    onToggleKr = {},
+                    onLoadMoreNotes = {},
+                    onLoadMorePoints = {},
+                )
+            }
+        }
+
+        rule.onNodeWithTag("task-workspace-okr-notes-load-more-kr_startup").assertIsNotEnabled()
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
+    @Test
+    fun workspaceContentShowsOkrRetryCardForInitialLoadError() {
+        var refreshCalls = 0
+        val uiState = sampleState().copy(
+            selectedDirectionId = "dir_mobile",
+            okr = DirectionOkrUiState(directionId = "dir_mobile", loadError = true),
+        )
+        rule.setContent {
+            val layers = remember { InWindowLayers() }
             PersonaTheme(darkTheme = false, reduceMotion = true) {
-                CompositionLocalProvider(LocalViewBlocks provides blocks) {
-                    Box(Modifier.width(360.dp).height(780.dp).background(PersonaTheme.palette.background)) {
-                        TaskWorkspaceScreen(
-                            api = fakeApi,
+                CompositionLocalProvider(LocalInWindowLayers provides layers) {
+                    Box(
+                        Modifier
+                            .testTag("shot")
+                            .width(360.dp)
+                            .height(2400.dp)
+                            .background(PersonaTheme.palette.background),
+                    ) {
+                        TaskWorkspaceContent(
+                            state = uiState,
                             active = true,
-                            accountScope = currentAccount,
-                            manager = "work",
-                            initialDirectionId = "dir_mobile",
                             onBack = {},
+                            onRefresh = {},
+                            onSelectTab = {},
+                            onSelectGrouping = {},
+                            onUpdateSearch = {},
+                            onSelectDirection = {},
+                            onToggleRepository = {},
+                            onSetStaleOnly = {},
+                            onClearFilters = {},
+                            onToggleHistory = {},
+                            onSelectHistoryStatus = {},
+                            onLoadMoreHistory = {},
+                            onRetryHistory = {},
                             onOpenTask = {},
+                            onLoadHierarchy = {},
+                            onReorganizeTask = { _, _, _, done -> done() },
+                            onSetParent = { _, _, done -> done() },
+                            onDetachParent = { _, done -> done() },
+                            onSplitTask = { _, _, done -> done() },
+                            onMergeTask = { _, _, done -> done() },
+                            onDismissMutationFeedback = {},
+                            onToggleDecisionItem = {},
+                            onToggleDecisionGroup = {},
+                            onSubmitDecisionBatch = { _, _ -> },
+                            onQuickDecisionOption = { _, _ -> },
+                            onDismissDecisionReceipt = {},
+                            onToggleKr = {},
+                            onLoadMoreNotes = {},
+                            onLoadMorePoints = {},
+                            onRefreshOkr = { refreshCalls += 1 },
+                            onEnsureLinkedTasks = {},
                         )
+                        InWindowLayerHost(layers)
                     }
                 }
             }
         }
 
-        rule.waitForIdle()
         rule.onNodeWithTag("task-workspace-okr-panel").assertIsDisplayed()
-        rule.onNodeWithText("Q4 Mobile Latency · 2026-10-01 – 2026-12-31").assertIsDisplayed()
-
-        // Expand custom details: uses ViewBlocks.parse("persona-view", ...) + draw when contextView == null.
-        rule.onNodeWithTag("task-workspace-okr-presentation-toggle").performClick()
+        rule.onNode(
+            hasText("Retry") and hasAnyAncestor(hasTestTag("task-workspace-okr-panel")),
+        ).performClick()
         rule.waitForIdle()
-        rule.onNodeWithTag("stub-parse-draw-rendered").assertIsDisplayed()
-
-        // When parse returns null, atomically degrades to fallback plain text.
-        parseReturnsBlock = false
-        rule.waitForIdle()
-        rule.onNodeWithTag("stub-parse-draw-rendered").assertDoesNotExist()
-        rule.onNodeWithTag("task-workspace-okr-presentation-fallback").assertIsDisplayed()
-
-        // Switching accountScope clears expanded custom view and loads Account B cleanly.
-        currentAccount = "acct_b"
-        rule.waitForIdle()
-        rule.onNodeWithTag("task-workspace-okr-presentation-panel").assertDoesNotExist()
-        rule.onNodeWithText("Account B Q1 · 2027-01-01 – 2027-03-31").assertIsDisplayed()
+        assertEquals(1, refreshCalls)
     }
 
-    @Config(sdk = [35], qualifiers = "en-w360dp-h780dp-xhdpi")
+    @Config(sdk = [35], qualifiers = "zh-rCN-w360dp-h2200dp-xhdpi")
     @Test
-    fun okrScalarHeaderHidesFallbackCurrentWhenMeasurementIsMissing() {
-        val missingBoard = OkrBoardWire(
-            directionId = "dir_mobile",
-            tenureId = "ten_1",
-            controls = OkrControlsWire(uiVisible = true, targetAccepted = true, collectionAuthorized = true),
-            cycle = OkrCycleSnapshotWire(
-                cycle = OkrCycleWire(
-                    id = "cyc_q4",
-                    directionId = "dir_mobile",
-                    tenureId = "ten_1",
-                    title = "Q4 Mobile Latency",
-                    rawPhase = "tracking",
-                    periodStart = "2026-10-01T00:00:00Z",
-                    periodEnd = "2026-12-31T00:00:00Z",
-                    rawStatus = "active",
-                ),
-            ),
-            metrics = listOf(
-                OkrMetricBoardWire(
-                    metric = OkrMetricSpecWire(
-                        id = "m_p95",
-                        directionId = "dir_mobile",
-                        title = "Cold start P95",
-                        unit = "ms",
-                        rawDirection = "lower_is_better",
-                        baseline = 640.0,
-                        target = 400.0,
-                    ),
-                    primarySeriesId = "s_prod",
-                    series = listOf(
-                        OkrSeriesStateWire(
-                            series = OkrMetricSeriesWire(id = "s_prod", metricId = "m_p95", rawRole = "primary"),
-                            baseline = 640.0,
-                            current = null,
-                            netChange = null,
-                            rawMeasurementTrust = "missing",
-                            rawTargetStatus = "no_measurement",
-                            rawFreshnessState = "missing",
-                            rawCollectionState = "unconfigured",
-                        ),
-                    ),
-                ),
-            ),
-        )
-
+    fun captureChineseOkrBoardShot() {
         rule.setContent {
-            PersonaTheme(darkTheme = false, reduceMotion = true) {
-                Box(Modifier.width(360.dp).height(780.dp).background(PersonaTheme.palette.background)) {
-                    DirectionOkrBoardCard(
-                        okr = DirectionOkrUiState(
-                            directionId = "dir_mobile",
-                            boardOutcome = TaskWorkspaceOutcome.Loaded(missingBoard),
-                            lastBoard = missingBoard,
-                            selectedMetricId = "m_p95",
-                        ),
-                        onRefresh = {},
-                        onSelectMetric = {},
-                        onTogglePresentation = {},
-                        onGoToPage = {},
-                        onReloadLatestPresentation = {},
-                    )
-                }
+            OkrShotHost(dark = false) {
+                DirectionOkrBoardCard(
+                    okr = sampleOkrUiState(),
+                    resolveTask = okrTaskResolver,
+                    onOpenTask = {},
+                    onRefresh = {},
+                    onToggleKr = {},
+                    onLoadMoreNotes = {},
+                    onLoadMorePoints = {},
+                )
             }
         }
-
-        rule.onNodeWithTag("task-workspace-okr-freshness", useUnmergedTree = true)
-            .assertIsDisplayed()
-            .assertTextEquals("No data")
-        rule.onNodeWithTag("task-workspace-okr-current-value", useUnmergedTree = true)
-            .assertIsDisplayed()
-            .assertTextEquals("—")
-        rule.onNodeWithTag("task-workspace-okr-baseline-value", useUnmergedTree = true)
-            .assertIsDisplayed()
-            .assertTextEquals("640 ms")
-        rule.onNodeWithTag("task-workspace-okr-delta-value", useUnmergedTree = true)
-            .assertIsDisplayed()
-            .assertTextEquals("—")
+        rule.waitForIdle()
+        saveShot("okr-zh-direction-light.png")
     }
 
-    @Config(sdk = [35], qualifiers = "en-w360dp-h780dp-xhdpi")
+    @Config(sdk = [35], qualifiers = "ja-w360dp-h2200dp-xhdpi")
     @Test
-    fun okrScalarHeaderShowsIncomparableAndHidesFallbackOnDefinitionMigrationWithoutTarget() {
-        val migratedBoard = OkrBoardWire(
-            directionId = "dir_mobile",
-            tenureId = "ten_1",
-            controls = OkrControlsWire(uiVisible = true, targetAccepted = true, collectionAuthorized = true),
-            cycle = OkrCycleSnapshotWire(
-                cycle = OkrCycleWire(
-                    id = "cyc_q4",
-                    directionId = "dir_mobile",
-                    tenureId = "ten_1",
-                    title = "Q4 Mobile Latency",
-                    rawPhase = "tracking",
-                    periodStart = "2026-10-01T00:00:00Z",
-                    periodEnd = "2026-12-31T00:00:00Z",
-                    rawStatus = "active",
-                ),
-            ),
-            metrics = listOf(
-                OkrMetricBoardWire(
-                    metric = OkrMetricSpecWire(
-                        id = "m_p95",
-                        directionId = "dir_mobile",
-                        title = "Cold start P95",
-                        unit = "ms",
-                        rawDirection = "lower_is_better",
-                        baseline = 640.0,
-                        target = null,
-                    ),
-                    primarySeriesId = "s_prod",
-                    series = listOf(
-                        OkrSeriesStateWire(
-                            series = OkrMetricSeriesWire(id = "s_prod", metricId = "m_p95", rawRole = "primary"),
-                            baseline = 640.0,
-                            current = 640.0,
-                            netChange = 0.0,
-                            rawMeasurementTrust = "definition_changed",
-                            rawTargetStatus = "not_configured",
-                            rawFreshnessState = "missing",
-                            rawCollectionState = "active",
-                        ),
-                    ),
-                ),
-            ),
-        )
-
+    fun captureJapaneseOkrBoardShot() {
         rule.setContent {
-            PersonaTheme(darkTheme = false, reduceMotion = true) {
-                Box(Modifier.width(360.dp).height(780.dp).background(PersonaTheme.palette.background)) {
-                    DirectionOkrBoardCard(
-                        okr = DirectionOkrUiState(
-                            directionId = "dir_mobile",
-                            boardOutcome = TaskWorkspaceOutcome.Loaded(migratedBoard),
-                            lastBoard = migratedBoard,
-                            selectedMetricId = "m_p95",
-                        ),
-                        onRefresh = {},
-                        onSelectMetric = {},
-                        onTogglePresentation = {},
-                        onGoToPage = {},
-                        onReloadLatestPresentation = {},
-                    )
-                }
+            OkrShotHost(dark = false) {
+                DirectionOkrBoardCard(
+                    okr = sampleOkrUiState(),
+                    resolveTask = okrTaskResolver,
+                    onOpenTask = {},
+                    onRefresh = {},
+                    onToggleKr = {},
+                    onLoadMoreNotes = {},
+                    onLoadMorePoints = {},
+                )
             }
         }
-
-        rule.onNodeWithTag("task-workspace-okr-target-status", useUnmergedTree = true)
-            .assertIsDisplayed()
-            .assertTextEquals("Incomparable")
-        rule.onNodeWithTag("task-workspace-okr-current-value", useUnmergedTree = true)
-            .assertIsDisplayed()
-            .assertTextEquals("—")
-        rule.onNodeWithTag("task-workspace-okr-baseline-value", useUnmergedTree = true)
-            .assertIsDisplayed()
-            .assertTextEquals("640 ms")
-        rule.onNodeWithTag("task-workspace-okr-delta-value", useUnmergedTree = true)
-            .assertIsDisplayed()
-            .assertTextEquals("—")
+        rule.waitForIdle()
+        saveShot("okr-ja-direction-light.png")
     }
 }

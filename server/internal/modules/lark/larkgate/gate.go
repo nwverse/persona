@@ -19,6 +19,11 @@ type Gate struct{ classifier }
 // New returns a stateless gate for the Lark node registration.
 func New() *Gate { return &Gate{} }
 
+// Actor returns the parsed bot flag and phone-card actor label for args.
+func (g *Gate) Actor(args []string) (bot bool, label string) {
+	return g.CLIBotActor(args), g.ActorLabel(args)
+}
+
 // CLIBotOutbound limits the bot exception to the two documented IM shortcuts.
 // The actor flag by itself never exempts a raw API call, mail or a comment.
 func (g *Gate) CLIBotOutbound(path string, args []string) bool {

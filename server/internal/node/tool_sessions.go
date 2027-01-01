@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 )
@@ -52,17 +53,15 @@ func (s portSources) PaneObservations(pid int) toolgate.PaneObservations {
 			found.Foreground(a.PaneID)
 		}
 	}
-	for pane, cached := range n.codexPanePIDs {
-		if cached.pid == pid {
-			found.Codex(pane, cached.start)
-		}
-	}
 	for pane, c := range n.panePIDs {
 		if c.pid == pid {
 			found.Claude(pane)
 		}
 	}
 	n.mu.Unlock()
+	for pane, start := range n.paneProcessesSeen.ForPID(pid) {
+		found.Codex(pane, start)
+	}
 	if r := n.codexPool; r != nil {
 		for pane, start := range r.ProcessPanes(pid) {
 			found.Codex(pane, start)
@@ -85,7 +84,7 @@ func (s portSources) CodexThread(thread string, line []int, parent func(int) (in
 
 func (s portSources) DesktopPIDs() []int            { return s.n.agyDesktopHostPIDs() }
 func (s streamSite) PaneSession(pane string) string { return s.n.PaneCaller(pane) }
-func (s streamSite) LiveTerminals() []string        { return s.n.livePanes() }
+func (s streamSite) LiveTerminals() []string        { return termherdr.LivePanes(s.n.panes.View()) }
 func (s streamSite) ShellLineage(lookup context.Context, pane string, line, ancestors []int) bool {
 	h, ref, err := s.n.paneHost(pane)
 	classic, ok := h.(*herdrHost)

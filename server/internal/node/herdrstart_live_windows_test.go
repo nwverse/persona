@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -63,14 +64,14 @@ func TestLiveWindowsHerdrStart(t *testing.T) {
 	}
 	// What TestMain and the test files' init changed for the unit tests goes back to production for this run: herdr
 	// on Windows names no pane shell (herdrstart_windows.go) and restores a pane into its configured or default shell
-	// (windowsRestoreShells), a send waits for the transcript to take a prompt (sendsafe_submit.go), claude's version
+	// (termherdr.WindowsRestoreShells), a send waits for the transcript to take a prompt (sendsafe_submit.go), claude's version
 	// is asked of the login shell (it decides --plugin-dir), and herdr orders the node's reports by time.
-	oldPaneShell, oldRestore, oldVersion, oldSeq := herdrPaneShell, herdrRestoreShells, claudeVersionOf, herdr.ReportSeq
-	herdrPaneShell, herdrRestoreShells = func() string { return "" }, windowsRestoreShells
+	oldPaneShell, oldRestore, oldVersion, oldSeq := termherdr.PaneShell, termherdr.RestoreShells, claudeVersionOf, herdr.ReportSeq
+	termherdr.PaneShell, termherdr.RestoreShells = func() string { return "" }, termherdr.WindowsRestoreShells
 	claudeVersionOf = claudeVersion
 	herdr.ReportSeq = func() int64 { return time.Now().UnixNano() }
 	t.Cleanup(func() {
-		herdrPaneShell, herdrRestoreShells, claudeVersionOf, herdr.ReportSeq = oldPaneShell, oldRestore, oldVersion, oldSeq
+		termherdr.PaneShell, termherdr.RestoreShells, claudeVersionOf, herdr.ReportSeq = oldPaneShell, oldRestore, oldVersion, oldSeq
 	})
 	if os.Getenv("PERSONA_HOME") != "" || os.Getenv("CLAUDECODE") != "" {
 		t.Fatal("PERSONA_HOME or CLAUDECODE is set: run from the test herdr's environment, never a node's or an Agent's")
@@ -282,7 +283,7 @@ func TestLiveWindowsHerdrStart(t *testing.T) {
 				t.Fatal(err)
 			}
 			settings, hooks := n.claudeStartSettings(ctx, "gw8107", "claude", cwd)
-			spec := claudeLaunch{Launcher: "gw8107", Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks), Plugins: n.claudeLoadsPlugins(ctx)}
+			spec := termherdr.Launch{Launcher: "gw8107", Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks), Plugins: n.claudeLoadsPlugins(ctx)}
 			line := n.claudeCommandLine(spec, "--session-id "+id, shellQuote)
 			shells := n.startPaneShells(ctx, launch, created)
 			t.Logf("pane shells: %q", shells)

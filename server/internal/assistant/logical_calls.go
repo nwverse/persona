@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
@@ -47,38 +48,16 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-type logicalRefusalError struct {
-	code string
-	rpc  *rpc.Error
-}
-
 // larkAgentInheritedModelKey marks a send's params whose model the Lark /agent purpose's binding set (start.go and
 // logical_calls.go read it).
 const larkAgentInheritedModelKey = larkagentmodel.InheritedModelKey
 
-func (e *logicalRefusalError) Error() string { return e.rpc.Error() }
-func (e *logicalRefusalError) Unwrap() error { return e.rpc }
-
-func (e *logicalRefusalError) RefusalCode() string { return e.code }
-
 func isLogicalRefusal(err error, code string) bool {
-	var re *logicalRefusalError
-	return errors.As(err, &re) && re.code == code
+	return conversationhistory.IsLogicalRefusal(err, code)
 }
 
 func logicalRefusal(ctx context.Context, code string) error {
-	wire := CodeBadRequest
-	if code == "busy" {
-		wire = assistantwire.CodeConversationBusy
-	}
-	data := json.RawMessage(`{"delivered":"none"}`)
-	if code == "explicit_switch_required" {
-		data = json.RawMessage(`{"delivered":"none","reason":"explicit_switch_required"}`)
-	}
-	return &logicalRefusalError{
-		code: code,
-		rpc:  &rpc.Error{Code: wire, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments."+code), Data: data},
-	}
+	return conversationhistory.LogicalRefusal(ctx, code)
 }
 
 // logicalSwitchingReason is the reason a send refused while its conversation moves to another launcher carries
@@ -838,23 +817,14 @@ func (s *Service) NodeEvent(machine, event string, raw json.RawMessage) bool {
 // logicalhistory.map's header. visibleSegments and PhysicalHistoryCall serve files of the to-do, task and supervise
 // lane (#19908: supervise_owner_result.go, todo_context_snapshot.go) until that lane can name the component, and
 // visibleSegments also conversations_switch_fresh_segment_test.go, whose import of the component would add a root
-// test line. PhysicalHistoryCall, logicalHistoryPage and logicalFullItem serve the topics component's adapter
-// (kernel/assembly/topics.go), and logicalPageLimit, a one-line copy over histguard's, the root's topics test
-// (conversation_topics_test.go), until those files are next edited.
+// test line. logicalPageLimit, a one-line copy over histguard's, serves the root's topics test
+// (conversation_topics_test.go) until that file is next edited.
 func visibleSegments(c *db.LogicalConversation) []logwire.Segment {
 	return logicalhistory.VisibleSegments(c)
 }
 
 func (s *Service) PhysicalHistoryCall(ctx context.Context, machine, method string, p any, out any) error {
 	return s.logicalHistory().PhysicalCall(ctx, machine, method, p, out)
-}
-
-func (s *Service) logicalHistoryPage(ctx context.Context, st logicalhistory.LogicalConversationStore, c *db.LogicalConversation, p historyParams) (historyPage, error) {
-	return s.logicalHistory().Page(ctx, st, c, p)
-}
-
-func (s *Service) logicalFullItem(ctx context.Context, c *db.LogicalConversation, method string, p historyParams) (json.RawMessage, error) {
-	return s.logicalHistory().FullItem(ctx, c, method, p)
 }
 
 func logicalPageLimit(p historyParams) int {

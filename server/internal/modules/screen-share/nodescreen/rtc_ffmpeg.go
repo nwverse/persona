@@ -53,7 +53,9 @@ func buildRTCFFmpegArgs(kind string, cfg rtcVideoConfig) []string {
 	kbps := rtcClampInt(cfg.BitrateKbps, 100, 8000)
 	bitrate := fmt.Sprintf("%dk", kbps)
 	bufsize := fmt.Sprintf("%dk", kbps*2)
-	scale := fmt.Sprintf("scale='min(%d,iw)':'min(%d,ih)':force_original_aspect_ratio=decrease", width, height)
+	// H.264 yuv420p and NV12 encoders require even dimensions, so an odd viewport such as 601x400 at DPR 1
+	// fails libx264, VAAPI and NVENC initialization unless the scaled output stays divisible by two.
+	scale := fmt.Sprintf("scale='min(%d,iw)':'min(%d,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2", width, height)
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin"}
 	if kind == rtcVideoEncoderVAAPI {
 		args = append(args, "-vaapi_device", rtcLinuxVAAPIDevice)

@@ -188,6 +188,9 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
         passedUpFrom(conversations, sessionList, key, chrome.mutes, askers, asked, openedState.value)
     }
     val decisions = remember(assistantChat, requests, taps, allRequests, key, taskKeys, taskTodos, sessionList, passedUpFrom) {
+        if (persona.core.data.ProjectionAdapters.enabled && assistantChat && taskTodos.isNotEmpty()) {
+            persona.core.data.ProjectionAdapters.decisionCards(taskTodos, chrome.leaderConversations, session?.manager)
+        }
         if (!assistantChat) emptyList() else toDecideCards(
             // Own cards come from the unfiltered home list: side-folded or task-homed requests must still surface in
             // To Decide instead of being dropped by the page/task filter applied to `requests` (review P1).
@@ -245,11 +248,14 @@ internal class ChatPageRequests(
  * belongs to that side's chat alone. The parent's page is covered while a side's chat is open, so a card never shows twice.
  */
 internal fun chatPageCards(cards: List<Interaction>, key: SessionKey, taskKeys: Set<SessionKey>, sideFold: Boolean,
-    sidePage: Boolean): List<Interaction> = when {
-    !sideFold -> cards.filter { it.homeKey == key || it.homeKey in taskKeys }
-    sidePage -> cards.filter { it.sessionKey == key || it.sideHome == key }
-        .map { if (it.sessionKey == key && it.fromSide) it.onOwnPage() else it }
-    else -> cards.filter { it.homeKey == key && it.foldedSide.isNullOrBlank() || it.homeKey in taskKeys }
+    sidePage: Boolean): List<Interaction> {
+    if (persona.core.data.ProjectionAdapters.enabled && cards.isNotEmpty()) persona.core.data.ProjectionAdapters.cardRoutes(cards, sideFold)
+    return when {
+        !sideFold -> cards.filter { it.homeKey == key || it.homeKey in taskKeys }
+        sidePage -> cards.filter { it.sessionKey == key || it.sideHome == key }
+            .map { if (it.sessionKey == key && it.fromSide) it.onOwnPage() else it }
+        else -> cards.filter { it.homeKey == key && it.foldedSide.isNullOrBlank() || it.homeKey in taskKeys }
+    }
 }
 
 private fun Interaction.onOwnPage() = copy(foldedUnder = null, foldedAs = null)

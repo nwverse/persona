@@ -11,8 +11,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/workflowbudget/budgetstore"
 )
 
 func decodeStrictJSON(w http.ResponseWriter, body io.ReadCloser, maxBytes int64, allowEmpty bool, dst any) error {
@@ -209,7 +209,7 @@ func Routes(
 			return
 		}
 		snap, ok, err := ctrl.Resume(r.Context(), wf, req)
-		if errors.Is(err, db.ErrWorkflowBudgetCompleted) {
+		if errors.Is(err, budgetstore.ErrWorkflowBudgetCompleted) {
 			apierr.Write(w, http.StatusConflict, errors.New(i18n.T(langOf(r), "workflow-budget.err_completed")))
 			return
 		}

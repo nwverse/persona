@@ -3,6 +3,7 @@ package nodecua
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net"
 	"strings"
@@ -27,6 +28,7 @@ type batchFakeHelper struct {
 	actCalls             int
 	blockActRemaining    int
 	blockScreenRemaining int
+	screenImage          []byte
 }
 
 func (h *batchFakeHelper) serve(conn net.Conn) {
@@ -41,6 +43,7 @@ func (h *batchFakeHelper) serve(conn net.Conn) {
 		h.mu.Lock()
 		h.seen = append(h.seen, req.PersonaControlRequest)
 		result := proto.PersonaControlResult{OK: true, Op: req.Op}
+		imageB64 := ""
 		switch req.Op {
 		case "open_lease":
 			if req.MinEpoch > 0 {
@@ -72,6 +75,9 @@ func (h *batchFakeHelper) serve(conn net.Conn) {
 				result.Screen = h.screen
 			default:
 				result.Screen = &proto.PersonaControlScreen{Apps: []proto.PersonaControlScreenApp{}, Windows: []proto.PersonaControlScreenWindow{}}
+			}
+			if req.Capture && len(h.screenImage) > 0 {
+				imageB64 = base64.StdEncoding.EncodeToString(h.screenImage)
 			}
 		case "tree":
 			if h.treeCode != "" {
@@ -112,7 +118,7 @@ func (h *batchFakeHelper) serve(conn net.Conn) {
 			}
 		}
 		h.mu.Unlock()
-		_ = json.NewEncoder(conn).Encode(controlWireResponse{Type: "result", ID: req.ID, PersonaControlResult: result})
+		_ = json.NewEncoder(conn).Encode(controlWireResponse{Type: "result", ID: req.ID, ImageB64: imageB64, PersonaControlResult: result})
 	}
 }
 

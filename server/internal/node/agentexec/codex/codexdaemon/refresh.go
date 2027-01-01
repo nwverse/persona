@@ -8,6 +8,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
@@ -158,7 +160,7 @@ func (c *Remote) refresh() error {
 		if d.ID != raw || d.Status.Type() == "notLoaded" || d.Ephemeral {
 			continue
 		}
-		path := c.pool.history.RolloutPath(c.spec.Home, raw)
+		path := codexhistory.RolloutPath(c.spec.Home, raw)
 		public, discarded := c.registerLoaded(raw, path)
 		if discarded {
 			continue
@@ -319,8 +321,6 @@ type codexSlowRetry struct {
 }
 
 type History interface {
-	RolloutPath(string, string) string
-	ThreadID(string, string) string
 	Invalidate(string)
 	Selection(string) (model, effort string)
 	Current(string, os.FileInfo) (model, effort string)

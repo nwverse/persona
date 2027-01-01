@@ -199,6 +199,7 @@ func (s *controlService) ControlStatus(ctx context.Context) proto.PersonaControl
 		ApprovalRevision: approvalRevision,
 		TreeRevision:     treeRevision,
 		DiffSupported:    false, // PR1 helper does not capture/return frames; frame diff arrives with the video helper.
+		Grounding:        groundingCapability(),
 	}
 	s.sessMu.Lock()
 	out.Accessibility = s.accessibility
@@ -730,11 +731,12 @@ func protectedAppName(app string, pid, windowID int) bool {
 // ComputerResult carrying the JSON PersonaControlResult.
 func NativeCall(ctx context.Context, params json.RawMessage) (*proto.ComputerResult, error) {
 	var env struct {
-		Session string                    `json:"session"`
-		Tool    string                    `json:"tool"`
-		Args    json.RawMessage           `json:"args"`
-		Secrets *proto.ComputerSecretFill `json:"secrets"`
-		Diff    bool                      `json:"diff"`
+		Session   string                    `json:"session"`
+		Tool      string                    `json:"tool"`
+		Args      json.RawMessage           `json:"args"`
+		Secrets   *proto.ComputerSecretFill `json:"secrets"`
+		Diff      bool                      `json:"diff"`
+		Grounding string                    `json:"grounding"`
 	}
 	if err := json.Unmarshal(params, &env); err != nil {
 		return nil, err
@@ -752,6 +754,9 @@ func NativeCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRes
 	}
 	if req.Op == "" && env.Tool != "" {
 		req.Op = env.Tool
+	}
+	if req.Grounding == "" {
+		req.Grounding = env.Grounding
 	}
 	// A batch tool may pass the ControlBatch directly as args or inside {"batch": {...}}.
 	if req.Op == "batch" && req.Batch == nil && len(env.Args) > 0 {

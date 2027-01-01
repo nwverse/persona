@@ -806,35 +806,49 @@ class CompilerResourceTests(unittest.TestCase):
             history = {}
             watch.track_frontends(history, [self.frontend()], 100.0)
             process = subprocess.Popen([
-                "/usr/bin/python3", "-I", "-c",
+                sys.executable, "-I", "-c",
                 "import os,signal,sys,time; "
                 "sys.path.insert(0, sys.argv[1]); import apple_build_watch as watch; "
                 "watch.sample(__import__('pathlib').Path(sys.argv[2]), 'final', runner=lambda *a, **k: time.sleep(30), "
                 "final=True, frontend_history=__import__('json').loads(sys.argv[3]))",
                 str(ROOT / "scripts/ci"), str(root), json.dumps({str(key): value for key, value in history.items()}),
-            ], start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            ], start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8")
             try:
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + 25
+                published = None
                 while time.monotonic() < deadline:
                     if root.joinpath("final.json").exists():
-                        published = json.loads(root.joinpath("final.json").read_text())
+                        published = json.loads(
+                            root.joinpath("final.json").read_text(encoding="utf-8"))
                         if published.get("swift_frontend_lifetimes", {}).get("records"):
                             break
                     if process.poll() is not None:
+                        stdout, stderr = process.communicate()
                         self.fail("final collector exited before its history was published: "
-                                  + str(process.communicate()))
+                                  f"stdout={stdout!r} stderr={stderr!r}")
                     time.sleep(0.01)
                 else:
-                    self.fail("history was not published before the slow final collector")
+                    os.killpg(process.pid, signal.SIGKILL)
+                    try:
+                        stdout, stderr = process.communicate(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        stdout, stderr = process.communicate()
+                    self.fail("history was not published before the slow final collector: "
+                              f"stdout={stdout!r} stderr={stderr!r}")
                 os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5)
-                published = json.loads(root.joinpath("final.json").read_text())
+                process.wait(timeout=15)
+                published = json.loads(
+                    root.joinpath("final.json").read_text(encoding="utf-8"))
                 self.assertEqual(published["swift_frontend_lifetimes"]["records"][0]["pid"], 42)
                 self.assertIn("unavailable", published)
             finally:
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGKILL)
-                    process.wait(timeout=5)
+                    try:
+                        process.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        pass
                 process.stdout.close()
                 process.stderr.close()
 

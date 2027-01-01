@@ -133,3 +133,90 @@ func TestCurrentConnectionStateSingleLock(t *testing.T) {
 		t.Fatalf("warm grace = (%v, %v, %v), want (true, false, false)", found, listed, complete)
 	}
 }
+
+func TestMachineSessionsVersionIsolated(t *testing.T) {
+	d := newTestDevices(t)
+	a := newMachine(d, MachineConfig{ID: "box-a"})
+	b := newMachine(d, MachineConfig{ID: "box-b"})
+	d.addEntry(a)
+	d.addEntry(b)
+	d.opts.MachineAliases = map[string]string{"former": "box-a"}
+	av, bv, fleet := d.MachineSessionsVersion("box-a"), d.MachineSessionsVersion("box-b"), d.FleetSessionsVersion()
+	if av == 0 || bv == 0 {
+		t.Fatal("version tracking must start before the first list")
+	}
+	for i := range 4 {
+		a.setSessionsEvent([]proto.Session{{SessionID: "first", Rev: int64(i)}}, i%2 == 0)
+		next := d.MachineSessionsVersion("box-a")
+		if next <= av || d.FleetSessionsVersion() <= fleet || d.MachineSessionsVersion("box-b") != bv {
+			t.Fatalf("update %d changed the wrong version", i)
+		}
+		if d.MachineSessionsVersion("former") != next {
+			t.Fatal("the alias did not follow its owner")
+		}
+		av, fleet = next, d.FleetSessionsVersion()
+	}
+	b.installSessionsSnapshot(b.beginSessionSnapshot(nil), []proto.Session{{SessionID: "second"}}, true, false)
+	if d.MachineSessionsVersion("box-b") <= bv || d.MachineSessionsVersion("box-a") != av {
+		t.Fatal("snapshot installation must advance only its own machine")
+	}
+}
+
+func TestMachineSessionsVersionSurvivesReplacementAndRemoval(t *testing.T) {
+	d := newCancelledOnCleanup(t)
+	cfg := d.config()
+	prev := d.MachineSessionsVersion("box")
+	for _, host := range []string{"first.example.test", "next.example.test", "", "first.example.test"} {
+		cfg.Machines = nil
+		if host != "" {
+			row, err := json.Marshal(MachineConfig{ID: "box", Kind: kindLink, SSHHost: host})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Machines = []json.RawMessage{row}
+		}
+		d.Configure(cfg)
+		next := d.MachineSessionsVersion("box")
+		if next <= prev {
+			t.Fatalf("version after configuring %q = %d, previous %d", host, next, prev)
+		}
+		prev = next
+	}
+}
+
+func TestMachineSessionsVersionTracksRemovedAliasTarget(t *testing.T) {
+	d := newCancelledOnCleanup(t)
+	d.opts.MachineAliases = map[string]string{"legacy": "former", "former": "box-a"}
+	cfg := d.config()
+	prev := d.MachineSessionsVersion("legacy")
+	check := func(stage string) {
+		t.Helper()
+		alias, target := d.MachineSessionsVersion("legacy"), d.MachineSessionsVersion("box-a")
+		if alias != target || alias <= prev {
+			t.Fatalf("%s: alias version %d, target %d, previous %d", stage, alias, target, prev)
+		}
+		prev = alias
+	}
+	cfg.Machines = []json.RawMessage{json.RawMessage(`{"id":"box-a","kind":"link"}`)}
+	d.Configure(cfg)
+	check("added")
+	d.machineByID("box-a").setSessionsEvent([]proto.Session{{SessionID: "updated"}}, true)
+	check("updated")
+	removed := cfg
+	removed.Machines = nil
+	d.Configure(removed)
+	check("removed")
+	d.Configure(cfg)
+	check("restored")
+}
+
+func TestMachineSessionsVersionIgnoresEmptyID(t *testing.T) {
+	d := newTestDevices(t)
+	d.bumpSessionsSeq("", "box-a")
+	if d.MachineSessionsVersion("") != 0 || (*Devices)(nil).MachineSessionsVersion("box-a") != 0 {
+		t.Fatal("empty IDs and absent registries must report no tracking")
+	}
+	if _, ok := d.sessionVersions[""]; ok || d.MachineSessionsVersion("box-a") != d.FleetSessionsVersion() {
+		t.Fatal("only the valid ID should be recorded in a mixed update")
+	}
+}

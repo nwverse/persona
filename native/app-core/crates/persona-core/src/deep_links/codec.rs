@@ -1,16 +1,20 @@
 //! Go writes decoded page values. Desktop instead keeps the original escaped path and
 //! serializes the filtered query with URLSearchParams. The two encoders differ even on `~`.
 
+use std::borrow::Cow;
+
 #[derive(Clone, Copy)]
-pub(super) enum Encoding {
+pub(crate) enum Encoding {
     Segment,
     Query,
+    ForwardSegment,
+    ForwardItem,
     DesktopPath,
     Component,
     Form,
 }
 
-pub(super) fn escape(out: &mut String, value: &str, mode: Encoding) {
+pub(crate) fn escape(out: &mut String, value: &str, mode: Encoding) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for byte in value.bytes() {
         let keep = byte.is_ascii_alphanumeric()
@@ -18,6 +22,9 @@ pub(super) fn escape(out: &mut String, value: &str, mode: Encoding) {
             || match mode {
                 Encoding::Segment => b"~$&+:=@".contains(&byte),
                 Encoding::Query => byte == b'~',
+                Encoding::ForwardSegment => b"~!$&'()*+,;=:@".contains(&byte),
+                // Keep an item in a single query value even for readers using form decoding.
+                Encoding::ForwardItem => b"~!$'()*,;=:@/?".contains(&byte),
                 Encoding::DesktopPath => byte.is_ascii_graphic() && !b"\"<>`{}".contains(&byte),
                 Encoding::Component => b"~!*'()".contains(&byte),
                 Encoding::Form => byte == b'*',
@@ -34,7 +41,10 @@ pub(super) fn escape(out: &mut String, value: &str, mode: Encoding) {
     }
 }
 
-fn unescape(value: &str, form: bool, strict: bool) -> Option<String> {
+pub(crate) fn unescape(value: &str, form: bool, strict: bool) -> Option<Cow<'_, str>> {
+    if !value.contains('%') && !(form && value.contains('+')) {
+        return Some(Cow::Borrowed(value));
+    }
     let mut bytes = value.bytes();
     let mut out = Vec::with_capacity(value.len());
     while let Some(b) = bytes.next() {
@@ -56,15 +66,15 @@ fn unescape(value: &str, form: bool, strict: bool) -> Option<String> {
             _ => out.push(b),
         }
     }
-    String::from_utf8(out).ok()
+    String::from_utf8(out).ok().map(Cow::Owned)
 }
 
 /// Keep duplicates in wire order for Desktop. Page fields read the first value, even
 /// if it is empty. Only form fields turn `+` into a space.
-pub(super) struct Query(pub Vec<(String, String)>);
+pub(super) struct Query<'a>(pub Vec<(Cow<'a, str>, Cow<'a, str>)>);
 
-impl Query {
-    pub fn parse(raw: &str) -> Option<Self> {
+impl<'a> Query<'a> {
+    pub fn parse(raw: &'a str) -> Option<Self> {
         let mut pairs = Vec::new();
         for pair in raw.split('&').filter(|p| !p.is_empty()) {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -89,7 +99,7 @@ impl Query {
 
 pub(super) struct Path<'a> {
     pub raw: &'a str,
-    pub parts: Vec<String>,
+    pub parts: Vec<Cow<'a, str>>,
     pub allows_text: bool,
 }
 
@@ -97,7 +107,7 @@ impl<'a> Path<'a> {
     /// A Settings subroute can contain empty components. Its inner source codec also
     /// needs the original escapes. Only use this on slices of the already checked path.
     pub(super) fn component(raw: &str) -> Option<String> {
-        unescape(raw, false, true)
+        unescape(raw, false, true).map(Cow::into_owned)
     }
 
     /// Inspect the raw path **before** any URL normalization can erase dot segments.
@@ -117,7 +127,8 @@ impl<'a> Path<'a> {
                 continue;
             }
             let decoded = unescape(raw_part, false, true)?;
-            let mut check = decoded.clone();
+            // Keep the once-decoded identity, even when a later safety pass decodes again.
+            let mut check = Cow::Borrowed(decoded.as_ref());
             for depth in 1..=8 {
                 if (index == 0 && check.starts_with('/'))
                     || check.contains('\\')
@@ -139,7 +150,7 @@ impl<'a> Path<'a> {
                 if depth == 8 {
                     return None;
                 }
-                check = next;
+                check = Cow::Owned(next.into_owned());
             }
             parts.push(decoded);
         }

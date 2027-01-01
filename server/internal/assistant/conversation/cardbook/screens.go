@@ -211,7 +211,7 @@ func (b *Book) ReadScreen(r Reading, now time.Time, answer func(context.Context,
 	asking := false
 	for _, c := range b.cards {
 		if c.ix.MachineID == r.machine && c.ix.SessionID == r.row.SessionID {
-			if c.ix.Kind == proto.IxScreen || c.coversScreen() {
+			if c.ix.Kind == proto.IxScreen || c.coversScreen() || b.screens.ClaimQuestion(c.ix, r.ix, now) {
 				return out
 			}
 			asking = true

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // A watch command's approval card (park_watch.go approveParkWatch) goes to an internal reviewer before the owner, never
@@ -104,7 +105,7 @@ func (s *Service) parkWatchDirection(ctx context.Context, t Todo) string {
 // parkWatchReviewInput is card ix's binding when it is a watch command card that goes to a reviewer first.
 func parkWatchReviewInput(ix proto.Interaction) (parkWatchPermission, bool) {
 	var in parkWatchPermission
-	if ix.ToolName != "park_watch" || ix.Kind != proto.IxPermission || ix.DecisionClass.Valid() ||
+	if !toolcaps.ForQuestion(ix.ToolName).Park() || ix.Kind != proto.IxPermission || ix.DecisionClass.Valid() ||
 		json.Unmarshal(ix.ToolInput, &in) != nil || in.Reviewer == "" || in.Requester != ix.SessionID || in.Reviewer == in.Requester {
 		return parkWatchPermission{}, false
 	}

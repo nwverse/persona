@@ -239,13 +239,17 @@ func (d Delivery[M, S]) Settled(id string) {
 }
 
 // Woken has the messages that wait for to tried now, whichever failed last, and reports whether there are any.
-func (d Delivery[M, S]) Woken(ctx context.Context, to string) bool {
+// Any onWake callbacks run under the relay lock when at least one message waits for to.
+func (d Delivery[M, S]) Woken(ctx context.Context, to string, onWake ...func()) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if !d.load(ctx) || len(d.queues.Lines().of(to)) == 0 {
 		return false
 	}
 	d.tries.Woken(to)
+	for _, fn := range onWake {
+		fn()
+	}
 	return true
 }
 

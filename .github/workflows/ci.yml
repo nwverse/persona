@@ -179,16 +179,43 @@ jobs:
     runs-on: persona-linux-fast
     timeout-minutes: 12
     steps:
-      # required.py reads only the needs JSON and never calls git, so a minimal treeless shallow
-      # sparse checkout of /scripts/ci/required.py avoids checking out the ~75k-file repository tree.
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-          filter: tree:0
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /scripts/ci/required.py
-          persist-credentials: false
+      # required.py reads only the needs JSON and never calls git. Use a minimal filter-free
+      # alternates-aware sparse checkout with --depth=2 when local alternates exist (so Git negotiates
+      # delta packs against the runner's main mirror in ~1-2s instead of downloading a full depth-1 pack),
+      # falling back to --depth=1 --filter=blob:none when alternates are absent (#52530).
+      - id: checkout
+        name: Sparse shallow checkout for CI required gate
+        env:
+          CI_SERVER_URL: ${{ github.server_url }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_SHA: ${{ github.sha }}
+          CI_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git init -q .
+          git config --local gc.auto 0
+          git remote add origin "$CI_SERVER_URL/$CI_REPOSITORY"
+          mkdir -p .git/info
+          printf '%s\n' '/scripts/ci/required.py' > .git/info/sparse-checkout
+          git config --local core.sparseCheckout true
+          fetch_args=(-c protocol.version=2)
+          if [ -n "${CI_TOKEN:-}" ]; then
+            auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$CI_TOKEN" | base64 | tr -d '\n')"
+            # Ephemeral per-command auth only: never write credentials into .git/config.
+            fetch_args+=(-c "http.${CI_SERVER_URL}/.extraheader=${auth_header}")
+          fi
+          fetch_opts=(--depth=2)
+          if [ ! -s .git/objects/info/alternates ]; then
+            fetch_opts=(--depth=1 --filter=blob:none)
+          fi
+          git "${fetch_args[@]}" fetch --no-tags --prune --no-recurse-submodules \
+            "${fetch_opts[@]}" origin "$CI_SHA"
+          git checkout --force --quiet FETCH_HEAD
+          if [ "$(git rev-parse --verify HEAD)" != "$CI_SHA" ]; then
+            echo "Checkout HEAD mismatch: expected $CI_SHA" >&2
+            exit 1
+          fi
       - name: Verify selected platform results
         env:
           CI_NEEDS: ${{ toJSON(needs) }}

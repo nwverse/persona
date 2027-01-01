@@ -29,7 +29,7 @@ const (
 	closedMax    = 80
 	closedWindow = 7 * 24 * time.Hour
 	// StartPrefix starts the Orca session id of a chat Persona started: the rest is its id.
-	StartPrefix = "persona-"
+	StartPrefix = orcahost.StartPrefix
 )
 
 // runtimeID is the Persona runtime/session id shape.
@@ -124,10 +124,7 @@ func (b *Book) KeepBotQuestions(kept []orcawire.BotQuestion) {
 // StartID validates a requested Persona chat session id for Orca chat start, falling back to fallback when the
 // requested id is not a valid runtime id or cannot form a valid prefixed Orca chat id.
 func StartID(requested string, fallback func() string) string {
-	if !runtimeID.MatchString(requested) || !orcahost.ValidChatID(StartPrefix+requested) {
-		return fallback()
-	}
-	return requested
+	return orcahost.StartID(requested, fallback)
 }
 
 // personaID is the Persona session id of a chat the book has no entry for.

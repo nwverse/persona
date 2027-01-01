@@ -20,7 +20,7 @@ import (
 
 func newPruneTestNode(t *testing.T) *Registry {
 	n := remoteTestNode(t)
-	n.allowTempCodexHomes = false
+	n.AllowTemporaryHomes(false)
 
 	n.liveHomeProcs = map[string]int{}
 	n.handed = true
@@ -33,16 +33,17 @@ func TestCodexTemporaryHomeScopeAndConfigure(t *testing.T) {
 	testhome.RequireTrue(t, n.TemporaryHome(home), "temporary home was not filtered")
 	n.root = home
 	testhome.RequireFalse(t, n.TemporaryHome(home), "a scoped session home must be exempt")
-	n.root, n.allowTempCodexHomes = "", true
+	n.root = ""
+	n.AllowTemporaryHomes(true)
 	testhome.RequireFalse(t, n.TemporaryHome(home), "the per-node fixture switch did not allow the home")
-	n.allowTempCodexHomes = false
+	n.AllowTemporaryHomes(false)
 	n.Configure(proto.CodexConfig{Homes: []string{home}})
 	testhome.RequireNotContains(t, n.Inventory().Homes, canonicalCodexHome(home, n.home))
 }
 
 func TestConfigureCodexPromotesDiscoveredHomesAtTheRightTime(t *testing.T) {
 	n := newPruneTestNode(t)
-	n.allowTempCodexHomes = true
+	n.AllowTemporaryHomes(true)
 	r := n
 	r.handed = false
 	old := time.Now().Add(-30 * time.Hour)
@@ -71,7 +72,7 @@ func TestConfigureCodexPromotesDiscoveredHomesAtTheRightTime(t *testing.T) {
 func TestReconnectedNodeRetiresOnlyDiscoveredHomes(t *testing.T) {
 	root, old, kept, first := t.TempDir(), time.Now().Add(-30*time.Hour), []byte(nil), newPruneTestNode(t)
 	auto, explicit := testhome.OldDir(t, root, "auto", old), testhome.OldDir(t, root, "explicit", old)
-	first.allowTempCodexHomes = true
+	first.AllowTemporaryHomes(true)
 	first.table = fixtureProcesses(func() ([]codexdiscovery.Process, bool) {
 		return []codexdiscovery.Process{{Home: auto}, {Home: explicit}}, true
 	})
@@ -87,7 +88,8 @@ func TestReconnectedNodeRetiresOnlyDiscoveredHomes(t *testing.T) {
 			handed = proto.CodexConfig{Homes: handed.Homes, LegacyHome: handed.LegacyHome}
 		}
 		n := newPruneTestNode(t)
-		n.allowTempCodexHomes, n.handed = true, false
+		n.AllowTemporaryHomes(true)
+		n.handed = false
 		n.Configure(handed)
 		n.Handed()
 		n.pruneStaleCodexHomes(time.Now(), true, nil)
@@ -99,7 +101,7 @@ func TestReconnectedNodeRetiresOnlyDiscoveredHomes(t *testing.T) {
 
 func TestPruneStaleCodexHomesProtectsDefaultLegacyEnvAndServers(t *testing.T) {
 	n := newPruneTestNode(t)
-	n.allowTempCodexHomes = true
+	n.AllowTemporaryHomes(true)
 	r := n
 	old := time.Now().Add(-30 * time.Hour)
 	root := t.TempDir()

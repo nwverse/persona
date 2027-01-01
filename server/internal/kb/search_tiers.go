@@ -212,30 +212,32 @@ type bucketKey struct {
 }
 
 type tieredScan struct {
-	engine           *Engine
-	ctx              context.Context
-	stats            *searchRunStats
-	req              *searchRequest
-	ws               []string
-	filter           *searchFilter
-	kindFilter       string
-	skipPath         func(string) bool
-	scrubText        func(rel, raw string) string
-	skips            []func(string) bool
-	folded           func(string) bool
-	recording        *recordingSearchCache
-	coverage         *searchCoverage
-	alias            *aliasQuery
-	now              time.Time
-	zone             *time.Location
-	dayRanks         map[string]time.Time
-	gen              uint64
-	limit, entityCap int
-	mode, reportMode int
-	minRelaxedHits   int
-	matched          int
-	spill            map[string]*findText
-	buckets          map[bucketKey]*searchBucket
+	engine            *Engine
+	ctx               context.Context
+	stats             *searchRunStats
+	req               *searchRequest
+	ws                []string
+	filter            *searchFilter
+	kindFilter        string
+	skipPath          func(string) bool
+	scrubText         func(rel, raw string) string
+	skips             []func(string) bool
+	folded            func(string) bool
+	recording         *recordingSearchCache
+	coverage          *searchCoverage
+	alias             *aliasQuery
+	now               time.Time
+	zone              *time.Location
+	dayRanks          map[string]time.Time
+	gen               uint64
+	limit, entityCap  int
+	mode, reportMode  int
+	minRelaxedHits    int
+	matched           int
+	spill             map[string]*findText
+	knownStats        map[string]fileTime
+	verifySkippedDays bool
+	buckets           map[bucketKey]*searchBucket
 }
 
 // calendarRank orders date-only sources by archive day, never by the UTC
@@ -339,6 +341,7 @@ func (p *searchPlan) consume(rel string, t *findText, rank bool) {
 		stage.evaluate(&doc, rank)
 		if stage.matched > 0 {
 			p.stages = p.stages[:i+1]
+			p.stages[0].filter.tighten(len(p.stages))
 			break
 		}
 	}
@@ -720,7 +723,7 @@ func (e *Engine) searchTieredOnce(ctx context.Context, epoch uint64, coverage *s
 	req := newSearchRequest(ctx, e, kindFilter, messages, skipPath)
 	base := tieredScan{engine: e, ctx: ctx, stats: stats, req: req, kindFilter: kindFilter, skipPath: skipPath, scrubText: scrubText, skips: skip, coverage: coverage, limit: limit, entityCap: max(3, limit/8), now: e.now(), zone: e.Store.Zone()}
 	plan := base.plan(report, aliases)
-	filter := e.searchFilterAnyContext(ctx, plan.terms)
+	filter := e.searchFilterPlanContext(ctx, plan.stages)
 	req.prepare(filter)
 	for _, s := range plan.stages {
 		s.filter, s.folded, s.gen, s.recording, s.dayRanks = filter, req.folded, req.gen, req.recording, req.dayRanks

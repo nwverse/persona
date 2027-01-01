@@ -78,10 +78,12 @@ class CountsViewRepository(
 
     override fun syncRoster(roster: ManagerRoster?, features: Set<String>) {
         if (roster == null) return
+        val current: KeptCountsViews
+        val next: KeptCountsViews
         synchronized(stateLock) {
-            val current = mutableViews.value
+            current = mutableViews.value
             val beforeKeys = current[hubKey]?.keys.orEmpty()
-            val next = reconcileCountsViewsWithRoster(current, hubKey, features, roster)
+            next = reconcileCountsViewsWithRoster(current, hubKey, features, roster)
             val afterKeys = next[hubKey]?.keys.orEmpty()
             for (removed in beforeKeys - afterKeys) {
                 touchedManagers += hubKey to removed
@@ -91,19 +93,10 @@ class CountsViewRepository(
                 schedulePersistLocked()
             }
         }
+        if (ProjectionAdapters.enabled && next !== current) ProjectionAdapters.countsRoster(current, hubKey, features, roster, next)
     }
 
-    override fun clearHub(hub: String) {
-        synchronized(stateLock) {
-            clearedHubs += hub
-            val current = mutableViews.value
-            val next = reduceCountsViews(current, CountsViewEvent.SignedOut(hub))
-            if (next != current) {
-                mutableViews.value = next
-                schedulePersistLocked()
-            }
-        }
-    }
+    override fun clearHub(hub: String) = applyEvent(CountsViewEvent.SignedOut(hub))
 
     private fun handleHello(hello: Hello) {
         if (CountsViewFeature !in hello.features) {
@@ -126,6 +119,8 @@ class CountsViewRepository(
     }
 
     private fun applyEvent(event: CountsViewEvent) {
+        val current: KeptCountsViews
+        val next: KeptCountsViews
         synchronized(stateLock) {
             when (event) {
                 is CountsViewEvent.SignedOut,
@@ -142,13 +137,14 @@ class CountsViewRepository(
                 is CountsViewEvent.Restarted,
                 -> Unit
             }
-            val current = mutableViews.value
-            val next = reduceCountsViews(current, event)
+            current = mutableViews.value
+            next = reduceCountsViews(current, event)
             if (next != current) {
                 mutableViews.value = next
                 schedulePersistLocked()
             }
         }
+        if (ProjectionAdapters.enabled) ProjectionAdapters.countsViews(current, event, next)
     }
 
     private suspend fun restoreFromDisk() {
@@ -156,17 +152,27 @@ class CountsViewRepository(
         val raw = runCatching { store.read(SNAPSHOT_KEY) }.getOrNull() ?: return
         val restored = decodePersistedCountsViews(raw)
         if (restored.isEmpty()) return
-        synchronized(stateLock) {
+        // Sample only the final eligible restore transition; a long restore must not flood the FIFO.
+        var previous: KeptCountsViews? = null
+        var last: CountsViewEvent.Arrived? = null
+        val restoredState = synchronized(stateLock) {
             var next = mutableViews.value
             for ((hub, managers) in restored) {
                 if (hub in clearedHubs) continue
                 for ((manager, view) in managers) {
                     if ((hub to manager) in touchedManagers) continue
-                    next = reduceCountsViews(next, CountsViewEvent.Arrived(hub, manager, view))
+                    val event = CountsViewEvent.Arrived(hub, manager, view)
+                    if (ProjectionAdapters.enabled) {
+                        previous = next
+                        last = event
+                    }
+                    next = reduceCountsViews(next, event)
                 }
             }
             if (next != mutableViews.value) mutableViews.value = next
+            next
         }
+        if (ProjectionAdapters.enabled && last != null) ProjectionAdapters.countsViews(checkNotNull(previous), checkNotNull(last), restoredState)
     }
 
     /**

@@ -5,12 +5,17 @@ package node
 import (
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -72,7 +77,7 @@ func TestSessionClearClaude(t *testing.T) {
 		if c.Method == "pane.process_info" && token == "" && len(drove(f)) > 0 { // it quit, and another session's hook took the pane
 			token = bindReadonlyReport(t, n, clearPaneID, sidC)
 		} else if c.Method == "pane.send_input" && token != "" && bound == "" {
-			bound, ended = boundTo(n, clearPaneID), !n.readonlyReports.Make().Has(token)
+			bound, ended = boundTo(n, clearPaneID), !n.reportGrants.Make().Has(token)
 		}
 	})
 
@@ -154,7 +159,7 @@ func TestSessionClearCodexCanBeRenamed(t *testing.T) {
 	remote.Mu.Unlock()
 	_, err := request(t, n, "session.rename", map[string]any{"session_id": id, "title": "New custom title"})
 	mustNoErr(t, err)
-	if got := threadTitle(codexHome, id); got != "New custom title" {
+	if got := codexhistory.ThreadTitle(codexHome, id); got != "New custom title" {
 		t.Fatalf("Codex index title = %q", got)
 	}
 	checkClearTitle(t, n, id, "New custom title")
@@ -177,14 +182,14 @@ func TestSessionClearCodexLazyThread(t *testing.T) {
 	})
 	id := checkClearResult(t, n, f, sidB, cwd, "")
 	w := n.panes.View().WaitByID(id)
-	if !isCodexWaitID(id) || w == nil {
+	if !codexask.IsWaitID(id) || w == nil {
 		t.Fatalf("expected a waiting row, got %q", id)
 	}
-	if n.attachCodexWait(t.Context(), w, sidB, "stale report") {
+	if n.waitDriver().Attach(t.Context(), w, sidB, "stale report") {
 		t.Fatal("the waiting row accepted the old thread")
 	}
 	writeThread(t, home, switchedThread, cwd, "")
-	if !n.attachCodexWait(t.Context(), w, switchedThread, "new pane thread") {
+	if !n.waitDriver().Attach(t.Context(), w, switchedThread, "new pane thread") {
 		t.Fatal("the waiting row did not bind its new thread")
 	}
 	st, _ := recordtest.Get(n.state, switchedThread)
@@ -310,8 +315,8 @@ func TestSessionClearRollback(t *testing.T) {
 		n, f, _, cwd := clearCodexNode(t)
 		waiting := agentOf("codex", "", proto.StatusIdle, clearPaneID, "w1:t1", "w1", cwd, "")
 		f.reply("session.snapshot", snapshot(nil, nil, []any{waiting}, nil))
-		n.forgetPane(clearPaneID)
-		id := n.openCodexWait(t.Context(), clearPaneID, cwd, "codex", "", modelExecution{}, time.Now(), "").SessionID
+		n.bindings().Forget(clearPaneID)
+		id := n.codexStarter().OpenWait(t.Context(), clearPaneID, cwd, "codex", "", modelExecution{}, time.Now(), "").SessionID
 		old := n.panes.View().WaitByID(id)
 		secondStart(f, waiting)
 		checkClearRollback(t, n, f, id)
@@ -319,12 +324,12 @@ func TestSessionClearRollback(t *testing.T) {
 		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 		f.reply("pane.get", map[string]any{"pane": map[string]any{"pane_id": clearPaneID, "agent": nil}})
 		_ = n.refreshHosts(t.Context())
-		for range codexWaitGone {
-			n.lookForCodexThreadsOnce(t.Context(), []*panes.Wait{old}, false)
+		for range codexterminal.WaitGone {
+			n.waitDriver().Probe(t.Context(), []*panes.Wait{old}, false)
 		}
 		st, _ := recordtest.Get(n.state, id)
-		if again == nil || again == old || n.panes.View().WaitByID(id) != again || boundTo(n, clearPaneID) != id || !n.readonlyReports.Make().Has(token) || st.Pane != clearPaneID {
-			t.Errorf("row %p, the one before %p: pane bound to %q, granted %v, saved as %q", again, old, boundTo(n, clearPaneID), n.readonlyReports.Make().Has(token), st.Pane)
+		if again == nil || again == old || n.panes.View().WaitByID(id) != again || boundTo(n, clearPaneID) != id || !n.reportGrants.Make().Has(token) || st.Pane != clearPaneID {
+			t.Errorf("row %p, the one before %p: pane bound to %q, granted %v, saved as %q", again, old, boundTo(n, clearPaneID), n.reportGrants.Make().Has(token), st.Pane)
 		}
 		n.mu.Lock()
 		n.panes = boundPanes(n.state.Panes()) // a restart
@@ -397,7 +402,7 @@ func TestSessionClearCodexPreservesLiveSettings(t *testing.T) {
 	t.Run("no-effort model drops stale startup effort", func(t *testing.T) {
 		n, f, home, cwd := clearCodexNode(t)
 		rollout := n.TranscriptPath(sidB)
-		writeFile(t, filepath.Join(codexHomeOf(rollout), "models_cache.json"), cxModelsCache)
+		writeFile(t, filepath.Join(codexmodel.HomeOf(rollout), "models_cache.json"), cxModelsCache)
 		appendLine(t, rollout, cxSettingsLine("gpt-c", ""))
 
 		args := cleared(t, n, f, home, cwd, "gpt-c", "")

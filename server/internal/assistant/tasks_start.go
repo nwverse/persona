@@ -25,7 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -378,9 +377,6 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			continue
 		}
 		p.Tasks[i].rememberKind = remember
-		if schedule.ScheduleGrants(ctx) && ownerStarts(ctx) && p.Tasks[i].Schedule != "" && !p.Tasks[i].Readonly && !s.selfPolicy(ctx, p.Conversation).ConfirmsOutbound() {
-			p.Tasks[i].grantSchedule = p.Tasks[i].Schedule
-		}
 	}
 	var ok bool
 	if automatic != nil && automatic.checkStanding {
@@ -1203,7 +1199,7 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 					t, ok := s.todos.resident(todo.ID) // a copy the book lacks has only its own links to go by
 					return !ok || activeAgentLinks(t.Agents).Contains(a.MachineID, a.SessionID, a.LinkedAt)
 				}, func(id string) string { return s.ActiveTodoOf(a.MachineID, id) }, func(ids []string) func() {
-					return s.idleArchiveAudit.fences.Acquire(taskapp.SessionKeys(s.canonical(a.MachineID), ids))
+					return s.idleCloseFences.Acquire(taskapp.SessionKeys(s.canonical(a.MachineID), ids))
 				}, func() error { return s.stopContinuedAgent(ctx, a, target, listed, listErr) })
 			},
 			func(err error) bool { return taskapp.StopErrSaysSessionGone(err, a.SessionID) },

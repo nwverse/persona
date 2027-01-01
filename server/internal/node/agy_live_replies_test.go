@@ -8,6 +8,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 type agyLiveDeltaFixture struct {
@@ -123,10 +125,11 @@ func TestAgyACPDeltaClearsPreviouslyWatchedText(t *testing.T) {
 }
 
 func TestAgyLiveRepliesPokesWatchersOnChange(t *testing.T) {
-	n := &Node{hostSig: map[string]*watcherSignals{"one": newWatcherSignals(), "two": newWatcherSignals()}}
+	n := &Node{}
+	n.eng.watchers = termherdr.NewWatchers("one", "two")
 	assertPokes := func(want bool) {
 		t.Helper()
-		for kind, sig := range n.hostSig {
+		for kind, sig := range n.signalSnapshot() {
 			select {
 			case <-sig.KickChan():
 				if !want {

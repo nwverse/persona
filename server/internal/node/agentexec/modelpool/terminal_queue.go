@@ -11,7 +11,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -23,7 +25,7 @@ var ErrQueuedModelGone = i18n.ErrEnglish("model-queue.offline")
 
 // Resolve the message only when refusing a request, not at package initialization.
 func (n TerminalEdits) busy() error {
-	return n.port.Refuse("agent_busy", i18n.T(i18n.En, "model-queue.busy"), nil)
+	return sessionexec.Refusal("agent_busy", i18n.T(i18n.En, "model-queue.busy"), nil)
 }
 
 func (n TerminalEdits) activeOn(q *recordwire.QueuedModel, id, pane string) bool {
@@ -34,10 +36,10 @@ func (n TerminalEdits) sameTerminalProcess(id string, pid int, start string) boo
 	if pid <= 0 {
 		return true
 	}
-	if !n.port.ProcessAlive(pid, start) {
+	if !n.panes.ProcessAlive(pid, start) {
 		return false
 	}
-	hooked, mark := n.port.HookProcess(id)
+	hooked, mark := n.hooks.Process(id)
 	return hooked <= 0 || hooked == pid && (mark == "" || start == "" || start == mark)
 }
 
@@ -65,40 +67,40 @@ func (n TerminalEdits) QueueModel(ctx context.Context, id, model, effort string,
 		return n.cancelQueuedModel(id, pending), nil
 	}
 	// The apply path refuses guests (model_switch.go): never queue a pick that can only be dropped.
-	if isGuest := n.port.IsGuest(id); isGuest {
+	if isGuest := n.gate.IsGuest(id); isGuest {
 		return ModelResult{}, errors.New("guest sessions cannot switch models")
 	}
 	model = strings.TrimSpace(model)
 	if _, err := modelswitch.ModelCommand(model); err != nil {
 		return ModelResult{}, err
 	}
-	if err := n.port.ValidModes("", effort); err != nil {
-		return ModelResult{}, err
+	if err := ValidateModeEffort("", effort); err != nil {
+		return ModelResult{}, sessionexec.Refusal("bad_request", err.Error(), nil)
 	}
 	if err := n.switches.Refusal(id); err != nil {
 		return ModelResult{}, err
 	}
-	if err := n.port.AgentsListRefusal(id); err != nil {
+	if err := n.gate.AgentsListRefusal(id); err != nil {
 		return ModelResult{}, err
 	}
-	a, live := n.port.Agent(id)
-	if !live || !n.port.ModelQueuePane(id, a.PaneID, a.Agent) {
-		return ModelResult{}, n.port.NoPaneForModes(id)
+	a, live := n.panes.Agent(id)
+	if !live || !n.gate.ModelQueuePane(id, a.PaneID, a.Agent) {
+		return ModelResult{}, n.modes.NoPaneForModes(id)
 	}
-	if err := n.port.ValidateRoute(ctx, id, a.PaneID); err != nil {
+	if err := n.gate.ValidateRoute(ctx, id, a.PaneID); err != nil {
 		return ModelResult{}, err
 	}
 	a, err := n.RefreshAgent(ctx, id, a.PaneID)
 	if err != nil {
 		return ModelResult{}, err
 	}
-	launcher, current := n.port.CurrentModel(id)
-	resolved, err := n.port.ResolveModel(ctx, launcher, model)
+	launcher, current := n.models.CurrentModel(id)
+	resolved, err := n.models.ResolveModel(ctx, launcher, model)
 	if err != nil {
 		return ModelResult{}, err
 	}
 	q := &recordwire.QueuedModel{QueuedModel: proto.QueuedModel{Model: model, At: time.Now().UTC()}, Pane: a.PaneID}
-	q.PID, q.ProcessStart = n.port.LiveProcess(ctx, id)
+	q.PID, q.ProcessStart = n.panes.LiveProcess(ctx, id)
 	// Field-wise replacement. Never inherit a failed request, or a pick made
 	// for another Claude that happened to run in the same pane.
 	if pending != nil && n.activeOn(pending, id, a.PaneID) {
@@ -130,22 +132,22 @@ func (n TerminalEdits) QueueModel(ctx context.Context, id, model, effort string,
 		if err := n.SetTerminalEffort(ctx, id, a.PaneID, effort, &waits, false); err != nil {
 			return ModelResult{}, err
 		}
-		n.port.NotifySoon()
+		n.gate.NotifySoon()
 		if waits {
 			return ModelResult{status: "queued", effort: effort}, nil
 		}
 		return ModelResult{status: "ok", changed: true}, nil
 	}
 	share.SetEffortChange(id, effortChange{})
-	if ModelAtRest(a.AgentStatus) && !n.port.Driving(id) && !n.switches.UnderWay(id) && !n.port.AwaitingInput(id) {
+	if ModelAtRest(a.AgentStatus) && !n.gate.Driving(id) && !n.switches.UnderWay(id) && !n.gate.AwaitingInput(id) {
 		if q.ModelApplied {
 			model = ""
 		}
-		changed, applied, err := n.port.ApplyModel(ctx, id, model, effort, q)
+		changed, applied, err := n.models.ApplyModel(ctx, id, model, effort, q)
 		if !queuedModelWaits(err) {
 			n.switches.QueueModel(id, nil)
 			n.picks.clearRetry(id)
-			n.port.NotifySoon()
+			n.gate.NotifySoon()
 			if err != nil {
 				return ModelResult{}, err
 			}
@@ -155,7 +157,7 @@ func (n TerminalEdits) QueueModel(ctx context.Context, id, model, effort string,
 	}
 	n.switches.QueueModel(id, q)
 	n.picks.startRetry(id, q.At, a.AgentStatus)
-	n.port.NotifySoon()
+	n.gate.NotifySoon()
 	return ModelResult{status: "queued"}, nil
 }
 
@@ -165,7 +167,7 @@ func (n TerminalEdits) cancelQueuedModel(id string, pending *recordwire.QueuedMo
 	}
 	n.switches.QueueModel(id, nil)
 	n.picks.clearRetry(id)
-	n.port.NotifySoon()
+	n.gate.NotifySoon()
 	if time.Since(pending.At) > n.maxAge {
 		return ModelResult{status: "applied"}
 	}
@@ -175,14 +177,14 @@ func (n TerminalEdits) cancelQueuedModel(id string, pending *recordwire.QueuedMo
 // RefreshAgent verifies the current host snapshot. A failed read does
 // not establish either an idle or a vanished Agent.
 func (n TerminalEdits) RefreshAgent(ctx context.Context, id, pane string) (host.Agent, error) {
-	h, _, err := n.port.PaneHost(pane)
+	h, _, err := n.panes.PaneHost(pane)
 	if err != nil {
 		return host.Agent{}, ErrQueuedModelGone
 	}
-	if err := n.port.RefreshHost(ctx, h); err != nil {
+	if err := n.panes.RefreshHost(ctx, h); err != nil {
 		return host.Agent{}, err
 	}
-	a, live := n.port.Agent(id)
+	a, live := n.panes.Agent(id)
 	if !live || a.Agent != "claude" || a.PaneID != pane || a.AgentStatus == proto.StatusOffline {
 		return host.Agent{}, ErrQueuedModelGone
 	}
@@ -190,25 +192,25 @@ func (n TerminalEdits) RefreshAgent(ctx context.Context, id, pane string) (host.
 }
 
 func (n TerminalEdits) InputReady(ctx context.Context, id, pane string, q *recordwire.QueuedModel) (string, error) {
-	if q.Pane != pane || q.PID > 0 && !n.port.ProcessAlive(q.PID, q.ProcessStart) {
+	if q.Pane != pane || q.PID > 0 && !n.panes.ProcessAlive(q.PID, q.ProcessStart) {
 		return "", ErrQueuedModelGone
 	}
-	text, err := n.port.ReadPane(ctx, pane, "visible", 60)
-	if n.port.Finished(err) {
+	text, err := n.panes.ReadPane(ctx, pane, "visible", 60)
+	if errors.Is(err, host.ErrTerminalFinished) {
 		return "", ErrQueuedModelGone
 	}
 	if err != nil {
-		return "", n.port.UnreadBox()
+		return "", termflow.UnreadBoxRefusal()
 	}
-	if n.port.AwaitingInput(id) || screen.Choosing(text) || screen.ParseDialog(text) != nil {
-		return "", n.port.DialogRefusal(text)
+	if n.gate.AwaitingInput(id) || screen.Choosing(text) || screen.ParseDialog(text) != nil {
+		return "", termflow.DialogRefusal(text)
 	}
-	a, live := n.port.Agent(id)
-	if pid, start := n.port.HookProcess(id); !live || a.Agent != "claude" || a.PaneID != pane || a.AgentStatus == proto.StatusOffline ||
+	a, live := n.panes.Agent(id)
+	if pid, start := n.hooks.Process(id); !live || a.Agent != "claude" || a.PaneID != pane || a.AgentStatus == proto.StatusOffline ||
 		pid > 0 && q.PID > 0 && (pid != q.PID || q.ProcessStart != "" && start != "" && start != q.ProcessStart) {
 		return "", ErrQueuedModelGone
 	}
-	if !ModelAtRest(a.AgentStatus) || n.port.Driving(id) || n.switches.UnderWay(id) || n.port.AgentsListRefusal(id) != nil || n.port.TerminalInputHeld(text) {
+	if !ModelAtRest(a.AgentStatus) || n.gate.Driving(id) || n.switches.UnderWay(id) || n.gate.AgentsListRefusal(id) != nil || n.gate.TerminalInputHeld(text) {
 		return "", n.busy()
 	}
 	return text, ctx.Err()
@@ -231,12 +233,12 @@ func (n TerminalEdits) ApplyQueuedModelLocked(ctx context.Context, id string) er
 		n.picks.clearRetry(id)
 		return nil
 	}
-	if q.Error != "" || n.port.Driving(id) || n.switches.UnderWay(id) {
+	if q.Error != "" || n.gate.Driving(id) || n.switches.UnderWay(id) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, queuedModelAttemptWait)
 	defer cancel()
-	if q.PID > 0 && !n.port.ProcessAlive(q.PID, q.ProcessStart) {
+	if q.PID > 0 && !n.panes.ProcessAlive(q.PID, q.ProcessStart) {
 		n.settleQueuedModel(id, q, false, ErrQueuedModelGone)
 		return nil
 	}
@@ -249,7 +251,7 @@ func (n TerminalEdits) ApplyQueuedModelLocked(ctx context.Context, id string) er
 		n.picks.backoff(id, q.At)
 		return nil
 	}
-	if !ModelAtRest(a.AgentStatus) || n.port.AgentsListRefusal(id) != nil || n.port.AwaitingInput(id) {
+	if !ModelAtRest(a.AgentStatus) || n.gate.AgentsListRefusal(id) != nil || n.gate.AwaitingInput(id) {
 		n.picks.backoff(id, q.At)
 		return nil
 	}
@@ -266,7 +268,7 @@ func (n TerminalEdits) ApplyQueuedModelLocked(ctx context.Context, id string) er
 	if q.ModelApplied {
 		model = ""
 	}
-	changed, _, err := n.port.ApplyModel(ctx, id, model, q.Effort, q)
+	changed, _, err := n.models.ApplyModel(ctx, id, model, q.Effort, q)
 	n.settleQueuedModel(id, q, changed, err)
 	return err
 }
@@ -283,7 +285,7 @@ func (n TerminalEdits) settleQueuedModel(id string, q *recordwire.QueuedModel, c
 		}
 		n.picks.clearRetry(id)
 	}
-	n.port.NotifySoon()
+	n.gate.NotifySoon()
 }
 
 func queuedModelWaits(err error) bool {

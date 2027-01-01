@@ -1,14 +1,11 @@
 // Three-track wide-screen sidebar transition: width + cross-morph layers + synced Apple G2 bay contour.
-// Where Web Animations run (not the macOS window chrome, whose bay contour is still drawn frame by frame), it moves the
-// way the side panels do (lib/sidebar-motion.ts, docs/web/web.md "Panel motion"): loaded off the first screen once the
-// pointer comes over the sidebar (preloadSidebarMotion), before any press of its fold button; until then, and for a
-// fold by keyboard right after the page loads, the frame-by-frame transition below runs.
+// Both the Web Animations runner (lib/sidebar-motion.ts) and the frame-by-frame runner (lib/sidebar-frames.ts) load off
+// the first screen on pointer/focus approach (preloadSidebarMotion) or the first sidebar fold; if a fold starts before
+// either chunk finishes loading, it finishes cleanly without blocking layout.
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type { Moving } from "./sidebar-motion";
-import { bezier } from "../ui/motion";
 import { prefersReducedMotion } from "../ui/stream/motion";
 import { PANEL_GAP, SIDEBAR_DEFAULT } from "./layout";
-import { macHeaderInset, sidebarBayCutout } from "./mac-chrome";
 
 export type SidebarMode = "expanded" | "rail" | "hidden";
 
@@ -21,7 +18,6 @@ export const SIDEBAR_RAIL_WIDTH = 56;
 export const SPATIAL_SIDEBAR_RAIL_WIDTH = 76;
 export const SIDEBAR_EXPAND_MS = 240;
 export const SIDEBAR_COLLAPSE_MS = 220;
-const SIDEBAR_EASE = bezier("cubic-bezier(0.22, 1, 0.36, 1)");
 const clamp01 = (v: number) => (v <= 0 ? 0 : v >= 1 ? 1 : v);
 
 function expandedWidth(column: HTMLElement): number {
@@ -69,70 +65,17 @@ function clearStyles(
   }
 }
 
-function paintFrame(
-  p: number,
-  fromMode: SidebarMode,
-  toMode: SidebarMode,
-  fromW: number,
-  toW: number,
-  railW: number,
-  macWindowed: boolean,
-  shell: HTMLElement,
-  column: HTMLElement,
-  mainEl: HTMLElement | null,
-  fullLayer: HTMLElement | null,
-  railLayer: HTMLElement | null,
-  contourDriver: MacContourDriver | null,
-): number {
-  const e = SIDEBAR_EASE(p);
-  const w = fromW + (toW - fromW) * e;
-  column.style.width = `${w.toFixed(2)}px`;
-  column.style.overflow = "hidden";
-  if (fromMode === "hidden" || toMode === "hidden") {
-    const gap = PANEL_GAP * (1 - clamp01(w / railW));
-    shell.style.paddingLeft = `${gap.toFixed(2)}px`;
-  } else {
-    shell.style.removeProperty("padding-left");
-  }
-
-  const fx = (el: HTMLElement | null, o: number, x = 0, s = 1) => {
-    if (!el) return;
-    el.style.opacity = String(o);
-    el.style.transform = s === 1 ? `translateX(${x.toFixed(2)}px)` : `translateX(${x.toFixed(2)}px) scale(${s.toFixed(4)})`;
-  };
-
-  // Track 2: cross-morph outgoing & incoming layers without text reflow.
-  if (fromMode === "expanded" && toMode === "rail") {
-    const k = clamp01(p / 0.45);
-    const rk = clamp01((p - 0.25) / 0.7);
-    fx(fullLayer, 1 - k, -10 * k);
-    fx(railLayer, rk, -6 * (1 - rk), 0.96 + 0.04 * rk);
-  } else if (fromMode === "rail" && toMode === "expanded") {
-    const k = clamp01(p / 0.35);
-    const fk = SIDEBAR_EASE(clamp01((p - 0.18) / 0.82));
-    fx(railLayer, 1 - k, 0, 1 - 0.04 * k);
-    fx(fullLayer, fk, -12 * (1 - fk));
-  } else if (toMode === "hidden") {
-    const k = clamp01(p / 0.65);
-    fx(fromMode === "expanded" ? fullLayer : railLayer, 1 - k, -10 * e);
-  } else if (fromMode === "hidden") {
-    const k = SIDEBAR_EASE(clamp01((p - 0.12) / 0.88));
-    fx(toMode === "expanded" ? fullLayer : railLayer, k, -12 * (1 - k));
-  }
-
-  // Track 3: dynamic macOS Apple G2 bay cutout & header clearance.
-  if (macWindowed) {
-    const bx = sidebarBayCutout(w);
-    contourDriver?.draw(bx);
-    mainEl?.style.setProperty("--mac-header-inset", `${macHeaderInset(bx)}px`);
-  }
-  return w;
-}
-
 let sidebarMotion: typeof import("./sidebar-motion") | undefined;
-/** Loads the sidebar's motion in transforms (the column's pointer-enter and focus, App.tsx). */
+let sidebarFrames: typeof import("./sidebar-frames") | undefined;
+/** Loads the sidebar's motion in transforms and frame fallback (the column's pointer-enter and focus, App.tsx). */
 export function preloadSidebarMotion() {
   if (!sidebarMotion) void import("./sidebar-motion").then((m) => { sidebarMotion = m; }, () => {});
+  if (!sidebarFrames) void import("./sidebar-frames").then((m) => { sidebarFrames = m; }, () => {});
+}
+export function preloadSidebarFrames() {
+  return sidebarFrames
+    ? Promise.resolve(sidebarFrames)
+    : import("./sidebar-frames").then((m) => { sidebarFrames = m; return m; });
 }
 
 type TransitionState = {
@@ -259,6 +202,18 @@ export function useSidebarTransition(opts: {
       moving.current = null;
       liveW.current = column.getBoundingClientRect().width;
     }
+    const frames = sidebarFrames;
+    if (!frames) {
+      // Cold keyboard fold before pointer-enter preloaded either motion chunk: warm the chunks for the next toggle and
+      // commit the final layout immediately rather than keeping the outgoing layer stuck.
+      preloadSidebarMotion();
+      activeRun.current = false;
+      clearIfDirty();
+      setState((cur) => (cur.active && cur.run === state.run
+        ? { active: false, from: cur.to, to: cur.to, leaving: null, run: cur.run }
+        : cur));
+      return;
+    }
     const fromW = activeRun.current ? liveW.current : targetWidth(state.from, column, railW);
     const toW = targetWidth(state.to, column, railW);
     liveW.current = fromW;
@@ -271,7 +226,7 @@ export function useSidebarTransition(opts: {
       : SIDEBAR_COLLAPSE_MS;
     const drawAt = (p: number) => {
       const { mainEl: liveMain, macWindowed: liveMacWindowed } = envRef.current;
-      liveW.current = paintFrame(
+      liveW.current = frames.paintSidebarFrame(
         p,
         state.from,
         state.to,

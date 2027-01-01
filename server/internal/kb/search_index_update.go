@@ -243,15 +243,16 @@ func (e *Engine) UpdateSearchIndex(ctx context.Context) (SearchIndexStats, error
 }
 
 type indexUpdate struct {
-	watch   *searchWatch
-	hints   map[string]sourceHint
-	epoch   uint64
-	e       *Engine
-	ix      *searchIndex
-	dir     string
-	start   time.Time
-	workers int
-	stats   SearchIndexStats
+	watch    *searchWatch
+	rootInfo os.FileInfo
+	hints    map[string]sourceHint
+	epoch    uint64
+	e        *Engine
+	ix       *searchIndex
+	dir      string
+	start    time.Time
+	workers  int
+	stats    SearchIndexStats
 
 	// The index as this update has it: what it started from (open) and published since. Its own, so nothing a
 	// search does to the store's state while it runs (searchIndex.reload) is read here.
@@ -284,7 +285,6 @@ func (u *indexUpdate) run(ctx context.Context) error {
 			u.ix.purge.Store(true)
 		}
 	}()
-	u.watch = newSearchWatch(u.e.Store.Dir)
 	defer func() { u.watch.close() }()
 	u.hints = make(map[string]sourceHint)
 	ents, err := u.indexFiles(ctx)
@@ -417,6 +417,11 @@ func (u *indexUpdate) indexFiles(ctx context.Context) ([]*dirEnt, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Open the watch only for real index updates (standalone indexFiles() helpers have u.ix == nil),
+	// and validate the local filesystem on the resolved root rather than pre-resolution Store.Dir.
+	if u.ix != nil {
+		u.watch = newSearchWatch(root)
+	}
 	rootPrefix := root + string(filepath.Separator)
 	seen := 0
 	err = filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
@@ -430,9 +435,20 @@ func (u *indexUpdate) indexFiles(ctx context.Context) ([]*dirEnt, error) {
 		default:
 		}
 		if path == root {
-			if root != filepath.Clean(u.e.Store.Dir) || !u.watch.add(path, "") {
+			// Store.Dir or an ancestor may traverse symlinks; watch the resolved root first and then
+			// capture its FileInfo after watch.add succeeds, verifying os.SameFile against both root
+			// and Store.Dir so a concurrent swap cannot attach a watch to one inode and stamp another.
+			if !u.watch.add(path, "") {
 				u.watch.close()
+				return nil
 			}
+			watchedInfo, err1 := os.Lstat(path)
+			storeInfo, err2 := os.Stat(u.e.Store.Dir)
+			if err1 != nil || err2 != nil || !watchedInfo.IsDir() || !os.SameFile(watchedInfo, storeInfo) {
+				u.watch.close()
+				return nil
+			}
+			u.rootInfo = watchedInfo
 			return nil
 		}
 		rel := filepath.ToSlash(strings.TrimPrefix(path, rootPrefix))
@@ -452,17 +468,19 @@ func (u *indexUpdate) indexFiles(ctx context.Context) ([]*dirEnt, error) {
 				return err
 			}
 		}
-		if d.Type()&os.ModeSymlink != 0 && isProjectLogShardRel(rel) {
-			return nil
+		if d.Type()&os.ModeSymlink != 0 {
+			if isProjectLogShardRel(rel) {
+				return nil
+			}
+			// A symlink inside the archive (to a file or to a directory) cannot be tracked
+			// reliably by watching only directories inside root.
+			u.watch.close()
 		}
 		parentRel := filepath.ToSlash(filepath.Dir(rel))
 		if parentRel == "." {
 			parentRel = ""
 		}
 		ent := newDirEnt(parentRel, d.Name(), false)
-		if d.Type()&os.ModeSymlink != 0 && (ent.file || ent.day) {
-			u.watch.close()
-		}
 		switch {
 		case ent.file && (indexedFile(&ent) || recordingViewFile(ent.rel)):
 			files = append(files, &ent)

@@ -132,7 +132,7 @@ func TestRefusalFallbackScheduledRunNeverRetries(t *testing.T) {
 		f := newFakeHub().withMachine()
 		s := New(Options{Hub: f, Logf: testLogf(t)})
 		s.schedule().SetTurnPoll(time.Second)
-		s.runRetry = time.Minute
+		s.schedule().SchedState().RunRetry = time.Minute
 		task := schedule.Task{ID: "p", Title: "Example check", Prompt: "Check the example", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
 			At: time.Now(), Enabled: true, MachineID: "server"}
 		setTasks(s, task)

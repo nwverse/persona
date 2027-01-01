@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -48,7 +49,7 @@ func TestInboxGroupDMJoinLeavesHandledEventAlone(t *testing.T) {
 		New: []connector.GroupNew{{Key: "k1", Messages: []string{"m1060", "m1061"}, RuleTier: connector.TierAction}},
 	})
 	it.Tier, it.Reason, it.Urgent = record.TierFYI, "示例原理由", false
-	it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting}
+	it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting}
 	h.collectInbox(context.Background(), roundPoll)
 	h.waitGrouping()
 
@@ -178,7 +179,7 @@ func TestInboxGroupDMJoinKeepsAnotherExistingAssignment(t *testing.T) {
 	if it.Count != 2 || it.Last != "1061" || !done.Open() || done.Count != 2 || done.Last != "1060" {
 		t.Fatalf("open %+v, done %+v", it, done)
 	}
-	if k := chainKinds(done); len(k) < 2 || k[0] != record.ChainReceived || k[1] != ChainReopened {
+	if k := chainKinds(done); len(k) < 2 || k[0] != record.ChainReceived || k[1] != record.ChainReopened {
 		t.Fatalf("done chain %v", k)
 	}
 	if len(h.Service.inbox.look().Items()) != 2 {

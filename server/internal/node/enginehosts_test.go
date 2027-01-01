@@ -38,7 +38,7 @@ func writePID(t *testing.T, home string, pid int, id string) {
 	}
 }
 
-// engineHostsFor registers the set's terminal hosts in canonical order; Paseo and the empty set register none.
+// engineDrivers.hosts registers the set's terminal hosts in canonical order; Paseo and the empty set register none.
 // Optional engines-extra hosts (Tern, Rex) are registered only when the module is built in and enabled.
 func TestEngineHostsForSets(t *testing.T) {
 	_, hasExtra := engineport.Get(moduleswitch.Set{})
@@ -66,7 +66,7 @@ func TestEngineHostsForSets(t *testing.T) {
 			t.Fatal(err)
 		}
 		var kinds []string
-		for _, h := range engineHostsFor(ch, nil) {
+		for _, h := range engineDrivers.hosts(ch, nil) {
 			kinds = append(kinds, h.Kind())
 		}
 		if !slices.Equal(kinds, c.kinds) {
@@ -77,10 +77,10 @@ func TestEngineHostsForSets(t *testing.T) {
 
 func TestEngineDriverFactoryIsolation(t *testing.T) {
 	drivers := engineRegistry{
-		"left":    {newHost: func(engineLog) host.Host { return newSetHost("left") }},
-		"absent":  {newHost: func(engineLog) host.Host { return nil }},
+		"left":    {newHost: func(func(string, ...any)) host.Host { return newSetHost("left") }},
+		"absent":  {newHost: func(func(string, ...any)) host.Host { return nil }},
 		"runtime": {},
-		"right":   {newHost: func(engineLog) host.Host { return newSetHost("right") }},
+		"right":   {newHost: func(func(string, ...any)) host.Host { return newSetHost("right") }},
 	}
 	choice := proto.EngineChoice{Hosts: []string{"right", "runtime", "absent", "left"}, Default: "left"}
 	results := make(chan []host.Host, 2)
@@ -102,7 +102,7 @@ func TestEngineDriverFactoryIsolation(t *testing.T) {
 // TestMain points nowhere, and look for no other herdr sessions of the account, whatever shell ran the tests.
 func TestDefaultHostsReachNoServerOfTheUsers(t *testing.T) {
 	seen := 0
-	for _, h := range engineHosts(proto.EngineHerdrBoth, nil) {
+	for _, h := range engineDrivers.hosts(proto.EngineHostsOf(proto.EngineHerdrBoth), nil) {
 		switch h := h.(type) {
 		case *herdrHost:
 			seen++
@@ -240,7 +240,7 @@ func TestEmptySetStartsNothing(t *testing.T) {
 	if n.hostEnabled(proto.EngineHerdr) {
 		t.Error("herdr enabled in the empty set")
 	}
-	if _, err := n.startHerdrServer(context.Background()); err == nil {
+	if _, err := n.Server.StartServer(context.Background(), n.hosts, n.hostEnabled(proto.EngineHerdr)); err == nil {
 		t.Error("herdr started on a machine that does not enable it")
 	}
 }
@@ -284,9 +284,9 @@ func TestOwnerIsTheDefaultHostAtLast(t *testing.T) {
 // Rule 2 beats rule 3: the pane whose SessionStart hook named the session last owns it.
 func TestOwnerIsTheLastSessionStart(t *testing.T) {
 	n, _, _, _ := setNode(t)
-	n.noteSessionStart(herdrPane, sidShared)
+	n.NoteSessionStart(herdrPane, sidShared)
 	time.Sleep(2 * time.Millisecond)
-	n.noteSessionStart(orcaPane, sidShared) // resumed in Orca after herdr
+	n.NoteSessionStart(orcaPane, sidShared) // resumed in Orca after herdr
 	if err := n.refreshHosts(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +294,7 @@ func TestOwnerIsTheLastSessionStart(t *testing.T) {
 		t.Errorf("owner %q, want the pane that started it last", a.PaneID)
 	}
 	// A SessionStart that named another session (the pane moved on) does not count.
-	n.noteSessionStart(orcaPane, sidOnly)
+	n.NoteSessionStart(orcaPane, sidOnly)
 	if err := n.refreshHosts(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +306,7 @@ func TestOwnerIsTheLastSessionStart(t *testing.T) {
 // Rule 1 beats both: the pane whose own claude process runs the session.
 func TestOwnerIsThePaneWhoseProcessRunsIt(t *testing.T) {
 	n, _, oh, home := setNode(t)
-	n.noteSessionStart(herdrPane, sidShared) // the hook and the default both say herdr
+	n.NoteSessionStart(herdrPane, sidShared) // the hook and the default both say herdr
 	oh.pids[orcaPane] = 5151
 	writePID(t, home, 5151, sidShared)
 	if err := n.refreshHosts(context.Background()); err != nil {
@@ -519,7 +519,7 @@ func TestOneHostDownLeavesTheOther(t *testing.T) {
 // Pane-less operations follow the default host.
 func TestDefaultHostDecides(t *testing.T) {
 	n, hh, _, _ := setNode(t)
-	if h, _ := n.hostOfKind(""); h != hh {
+	if h, _ := n.browser().HostOfKind("", n.defaultKind); h != hh {
 		t.Errorf("hostOfKind default = %v", h)
 	}
 	if n.defaultEngineName() != "herdr" {

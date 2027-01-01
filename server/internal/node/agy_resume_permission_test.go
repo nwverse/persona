@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -60,7 +61,7 @@ func TestAgyBackfillResumePreservesPermissionMode(t *testing.T) {
 				return len(f.trace("pane.report_agent_session")) > 0
 			})
 
-			wantCmd := classic.WithHerdrAgent(resumeHerdrAgent(agyAgent), "agy --model "+model+" --effort "+effort+tc.wantFlag+" --conversation "+convID)
+			wantCmd := classic.WithHerdrAgent(scan.ResumeHerdrAgent(agyAgent), "agy --model "+model+" --effort "+effort+tc.wantFlag+" --conversation "+convID)
 			wantArgv := inAgentEnv(n.dir, wantCmd, dquote)
 			got := f.trace("pane.report_agent_session")
 			if len(got) != 1 {
@@ -692,8 +693,8 @@ func TestAgyCompanionSendOmitsModeOnLiveAutoBypassFallback(t *testing.T) {
 // A zero Node has no state store: mirror/resumeState must answer "no row", not panic on nil *record.Store (follow-up #35969; Refs #33387).
 func TestNoteAgyConversationModeNilStateGuard(t *testing.T) {
 	n := &Node{}
-	n.noteAgyConversationMode("pane-1", "conv-1", "plan")
-	if _, ok := n.resumeState("pane-1"); ok {
+	scan.NoteAgyConversationMode(n.state, "pane-1", "conv-1", "plan")
+	if _, ok := scan.ResumeState(n.state, "pane-1"); ok {
 		t.Fatal("resumeState on a Node without a state store must return ok=false")
 	}
 }

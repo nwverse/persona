@@ -68,6 +68,10 @@ type Machine struct {
 	// PreviewURL is the node's in-app remote URL browser (preview_url_v1): preview.open accepts url and
 	// allow_private_network (docs/web/preview.md "Remote URL browser"). Older nodes omit it.
 	PreviewURL bool `json:"preview_url,omitempty"`
+	// RemoteBrowserCookies is set when the node advertises remote_browser_cookies_v1: browser.cookies.list / import /
+	// clear / export accept the optional profile for the isolated remote browser profiles (remote_strict,
+	// remote_private_allowed). Older peers omit it.
+	RemoteBrowserCookies bool `json:"remote_browser_cookies,omitempty"`
 	// PreviewWebRTC is set when the node advertises preview_webrtc_v1 and the live screen-share module is on; an
 	// older manager without the modules marker leaves the handshake rule in charge. Older hubs omit it.
 	PreviewWebRTC bool `json:"preview_webrtc,omitempty"`

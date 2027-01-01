@@ -23,11 +23,11 @@ func MachineFileUploadLimit(override int64) int64 {
 // HandleMachineFiles dispatches machine file browser RPCs (Phase 6A reads plus
 // Phase 6B writes/uploads) against the browser engine. A read of a path that is
 // not there answers not_found (readMissing); the writes say so
-// themselves (errNotFound). The node keeps the path-guard host adapter and the
-// shared admission chain; the engine, upload registry and response mapping are
-// owned here.
-func HandleMachineFiles(ctx context.Context, host BrowserHost, registry *UploadRegistry, maxBytes int64, method string, params json.RawMessage) (any, error) {
-	eng := NewBrowserEngine(host)
+// themselves (errNotFound). The node keeps the path-guard and shortcut ports
+// plus the shared admission chain; the engine, upload registry and response
+// mapping are owned here.
+func HandleMachineFiles(ctx context.Context, guard BrowserGuard, shortcuts BrowserShortcuts, registry *UploadRegistry, maxBytes int64, method string, params json.RawMessage, opts ...BrowserOption) (any, error) {
+	eng := NewBrowserEngine(guard, shortcuts, opts...)
 	switch method {
 	case proto.MethodMachineFilesRoots:
 		return eng.Roots(ctx), nil

@@ -137,7 +137,7 @@ extension ChatView {
     /// `-showSwiftUIJumps YES` as SwiftUI's animated scroll (eased over `seconds`, else the chat's standard motion).
     func debugJump(to y: CGFloat, seconds: Double?) {
         if !Self.swiftUIJumps, let list = pin.list {
-            position = ScrollPosition(idType: String.self)
+            position = ScrollPosition()
             jumpRun.start(list, to: .offset(ChatJumpRun.newest(list) + y)) {}
             return
         }
@@ -709,7 +709,7 @@ extension ChatView {
         case .directOffset, .anchorRow:
             // Forget any retained `.top` edge before recreating the ScrollView so the new UIScrollView is not pinned
             // to the newest end while the scrolled reading offset is restored.
-            position = ScrollPosition(idType: String.self)
+            position = ScrollPosition()
             listBuild += 1
         }
         land {
@@ -889,7 +889,7 @@ extension ChatView {
               pin.waits || model.filePresence.asking(in: files) else { return }
         // From here on only this moves the list: holding the row's id, SwiftUI put it back too, a frame later, and the page stood
         // twice as far off.
-        position = ScrollPosition(idType: String.self)
+        position = ScrollPosition()
         scratch.landingKeeps = (edge, at, pin)
         pin.runWaiting()
         for _ in 0..<25 where !pin.touched && model.filePresence.asking(in: files) { try await Task.sleep(for: .milliseconds(60)) }
@@ -998,7 +998,7 @@ extension ChatView {
             // every frame (#5076). Its stored position is forgotten first, as ↓ does (#4788).
             if let list = pin.list, !Self.swiftUIJumps {
                 if pin.holding { pin.release() }
-                position = ScrollPosition(idType: String.self)
+                position = ScrollPosition()
                 jumpRun.start(list) { landedAtNewest(list, again: true) }
                 return
             }
@@ -1064,7 +1064,7 @@ extension ChatView {
             // by this tap; a streamed line; a row laid out taller than guessed) SwiftUI put the list back there, during
             // the jump or after it, and as it was following by then, ↓ was gone and nothing brought it back (#4788).
             // Forgotten here, as `ChatPin` forgets it before it moves the list; the newest end is stored once there.
-            position = ScrollPosition(idType: String.self)
+            position = ScrollPosition()
             #if DEBUG
             scratch.endJumps += 1
             let tapped = CACurrentMediaTime()
@@ -1099,7 +1099,7 @@ extension ChatView {
             #if DEBUG
             scratch.jumpSlips += 1
             #endif
-            position = ScrollPosition(idType: String.self)
+            position = ScrollPosition()
             jumpRun.start(list) { landedAtNewest(list, again: false) }
         }
     }
@@ -1108,7 +1108,12 @@ extension ChatView {
     var arrowShows: Bool { follow.arrow && settled && !pinRising }
 
     func registerScrollCallbacks() {
-        pin.letGo = { [position = $position] in position.wrappedValue = ScrollPosition(idType: String.self) }
+        // Clear with `ScrollPosition()` (no `idType:`) so SwiftUI does not turn on continuous `.scrollTargetLayout()`
+        // view-ID tracking on subsequent user scrolls (#52531). With `idType: String.self`, overscrolling at the
+        // newest end wrote the zero-height bottom sentinel (`"chat-bottom"`, `isPositionedByUser == false`) into
+        // `$position`, causing `HostingScrollView.updateContext` to step the flipped list into the footer on
+        // deceleration end and every 1 s `WorkLine` tick.
+        pin.letGo = { [position = $position] in position.wrappedValue = ScrollPosition() }
         pin.onRising = { [rising = $pinRising] in rising.wrappedValue = $0 }
         pin.toggled = { [weak pin, follow = $follow, landing = $landing, scratch] closing in
             guard let pin else { return (false, false) }
@@ -1217,7 +1222,7 @@ extension ChatView {
                        oldestOffset: ChatJumpRun.oldest(list),
                        rowDrawn: scratch.drawnLines.contains(key)
                    ) {
-                    position = ScrollPosition(idType: String.self)
+                    position = ScrollPosition()
                     let x = list.contentOffset.x
                     list.setContentOffset(CGPoint(x: x, y: corrected), animated: false)
                 }
@@ -2362,7 +2367,7 @@ extension ChatView {
             #endif
             pin.release()
             setFollow { $0.follow() }
-            position = ScrollPosition(idType: String.self)
+            position = ScrollPosition()
             settleAtEnd()
         }
         .onChange(of: store.history) { old, _ in
@@ -2612,7 +2617,7 @@ extension ChatView {
             // that old row. Preserves edge-mode positions, active pin holds, and in-flight programmatic jumps.
             if !pin.holding, landing == nil, !jumpRun.running,
                position.viewID(type: String.self) != nil {
-                position = ScrollPosition(idType: String.self)
+                position = ScrollPosition()
             }
         }
         if phase == .tracking || phase == .interacting {

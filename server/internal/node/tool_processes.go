@@ -6,7 +6,7 @@ import (
 )
 
 func (n *Node) assistantCallers() toolgate.Assistants[runtimeowner.Conn] {
-	return toolgate.NewAssistants(n.Assistants(), &n.cursor.roots, n.cursorACPEnabled(), n.runtimes, assistantRuntimeDriver{n}, n.guests(nil), n.logger, procStartMarkOf)
+	return toolgate.NewAssistants(n.Assistants(), n.cursor.AssistantRootStore(), n.cursorACPEnabled(), n.runtimes, assistantRuntimeDriver{n}, n.guests(nil), n.logger, procStartMarkOf)
 }
 
 func (d assistantRuntimeDriver) CanonicalSession(id string) string {

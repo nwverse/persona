@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -48,7 +49,7 @@ func TestInboxTaskDoneFilesLinkedItem(t *testing.T) {
 			it := &record.InboxItem{ID: "github:done-task", Source: "github", Kind: KindMention, Title: "Review comment", Last: "1", UpdatedAt: now,
 				Agent: &record.InboxAgent{State: record.AgentSkipped, TodoID: todo.ID}}
 			if c.handling != "" {
-				it.Handling = &InboxHandling{State: c.handling}
+				it.Handling = &assistantwire.InboxHandling{State: c.handling}
 			}
 			if c.twin {
 				it.Agent.State, it.Agent.MachineID, it.Agent.SessionID = record.AgentDrafted, "server", "handling-1"
@@ -65,8 +66,8 @@ func TestInboxTaskDoneFilesLinkedItem(t *testing.T) {
 			if !c.wantFiled {
 				return
 			}
-			if it.DoneBy != doneByManager || (it.Agent != nil && len(it.Agent.Pending) > 0) {
-				t.Fatalf("done_by %q pending %+v, want %q and 0 pending notes", it.DoneBy, it.Agent.Pending, doneByManager)
+			if it.DoneBy != record.DoneByManager || (it.Agent != nil && len(it.Agent.Pending) > 0) {
+				t.Fatalf("done_by %q pending %+v, want %q and 0 pending notes", it.DoneBy, it.Agent.Pending, record.DoneByManager)
 			}
 			want := i18n.T(s.inbox.UserLang(), "assistant-inbox_chain.done_task")
 			var found bool

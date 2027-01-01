@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 )
 
@@ -50,9 +51,9 @@ func init() {
 			if strings.TrimSpace(in.Branch) != "" || strings.TrimSpace(in.Path) != "" {
 				return nil, errors.New("Choose automatic naming or an explicit branch and path")
 			}
-			return n.worktreeCreateAutomatic(withAgentWorktree(worktreeComposerContext(ctx, raw), in.ForAgent), string(in.Kind), in.WorkspaceID.String(), in.Cwd, in.ParentWorkspaceID.String())
+			return n.worktreeCreateAutomatic(reclaim.WithAgentWorktree(worktreeComposerContext(ctx, raw), in.ForAgent), string(in.Kind), in.WorkspaceID.String(), in.Cwd, in.ParentWorkspaceID.String())
 		}
-		ctx = withAgentWorktree(worktreeComposerContext(ctx, raw), in.ForAgent)
+		ctx = reclaim.WithAgentWorktree(worktreeComposerContext(ctx, raw), in.ForAgent)
 		return n.worktreeCreateFixed(ctx, in)
 	})
 	nodeRequest(methodWorktreeSource, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
@@ -97,7 +98,7 @@ func init() {
 	nodeRequest(methodWorktreeSnapshot, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
 		var in worktreeSnapshotParams
 		_ = json.Unmarshal(raw, &in)
-		h, _ := n.hostOfKind(in.Kind)
+		h, _ := n.browser().HostOfKind(in.Kind, n.defaultKind)
 		return n.localWorkspace().SnapshotCheckout(ctx, h, in.Cwd, in.NameHint)
 	})
 	nodeRequest(methodWorktreeRename, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {

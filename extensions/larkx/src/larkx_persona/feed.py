@@ -693,3 +693,144 @@ def parse_thread_summary_response(resp, thread_id):
         "reply_count": max(0, _int(t.get("replyCount"))),
         "raw_messages": raw,
     }
+
+
+# Personal custom feed groups (feed.PullFeedGroupsResponse / feed.PullFeedGroupItemsResponse)
+
+_FEED_GROUP_TYPES = {"UNKNOWN": 0, "NORMAL": 1, "KEYWORD": 2}
+_FEED_CARD_TYPES = {
+    "UNKNOWN_TYPE": 0, "CHAT": 1, "MAIL": 2, "DOC": 3, "THREAD": 4, "BOX": 5,
+    "OPENAPP": 6, "TOPIC": 7, "APP_CHAT": 8, "SUBSCRIPTION": 10, "MSG_THREAD": 11,
+    "MY_AI": 12, "APP_FEED": 13, "KNOWLEDGE_AI": 14,
+}
+
+
+def _clean_feed_group_id(val):
+    if val is None or isinstance(val, bool):
+        return ""
+    s = str(val).strip()
+    return "" if s in ("", "0") else s
+
+
+def parse_feed_groups_response(resp):
+    """Parse feed.PullFeedGroupsResponse into (groups, deleted_ids, has_more, next_cursor, need_rebuilding)."""
+    if not isinstance(resp, dict):
+        return [], set(), False, "", False
+    groups = []
+    for entry in resp.get("feedGroups") or ():
+        if not isinstance(entry, dict):
+            continue
+        gid = _clean_feed_group_id(entry.get("id"))
+        name = str(entry.get("name") or "").strip()
+        if not gid or not name:
+            continue
+        gtype = _enum_int(entry.get("type"), _FEED_GROUP_TYPES)
+        groups.append({
+            "id": gid,
+            "name": name,
+            "type": gtype,
+            "is_default": bool(entry.get("isDefault")),
+        })
+    deleted_ids = set()
+    for entry in resp.get("deletedGroups") or ():
+        if isinstance(entry, dict):
+            gid = _clean_feed_group_id(entry.get("id"))
+            if gid:
+                deleted_ids.add(gid)
+        else:
+            gid = _clean_feed_group_id(entry)
+            if gid:
+                deleted_ids.add(gid)
+    has_more = bool(resp.get("hasMore"))
+    next_cursor = str(resp.get("nextCursor") or "").strip()
+    need_rebuilding = bool(resp.get("needRebuilding"))
+    return groups, deleted_ids, has_more, next_cursor, need_rebuilding
+
+
+def match_feed_groups(groups, configured_specs):
+    """Match non-default personal feed groups against configured names (case-insensitive) or exact group IDs."""
+    wanted_names = set()
+    wanted_ids = set()
+    for raw in configured_specs or ():
+        if not isinstance(raw, str):
+            continue
+        spec = raw.strip()
+        if not spec:
+            continue
+        wanted_names.add(spec.casefold())
+        if spec.isdecimal():
+            wanted_ids.add(spec)
+    if not wanted_names and not wanted_ids:
+        return {}
+    matched = {}
+    for group in groups or ():
+        if not isinstance(group, dict) or group.get("is_default"):
+            continue
+        gid = _clean_feed_group_id(group.get("id"))
+        name = str(group.get("name") or "").strip()
+        if not gid or not name:
+            continue
+        if name.casefold() in wanted_names or gid in wanted_ids:
+            matched[gid] = name
+    return matched
+
+
+def _lookup_feed_group_items_data(resp, group_id):
+    data = resp.get("data") if isinstance(resp, dict) else None
+    gid = _clean_feed_group_id(group_id)
+    if not gid or data is None:
+        return None
+    if isinstance(data, dict):
+        for key in (gid, int(gid) if gid.isdecimal() else None):
+            if key is not None and key in data and isinstance(data[key], dict):
+                return data[key]
+        for k, v in data.items():
+            if _clean_feed_group_id(k) == gid and isinstance(v, dict):
+                return v
+        return None
+    if isinstance(data, list):
+        for entry in data:
+            if isinstance(entry, dict) and _clean_feed_group_id(entry.get("key")) == gid:
+                val = entry.get("value")
+                if isinstance(val, dict):
+                    return val
+    return None
+
+
+def parse_feed_group_items_response(resp, group_id):
+    """Parse one group's feed.PullFeedGroupItemsResponse entry.
+
+    Returns (found, chat_ids, excluded_or_deleted_ids, has_more, next_cursor, need_rebuilding).
+    Only CHAT cards (feedCardType == CHAT) without exclude=True are admitted.
+    """
+    entry = _lookup_feed_group_items_data(resp, group_id)
+    if not isinstance(entry, dict):
+        return False, set(), set(), False, "", False
+    chat_ids = set()
+    removed = set()
+    for item in entry.get("feedGroupItems") or ():
+        if not isinstance(item, dict):
+            continue
+        card_type = _enum_int(item.get("feedCardType"), _FEED_CARD_TYPES)
+        if card_type != 1:
+            continue
+        cid = _clean_feed_group_id(item.get("feedCardId"))
+        if not cid:
+            continue
+        if item.get("exclude"):
+            removed.add(cid)
+        else:
+            chat_ids.add(cid)
+    for item in entry.get("deletedFeedGroupItems") or ():
+        if not isinstance(item, dict):
+            continue
+        card_type = _enum_int(item.get("feedCardType"), _FEED_CARD_TYPES)
+        if card_type not in (0, 1):
+            continue
+        cid = _clean_feed_group_id(item.get("feedCardId"))
+        if cid:
+            removed.add(cid)
+    has_more = bool(entry.get("hasMore"))
+    next_cursor = str(entry.get("nextCursor") or "").strip()
+    need_rebuilding = bool(entry.get("needRebuilding"))
+    return True, chat_ids, removed, has_more, next_cursor, need_rebuilding

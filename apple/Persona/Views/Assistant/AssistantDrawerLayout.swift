@@ -995,43 +995,51 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
             #else
             func refused(_ why: String) -> Bool { false }
             #endif
+            if MessageLiftActiveMark.isActive(in: view) { return refused("message lift") }
             if drawer.isOpen {
                 mode = .drawer
                 if let why = openRefusal(from: start, dx: dx, dy: dy, in: view) { return refused(why) }
                 return true
             }
+            let decision = closedDecision(from: start, dx: dx, dy: dy, in: view)
+            if let why = decision.refusal { return refused(why) }
+            mode = decision.mode
+            return true
+        }
+
+        /// Why the closed drawer/pager leaves a drag of `dx`, `dy` from `start` alone; nil when `DrawerPan` takes it.
+        func closedDecision(from start: CGPoint, dx: CGFloat, dy: CGFloat, in view: UIView) -> (mode: Mode, refusal: String?) {
             // Within 45° of horizontal: steeper is the page's own scrolling.
-            guard abs(dx) > abs(dy) else { return refused("direction") }
+            guard abs(dx) > abs(dy) else { return (mode, "direction") }
+            // Active text input / selection (`UITextInput` first responder, e.g. composer or lifted text selection)
+            // owns horizontal drags in both directions so handle or cursor drags never open the drawer or page away.
+            if Self.typing(at: start, in: view) { return (mode, "typing") }
             // The To Decide pager's card pages sideways itself (#12831, `SwipePageMark`): a drag on it is the pager's.
-            if SwipePageMark.covers(start, in: view) { return refused("a pager's swipe") }
+            if SwipePageMark.covers(start, in: view) { return (mode, "a pager's swipe") }
             if Self.pushed(at: start, in: view, beyond: firstPages ? 2 : 1) {
                 #if DEBUG
                 ShellTrace.shared.note("pan refused: pushed")
                 #endif
-                return refused("pushed")
+                return (mode, "pushed")
             }
             if (edgeOpens || codexEdgeOpens), DrawerPan.opensFromEdge(x: start.x, dx: dx) {
-                mode = .drawer
-                return Self.sidewaysScroller(at: start, in: view, towardsRight: false) ? refused("sideways scroller") : true
+                return Self.sidewaysScroller(at: start, in: view, towardsRight: false) ? (mode, "sideways scroller") : (.drawer, nil)
             }
             if let pager, Self.pages(pager: pager, dx: dx) {
-                if Self.sidewaysScroller(at: start, in: view, towardsRight: dx < 0) { return refused("sideways scroller") }
-                if Self.typing(at: start, in: view) { return refused("typing") }
+                if Self.sidewaysScroller(at: start, in: view, towardsRight: dx < 0) { return (mode, "sideways scroller") }
                 // Agents' rows do not swipe (#1244: on the way to a chat the drag opened a row's buttons): along them a
                 // drag pages, to Assistant or on to Messages (#392). A row that does swipe left (a conversation's Archive
                 // in the drawer, `SwipeRowMark`) keeps that drag, except from the band at the right edge (#2822).
                 if dx < 0, start.x < view.bounds.width - DrawerPan.edge, Self.onSwipeRow(at: start, in: view) {
-                    return refused("a row's swipe")
+                    return (mode, "a row's swipe")
                 }
-                mode = .pager
-                return true
+                return (.pager, nil)
             }
             // In Tab Bar layout, the middle keeps its own gestures.
-            guard !edgeOpens else { return refused("the drawer is the screen's edge here") }
+            guard !edgeOpens else { return (mode, "the drawer is the screen's edge here") }
             // The drawer: only to the right while closed, and not where the strip has a page to the left.
-            guard dx > 0, pager.map({ $0.page == 0 }) ?? true else { return refused("direction") }
-            mode = .drawer
-            return Self.sidewaysScroller(at: start, in: view, towardsRight: false) ? refused("sideways scroller") : true
+            guard dx > 0, pager.map({ $0.page == 0 }) ?? true else { return (mode, "direction") }
+            return Self.sidewaysScroller(at: start, in: view, towardsRight: false) ? (mode, "sideways scroller") : (.drawer, nil)
         }
 
         /// Why the open drawer leaves a drag of `dx`, `dy` from `start` alone; nil where the drag is the drawer's.
@@ -1065,6 +1073,8 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
         /// In the shell a list's own swipe (a drawer conversation's Archive) waits too: refused at once on a row that
         /// swipes, the row's swipe goes ahead.
         func gestureRecognizer(_ g: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            guard enabled else { return false }
+            if let view = g.view, MessageLiftActiveMark.isActive(in: view) { return false }
             guard let s = other.view as? UIScrollView else { return false }
             if other === s.panGestureRecognizer { return true }
             // The open drawer's own list (a conversation's Archive) waits too.
@@ -1214,6 +1224,7 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
     }
 
     func updateUIGestureRecognizer(_ recognizer: Recognizer, context: Context) {
+        recognizer.isEnabled = enabled
         context.coordinator.enabled = enabled
         context.coordinator.pager = pager
         context.coordinator.edgeOpens = edgeOpens
@@ -1282,6 +1293,32 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
 struct DrawerPan {}
 #endif
 
+
+/// Marks an active lifted message or link overlay (`MessageLiftLayer`) so outer `DrawerPan` and split-open
+/// gestures yield across every layout (shell, standalone compact Assistant, phone Sidebar, and regular split).
+struct MessageLiftActiveMark: UIViewRepresentable {
+    final class Marker: UIView {}
+    @MainActor private static let marks = NSHashTable<Marker>.weakObjects()
+
+    func makeUIView(context: Context) -> Marker {
+        let v = Marker()
+        v.isUserInteractionEnabled = false
+        Self.register(v)
+        return v
+    }
+
+    func updateUIView(_ uiView: Marker, context: Context) {}
+
+    @MainActor static func register(_ marker: Marker) {
+        marks.add(marker)
+    }
+
+    @MainActor static func isActive(in view: UIView) -> Bool {
+        marks.allObjects.contains { m in
+            m.window != nil && m.window === view.window && !m.isHidden
+        }
+    }
+}
 
 /// Marks a view whose sideways drags the drawer and the strip leave alone, either way (the To Decide pager's card, #12831):
 /// a drag that starts inside a mounted mark is the view's own.

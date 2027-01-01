@@ -735,7 +735,7 @@ func TestAssistantSupervisionNativeCodexStartupResume(t *testing.T) {
 	resetCodexPool(n)
 	fixtureCodexIndex(n)
 	n.codexPool.Configure(proto.CodexConfig{})
-	t.Setenv("CODEX_HOME", n.legacyCodexHome())
+	t.Setenv("CODEX_HOME", n.identityReader().LegacyHome())
 	withFakeHub(t, n)
 	cwd, policy := t.TempDir(), prompts.RenderSupervisionInstructions()
 	proc := func(id string) *nodeassistant.Process {
@@ -850,7 +850,7 @@ func TestAssistantSupervisionNativeCodexRoleChangeWithBackgroundTerminals(t *tes
 		resetCodexPool(node)
 		fixtureCodexIndex(node)
 		node.codexPool.Configure(proto.CodexConfig{})
-		t.Setenv("CODEX_HOME", node.legacyCodexHome())
+		t.Setenv("CODEX_HOME", node.identityReader().LegacyHome())
 		fh := withFakeHub(t, node)
 		cwd := t.TempDir()
 		policy := prompts.RenderSupervisionInstructions()

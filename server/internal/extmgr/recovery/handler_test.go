@@ -3,6 +3,7 @@ package recovery_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,12 +33,12 @@ type recoveryStoreFixture struct {
 	restoreErr error
 }
 
-func (f *recoveryStoreFixture) DisplayNameRecoveryAccounts(context.Context, extension.Record) (db.MailNameRecoveryView, error) {
+func (f *recoveryStoreFixture) List(context.Context, extension.Record) (any, error) {
 	f.views++
 	return db.MailNameRecoveryView{Accounts: []db.MailNameRecoveryAccount{}}, nil
 }
 
-func (f *recoveryStoreFixture) RestoreDisplayNameRecovery(ctx context.Context, _ extension.Record, account string, generation time.Time) error {
+func (f *recoveryStoreFixture) Restore(ctx context.Context, _ extension.Record, account string, generation time.Time) error {
 	f.restoreCtx = ctx
 	f.restoreErr = ctx.Err()
 	f.restores++
@@ -124,5 +125,37 @@ func TestRecoveryHandlerOnlyServesExactMailInstallation(t *testing.T) {
 	handler.Get(w, r)
 	if w.Code != http.StatusBadRequest || store.views != 0 {
 		t.Fatalf("other extension: status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+type mappedErrorStore struct {
+	recoveryStoreFixture
+	err error
+}
+
+func (s *mappedErrorStore) List(context.Context, extension.Record) (any, error) {
+	return nil, s.err
+}
+
+func (s *mappedErrorStore) MapRecoveryError(err error) (recovery.HTTPError, bool) {
+	if errors.Is(err, s.err) {
+		return recovery.NewHTTPError(
+			http.StatusConflict, "mail_name_recovery_changed",
+			"extension-storage.restore_changed"), true
+	}
+	return recovery.HTTPError{}, false
+}
+
+func TestRecoveryHandlerUsesExtensionErrorMapper(t *testing.T) {
+	domainErr := errors.New("identity changed")
+	store := &mappedErrorStore{err: domainErr}
+	registry := recoveryRegistryFixture{record: extension.Record{ID: "mail", Version: "2.0.0", InstalledAt: time.Now().UTC()}}
+	handler := recovery.NewHandler("mail", store, registry, func(context.Context, func() error) error { return nil })
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/admin/extensions/mail/storage/mail-names", nil)
+	r.SetPathValue("id", "mail")
+	w := httptest.NewRecorder()
+	handler.Get(w, r)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "mail_name_recovery_changed") {
+		t.Fatalf("mapped error: status=%d body=%s", w.Code, w.Body.String())
 	}
 }

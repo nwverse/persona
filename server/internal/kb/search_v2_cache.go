@@ -264,10 +264,25 @@ func v2Order(order searchOrder) []*dirEnt {
 // a row or token limit need only a stat, not another parse to reject them.
 // Recordings and recent writes require a content check on the slow path.
 func (s *tieredScan) reuse(x *v2Snapshot, entries []*dirEnt, selected []int, stats []fileTime) ([]*dirEnt, bool) {
+	extraIdx, ok := s.reuseIndices(x, entries, selected, stats)
+	if !ok {
+		return nil, false
+	}
+	if len(extraIdx) == 0 {
+		return nil, true
+	}
+	spill := make([]*dirEnt, len(extraIdx))
+	for j, idx := range extraIdx {
+		spill[j] = entries[idx]
+	}
+	return spill, true
+}
+
+func (s *tieredScan) reuseIndices(x *v2Snapshot, entries []*dirEnt, selected []int, stats []fileTime) ([]int, bool) {
 	if x.zone != s.zone || len(x.files)+len(x.rejected) != len(selected) || len(s.skips) > 0 && (s.coverage == nil || !s.coverage.outward) {
 		return nil, false
 	}
-	var spill []*dirEnt
+	var spill []int
 	n := 0
 	for _, i := range selected {
 		d := entries[i]
@@ -276,7 +291,7 @@ func (s *tieredScan) reuse(x *v2Snapshot, entries []*dirEnt, selected []int, sta
 			return nil, false
 		}
 		if x.rejected[st] {
-			spill = append(spill, d)
+			spill = append(spill, i)
 			continue
 		}
 		if n >= len(x.files) {
@@ -295,11 +310,14 @@ func (s *tieredScan) reuse(x *v2Snapshot, entries []*dirEnt, selected []int, sta
 }
 
 // Overflow belongs to this request, even on a cache hit.
+// overflowStats preserves stat timestamps already observed in selectView for overflow entries
+// so scanOverflow never repeats os.Stat for files selectView already checked.
 type viewSelection struct {
-	entries  []*dirEnt
-	selected []int
-	stats    []fileTime
-	overflow []*dirEnt
+	entries       []*dirEnt
+	selected      []int
+	stats         []fileTime
+	overflow      []*dirEnt
+	overflowStats map[string]fileTime
 }
 
 func (s *tieredScan) selectView(messages bool) *viewSelection {
@@ -316,55 +334,104 @@ func (s *tieredScan) selectView(messages bool) *viewSelection {
 	}
 	workers := min(8, runtime.GOMAXPROCS(0))
 	stats := make([]fileTime, len(entries))
-	each(len(entries), workers, func(i int) {
-		d := entries[i]
-		if s.stopped() || !s.eligible(d.rel) {
-			return
-		}
-		if recordingViewFile(d.rel) {
-			raw := s.recording.get(d.id)[d.name]
-			stats[i] = fileTime{size: int64(len(raw)), ok: raw != nil}
-		} else {
-			if s.req.directory != nil && !s.req.dirty[d.rel] {
-				stats[i] = s.req.snap.stamp(d.rel)
-				if stats[i].ok {
-					return
-				}
-			}
-			stats[i] = s.req.statCandidate(d.rel, d.fullPath(e.Store.Dir))
-			if !stats[i].ok && !s.req.dirty[d.rel] {
-				s.stats.noteInterrupted()
-			}
-			s.stats.noteStat()
-		}
-	})
-	if s.stopped() {
-		return nil
-	}
 	var overflow []*dirEnt
+	var overflowStats map[string]fileTime
 	selected := make([]int, 0, min(len(entries), v2MaxFiles))
 	remaining := int64(v2MaxBytes)
 	olderDays := false
-	for i, st := range stats {
-		if !st.ok {
+	// Stat in batches and stop as soon as the v2 view cannot admit any further file.
+	// Unstat'd tail entries go directly to overflow, where scanOverflow will stat and
+	// filter them once (preserving missing-file interruption and avoiding 2xN stats).
+	const selectStatBatch = 512
+	for start := 0; start < len(entries); {
+		if s.stopped() {
+			return nil
+		}
+		// Once file count is full, no further entry can enter the v2 view.
+		// Hand the remaining tail directly to overflow (checking visibility/eligibility lazily
+		// in scanOverflow rather than eagerly stat'ing the entire archive).
+		if len(selected) >= v2MaxFiles {
+			overflow = append(overflow, entries[start:]...)
+			break
+		}
+		end := min(len(entries), start+selectStatBatch)
+		// Once olderDays is set, no further chat day can be admitted into the v2 view.
+		// In v2Order, each group's meta.json precedes its first day, so skip stat'ing
+		// contiguous day entries while still inspecting interleaved meta.json files.
+		if olderDays && entries[start].day {
+			dayEnd := start
+			for dayEnd < len(entries) && entries[dayEnd].day {
+				dayEnd++
+			}
+			overflow = append(overflow, entries[start:dayEnd]...)
+			start = dayEnd
 			continue
 		}
-		// Once a day exhausts the budget, keep the chronological tail
-		// on disk even if a much older, smaller file happens to fit.
-		if entries[i].day && st.size > remaining && st.size <= v2MaxBytes {
-			olderDays = true
+		// Snapshot olderDays before launching workers so workers and the post-batch
+		// selection loop agree on which entries were intentionally left unstat'd.
+		skipDays := olderDays
+		each(end-start, workers, func(j int) {
+			i := start + j
+			d := entries[i]
+			if s.stopped() || (skipDays && d.day) || !s.eligible(d.rel) {
+				return
+			}
+			if recordingViewFile(d.rel) {
+				raw := s.recording.get(d.id)[d.name]
+				stats[i] = fileTime{size: int64(len(raw)), ok: raw != nil}
+			} else {
+				if s.req.directory != nil && !s.req.dirty[d.rel] {
+					stats[i] = s.req.snap.stamp(d.rel)
+					if stats[i].ok {
+						return
+					}
+				}
+				stats[i] = s.req.statCandidate(d.rel, d.fullPath(e.Store.Dir))
+				if !stats[i].ok && !s.req.dirty[d.rel] {
+					s.stats.noteInterrupted()
+				}
+				s.stats.noteStat()
+			}
+		})
+		if s.stopped() {
+			return nil
 		}
-		if len(selected) >= v2MaxFiles || st.size > remaining || entries[i].day && olderDays {
-			overflow = append(overflow, entries[i])
-			continue
+		for i := start; i < end; i++ {
+			if skipDays && entries[i].day {
+				overflow = append(overflow, entries[i])
+				continue
+			}
+			st := stats[i]
+			if !st.ok {
+				continue
+			}
+			// Once a day exhausts the budget, keep the chronological tail
+			// on disk even if a much older, smaller file happens to fit.
+			if entries[i].day && st.size > remaining && st.size <= v2MaxBytes {
+				olderDays = true
+			}
+			if len(selected) >= v2MaxFiles || st.size > remaining || entries[i].day && olderDays {
+				overflow = append(overflow, entries[i])
+				if !recordingViewFile(entries[i].rel) {
+					if overflowStats == nil {
+						overflowStats = make(map[string]fileTime)
+					}
+					overflowStats[entries[i].rel] = st
+				}
+				continue
+			}
+			selected = append(selected, i)
+			remaining -= st.size
 		}
-		selected = append(selected, i)
-		remaining -= st.size
+		start = end
 	}
-	return &viewSelection{entries, selected, stats, overflow}
+	if s.stopped() {
+		return nil
+	}
+	return &viewSelection{entries, selected, stats, overflow, overflowStats}
 }
 
-func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirEnt) {
+func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirEnt, map[string]fileTime) {
 	e := s.engine
 	ix := &e.Store.search
 	c := &ix.hybrid
@@ -380,9 +447,30 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 		view = s.selectView(messages)
 	}
 	if view == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	entries, selected, stats, overflow := view.entries, view.selected, view.stats, view.overflow
+	entries, selected, stats := view.entries, view.selected, view.stats
+	overflow := view.overflow
+	overflowStats := view.overflowStats
+	overflowCloned := false
+	statsCloned := false
+	addOverflow := func(d *dirEnt, st fileTime) {
+		if !overflowCloned {
+			overflow = slices.Clone(overflow)
+			overflowCloned = true
+		}
+		overflow = append(overflow, d)
+		if !recordingViewFile(d.rel) && st.ok {
+			if !statsCloned {
+				overflowStats = maps.Clone(overflowStats)
+				statsCloned = true
+			}
+			if overflowStats == nil {
+				overflowStats = make(map[string]fileTime)
+			}
+			overflowStats[d.rel] = st
+		}
+	}
 	// The first selected index is only a scheduling hint. Even after waiting for
 	// an identical selection, revalidate every file and visibility mask.
 	// Keep arbitrary line predicates serialized as before.
@@ -395,7 +483,7 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 		c.mu.Lock()
 		if ix.purgeEpoch.Load() != epoch {
 			c.mu.Unlock()
-			return nil, nil
+			return nil, nil, nil
 		}
 		slots = c.slots
 		c.mu.Unlock()
@@ -403,15 +491,18 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 			if x == nil {
 				break
 			}
-			if extra, ok := s.reuse(x, entries, selected, stats); ok {
+			if extraIdx, ok := s.reuseIndices(x, entries, selected, stats); ok {
 				ix.publishHybrid(x, epoch)
-				return x, append(overflow, extra...)
+				for _, idx := range extraIdx {
+					addOverflow(entries[idx], stats[idx])
+				}
+				return x, overflow, overflowStats
 			}
 		}
 		c.mu.Lock()
 		if ix.purgeEpoch.Load() != epoch {
 			c.mu.Unlock()
-			return nil, nil
+			return nil, nil, nil
 		}
 		if slots != c.slots {
 			c.mu.Unlock()
@@ -433,7 +524,7 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 		// Release the foreground scan slot while parked waiting for another build so
 		// two same-key readers never starve hot hits or unrelated scopes.
 		if !parkSearchSlot(s.ctx, purged, first, second) {
-			return nil, nil
+			return nil, nil, nil
 		}
 	}
 	scanStart := time.Now()
@@ -524,7 +615,7 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 	})
 	// A failed build must never publish a view or replay completed reads.
 	if s.stopped() {
-		return nil, nil
+		return nil, nil, nil
 	}
 	// Reserve line storage in priority order before any parallel tokenization.
 	// Four MiB of newline-heavy inputs must not allocate millions of rows.
@@ -583,7 +674,7 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 				s.spill[d.rel] = newFindText(p.stat, p.raw)
 			}
 			if f.rel != "" {
-				overflow = append(overflow, d)
+				addOverflow(d, st)
 			} else {
 				s.stats.noteInterrupted()
 			}
@@ -596,7 +687,7 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 	}
 	clear(files[len(kept):])
 	if ix.purgeEpoch.Load() != epoch || s.stopped() || s.stats != nil && s.stats.interrupted.Load() {
-		return nil, nil
+		return nil, nil, nil
 	}
 	for _, x := range slots {
 		if x == nil {
@@ -607,7 +698,7 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 				(!strings.HasPrefix(a.rel, KindRecording+"/") || a.at.Equal(s.visibleRecency(a.rel, a.parsed.stat, a.metadata(), &hitJSON{})))
 		}) {
 			ix.publishHybrid(x, epoch)
-			return x, overflow
+			return x, overflow, overflowStats
 		}
 	}
 	x := &v2Snapshot{zone: s.zone, rejected: rejected, files: kept, byPath: make(map[string]*v2Parsed, len(kept)), rows: make([]v2Row, 0, rows)}
@@ -651,7 +742,7 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 	if !s.stopped() {
 		ix.publishHybrid(x, epoch)
 	}
-	return x, overflow
+	return x, overflow, overflowStats
 }
 
 // A plain literal may ask for alias expansion after seeing the hits.
@@ -691,10 +782,14 @@ func (h *searchHandoff) remember(s *tieredScan, rel string, t *findText) {
 			h.selected[h.view.entries[i].rel] = true
 		}
 		for _, d := range h.view.overflow {
-			h.scored[d.rel] = false
 			if old := h.texts[d.rel]; old != nil {
+				if !disk.eligible(d.rel) {
+					continue
+				}
 				disk.scanText(d.rel, old, true)
 				h.scored[d.rel] = true
+			} else {
+				h.scored[d.rel] = false
 			}
 		}
 		for key := range h.texts {
@@ -704,7 +799,7 @@ func (h *searchHandoff) remember(s *tieredScan, rel string, t *findText) {
 		}
 	}
 	if h.view != nil && !h.selected[rel] {
-		if _, eligible := h.scored[rel]; !eligible {
+		if _, eligible := h.scored[rel]; !eligible || !h.disk.eligible(rel) {
 			return
 		}
 		h.disk.scanText(rel, t, true)

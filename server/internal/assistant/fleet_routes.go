@@ -266,7 +266,7 @@ func (s *Service) localSessionsComplete(ctx context.Context, machine string) (li
 	if !found {
 		return nil, map[string]bool{}, false, true, ErrNoDevice
 	}
-	mark := s.archiveMark()
+	mark := s.archives().Mark()
 	raw, known, complete := s.decoratedUnarchivedSnapshot(m.ID, false)
 	if known {
 		var aerr error

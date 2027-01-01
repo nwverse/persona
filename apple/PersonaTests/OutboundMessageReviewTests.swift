@@ -454,6 +454,385 @@ struct OutboundMessageReviewTests {
         #expect(ix.requiresFullCardReview == true)
         #expect(ix.outboundApprovalAllowed(Resolution(allow: true)))
     }
+
+    // MARK: - Wave U1 outbound_review_state contract (PR #52151)
+
+    private func stateInteraction(
+        _ fields: String,
+        tool: String = "custom_connector",
+        outward: Bool = false,
+        summary: String? = "Create an item on the board"
+    ) throws -> Interaction {
+        let outwardField = outward ? #","outward_write":true"# : ""
+        var summaryField = ""
+        if let summary {
+            let escaped = summary
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "\n", with: "\\n")
+                .replacingOccurrences(of: "\t", with: "\\t")
+            summaryField = #","summary":"\#(escaped)""#
+        }
+        let json = #"{"id":"ix_state","machine_id":"m","session_id":"","kind":"permission","tool_name":"\#(tool)"\#(summaryField)\#(outwardField)"# + fields + "}"
+        return try JSON.decoder.decode(Interaction.self, from: Data(json.utf8))
+    }
+
+    @Test func outboundReviewStateDecodesExactClosedSetAndRoundTrips() throws {
+        let cases: [(String, OutboundReviewState)] = [
+            ("message", .message),
+            ("external_operation_complete", .externalOperationComplete),
+            ("external_operation_incomplete", .externalOperationIncomplete),
+            ("opaque_agent_proxy", .opaqueAgentProxy),
+            ("unknown", .unknown),
+        ]
+        for (raw, expected) in cases {
+            let ix = try stateInteraction(#","outbound_review_state":"\#(raw)""#)
+            #expect(ix.outboundReviewState == expected)
+            let encoded = try JSON.encoder.encode(ix)
+            let object = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            #expect(object["outbound_review_state"] as? String == raw)
+            let reparsed = try JSON.decoder.decode(Interaction.self, from: encoded)
+            #expect(reparsed.outboundReviewState == expected)
+        }
+    }
+
+    @Test func outboundReviewStateAbsentAndEmptyStringKeepLegacyFallback() throws {
+        let absent = try stateInteraction("", outward: true)
+        #expect(absent.outboundReviewState == nil)
+        let absentObject = try #require(JSONSerialization.jsonObject(with: JSON.encoder.encode(absent)) as? [String: Any])
+        #expect(absentObject["outbound_review_state"] == nil)
+
+        let empty = try stateInteraction(#","outbound_review_state":"""#, outward: true)
+        #expect(empty.outboundReviewState == nil)
+        let emptyObject = try #require(JSONSerialization.jsonObject(with: JSON.encoder.encode(empty)) as? [String: Any])
+        #expect(emptyObject["outbound_review_state"] == nil)
+
+        // Legacy U1-V7 hub behavior stays unchanged for absent and empty declarations.
+        for ix in [absent, empty] {
+            #expect(ix.isOutwardCard)
+            #expect(ix.outboundMessageReview?.isBlocked == true)
+            #expect(!ix.outboundApprovalAllowed(Resolution(allow: true)))
+        }
+    }
+
+    @Test func outboundReviewStateExplicitNullMapsToUnknown() throws {
+        let ix = try stateInteraction(#","outbound_review_state":null"#)
+        #expect(ix.outboundReviewState == .unknown)
+        #expect(ix.outboundMessageReview?.isBlocked == true)
+        #expect(!ix.outboundApprovalAllowed(Resolution(allow: true)))
+        #expect(ix.requiresInput)
+        #expect(!ix.allowsQuickApproval)
+    }
+
+    @Test func outboundReviewStateNonStringValuesMapToUnknownWithoutDroppingCard() throws {
+        for payload in [#"123"#, #"true"#, #"false"#, #"[]"#, #"{}"#, #"["message"]"#, #"0.5"#] {
+            let ix = try stateInteraction(#","outbound_review_state":\#(payload)"#)
+            #expect(ix.id == "ix_state", "payload \(payload) must not drop the card")
+            #expect(ix.outboundReviewState == .unknown, "payload \(payload) must fail closed")
+            #expect(ix.outboundMessageReview?.isBlocked == true)
+            #expect(!ix.outboundApprovalAllowed(Resolution(allow: true)))
+        }
+    }
+
+    @Test func outboundReviewStateCaseAndWhitespaceVariantsMapToUnknown() throws {
+        let payloads = [
+            #","outbound_review_state":"MESSAGE""#,
+            #","outbound_review_state":"Message""#,
+            #","outbound_review_state":" external_operation_complete""#,
+            #","outbound_review_state":"external_operation_complete ""#,
+            #","outbound_review_state":"External_Operation_Complete""#,
+            #","outbound_review_state":"external_operation_complete\n""#,
+            #","outbound_review_state":"\tunknown""#,
+            #","outbound_review_state":"unknown ""#,
+            #","outbound_review_state":"future_state""#,
+            #","outbound_review_state":"message​""#,
+        ]
+        for fields in payloads {
+            let ix = try stateInteraction(fields)
+            #expect(ix.id == "ix_state")
+            #expect(ix.outboundReviewState == .unknown, "\(fields) must not normalize")
+            #expect(ix.outboundMessageReview?.isBlocked == true)
+            #expect(!ix.outboundApprovalAllowed(Resolution(allow: true)))
+        }
+    }
+
+    @Test func externalOperationCompleteWithSummaryAllowsButStillRequiresOpeningCard() throws {
+        let ix = try stateInteraction(#","outbound_review_state":"external_operation_complete""#)
+        #expect(ix.outboundReviewState == .externalOperationComplete)
+        #expect(ix.outboundMessageReview == nil)
+        #expect(ix.outboundApprovalAllowed(Resolution(allow: true)))
+        #expect(ix.requiresInput)
+        #expect(!ix.allowsQuickApproval)
+    }
+
+    @Test func externalOperationCompleteWithBlankSummaryDowngradesAndBlocks() throws {
+        let summaries: [String?] = ["", "   \n\t ", nil]
+        for summary in summaries {
+            let ix = try stateInteraction(#","outbound_review_state":"external_operation_complete""#, summary: summary)
+            #expect(ix.outboundReviewState == .externalOperationComplete)
+            #expect(ix.outboundMessageReview?.isBlocked == true, "blank summary \(String(describing: summary)) must downgrade")
+            #expect(!ix.outboundApprovalAllowed(Resolution(allow: true)))
+            #expect(ix.requiresInput)
+            #expect(!ix.allowsQuickApproval)
+        }
+
+        // Built-in non-message tools and exact owner proposals get no blank-summary exemption.
+        let bash = try JSON.decoder.decode(Interaction.self, from: Data(
+            #"{"id":"ix_bash","machine_id":"m","session_id":"","kind":"permission","tool_name":"Bash","outward_write":true,"summary":"  ","outbound_review_state":"external_operation_complete"}"#.utf8
+        ))
+        #expect(bash.outboundReviewState == .externalOperationComplete)
+        #expect(bash.outboundMessageReview?.isBlocked == true)
+        #expect(!bash.outboundApprovalAllowed(Resolution(allow: true)))
+
+        let owner = try JSON.decoder.decode(Interaction.self, from: Data(
+            #"{"id":"ix_owner","machine_id":"m","session_id":"","kind":"permission","tool_name":"owner_action_prepare","owner_proposal":true,"approval_batch_id":"batch-1","summary":"","outbound_review_state":"external_operation_complete"}"#.utf8
+        ))
+        #expect(owner.outboundMessageReview?.isBlocked == true)
+        #expect(!owner.outboundApprovalAllowed(Resolution(allow: true)))
+    }
+
+    @Test func messageIndicatorsOverrideExternalOperationComplete() throws {
+        // 1. Gated outward command.
+        let gated = try JSON.decoder.decode(Interaction.self, from: Data(
+            #"{"id":"ix_gated","machine_id":"m","session_id":"","kind":"permission","tool_name":"Bash","outward_write":true,"summary":"Run command","gated_command":{"risk":"write","line_count":1},"outbound_review_state":"external_operation_complete"}"#.utf8
+        ))
+        #expect(gated.outboundReviewState == .externalOperationComplete)
+        #expect(gated.outboundMessageReview?.isBlocked == true)
+        #expect(!gated.outboundApprovalAllowed(Resolution(allow: true)))
+
+        // 2. All eight outward message channels.
+        for channel in Interaction.outwardMessageChannels.sorted() {
+            let ix = try JSON.decoder.decode(Interaction.self, from: Data(
+                #"{"id":"ix_channel","machine_id":"m","session_id":"","kind":"permission","tool_name":"\#(channel)","summary":"Send message","outbound_review_state":"external_operation_complete"}"#.utf8
+            ))
+            #expect(ix.outboundMessageReview?.isBlocked == true, "\(channel) must review as a message card")
+            #expect(!ix.outboundApprovalAllowed(Resolution(allow: true)))
+        }
+
+        // 3. Canonical message preview.
+        let emptyPreview = try stateInteraction(#","message_preview":{},"outbound_review_state":"external_operation_complete""#)
+        #expect(emptyPreview.outboundMessageReview?.isBlocked == true)
+        #expect(!emptyPreview.outboundApprovalAllowed(Resolution(allow: true)))
+
+        let truncatedPreview = try stateInteraction(#","message_preview":{"body":"prefix","truncated":true},"outbound_review_state":"external_operation_complete""#)
+        #expect(truncatedPreview.outboundMessageReview?.isBlocked == true)
+        #expect(!truncatedPreview.outboundApprovalAllowed(Resolution(allow: true)))
+
+        let completePreview = try stateInteraction(#","message_preview":{"body":"Complete body."},"outbound_review_state":"external_operation_complete""#)
+        #expect(completePreview.outboundMessageReview?.isBlocked == false)
+        #expect(completePreview.outboundApprovalAllowed(Resolution(allow: true)))
+
+        // 4. Outbound message metadata (blank editable, sender options, default sender, draft digest, lint report).
+        let metadataCases: [(String, String)] = [
+            ("blank editable", #","editable_text":"   ""#),
+            ("sender options", #","sender_options":[{"key":"larkcli:bot","label":"Bot","connector":"larkcli","identity":"bot"}]"#),
+            ("default sender", #","default_sender":"larkcli:bot""#),
+            ("draft digest", #","draft_sha256":"0123456789abcdef""#),
+            ("lint report", #","lint_report":{}"#),
+        ]
+        for (label, metadata) in metadataCases {
+            let comment = Comment(stringLiteral: label)
+            let ix = try stateInteraction(metadata + #","outbound_review_state":"external_operation_complete""#)
+            #expect(ix.hasOutboundMessageMetadata, comment)
+            #expect(ix.outboundMessageReview?.isBlocked == true, comment)
+            #expect(!ix.outboundApprovalAllowed(Resolution(allow: true)), comment)
+        }
+    }
+
+    @Test func explicitMessageStateWithoutBodyBlocksEvenForExemptLookingCards() throws {
+        let custom = try stateInteraction(#","outbound_review_state":"message""#)
+        #expect(custom.outboundReviewState == .message)
+        #expect(custom.outboundMessageReview?.isBlocked == true)
+        #expect(!custom.outboundApprovalAllowed(Resolution(allow: true)))
+
+        let bash = try JSON.decoder.decode(Interaction.self, from: Data(
+            #"{"id":"ix_bash","machine_id":"m","session_id":"","kind":"permission","tool_name":"Bash","outward_write":true,"summary":"Run command","outbound_review_state":"message"}"#.utf8
+        ))
+        #expect(bash.outboundMessageReview?.isBlocked == true)
+        #expect(!bash.outboundApprovalAllowed(Resolution(allow: true)))
+
+        let owner = try JSON.decoder.decode(Interaction.self, from: Data(
+            #"{"id":"ix_owner","machine_id":"m","session_id":"","kind":"permission","tool_name":"owner_action_prepare","owner_proposal":true,"approval_batch_id":"batch-1","summary":"Approve?","outbound_review_state":"message"}"#.utf8
+        ))
+        #expect(owner.outboundMessageReview?.isBlocked == true)
+        #expect(!owner.outboundApprovalAllowed(Resolution(allow: true)))
+
+        // A message state with a complete canonical preview still approves under the message rules.
+        let complete = try stateInteraction(#","message_preview":{"body":"Complete body."},"outbound_review_state":"message""#)
+        #expect(complete.outboundMessageReview?.isBlocked == false)
+        #expect(complete.outboundApprovalAllowed(Resolution(allow: true)))
+    }
+
+    @Test func nonMessageStatesFailClosedWithoutExemptionAndBlockQuickApproval() throws {
+        let states = ["external_operation_incomplete", "opaque_agent_proxy", "unknown"]
+        for state in states {
+            let custom = try stateInteraction(#","outbound_review_state":"\#(state)""#, tool: "custom_connector", outward: false)
+            #expect(custom.outboundMessageReview?.isBlocked == true, "\(state) must block")
+            #expect(!custom.outboundApprovalAllowed(Resolution(allow: true)), "\(state) must block Allow")
+            #expect(custom.outboundApprovalAllowed(Resolution(allow: false)), "\(state) keeps Deny")
+            #expect(custom.requiresInput, "\(state) requires opening the card")
+            #expect(!custom.allowsQuickApproval, "\(state) blocks quick Allow")
+
+            for tool in ["Bash", "computer_state", "iphone_do"] {
+                let builtIn = try JSON.decoder.decode(Interaction.self, from: Data(
+                    #"{"id":"ix_built_in","machine_id":"m","session_id":"","kind":"permission","tool_name":"\#(tool)","outward_write":true,"summary":"Operation summary","outbound_review_state":"\#(state)"}"#.utf8
+                ))
+                #expect(builtIn.isNonMessageOutwardWrite, "\(tool) is a built-in tool")
+                #expect(builtIn.outboundMessageReview?.isBlocked == true, "\(state) must not be exempted for \(tool)")
+                #expect(!builtIn.outboundApprovalAllowed(Resolution(allow: true)))
+            }
+        }
+    }
+
+    @Test func anyDeclaredOutboundReviewStateBlocksRequiresInputAndQuickApproval() throws {
+        for raw in ["message", "external_operation_complete", "external_operation_incomplete", "opaque_agent_proxy", "unknown"] {
+            // A non-outward card would normally allow quick approval; declaring any state must turn every quick path off.
+            let ix = try stateInteraction(#","outbound_review_state":"\#(raw)""#, tool: "custom_connector", outward: false)
+            #expect(ix.outboundReviewState != nil)
+            #expect(ix.requiresInput, "\(raw) must require input")
+            #expect(!ix.allowsQuickApproval, "\(raw) must block quick approval")
+            #expect(!NotificationActions.answerable(ix.id, action: NotificationActions.allow, among: [ix]))
+            #expect(ApproveFirstIntent.resolution(for: ix) == nil)
+        }
+    }
+
+    @Test func legacyHubMissingStateKeepsExactOwnerProposalAndBuiltInExemptions() throws {
+        let bash = try JSON.decoder.decode(Interaction.self, from: Data(
+            #"{"id":"ix_bash","machine_id":"m","session_id":"","kind":"permission","tool_name":"Bash","outward_write":true,"summary":"Run command"}"#.utf8
+        ))
+        #expect(bash.outboundReviewState == nil)
+        #expect(bash.outboundMessageReview == nil)
+        #expect(bash.outboundApprovalAllowed(Resolution(allow: true)))
+        #expect(bash.requiresInput)
+        #expect(!bash.allowsQuickApproval)
+
+        let owner = try JSON.decoder.decode(Interaction.self, from: Data(
+            #"{"id":"ix_owner","machine_id":"m","session_id":"","kind":"permission","tool_name":"owner_action_prepare","owner_proposal":true,"approval_batch_id":"batch-1","summary":"Approve?","outward_write":true}"#.utf8
+        ))
+        #expect(owner.outboundReviewState == nil)
+        #expect(owner.isExactOwnerProposal)
+        #expect(owner.outboundMessageReview == nil)
+        #expect(owner.outboundApprovalAllowed(Resolution(allow: true)))
+        #expect(owner.requiresInput)
+        #expect(!owner.allowsQuickApproval)
+    }
+
+    // MARK: - R2 same-occurrence snapshot merge refresh
+
+    private func replacementInteraction(
+        id: String,
+        createdAt: String = "2027-01-15T08:00:05Z",
+        fields: String = ""
+    ) throws -> Interaction {
+        let json = #"{"id":"\#(id)","machine_id":"m","session_id":"s1","kind":"permission","created_at":"\#(createdAt)","tool_name":"custom_connector","summary":"Create an item on the board"\#(fields)"# + "}"
+        return try JSON.decoder.decode(Interaction.self, from: Data(json.utf8))
+    }
+
+    private func outboundReviewModel() -> AppModel {
+        let folder = FileManager.default.temporaryDirectory
+            .appending(path: "outbound-review-replace-" + UUID().uuidString)
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+        model.forgetRestoredForTests()
+        return model
+    }
+
+    @Test func sameOccurrenceMergeRefreshesRestoredCardToExternalOperationComplete() throws {
+        let model = outboundReviewModel()
+        let restored = try replacementInteraction(id: "ix_r2_complete", fields: #","outward_write":true"#)
+        #expect(restored.outboundReviewState == nil)
+        #expect(restored.outboundMessageReview?.isBlocked == true)
+        #expect(!restored.outboundApprovalAllowed(Resolution(allow: true)))
+
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t1 = Date(timeIntervalSince1970: 1_800_000_005)
+        model.replaceInteractions("", [restored], askedAt: t0)
+        let before = try #require(model.pendingInteractions.first { $0.id == restored.id })
+        #expect(before.outboundReviewState == nil)
+        #expect(before.outboundMessageReview?.isBlocked == true)
+        #expect(!before.outboundApprovalAllowed(Resolution(allow: true)))
+
+        let fresh = try replacementInteraction(
+            id: "ix_r2_complete",
+            fields: #","outward_write":true,"outbound_review_state":"external_operation_complete""#
+        )
+        model.replaceInteractions("", [fresh], askedAt: t1)
+        let after = try #require(model.pendingInteractions.first { $0.id == restored.id })
+        #expect(after.outboundReviewState == .externalOperationComplete)
+        #expect(after.outboundMessageReview == nil)
+        #expect(after.outboundApprovalAllowed(Resolution(allow: true)))
+        #expect(after.requiresInput)
+        #expect(!after.allowsQuickApproval)
+        #expect(!NotificationActions.answerable(after.id, action: NotificationActions.allow, among: [after]))
+        #expect(ApproveFirstIntent.resolution(for: after) == nil)
+    }
+
+    @Test func sameOccurrenceMergeRefreshesRestoredCardToStrictStatesAndBlocks() throws {
+        let model = outboundReviewModel()
+        let states = [
+            ("ix_r2_opaque", "opaque_agent_proxy", OutboundReviewState.opaqueAgentProxy),
+            ("ix_r2_unknown", "unknown", OutboundReviewState.unknown),
+            ("ix_r2_incomplete", "external_operation_incomplete", OutboundReviewState.externalOperationIncomplete),
+        ]
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t1 = Date(timeIntervalSince1970: 1_800_000_005)
+        let restored = try states.map { (id, _, _) in
+            let ix = try replacementInteraction(id: id)
+            #expect(ix.outboundReviewState == nil)
+            #expect(!ix.isOutwardCard)
+            #expect(ix.outboundMessageReview == nil)
+            #expect(ix.allowsQuickApproval)
+            return ix
+        }
+        model.replaceInteractions("", restored, askedAt: t0)
+
+        let fresh = try states.map { (id, raw, _) in
+            try replacementInteraction(id: id, fields: #","outbound_review_state":"\#(raw)""#)
+        }
+        model.replaceInteractions("", fresh, askedAt: t1)
+        for (id, raw, expected) in states {
+            let card = try #require(model.pendingInteractions.first { $0.id == id })
+            #expect(card.outboundReviewState == expected, "\(raw) must merge into the restored card")
+            #expect(card.outboundMessageReview?.isBlocked == true, "\(raw) must block the missing body")
+            #expect(!card.outboundApprovalAllowed(Resolution(allow: true)), "\(raw) must block Allow")
+            #expect(card.outboundApprovalAllowed(Resolution(allow: false)), "\(raw) keeps Deny")
+            #expect(card.requiresInput, "\(raw) must require opening the card")
+            #expect(!card.allowsQuickApproval, "\(raw) must block quick approval")
+            #expect(!NotificationActions.answerable(card.id, action: NotificationActions.allow, among: [card]))
+            #expect(ApproveFirstIntent.resolution(for: card) == nil)
+        }
+    }
+
+    @Test func staleSnapshotDoesNotRegressRefreshedOutboundReviewState() throws {
+        let model = outboundReviewModel()
+        let restored = try replacementInteraction(id: "ix_r2_stale", fields: #","outward_write":true"#)
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t1 = Date(timeIntervalSince1970: 1_800_000_005)
+        model.replaceInteractions("", [restored], askedAt: t0)
+
+        let fresh = try replacementInteraction(
+            id: "ix_r2_stale",
+            fields: #","outward_write":true,"outbound_review_state":"external_operation_complete""#
+        )
+        model.replaceInteractions("", [fresh], askedAt: t1)
+        #expect(model.pendingInteractions.first { $0.id == restored.id }?.outboundReviewState == .externalOperationComplete)
+
+        // An older snapshot arriving late must not move the refreshed state back to absent or to another declaration.
+        model.replaceInteractions("", [restored], askedAt: t0)
+        let afterStaleNil = try #require(model.pendingInteractions.first { $0.id == restored.id })
+        #expect(afterStaleNil.outboundReviewState == .externalOperationComplete)
+        #expect(afterStaleNil.outboundMessageReview == nil)
+        #expect(afterStaleNil.outboundApprovalAllowed(Resolution(allow: true)))
+
+        let staleStrict = try replacementInteraction(
+            id: "ix_r2_stale",
+            fields: #","outward_write":true,"outbound_review_state":"opaque_agent_proxy""#
+        )
+        model.replaceInteractions("", [staleStrict], askedAt: t0)
+        let afterStaleStrict = try #require(model.pendingInteractions.first { $0.id == restored.id })
+        #expect(afterStaleStrict.outboundReviewState == .externalOperationComplete)
+        #expect(afterStaleStrict.outboundMessageReview == nil)
+        #expect(afterStaleStrict.outboundApprovalAllowed(Resolution(allow: true)))
+    }
 }
 
 /// Rendering in both form variants and both visual styles, plus direct-button submission on the plain style, where

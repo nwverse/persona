@@ -86,7 +86,7 @@ func frameHookNode(t *testing.T, n *Node, up netshape.Config) *orderHub {
 // process would, and says when it is done.
 func askingHook(n *Node) chan struct{} {
 	done := make(chan struct{})
-	in := hookInput{HookEventName: "Elicitation", SessionID: "test-session", MCPServerName: "example-mcp", Message: "ok?",
+	in := hookwire.Input{HookEventName: "Elicitation", SessionID: "test-session", MCPServerName: "example-mcp", Message: "ok?",
 		Mode: "form", RequestedSchema: hookwire.Payload(`{"type":"object","properties":{"choice":{"type":"string"}}}`),
 		ElicitationID: "request-example"}
 	raw, _ := json.Marshal(in)
@@ -94,7 +94,7 @@ func askingHook(n *Node) chan struct{} {
 		defer close(done)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_, _ = n.handleHook(ctx, sockRequest{Kind: "hook", Input: raw, Attempt: "attempt-example"})
+		_, _ = n.hookRequest(ctx, sockRequest{Kind: "hook", Input: raw, Attempt: "attempt-example"}, nil, nil)
 	}()
 	return done
 }

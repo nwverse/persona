@@ -6,8 +6,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -27,7 +26,7 @@ func (n *Node) repoOfWorkspace(ctx context.Context, kind, workspace, cwd string)
 	if runtime := runtimeowner.IsEngine(kind); runtime && n.hosts.Get(kind) == nil {
 		return nil, "", repo, localws.WorktreeUnsupported(kind) // Paseo, Cindy: a runtime, not a terminal host with workspaces
 	}
-	h, err := n.hostOfKind(kind)
+	h, err := n.browser().HostOfKind(kind, n.defaultKind)
 	if err != nil {
 		return nil, "", repo, err
 	}
@@ -36,7 +35,7 @@ func (n *Node) repoOfWorkspace(ctx context.Context, kind, workspace, cwd string)
 	}
 	if workspace == "" {
 		dir := proto.ExpandHome(cwd, n.home)
-		space, err := spaceHoldingDirectory(ctx, h, dir)
+		space, err := scan.SpaceHoldingDirectory(ctx, h, dir)
 		if err != nil && !errors.Is(err, localws.ErrNoHoldingSpace) {
 			return nil, "", repo, err
 		}
@@ -52,7 +51,7 @@ func (n *Node) repoOfWorkspace(ctx context.Context, kind, workspace, cwd string)
 		}
 		return h, workspace, repo, err
 	}
-	dir, err := n.gitDirOf(ctx, "", workspace, kind)
+	dir, err := n.browser().GitDirOf(ctx, "", workspace, spaceHostKind(kind), n.defaultKind)
 	if err != nil {
 		return nil, "", repo, err
 	}
@@ -64,27 +63,6 @@ func (n *Node) repoOfWorkspace(ctx context.Context, kind, workspace, cwd string)
 		return nil, "", repo, err
 	}
 	return h, workspace, repo, nil
-}
-
-// spaceHoldingDirectory retains the directory that matched, including herdr's workspace source metadata.
-func spaceHoldingDirectory(ctx context.Context, h host.Host, dir string) (localws.SpaceCandidate, error) {
-	var directorySpaces func(context.Context) ([]localws.SpaceCandidate, bool, error)
-	if source, ok := h.(interface {
-		DirectorySpaces(context.Context) ([]classic.SpaceDirectory, error)
-	}); ok {
-		directorySpaces = func(ctx context.Context) ([]localws.SpaceCandidate, bool, error) {
-			raw, err := source.DirectorySpaces(ctx)
-			if err != nil {
-				return nil, true, err
-			}
-			out := make([]localws.SpaceCandidate, 0, len(raw))
-			for _, s := range raw {
-				out = append(out, localws.NewSpaceCandidate(s.Workspace, s.Cwd, s.Fallback))
-			}
-			return out, true, nil
-		}
-	}
-	return localws.HostHoldingSpace(ctx, h, dir, directorySpaces, termhost.Unsupported)
 }
 
 // worktreePrepare is what the dialog starts from: the repository, the branch the workspace is on, and the directory

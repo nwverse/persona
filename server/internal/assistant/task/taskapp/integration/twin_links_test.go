@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -325,7 +326,7 @@ func TestTwinContextSuggestedLinksAndSuggestTaskLinkActions(t *testing.T) {
 		Tier: record.TierAction, TriagedAt: "100", Last: "100", StartedAt: now, UpdatedAt: now,
 		Lark:     &assistant.InboxLark{AccountID: 1, FeedID: "chat_twin", StartPosition: "100"},
 		Agent:    &record.InboxAgent{State: assistant.AgentFailed, Error: "retry setup"},
-		Handling: &assistant.InboxHandling{Owner: record.HandlingOwner, State: assistant.HandlingFailed, Error: "retry setup"},
+		Handling: &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingFailed, Error: "retry setup"},
 	})
 	// Second item (separate inbox item) and a third item handed off to a main session to verify strict scope isolation.
 	seedItem(record.InboxItem{
@@ -333,7 +334,7 @@ func TestTwinContextSuggestedLinksAndSuggestTaskLinkActions(t *testing.T) {
 		Summary: "Unrelated question", Context: "Unrelated content",
 		Tier: record.TierAction, TriagedAt: "200", Last: "200", StartedAt: now, UpdatedAt: now,
 		Lark: &assistant.InboxLark{AccountID: 1, FeedID: "chat_other", StartPosition: "200"},
-		Handoffs: []assistant.InboxHandoff{
+		Handoffs: []assistantwire.InboxHandoff{
 			{MachineID: "dev-box", SessionID: "main_chat", Op: "op-1", At: now},
 		},
 	})
@@ -756,11 +757,11 @@ func TestTwinStandaloneTaskLinkPreservesExistingSuggestionFollowBackWake(t *test
 			State: record.AgentRunning, MachineID: "dev-box", SessionID: sessID,
 			ProcessingTurn: turn, Back: record.HandlingWaiting, Wake: true,
 		},
-		Handling: &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: sessID},
+		Handling: &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: sessID},
 		Suggestion: &record.InboxSuggestion{
 			Version: 3, Kind: record.SuggestReply, Text: "Existing draft kept intact", At: now,
 		},
-		Follow: &assistant.InboxFollow{Who: "Counterpart", Next: "Ping again", CheckAt: &checkAt},
+		Follow: &assistantwire.InboxFollow{Who: "Counterpart", Next: "Ping again", CheckAt: &checkAt},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -851,7 +852,7 @@ func TestTwinTaskLinkCombinedHandoffAtomicityAndSessionMismatch(t *testing.T) {
 				State: record.AgentRunning, MachineID: "dev-box", SessionID: sessID,
 				ProcessingTurn: turn, TodoID: todoID,
 			},
-			Handling: &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: sessID},
+			Handling: &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: sessID},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -946,7 +947,7 @@ func TestTwinTaskLinkCombinedHandoffAtomicityAndSessionMismatch(t *testing.T) {
 		t.Fatalf("positive combined handoff missing confirmed link: found=%t row=%+v err=%v", found, row, err)
 	}
 	got := request[record.InboxItem](t, svc, "GET", "/api/v1/inbox/lark:ho:1", "full", nil, 200)
-	if got.Suggestion == nil || got.Suggestion.Kind != assistant.SuggestHandoff || got.Suggestion.SessionID != "chat_t1" {
+	if got.Suggestion == nil || got.Suggestion.Kind != record.SuggestHandoff || got.Suggestion.SessionID != "chat_t1" {
 		t.Fatalf("positive combined handoff missing handoff suggestion: %+v", got.Suggestion)
 	}
 
@@ -982,7 +983,7 @@ func TestTwinTaskLinkCombinedHandoffAtomicityAndSessionMismatch(t *testing.T) {
 				TriagedAt: "1", Last: "1", StartedAt: now, UpdatedAt: now,
 				Lark:     &assistant.InboxLark{AccountID: 1, FeedID: "chat_race", StartPosition: "1"},
 				Agent:    &record.InboxAgent{State: record.AgentRunning, MachineID: "dev-box", SessionID: sessID, ProcessingTurn: turn},
-				Handling: &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: sessID},
+				Handling: &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: sessID},
 			})
 			if err := store.PutInboxItem(ctx, itemID, raw, now, nil); err != nil {
 				t.Fatal(err)
@@ -1073,7 +1074,7 @@ func TestTwinTaskLinkOriginFailClosedBeforeReplyPolicyLLM(t *testing.T) {
 			TriagedAt: "1", Last: "1", StartedAt: now, UpdatedAt: now,
 			Lark:     &assistant.InboxLark{AccountID: 1, FeedID: "chat_" + tc.name, StartPosition: "1"},
 			Agent:    &record.InboxAgent{State: record.AgentRunning, MachineID: "dev-box", SessionID: tc.sessID, ProcessingTurn: "turn_1"},
-			Handling: &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: tc.sessID},
+			Handling: &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: tc.sessID},
 		})
 		if err != nil {
 			t.Fatal(err)

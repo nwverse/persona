@@ -347,8 +347,7 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 		if !cfg.autopullIdleDirectionsActive() {
 			return 0
 		}
-		ledger, _ := s.store().(autopull.UsageLedger)
-		idle = s.autopull.BeginIdle(ctx, now, ledger, s.models().UsageAccounts, s.logf)
+		idle = s.autopull.BeginIdle(ctx, now, autopull.UsageLedgerOf(s.store()), s.models().UsageAccounts, s.logf)
 		defer idle.Finish()
 		if !idle.NearZero() {
 			return 0

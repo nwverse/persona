@@ -206,6 +206,9 @@ func (h *Hub) AutoUpdateNodes() bool {
 
 func (h *Hub) NodePackages(manager string) (string, string) { return managerPackageSource(h, manager) }
 func (h *Hub) ApplyManagerUpdateConfig(id string, out *devicewire.Config) {
+	if h.cfg != nil && out.NodePackagesURL != "" {
+		out.NodePackagesPullURL = h.cfg.NodePackages.DirectPullURL()
+	}
 	if h.upd == nil {
 		return
 	}
@@ -232,7 +235,7 @@ func (h *Hub) ApplyManagerUpdateConfig(id string, out *devicewire.Config) {
 	}
 	if hold {
 		out.DevelopmentHold = true
-		out.AutoUpdateNodes, out.HubVersion, out.NodePackagesURL = false, "", ""
+		out.AutoUpdateNodes, out.HubVersion, out.NodePackagesURL, out.NodePackagesPullURL = false, "", "", nil
 	}
 }
 

@@ -3,6 +3,7 @@ package models
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -303,6 +305,105 @@ func hydrateChannelModels(ch proto.ChannelSupply, rows []proto.AgentModel) proto
 		ch.ModelPolicy = &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough}
 	}
 	return ch
+}
+
+// PlanLaunchHints checks only explicit selections. No default, role, permission or workspace is resolved.
+// The caller supplies the same visibility check for every row. Keep one snapshot per requested computer.
+func (c *Component) PlanLaunchHints(ctx context.Context, visible func() bool, selection func(int) (machine, runtime, channel, launcher string)) func(int) string {
+	allowed := sync.OnceValue(visible)
+	devices := sync.OnceValue(func() []assistantwire.Device { return c.host.DeviceList(devicelist.WithCachedDevices(ctx)) })
+	checks := map[string]func(string, string, string) string{}
+	return func(i int) string {
+		machine, runtime, channel, launcher := selection(i)
+		runtime, channel, launcher = strings.TrimSpace(runtime), strings.TrimSpace(channel), strings.TrimSpace(launcher)
+		if machine == "" || (channel == "" && launcher == "") || !allowed() {
+			return ""
+		}
+		dev, ok := assistantwire.FindMachine(devices(), machine)
+		if !ok || dev.ID == "" || c.host.MachinePending(ctx, dev.ID) {
+			return "Launch availability unknown. Verify the computer ID before checking its launch catalog."
+		}
+		if checks[dev.ID] == nil {
+			checks[dev.ID] = c.previewLaunchCheck(ctx, dev)
+		}
+		return checks[dev.ID](runtime, channel, launcher)
+	}
+}
+
+func (c *Component) previewLaunchCheck(ctx context.Context, dev assistantwire.Device) func(string, string, string) string {
+	query := fmt.Sprintf(` Check machines_list(detail="launch", machine_id=%q).`, dev.ID)
+	unknown := func(_, _, _ string) string { return "Launch availability unknown." + query }
+	if dev.StatusTimedOut || !(dev.Online || dev.Reachable || dev.Kind == "local") {
+		return unknown
+	}
+	ctx = WithSettingsMemo(ctx)
+	seen, known := c.ZshrcLaunchersLastSeen(ctx, dev)
+	if !known || len(seen) != 1 || seen[0].MachineID != dev.ID || seen[0].Partial {
+		return unknown
+	}
+	// The normal discovery read can initialize a missing opt-in setting. A preview cannot.
+	if st := c.host.Store(); st != nil && slices.ContainsFunc(seen[0].Launchers, func(l proto.Launcher) bool {
+		return l.Source != "persona" && classifyDiscoveredEntry(l) != entryClassCore
+	}) {
+		var cfg discoveredOptInStore
+		if _, err := MemoSetting(ctx, st, discoveredOptInKey, &cfg); err != nil || (cfg.Version < discoveredOptInVersion && !cfg.Initialized) {
+			return unknown
+		}
+	}
+	stored, ok := c.StoredLaunchersKnown(ctx)
+	if !ok {
+		return unknown
+	}
+	// Pair membership needs no model bindings. Resolving those can refresh a gateway.
+	stored = slices.DeleteFunc(slices.Clone(stored), func(l StoredLauncher) bool {
+		return c.ScopeReason(l, dev.ID) != ""
+	})
+	for i := range stored {
+		stored[i].Models = nil
+	}
+	ctx = WithManagedSnapshot(ctx, stored)
+	ctx = context.WithValue(ctx, inheritanceSnapshotKey{}, inheritanceSnapshot{seen, known})
+	d := c.buildExecDecl(ctx, true, false, "", []assistantwire.Device{dev})
+	if !d.Machines[dev.ID].Known {
+		return unknown
+	}
+	// HealthRecords can prune persisted rows. Use only already published, fresh evidence.
+	health, _ := c.LauncherHealthSnapshotNonBlocking()
+	now := time.Now()
+	for _, rec := range health {
+		if rec.Machine == dev.ID {
+			if fresh, keep := projectFreshHealth(rec); keep {
+				d.foldDispatchHealth(fresh, now)
+			}
+		}
+	}
+	catalog := d.catalogView(dev.ID, i18n.En)
+	if len(catalog) != 1 || string(catalog[0].Machine) != dev.ID {
+		return unknown
+	}
+	return func(runtime, channel, launcher string) string {
+		target := "channel"
+		if launcher != "" {
+			target = "launcher"
+			alias, ok := d.Alias(launcher)
+			if !ok {
+				return "Launcher not listed for this computer. Availability unknown." + query
+			}
+			runtime, channel = cmp.Or(runtime, alias.Spec.Runtime), cmp.Or(channel, alias.Spec.Channel)
+		}
+		runtime = strings.ToLower(runtime)
+		for _, rt := range catalog[0].Runtimes {
+			if runtime != "" && runtime != rt.Runtime {
+				continue
+			}
+			for _, ch := range rt.Channels {
+				if ch.Channel == channel {
+					return ""
+				}
+			}
+		}
+		return "No matching " + target + " in this computer's last launch catalog." + query
+	}
 }
 
 // ExecDecl gathers the three declarations as the hub knows them now. No node is asked: a computer's runtimes and

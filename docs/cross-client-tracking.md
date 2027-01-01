@@ -104,6 +104,7 @@
 | [assistant-computer-migration](#assistant-computer-migration) | `P1` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `gap` |
 | [passed-up-conversation-cards](#passed-up-conversation-cards) | `P1` | `sync-fix` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [machine-work-dir](#machine-work-dir) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
+| [hub-update-idle-after-backup](#hub-update-idle-after-backup) | `P2` | `sync-fix` | `shipped` | `shipped` | `n/a` | `n/a` | `n/a` |
 
 ## Item profiles
 
@@ -1860,3 +1861,22 @@
 6. **Evidence**:
    - Issues: [#51147](https://github.com/nwverse/persona/issues/51147), [#51165](https://github.com/nwverse/persona/issues/51165), [#51272](https://github.com/nwverse/persona/issues/51272)
    - Paths: `server/internal/proto/machine_work_dir.go`, `server/internal/devices/work_dir.go`, `server/internal/node/machineops/work_dir_setting.go`, `web/src/views/machines/WorkDirSetting.tsx`, `web/src/views/machines/useWorkDir.ts`, `web/src/views/machines/MachineDetail.tsx`
+
+### hub-update-idle-after-backup
+
+**Title:** Keep the completed backup visible when a hub update waits again · **Priority:** `P2` · **Kind:** `sync-fix`
+
+1. **Client changes** (`sync-fix`):
+   - Keep Waiting for idle active and Backup complete on a live update or a fresh read when the hub reports `waiting_after_backup`.
+2. **Impact**: People following an update can tell whether the current update has already saved its snapshot.
+3. **Rollout**: The optional flag is absent on older hubs. The last saved receipt can belong to an earlier update.
+4. **Client status**:
+   - **Server** (`shipped`): Checks computers before taking a snapshot and reports a later wait in both HTTP and push status.
+   - **Web** (`shipped`): The existing update strip shows completed work independently of the active wait.
+   - **iOS** (`n/a`): Apple shows the current phase and its details without a strip of completed stages.
+   - **Android** (`n/a`): The update screen shows the current state and busy list without a strip of completed stages.
+   - **Harmony** (`n/a`): Settings shows a state label without a strip of completed stages.
+5. **Exit bar**: Every client with the stage strip preserves the completed backup through a second wait and reload.
+6. **Evidence**:
+   - Issues: [#52440](https://github.com/nwverse/persona/issues/52440)
+   - Paths: `server/internal/hub/updateprogram/pipeline.go`, `web/src/views/settings/HubUpdatePipeline.tsx`, `apple/Persona/Views/Settings/HubUpdateViews.swift`, `android/feature/settings/src/main/kotlin/persona/feature/settings/HubUpdateScreen.kt`, `harmony/entry/src/main/ets/core/PhoneSettingsNavigation.ts`

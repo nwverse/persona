@@ -127,9 +127,10 @@ var movedClusters = []struct {
 		"claudepeer_windows.go", "claudepeer_"}, nil},
 	// The gate owns policy epochs and approvals. The hook and Claude plugin
 	// packages own local requests and plugin interactions, respectively.
-	{"node", "node/larkgate/approval", []string{"larkgate.go", "larkgate_edit.go", "larkgate_env.go"}, []string{"larkCheck", "larkCheckOutcomeCore", "larkCheckOutcome", "assistantLarkEnv", "assistantLarkEnvWithLease", "assistantLarkEnvNamed", "assistantRuntimeEnv"}},
+	{"node", "node/larkgate/approval", []string{"larkgate.go", "larkgate_edit.go", "larkgate_env.go"}, []string{"larkCheck", "larkCheckOutcomeCore", "larkCheckOutcome", "assistantLarkEnv", "assistantLarkEnvWithLease", "assistantLarkEnvNamed", "assistantRuntimeEnv", "dispatchReadonlyClassifier"}},
 	{"node", "node/larkgate", []string{"larkgate_refresh.go", "larkgate_host_methods.go"}, []string{"inboxLarkOutbound", "larkCLIOnlyCommand", "larkCLIReadonlyReply"}},
-	{"node", "node/hooks", []string{"scriptcli.go", "local_routes.go", "inbox_policy.go"}, []string{"scriptInteractionID", "notifyBodyMost", "cutRunes"}},
+	{"node", "node/hooks", []string{"scriptcli.go", "local_routes.go", "inbox_policy.go", "hooks.go", "closeout_start.go", "closeout_stop.go", "allowwatch.go"},
+		[]string{"scriptInteractionID", "notifyBodyMost", "cutRunes", "hookInput", "errNodeGone", "toolSummary", "hookFlights", "closeoutBriefs", "allowWatches", "newHookTurns"}},
 	{"node", "node/agentexec/claude/ccplugin", []string{"globalhooks_shim.go", "ccplugin.go", "ccplugin_perm.go", "ccplugin_peer_other.go", "ccplugin_peer_unix.go", "ccplugin_peer_windows.go"},
 		[]string{"installGlobalHooks", "uninstallGlobalHooks", "globalHookEvents", "splitOwned", "stripGroup", "pluginAsks", "pluginAskPane", "pluginAskKeeper", "ccPluginPermDoneRequest", "ccPluginPermissionDone", "ccPluginPermission"}},
 	// Claude Code's ultracode switch (#33387): what was seen of it per process, the queued switch and the command that
@@ -203,7 +204,7 @@ var movedClusters = []struct {
 	// W8-2c (#33387) folded node/bgmatch into the transcript leaf domain as transcript/bgmatch.
 	{"node", "transcript/bgmatch", []string{"bgmatch"}, nil},
 	// The "answer again" turn restart moved whole from assistant_answer_again.go (#29817); assistant.go,
-	// assistant_start.go, hooks.go and node.go keep the turn wiring.
+	// assistant_start.go, hook_socket.go and node.go keep the turn wiring.
 	{"node", "node/turnresume", []string{"assistant_answer_again"}, nil},
 	// The Lark permission-tier gateway and its pass/readonly/redact parts were retired from the root and re-homed in
 	// larkgateport (#16558, retirement #33414). The permission_tier_gateway family must not reappear.
@@ -256,11 +257,10 @@ var movedClusters = []struct {
 	// the node root's pure secret-redaction engine (secgate.SecretScrubber). W8-2b-1 #33387 moved the inbox read-only Bash
 	// four-layer classifier (L0 precheck, mvdan AST whitelist, command/subcommand allowlists, operand and recursive
 	// credential scans) into secgate behind the InboxBashHost / InboxGateVerdict port; the root keeps the thin
-	// *Node adapter that binds real path/secret predicates and maps the precomputed Lark verdict. The node root
-	// command-gate rule engine and the Codex sandbox guard stay in the root for now: they close over the Lark gate
-	// shim (a would-be secgate→larkgate import cycle) and the Codex launch wiring, and move with later W8-2b
-	// boundary work. The automatic export check locks every secgate export out of the root.
-	{"node", "node/secgate", nil, nil},
+	// *Node adapter that binds real path/secret predicates and maps the precomputed Lark verdict. The agent sandbox and execution
+	// boundaries live in secgate. Read-only launch, report grants and socket checks belong to readonlyreport.
+	{"node", "node/secgate", []string{"agentsandbox.go"}, nil},
+	{"node", "node/secgate/readonlyreport", []string{"readonly_reports.go", "readonly_start.go", "readonly_tools_other.go", "readonly_tools_windows.go"}, []string{"readonlyReportArgs", "codexReadonlyConflict", "refreshReadonlySocket", "readonlySocketRestricted"}},
 	// How a secret reaches a command or an Agent (#33387): the hand-offs' keys, tickets, values and scrubber, the password
 	// card's commands and the 1Password CLI gate, with all their state. The root keeps secrets_rpc.go, which hands over
 	// the requests, whether the node is resident and what it knows of a launcher.
@@ -334,7 +334,7 @@ var movedClusters = []struct {
 	// node/codexdesktop compatibility shell: callers now import the implementation directly at node/agentexec/codex/codexdesktop.
 	{"node", "node/agentexec/codex/codexdesktop", nil, nil},
 	{"node", "node/codexrewrite", nil, nil},
-	{"node", "node/codexspare", nil, nil},
+	{"node", "node/agentexec/codex/codexspare", nil, nil},
 	// Echo matching (#34102), git hunk staging (#33223), exact batch-approval gate (#33796), optional launch hook
 	// (#31362) and permission-mode runtime extras (#30756) each extracted from retained send/scan, git-tool, lark
 	// message, launch and runtimehost/runtimes root files. W8-1a (#33387) folded the flat node/githunk micro-package
@@ -356,6 +356,74 @@ var movedClusters = []struct {
 	{"assistant", "assistant/archiverecovery", []string{"kb_archive_recovery"}, nil},
 	{"assistant", "assistant/kbsent", []string{"kb_sent"}, nil}, // into the knowledge-ui module, now knowledge-history (#14407), back to the core as its own package (#16266)
 	{"db", "assistant/repositorystore", []string{"todo_repositories", "workspace_naming", "task_workspaces"}, nil},
+	// Supervised background jobs persistence (#34788, #52567): the first bounded-context store extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d), removing internal/bgjobwire from internal/db.
+	{"db", "assistant/bgjob/jobstore", []string{"supervised_jobs"}, []string{
+		"ErrJobChanged", "jobColumns", "managementMode",
+		"SupervisedJobsByProbe", "SupervisorJobs", "SupervisedJob", "SupervisedJobByDedupKey",
+		"DueSupervisedJobs", "SupervisedJobsWritable", "SaveSupervisedJob", "WakeSupervisedJobs",
+	}},
+	// Quick-capture persistence (#34788, #52623): extracted out of internal/db onto db.Executor / db.NewExecutor(d)
+	// directly implementing captureswire.Store, removing internal/captureswire and db.CapturesWireStore from internal/db.
+	{"db", "assistant/captures/capturestore", []string{"captures.go", "captures_wire.go"}, []string{
+		"Capture", "CaptureFilter", "CapturesWireStore", "NewCapturesWireStore",
+		"captureColumns", "scanCapture", "nullJSON",
+		"toWireCapture", "fromWireCapture", "toDBCaptureFilter", "toWireCaptureFilter",
+		"toDBStatuses", "toWireStatuses",
+		"InsertCapture", "Captures", "CapturesToSort", "SetCaptureResult",
+	}},
+	// Workspace board, activity journal, and machine snapshot persistence (#34788, #52638): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d), removing internal/workspaceboard from internal/db.
+	{"db", "workspaceboard/boardstore", []string{"workspace_board"}, []string{
+		"ErrWorkspaceBoardConflict", "seedWorkspaceBoard", "readWorkspaceBoard", "decodeWorkspaceBoard",
+		"WorkspaceBoard", "WorkspaceBoardInUse", "SaveWorkspaceBoard",
+		"WorkspaceBoardActivity", "WorkspaceBoardActivityDetail",
+		"ListWorkspaceSnapshots", "SaveWorkspaceSnapshot",
+	}},
+	// KB durable source events and consumer retain checkpoints (#34788, #52689): extracted out of internal/db
+	// onto db.Executor / db.NewExecutor(d) and db.FencedWriteTx, removing internal/kbwire from internal/db.
+	{"db", "kb/eventstore", []string{"kb_durable_events", "kb_retain_checkpoint"}, []string{
+		"AppendKBDurableEvents", "KBDurableEventFrontier", "KBDurableEventsAfter",
+		"KBEventCheckpoint", "AdvanceKBEventCheckpoint",
+		"KBRetainCheckpoint", "KBRetainPurgeCandidates",
+		"SaveKBRetainProgress", "DiscardKBPurgeRetainProgress",
+	}},
+	// Token usage persistence (#34788, #52748): machine_usage, usage_dirs, usage_backfill, direction spans, and
+	// usage_session_shards extracted out of internal/db onto db.Executor / db.NewExecutor(d) and db.WriteBatches,
+	// removing internal/usagemeter from internal/db. usage_task_outcomes.go stays in internal/db solely for
+	// TodoSupervisionReviewsByIDs (todo_supervision), so only the three moved usage-table methods are locked there.
+	{"db", "devices/usagestore", []string{"usage.go", "usage_replay.go", "usage_directions.go"}, []string{
+		"UsageMinuteStep", "UsageRolledStep", "UsageHourStep",
+		"UsageWrite", "UsageRow", "UsageBy", "UsageSum", "UsageByMachine", "UsageByAgent", "UsageByModel",
+		"UsageSpan", "UsageDirRow", "UsageDirSpan", "UsageBackfill",
+		"UsageMeteredBefore", "UsageZstBackfillAgents", "UsageBackfillRecord", "UsageBackfillRecordFor",
+		"UsageDirectionSpan", "UsageBucketRow", "UsageSessionShardRow",
+		"AddUsage", "RecentRuntimeUsage", "PutUsage", "PutUsages",
+		"RollupUsage", "RollupUsageHours", "PruneUsage",
+		"UsageSeries", "UsageSpans", "UsageDirs", "PutUsageDirs", "UsageDirSpans",
+		"PutUsageBackfill", "PutUsageBackfillZst",
+		"UsageDirectionSpans", "UsageBucketsRange", "UsageSessionShardsRange", "DeleteUsageSessionShardsBefore",
+	}},
+	// L0 NodeGraph persistence (#34788, #52878): nodes, connections, and nodegraph_signals extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d) and db.BeginTxWithOptions, removing internal/nodegraphwire
+	// and (*DB).NodeGraph() from internal/db.
+	{"db", "nodegraph/pgstore", []string{"nodegraph"}, []string{
+		"NodeGraphStore", "NodeGraph",
+		"GetGraphNode", "ListGraphNodes", "UpsertGraphNode",
+		"ListGraphConnections", "PutGraphConnection", "RemoveGraphConnection", "RemoveGraphConnections", "GraphGrantEdges",
+		"CommitGraph", "ClaimDueSignals", "RetrySignalAfter", "DiscardSignal", "ListGraphSignals",
+	}},
+	// Workflow budget ledgers, session watermarks, and global spending-cap windows (#34788, #52879): extracted out
+	// of internal/db onto db.Executor / db.NewExecutor(d) and package-level db.WriterLeaseInfo /
+	// db.CheckWriterLeaseEpochTx helpers.
+	{"db", "workflowbudget/budgetstore", []string{"workflow_budgets"}, []string{
+		"ErrWorkflowBudgetCompleted",
+		"WorkflowBudgetScope", "WorkflowBudgetReserveParams", "WorkflowUsageParams", "WorkflowBudgetResult",
+		"ReserveWorkflowBudget", "RecordWorkflowUsage", "ReconcileWorkflowSessionUsage",
+		"ReleaseWorkflowReservation", "LoadWorkflowBudget", "ListWorkflowBudgets", "ResumeWorkflowBudget",
+		"LoadSpendCapWindow", "SpendCapWriter",
+		"UpsertSpendCapWindow", "UpsertSpendCapWindowAtEpoch", "UpsertSpendCapWindows",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",
@@ -390,7 +458,7 @@ var movedClusters = []struct {
 	// availability and health files that stay too are named in scripts/assistant_extract/schedule.map.
 	{"assistant", "assistant/schedule", []string{"schedule.go", "schedule_briefing_preflight", "schedule_cas",
 		"schedule_check", "schedule_consent", "schedule_cron", "schedule_delivery", "schedule_dispatch", "schedule_execution",
-		"schedule_failure_notices", "schedule_grant", "schedule_input", "schedule_limit_retry", "schedule_model",
+		"schedule_failure_notices", "schedule_rounds", "schedule_input", "schedule_limit_retry", "schedule_model",
 		"schedule_push", "schedule_quiet", "schedule_skip_next", "schedule_space", "schedule_state", "schedule_streak",
 		"schedule_tier", "schedule_todo.go", "schedule_wake_on", "delayed_waits"}, nil},
 	// The availability component (#24055): the owner's wait for a reply, what the rounds are spent on, the queue

@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -130,7 +131,7 @@ func TestBoundWorkerReportSurvivesReconnect(t *testing.T) {
 	}
 	bind(hub, true)
 	r := sockRequest{Kind: "mcp.call", Name: "report_to_supervisor", ReadonlyReportToken: token, Args: json.RawMessage(`{"kind":"done","text":"Complete"}`)}
-	res := n.readonlyReportRPC(t.Context(), r).(proto.ToolResult)
+	res := n.reports().RPC(t.Context(), r, portSources{n}).(proto.ToolResult)
 	if res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "local delivery queue") {
 		t.Fatal("not queued")
 	}
@@ -180,7 +181,7 @@ func TestBoundReportStorageFailureIsNotDelivery(t *testing.T) {
 		return proto.TextResult("Recorded", false), nil, true
 	}
 	hub.mu.Unlock()
-	result := n.acceptWorkerReport(t.Context(), session, "w1:p1", "", "", json.RawMessage(`{"kind":"progress","text":"Reviewing"}`))
+	result := n.AcceptWorkerReport(t.Context(), session, "w1:p1", "", "", json.RawMessage(`{"kind":"progress","text":"Reviewing"}`))
 	if !result.IsError || len(result.Content) == 0 || !strings.Contains(result.Content[0].Text, "not queued or sent") || calls.Load() != 0 {
 		t.Fatalf("unexpected admission: %+v", result)
 	}
@@ -198,12 +199,12 @@ func TestBoundWorkerReportRejectsChangedScope(t *testing.T) {
 	h.mu.Lock()
 	h.answer = func(method string, params json.RawMessage) (any, error, bool) { calls.Add(1); return nil, io.EOF, true }
 	h.mu.Unlock()
-	res := n.acceptWorkerReport(t.Context(), first, "w1:p1", "", "", json.RawMessage(`{"kind":"done","text":"Complete"}`))
+	res := n.AcceptWorkerReport(t.Context(), first, "w1:p1", "", "", json.RawMessage(`{"kind":"done","text":"Complete"}`))
 	if res.IsError || calls.Load() != 1 {
 		t.Fatal("initial report was not accepted")
 	}
 	n.mu.Lock()
-	n.panes.Bind(n.paneGrants(), "w1:p1", "50000000-0000-4000-8000-000000000002")
+	n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), "w1:p1", "50000000-0000-4000-8000-000000000002")
 	n.mu.Unlock()
 	if err := nodeclient.ReplayReports(t.Context(), n.replayWorkerReport); err != nil {
 		t.Fatal(err)

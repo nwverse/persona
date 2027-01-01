@@ -342,12 +342,8 @@ func TestDaemonIsARuntimeUnderTheConfigNames(t *testing.T) {
 		t.Fatalf("started %s", raw)
 	}
 	raw, err = nodeCall(t, n, "session.items", map[string]any{"session_id": "acme.s1", "turns": 1})
-	if err != nil || !strings.Contains(string(raw), `"text":"hi"`) {
+	if err != nil || !strings.Contains(string(raw), `"text":"hi"`) || !strings.Contains(string(raw), `"client_msg_id":"m-1"`) {
 		t.Fatalf("items %s %v", raw, err)
-	}
-	// The message sent above is its first line (it had none before): the page ties it (echo.go).
-	if !strings.Contains(string(raw), `"client_msg_id":"m-1"`) {
-		t.Fatalf("the sent message is not tied: %s", raw)
 	}
 }
 
@@ -469,15 +465,18 @@ func TestDaemonStaysInItsCorner(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	var tools struct {
-		Tools []any `json:"tools"`
+	for _, m := range []string{"session.archive", "session.unarchive"} {
+		for _, id := range []string{"s1", "other.s1", "0a1b2c3d-unknown", "acme.", "acme.../bad"} {
+			if _, err := (&daemonLink{cfg: daemonConfig{ID: "acme"}}).toDaemon(ctx, m, rawJSON(map[string]any{"session_id": id})); runtimeextras.RPCCode(err) != "not_found" {
+				t.Fatalf("daemonLink(%s, %q): %v", m, id, err)
+			}
+		}
 	}
+	var tools struct{ Tools []any }
 	if err := d.current().Call(ctx, "mcp.tools", map[string]any{}, &tools); err != nil || len(tools.Tools) != 0 {
 		t.Fatalf("tools %v %v", tools, err)
 	}
-	err := d.current().Call(ctx, "mcp.call", map[string]any{"name": "phone_contacts"}, nil)
-	var re *rpc.Error
-	if !errors.As(err, &re) || re.Code != "unsupported" {
+	if err := d.current().Call(ctx, "mcp.call", map[string]any{"name": "phone_contacts"}, nil); runtimeextras.RPCCode(err) != "unsupported" {
 		t.Fatalf("mcp.call: %v", err)
 	}
 }

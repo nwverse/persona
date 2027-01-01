@@ -258,7 +258,7 @@ func (c *RuntimeCompact) Request(scope RuntimeScope, cwd string, local bool, ins
 	if scope.noOwnerData || !scope.assistant {
 		instructions = ""
 	}
-	req.Text, req.CompactOnly = nodekit.CompactText(W122CompactCommand(instructions), cwd, local)
+	req.Text, req.CompactOnly = nodekit.CompactText(CompactCommand(instructions), cwd, local)
 	return req
 }
 

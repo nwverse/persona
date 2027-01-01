@@ -234,11 +234,12 @@ func (n *Node) closeCursorACPAssistantSession(ctx context.Context, h *runtimeown
 	return err
 }
 
-func (n *Node) cursorBridgeHost() cursor.AssistantBridgeHost {
+func (n *Node) cursorBridgeBindings() *cursor.AssistantBridgeBindings {
 	if n == nil {
 		return nil
 	}
-	return nodeCursorBridgeHost{n: n}
+	h := nodeCursorBridgeHost{n: n}
+	return cursor.NewAssistantBridgeBindings(h, h, h, cursorInboxPolicy{})
 }
 
 type nodeCursorBridgeHost struct{ n *Node }
@@ -256,10 +257,10 @@ func (h nodeCursorBridgeHost) CursorAssistantRootsPath() string {
 }
 func (h nodeCursorBridgeHost) PreCompactPath() string { return h.n.cursorPreCompactPath() }
 func (h nodeCursorBridgeHost) PreCompactStore() *cursor.PreCompactStore {
-	return &h.n.cursor.preCompact
+	return h.n.cursor.PreCompactStore()
 }
 func (h nodeCursorBridgeHost) AssistantRootStore() *cursor.AssistantRootStore {
-	return &h.n.cursor.roots
+	return h.n.cursor.AssistantRootStore()
 }
 func (h nodeCursorBridgeHost) ContextWindowLookup(model string, recorded, used int) int {
 	return transcriptindex.ContextWindowOf(model, recorded, used)

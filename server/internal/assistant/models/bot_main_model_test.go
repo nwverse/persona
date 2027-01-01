@@ -48,18 +48,16 @@ func (h *botMainTestHost) LogicalUpdatePick(context.Context, string, func(ModelP
 	return false, nil
 }
 
-func (h *botMainTestHost) ExternalScope(ctx context.Context, machine, sid string) bool {
+func (h *botMainTestHost) ExternalScope(ctx context.Context, machine, sid string, pick ModelPick) (bool, bool) {
+	allowed := machine == "server" && sid == "main"
 	if h.externalScope != nil {
-		return h.externalScope(ctx, machine, sid)
+		allowed = h.externalScope(ctx, machine, sid)
 	}
-	return machine == "server" && sid == "main"
-}
-
-func (h *botMainTestHost) ExternalStartScope(ctx context.Context, machine, sid string, pick ModelPick) bool {
+	starting := false
 	if h.externalStartScope != nil {
-		return h.externalStartScope(ctx, machine, sid, pick)
+		starting = h.externalStartScope(ctx, machine, sid, pick)
 	}
-	return false
+	return allowed, starting
 }
 
 func (h *botMainTestHost) Publish(context.Context) {}

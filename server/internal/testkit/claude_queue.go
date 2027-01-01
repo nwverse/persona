@@ -126,6 +126,12 @@ func CheckClaudeImageInput(t *testing.T, log, captionText string) {
 			}
 			if b.Text == captionText {
 				caption = i
+			} else if body, manifest, ok := strings.Cut(b.Text, "\n\n<attached_images>\n"); ok && body == captionText {
+				manifest, ok = strings.CutSuffix(manifest, "\n</attached_images>")
+				lines := strings.Split(manifest, "\n")
+				if ok && len(lines) == 1 && strings.HasPrefix(lines[0], "original[0]:") && strings.TrimPrefix(lines[0], "original[0]:") != "" {
+					caption = i
+				}
 			}
 		}
 		if caption >= 0 {

@@ -17,7 +17,8 @@ import subprocess
 import sys
 import tempfile
 
-from tag_release import ConfigError, is_beta_tag, read_receipt, resolve_tag, verify_remote_assets
+import release_pr
+from tag_release import ConfigError, git, is_beta_tag, read_receipt, resolve_tag, verify_remote_assets
 
 POINTER = "beta-channel"
 BETA = re.compile(r"0|[1-9][0-9]*")
@@ -83,9 +84,42 @@ def previous_source(repo, repository, pointer, gh):
     previous = resolve_tag(repo, repository, tag)
     if previous != manifest["commit"]:
         raise ConfigError("the existing beta pointer source does not match its immutable tag")
-    if subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", previous, "origin/main"], timeout=60).returncode != 0:
-        raise ConfigError("the existing beta pointer source is not on origin/main")
     return previous, tag
+
+
+def is_ancestor(repo, ancestor, descendant):
+    """Anything but a proven ancestor is False, so a missing commit or ref fails closed."""
+    return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", ancestor, descendant],
+                          timeout=60).returncode == 0
+
+
+def authorize_advance(repo, previous, previous_tag, commit, tag, recovery=None):
+    """Permit only a forward move from the authenticated previous source to a commit already proven on main.
+
+    A pointer left on an off-main release pin (#39464) has no descendant on main. It can move only with a reviewed
+    receipt naming this exact move and every file the pin changed since it left main.
+    """
+    if previous == commit or is_ancestor(repo, previous, commit):
+        return
+    if is_ancestor(repo, previous, "origin/main"):
+        raise ConfigError(f"beta pointer cannot move from {previous_tag} to an unrelated or older immutable source")
+    fork = git(repo, "merge-base", previous, "origin/main")
+    old, new = (release_pr.BETA.fullmatch(value) for value in (previous_tag, tag))
+    if (not old or not new or tuple(map(int, new.groups())) <= tuple(map(int, old.groups()))
+            or not is_ancestor(repo, fork, commit) or is_ancestor(repo, commit, previous)):
+        raise ConfigError(f"beta pointer cannot move from off-main {previous_tag} to an unrelated or older immutable source")
+    expected = {
+        "previous": {"tag": previous_tag, "commit": previous},
+        "next": {"tag": tag, "commit": commit},
+        "off_main_files": sorted(filter(None, git(repo, "diff", "--name-only", "--no-renames", "-z",
+                                                 fork, previous).split("\0"))),
+    }
+    if recovery is None:
+        raise ConfigError(f"the existing beta pointer source {previous_tag} is not on origin/main; review "
+                          f"git diff {fork} {previous}, then pass --recovery-receipt for this exact move")
+    if recovery != expected:
+        raise ConfigError("recovery receipt does not match this exact move and the predecessor's off-main files")
+    print("Beta pointer recovery from an off-main predecessor: " + json.dumps(expected, sort_keys=True))
 
 
 def main():
@@ -94,12 +128,18 @@ def main():
     parser.add_argument("--repository", required=True)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--receipt", required=True, type=Path)
+    parser.add_argument("--recovery-receipt", type=Path,
+                        help="reviewed JSON receipt for leaving an off-main predecessor (docs/operations/hub-update.md)")
     parser.add_argument("--gh", default="gh")
     args = parser.parse_args()
     if not is_beta_tag(args.tag):
         raise ConfigError("a versioned vX.Y.Z-beta.N tag and owner/repository are required")
     _validate_repository(args.repository)
     commit = resolve_tag(args.repo, args.repository, args.tag)
+    # An off-main source would strand the next advance, so no receipt can put one on the rolling pointer.
+    if not is_ancestor(args.repo, commit, "origin/main"):
+        raise ConfigError(f"{args.tag} is not on origin/main; an off-main release pin cannot become the beta pointer")
+    recovery = json.loads(args.recovery_receipt.read_text()) if args.recovery_receipt else None
     assets = read_receipt(args.receipt, commit)
     index = {item["name"]: Path(item["path"]) for item in assets}
     if "latest.json" not in index:
@@ -136,11 +176,10 @@ def main():
                        check=True, timeout=60)
     if pointer is not None:
         previous, tag = previous_source(args.repo, args.repository, pointer, args.gh)
-        if previous is not None and previous != commit:
-            # An ordinary new beta has a new source. Authenticate the old pointer first, then permit only forward
-            # ancestry; a different branch, an older release or a substituted old index must never move it.
-            if subprocess.run(["git", "-C", str(args.repo), "merge-base", "--is-ancestor", previous, commit], timeout=60).returncode != 0:
-                raise ConfigError(f"beta pointer cannot move from {tag} to an unrelated or older immutable source")
+        if previous is not None:
+            # Authenticate the old pointer first, then permit only a forward move; a different branch, an older
+            # release or a substituted old index must never move it.
+            authorize_advance(args.repo, previous, tag, commit, args.tag, recovery)
     remote = get_json(args.gh, f"repos/{args.repository}/releases/tags/{POINTER}")
     remote_assets = _release_assets(remote, "beta-channel pointer")
     existing = {asset["name"]: asset for asset in remote_assets if isinstance(asset.get("name"), str)}

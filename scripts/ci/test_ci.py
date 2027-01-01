@@ -189,6 +189,13 @@ class PathTests(unittest.TestCase):
         for filename in ("scripts/release/check_no_callkit.py", "scripts/test/test_apple_no_callkit.py"):
             self.assertTrue(paths.select([filename])["apple"], filename)
 
+    def test_standalone_messages_reader_selects_server_and_image(self):
+        for path in ("extensions/imessage/go.mod", "extensions/imessage/legacy/reader.go"):
+            with self.subTest(path=path):
+                selected = paths.select([path])
+                self.assertTrue(selected["server"])
+                self.assertTrue(selected["image"])
+
     def test_deleted_and_renamed_old_paths_are_relevant(self):
         self.assertTrue(paths.select(["apple/Old.swift", "docs/archive/new.md"])["apple"])
         self.assertTrue(paths.select([".github/workflows/release.yml"])["image"])
@@ -292,6 +299,7 @@ class PullRequestBaseTests(unittest.TestCase):
                    GITHUB_ENV=str(runner / "env"), GITHUB_OUTPUT=str(self.output_file), RUNNER_TEMP=runner.as_posix())
         for path, expected, core in (
             ("docs/guide.md", [], False),
+            ("extensions/imessage/legacy/reader.go", ["archguard=true", "cross_cutting=true", "extensions=true"], False),
             ("docs/assistant/prompts.md", ["cross_cutting=true"], False),
             ("docs/extensions/lark-migration-inventory.md", ["cross_cutting=true"], False),
             ("harmony/entry/src/main/ets/core/KnowledgeMapOutline.ts", ["cross_cutting=true"], False),
@@ -854,15 +862,14 @@ class ManualWorkflowTests(unittest.TestCase):
     def test_required_reads_only_needs_from_a_shallow_checkout(self):
         root = Path(__file__).resolve().parents[2]
         required_job = yaml.load((root / '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)['jobs']['required']
-        checkout = next(step for step in required_job['steps'] if step.get('uses') == 'actions/checkout@v4')
-        self.assertEqual(checkout['with']['fetch-depth'], '1')
-        self.assertEqual(checkout['with']['filter'], 'tree:0')
-        self.assertEqual(checkout['with']['sparse-checkout-cone-mode'], 'false')
-        self.assertEqual(checkout['with']['persist-credentials'], 'false')
-        self.assertEqual(
-            checkout['with']['sparse-checkout'].splitlines(),
-            ['/scripts/ci/required.py'],
-        )
+        checkout = next(step for step in required_job['steps'] if step.get('id') == 'checkout')
+        self.assertEqual(checkout['env']['CI_SHA'], '${{ github.sha }}')
+        self.assertIn('fetch_opts=(--depth=2)', checkout['run'])
+        self.assertIn('[ ! -s .git/objects/info/alternates ]', checkout['run'])
+        self.assertIn('fetch_opts=(--depth=1 --filter=blob:none)', checkout['run'])
+        self.assertIn('core.sparseCheckout true', checkout['run'])
+        self.assertIn('/scripts/ci/required.py', checkout['run'])
+        self.assertNotIn('git config --local http.', checkout['run'])
         tree = ast.parse((root / 'scripts/ci/required.py').read_text())
         imported = {alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
                     for alias in node.names}
@@ -1053,6 +1060,7 @@ class ManualWorkflowTests(unittest.TestCase):
             step for step in jobs['cross-cutting-guards']['steps'] if str(step.get('uses', '')).startswith('actions/checkout@')
         )
         self.assertIn('harmony/entry/src/main/ets/core', cross_checkout['with']['sparse-checkout'].splitlines())
+        self.assertIn('extensions/imessage', cross_checkout['with']['sparse-checkout'].splitlines())
         self.assertEqual(jobs['archguard']['name'], 'Go archguard Delta Gate')
         self.assertEqual(jobs['archguard']['needs'], ['static', 'archguard-checks', 'cross-cutting-guards'])
         self.assertIn("!cancelled()", jobs['archguard']['if'])
@@ -1614,13 +1622,12 @@ class ServerTestGoFlagsTests(unittest.TestCase):
         docker.chmod(0o755)
         fixtures = self.root / "fixtures"
         fixtures.mkdir()
-        # The module and standard-extension directories the optional steps look for.
+        # The module directories and composition-root metadata files the optional steps look for.
         for module in ("voice", "lark"):
             (self.root / "server/internal/modules" / module).mkdir(parents=True)
-        for extension in ("github", "imessage"):
-            (self.root / "server/extensions" / extension).mkdir(parents=True)
         (self.root / "server/internal/modules/all").mkdir(parents=True, exist_ok=True)
-        (self.root / "server/internal/modules/all/recording.go").write_text("package all\n")
+        for filename in ("recording.go", "github.go", "imessage_standard.go"):
+            (self.root / "server/internal/modules/all" / filename).write_text("package all\n")
         self.environment = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
                                 TMPDIR=str(fixtures), FIXTURE_STEPS=str(self.steps), GOFLAGS="-mod=readonly")
         self.environment.pop("PERSONA_GO_TEST_DWARF", None)

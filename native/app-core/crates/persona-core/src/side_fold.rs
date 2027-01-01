@@ -82,14 +82,36 @@ enum FoldedAs {
     Unknown,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-struct Placement {
+// The snapshot owns each ID. A computed placement only points back into that snapshot.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+struct Placement<T = SessionID> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    folded_under: Option<SessionID>,
+    folded_under: Option<T>,
     #[serde(skip_serializing_if = "Option::is_none")]
     folded_as: Option<FoldedAs>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    folded_side: Option<SessionID>,
+    folded_side: Option<T>,
+}
+
+impl Placement {
+    // For page lookups only: an empty ID means absent. Pages never emit a fold delta.
+    fn borrowed(&self) -> Placement<&SessionID> {
+        Placement {
+            folded_under: present(&self.folded_under),
+            folded_as: self.folded_as,
+            folded_side: present(&self.folded_side),
+        }
+    }
+}
+
+impl Default for Placement<&SessionID> {
+    fn default() -> Self {
+        Self {
+            folded_under: None,
+            folded_as: None,
+            folded_side: None,
+        }
+    }
 }
 
 fn zero(n: &usize) -> bool {
@@ -148,9 +170,9 @@ impl Children {
 }
 
 #[derive(Debug, Default, Serialize)]
-struct Fold {
+struct Fold<'a> {
     #[serde(flatten)]
-    placement: Placement,
+    placement: Placement<&'a SessionID>,
     #[serde(skip_serializing_if = "Option::is_none")]
     children: Option<Children>,
 }
@@ -170,7 +192,7 @@ struct Card<'a> {
 
 #[derive(Debug, Default, Serialize)]
 pub struct Projection<'a> {
-    fold: BTreeMap<String, Fold>,
+    fold: BTreeMap<String, Fold<'a>>,
     rows: Vec<Row>,
     cards: Vec<Card<'a>>,
 }
@@ -271,32 +293,44 @@ fn parents(rows: &[Record<Session>], index: &Index<'_>) -> Vec<Option<(usize, Op
     edges
 }
 
-fn fold(rows: &[Record<Session>], index: &Index<'_>) -> Vec<Fold> {
+fn fold<'a>(rows: &'a [Record<Session>], index: &Index<'_>) -> Vec<Fold<'a>> {
     // Traverse *down* from roots. A cycle and all rows leading into it are unreachable, so none
-    // of them get a placement or rollup. No recursion or repeated ancestry walks on a long chain.
-    let mut below = vec![Vec::new(); rows.len()];
+    // of them get a placement or rollup. Each row has at most one parent: reuse that edge's
+    // slot for the next sibling. Traversal order is immaterial; emission still uses row order.
+    let mut below = vec![None; rows.len()];
     let mut stack = Vec::new();
-    for (i, edge) in parents(rows, index).into_iter().enumerate() {
-        if let Some((parent, kind)) = edge {
-            below[parent].push((i, kind));
+    let mut siblings = parents(rows, index);
+    for (i, edge) in siblings.iter_mut().enumerate() {
+        if let Some((parent, kind)) = *edge {
+            *edge = below[parent].replace((i, kind));
         } else {
             stack.push((i, i, None::<&SessionID>));
         }
     }
     let mut folds: Vec<_> = rows.iter().map(|_| Fold::default()).collect();
     while let Some((node, root, side)) = stack.pop() {
-        for &(i, kind) in &below[node] {
+        let mut next = below[node];
+        while let Some((i, kind)) = next {
+            next = siblings[i];
             folds[root].children.get_or_insert_default().count(kind, rows[i].state);
             let is_side = kind == Some(FoldedAs::Side);
             folds[i].placement = Placement {
-                folded_under: Some(rows[root].key.session_id.clone()),
+                folded_under: Some(&rows[root].key.session_id),
                 folded_as: kind,
-                folded_side: if is_side { None } else { side.cloned() },
+                folded_side: if is_side { None } else { side },
             };
             stack.push((i, root, if is_side { Some(&rows[i].key.session_id) } else { side }));
         }
     }
     folds
+}
+
+fn route(machine: &MachineID, session: &SessionID) -> String {
+    let mut key = String::with_capacity(machine.as_str().len() + 1 + session.as_str().len());
+    key.push_str(machine.as_str());
+    key.push('/');
+    key.push_str(session.as_str());
+    key
 }
 
 /// A page uses its existing rollup and publishes no fold delta. Both lists retain input order.
@@ -313,42 +347,47 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
         sessions
             .iter()
             .map(|s| Fold {
-                placement: s.placement.clone(),
+                placement: s.placement.borrowed(),
                 children: s.children.as_deref().copied(),
             })
             .collect()
     } else {
         fold(sessions, &index)
     };
-    let mut out = Projection::default();
-    let mut ids = HashSet::new();
+    let mut out = Projection {
+        cards: Vec::with_capacity(snapshot.interactions.len()),
+        ..Projection::default()
+    };
+    let mut ids = HashSet::with_capacity(snapshot.interactions.len());
     for ix in &snapshot.interactions {
         if !ix.key.valid() || ix.id.as_str().trim().is_empty() || !ids.insert(&ix.id) {
             return Err("invalid or duplicate interaction");
         }
         let SessionKey { machine_id, session_id } = &ix.key;
         let placement = if snapshot.paged && present(&ix.placement.folded_under).is_some() {
-            Some(&ix.placement)
+            ix.placement.borrowed()
         } else {
-            index.get(&(machine_id, session_id)).map(|&i| &folds[i].placement)
+            index
+                .get(&(machine_id, session_id))
+                .map(|&i| folds[i].placement)
+                .unwrap_or_default()
         };
-        let home = placement.and_then(|p| present(&p.folded_under)).unwrap_or(session_id);
-        let chat = placement.and_then(|p| present(&p.folded_side)).unwrap_or_else(|| {
-            if placement.is_some_and(|p| p.folded_as == Some(FoldedAs::Side)) {
+        let home = placement.folded_under.unwrap_or(session_id);
+        let chat = placement
+            .folded_side
+            .unwrap_or(if placement.folded_as == Some(FoldedAs::Side) {
                 session_id
             } else {
                 home
-            }
-        });
+            });
         out.cards.push(Card {
             id: &ix.id,
-            home: format!("{machine_id}/{home}"),
-            chat: format!("{machine_id}/{chat}"),
+            home: route(machine_id, home),
+            chat: route(machine_id, chat),
         });
     }
     for (s, f) in sessions.iter().zip(folds) {
-        let id = format!("{}/{}", s.key.machine_id, s.key.session_id);
-        let under = present(&f.placement.folded_under);
+        let under = f.placement.folded_under;
         // A page may carry an old placement after its parent left the list. Only hide a row
         // behind a parent we still hold; the card's destination is a separate wire fact.
         let folded = under.is_some_and(|parent| {
@@ -360,10 +399,13 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
         // Modern roots lists keep a subagent's pending card reachable, never a second root row.
         if s.listed() && !s.subagent() && !folded {
             let state = f.children.map_or(s.state, |c| c.state(s.state, s.awaits_reply));
-            out.rows.push(Row { id: id.clone(), state });
+            out.rows.push(Row {
+                id: route(&s.key.machine_id, &s.key.session_id),
+                state,
+            });
         }
         if !snapshot.paged && (under.is_some() || f.children.is_some()) {
-            out.fold.insert(id, f);
+            out.fold.insert(route(&s.key.machine_id, &s.key.session_id), f);
         }
     }
     Ok(out)

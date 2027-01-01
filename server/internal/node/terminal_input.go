@@ -16,7 +16,7 @@ import (
 var noticeSettle = time.Second
 
 func (n *Node) paneIO() termflow.PaneIO {
-	view := terminalEditPort{n}
+	view := terminalPaneHost{n}
 	return termflow.NewPaneIO(n.hosts, view)
 }
 

@@ -55,6 +55,9 @@ func (h externalDispatch) LoadTodos(ctx context.Context) error { return h.ensure
 func (h externalDispatch) Watches(ctx context.Context, now time.Time, work w.ExternalInboxWork, watches []w.ExternalWatch) error {
 	return h.deliverExternalWatches(ctx, h.store, now, work, watches)
 }
+func (h externalDispatch) WatchesBatch(ctx context.Context, now time.Time, watch w.ExternalWatch, batch []w.ExternalInboxWork) error {
+	return h.deliverExternalWatchBatch(ctx, h.store, now, watch, batch)
+}
 func (h externalDispatch) Triage(ctx context.Context, input externalTriageInput) ([]externalVerdict, error) {
 	if triage := h.inbox.externalTriage; triage != nil {
 		return triage(ctx, input)

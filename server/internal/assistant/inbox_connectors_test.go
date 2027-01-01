@@ -69,9 +69,9 @@ func TestInboxGitHubLegacyLastAliasesWithoutActivity(t *testing.T) {
 		it.ReplyClassifiedOf = record.ReplyPolicyContentVersion(it)
 		it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Text: "Thanks for the review",
 			SourceOf: record.SuggestionReplyTarget(it), ReplyClassifiedOf: it.ReplyClassifiedOf, ReplyPolicy: record.CloneReplyPolicySnapshot(it.ReplyPolicy)}
-		it.Handoffs = []InboxHandoff{{MachineID: "box", SessionID: "sec00001", SourceOf: it.Suggestion.SourceOf}}
+		it.Handoffs = []assistantwire.InboxHandoff{{MachineID: "box", SessionID: "sec00001", SourceOf: it.Suggestion.SourceOf}}
 		it.SuggestionAttempts = []*record.InboxSuggestionAttempt{
-			{Version: 1, Status: suggestionFailed, Retryable: true, ClientID: recoveryFirstID, Proposal: record.CopySuggestion(it.Suggestion),
+			{Version: 1, Status: record.SuggestionFailed, Retryable: true, ClientID: recoveryFirstID, Proposal: record.CopySuggestion(it.Suggestion),
 				Target: it.Suggestion.SourceOf, ContentVersion: it.ReplyClassifiedOf, Category: it.ReplyPolicy.Category,
 				Route: it.ReplyPolicy.Route, PolicyRevision: it.ReplyPolicy.PolicyRevision, Reviewed: true},
 		}
@@ -330,7 +330,7 @@ func TestInboxGitHubLegacyLastRollbackKeepsConcurrentReply(t *testing.T) {
 	}, move, other)
 	b.Hold()
 	defer b.Release()
-	if it.DoneAt == nil || it.DoneBy != "replied" || it.LastAlias != move.Last || !slices.Contains(chainKinds(it), ChainSent) {
+	if it.DoneAt == nil || it.DoneBy != "replied" || it.LastAlias != move.Last || !slices.Contains(chainKinds(it), record.ChainSent) {
 		t.Fatalf("collection rollback undid the saved reply: %+v", it)
 	}
 	if b.Has(source.ItemID("github", other.Thread, other.Last)) {

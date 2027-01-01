@@ -36,16 +36,16 @@ func (s *Service) terminalReclaimAllowed(ctx context.Context, machine string, q 
 		return false
 	}
 	ids := idleclose.CandidateIDs(sessionID, row, listed, row, listed)
-	if s.sessionHasPendingInteraction(machine, ids) || s.sessionHasOpenResponsibleTodo(machine, ids) {
+	if s.idleArchives().HasPendingInteraction(machine, ids) || s.idleArchives().HasOpenResponsibleTodo(machine, ids) {
 		return false
 	}
-	links := s.sessionLinks()
+	links := s.archiveSessionLinks()
 	for _, id := range ids {
 		open, _, _, doneAt := links.Link(machine, id)
 		if open || !doneAt.IsZero() && now.Unix()-doneAt.Unix() < q.GraceSeconds {
 			return false
 		}
-		archived, _, err := s.archivedRow(ctx, machine, id)
+		archived, _, err := s.archives().Lookup(ctx, machine, id)
 		if err != nil || archived.ArchiveChangedAt != nil && now.Unix()-archived.ArchiveChangedAt.Unix() < q.GraceSeconds {
 			return false
 		}

@@ -121,6 +121,9 @@ nonisolated enum AssistantEntries {
         /// To-do IDs with no Agent up whose dispatch is still in flight (#7552). Their status and open rank stay notStarted.
         var starting: Set<String> = []
         var placementWaits: [String: String] = [:]
+        /// Row ids listed in a tray but counted nowhere on owner-attention surfaces (U8-LISTED-NOT-COUNTED): a quiet
+        /// task's row, a dock-owned cardless pipeline, or a row outside this conversation's owner scope on Main.
+        var listedNotCounted: Set<String> = []
     }
 
     /// A task's status, failed too when only its plan says the start failed (a hub from before #1077): the web's
@@ -468,6 +471,107 @@ nonisolated enum AssistantEntries {
         // failed starts whose work is covered by a related active or finished to-do: closed, as the To-dos page has them (#3713, #21809)
         let superseded = superseded ?? TodoTriageLogic.supersededFailedStarts(todos, now: now, views: views)
         let activeSubtasks = TodosLogic.activeSubtaskStatuses(in: todos, lookup: lookup, views: views)
+        let conversationScope = conversation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mainScope = (main ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        func trimmed(_ value: String?) -> String { (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        func isClosedTodo(_ todo: TodoItem) -> Bool {
+            todo.effectiveDoneAt != nil || todo.isCancelled || superseded.contains(todo.id) || todo.isSuperseded(view: views[todo.id])
+        }
+        func isParkedTodo(_ todo: TodoItem) -> Bool {
+            todo.supervision?.state == "parked" || views[todo.id]?.section == .waiting
+        }
+        func deliveryOwner(_ todo: TodoItem) -> Bool {
+            !superseded.contains(todo.id) && !todo.isSuperseded(view: views[todo.id]) && todo.effectiveDoneAt == nil
+                && todo.delivery?.waitsForOwner == true
+        }
+        func quietOwnerRequestSupervisor(_ todo: TodoItem) -> String? {
+            guard todo.quiet, !todo.isDone, !todo.isCancelled, !isClosedTodo(todo) else { return nil }
+            let outcome = todo.openAsk?.outcome ?? ""
+            if deliveryOwner(todo) || todo.reviewState == .needsUser || outcome == "decide" || outcome == "cannot" {
+                let supervisor = trimmed(todo.supervision?.supervisor)
+                return supervisor.isEmpty ? nil : supervisor
+            }
+            return nil
+        }
+        /// Main gathers requests across Assistant unless Main itself handed the task to another supervisor.
+        func ownerRequestElsewhere(_ todo: TodoItem) -> Bool {
+            guard let supervisor = quietOwnerRequestSupervisor(todo) else { return false }
+            return supervisor != conversationScope && (!isMain || trimmed(todo.origin) == conversationScope)
+        }
+        func liveAgentQuestion(_ todo: TodoItem) -> Bool {
+            todo.activeAgents.contains { agent in
+                let key = pair(agent.machineID, agent.sessionID)
+                return home[key] == todo.id && (asksOf[key] ?? []).contains { $0.delegating != true }
+            }
+        }
+        func pipelineOwnerAction(_ todo: TodoItem) -> Bool {
+            RolePipelineDockLogic.needsOwner(todo, deferredDecision: decisionHidden(todo),
+                                             canWait: views[todo.id]?.section == .canWait || views[todo.id]?.canWait == true,
+                                             view: views[todo.id])
+        }
+        func todoHasOpenDecision(_ todo: TodoItem) -> Bool {
+            if todo.isDone || todo.isCancelled || isParkedTodo(todo) { return false }
+            if decisionHidden(todo) || heldForBriefing(todo, view: views[todo.id]) { return false }
+            let blocked = superseded.contains(todo.id) || todo.isSuperseded(view: views[todo.id])
+            let review = todo.reviewState
+            if review == .userCheck { return userCheckEscalates(todo) || (!blocked && pipelineOwnerAction(todo)) }
+            return openAsk(todo) != nil || review == .needsUser || (!blocked && pipelineOwnerAction(todo))
+        }
+        /// An open, un-suppressed task that waits on the owner (U8-PARENT-CHILD-ONCE carrier eligibility).
+        func ownerWaitEligible(_ todo: TodoItem) -> Bool {
+            if isClosedTodo(todo) || todo.isCancelled || todo.failedStartSuperseded == true { return false }
+            if deliveryOwner(todo) { return true }
+            if isParkedTodo(todo) { return false }
+            if decisionHidden(todo) || heldForBriefing(todo, view: views[todo.id]) { return false }
+            if todoHasOpenDecision(todo) || liveAgentQuestion(todo) { return true }
+            if isCalmUserCheck(todo) { return false }
+            return views[todo.id]?.section == .needsYou
+        }
+        /// One owner-attention home per task (U8-SCOPE-DISJOINT): a quiet task's owner request follows its supervisor;
+        /// a home-less task belongs to Main; every other task counts only on its scope home.
+        func scopeAllows(_ todo: TodoItem, scope: String, mainIs: Bool) -> Bool {
+            let homeScope = RolePipelineDockLogic.scopeHome(todo)
+            if todo.quiet, let supervisor = quietOwnerRequestSupervisor(todo) {
+                let origin = trimmed(todo.origin)
+                if origin == scope || supervisor == scope || homeScope == scope || (mainIs && homeScope.isEmpty) { return true }
+            }
+            if homeScope.isEmpty { return mainIs || mainScope.isEmpty || scope == mainScope }
+            return homeScope == scope
+        }
+        func parentCanCarry(_ parent: TodoItem) -> Bool {
+            if isClosedTodo(parent) || parent.isCancelled || isParkedTodo(parent) { return false }
+            if ownerRequestElsewhere(parent) { return false }
+            if parent.quiet && !deliveryOwner(parent) { return false }
+            if !ownerWaitEligible(parent) { return false }
+            if RolePipelineDockLogic.dockOwnsCount(parent, liveAsk: liveAgentQuestion(parent), view: views[parent.id],
+                                                  decisionHidden: decisionHidden(parent)) { return false }
+            let validHere = at[parent.id] != nil && scopeAllows(parent, scope: conversationScope, mainIs: isMain)
+            let validMain = !isMain && !mainScope.isEmpty && scopeAllows(parent, scope: mainScope, mainIs: true)
+            return validHere || validMain
+        }
+        /// The highest visible open waiting parent that carries `step`'s action, if any (U8-PARENT-CHILD-ONCE). A
+        /// parked, quiet, suppressed, dock-owned or out-of-scope parent carries nothing, so the child surfaces alone.
+        func visibleWaitingParentID(_ step: TodoItem) -> String? {
+            let parentID = trimmed(step.partOf)
+            if parentID.isEmpty || parentID == step.id || step.id.hasPrefix("todo_od_") { return nil }
+            if isClosedTodo(step) || step.isCancelled { return nil }
+            if !ownerWaitEligible(step) { return nil }
+            var seen: Set<String> = [step.id]
+            var root: String?
+            var id = parentID
+            while !id.isEmpty, seen.insert(id).inserted {
+                guard let parent = byID[id] else { break }
+                if parent.isDone || isClosedTodo(parent) { break }
+                if parentCanCarry(parent) { root = id }
+                if id.hasPrefix("todo_od_") { break }
+                let next = trimmed(parent.partOf)
+                if next == id { break }
+                id = next
+            }
+            return root
+        }
+
+        var listedNotCounted = Set<String>()
         for todo in todos {
             guard let when = at[todo.id] else { continue }
             let isSuperseded = superseded.contains(todo.id) || todo.isSuperseded(view: views[todo.id])
@@ -492,6 +596,15 @@ nonisolated enum AssistantEntries {
             let held = supervised && !routed.isEmpty && asks.isEmpty
             let row = Row.task(id: todo.id, status: status, agents: active.count)
             let listed = { folded.formUnion(active.map { pair($0.machineID, $0.sessionID) }) }
+            let liveAsk = !asks.isEmpty || liveAgentQuestion(todo)
+            let pipelineNeedsOwner = pipelineOwnerAction(todo)
+            let dockOwned = pipelineNeedsOwner && RolePipelineDockLogic.dockOwnsCount(
+                todo, liveAsk: liveAsk, view: views[todo.id], decisionHidden: decisionHidden(todo))
+            let pipelineActive = RolePipelineDockLogic.trayActive(todo, view: views[todo.id], decisionHidden: decisionHidden(todo))
+            let pipelineTray = dockOwned || pipelineActive
+            // U8-PARENT-CHILD-ONCE: a step whose action a visible waiting parent carries is listed and counted nowhere
+            // of its own; the parent counts once.
+            if visibleWaitingParentID(todo) != nil { listed(); continue }
             let triage = TodoTriageLogic.triage(todo, lookup: lookup, now: now, restoredAt: restored[todo.id],
                                                 superseded: isSuperseded, view: views[todo.id])
             let bucket = TodoTriageLogic.bucket(todo, triage)
@@ -513,21 +626,49 @@ nonisolated enum AssistantEntries {
                 continue
             }
             if briefingHeld, status != .working, status != .waiting { listed(); continue }
+            // A supervised failed start or interruption is its supervisor's to retry or hand back, never an owner wait
+            // (U8-P1-3: a supervised interruption does not count in the Needs You decision path).
+            let supervisedInterrupted = status == .interrupted && supervised
+            let supervisedInterruptionWithoutAsk = supervisedInterrupted && openAsk(todo) == nil
             let legacyWaits = briefingHeld ? false : status == .failed ? bucket == .open && !supervised
                 : !isSuperseded && todo.effectiveDoneAt == nil && (status == .needsYou || status == .interrupted) && !held
-            let legacyDecision = !briefingHeld && !isSuperseded && awaitsDecision(todo, now: now, view: views[todo.id])
+                    && !supervisedInterrupted
+            let legacyDecision = !briefingHeld && !isSuperseded && !supervisedInterruptionWithoutAsk
+                && awaitsDecision(todo, now: now, view: views[todo.id])
             let userCheck = isCalmUserCheck(todo)
             let waits = !directAttention && legacyWaits
-            let decision = briefingHeld ? false : directAttention ? (status != .failed && !isSuperseded && directUserDecision(todo)) : legacyDecision
-            let deliveryApproval = (!directAttention || status != .failed) && legacyDelivery
-            if !asks.isEmpty, !directAttention || status != .failed { asking.append((row, asks.map { $0.createdAt ?? .distantPast }.min())); listed() }
-            else if legacyWaits || legacyDecision || legacyDelivery {
+            let decision = briefingHeld ? false : directAttention
+                ? (status != .failed && !isSuperseded && !supervisedInterruptionWithoutAsk && directUserDecision(todo))
+                : legacyDecision
+            let deliveryApproval = (!directAttention || status != .failed) && legacyDelivery && !ownerRequestElsewhere(todo)
+            let inScope = scopeAllows(todo, scope: conversationScope, mainIs: isMain)
+            // Main keeps out-of-scope rows as uncounted entries; direction trays exclude other scopes strictly
+            // (U8-SCOPE-DISJOINT).
+            let outOfScopeMain = isMain && !inScope
+            let candidateNeeds = (!asks.isEmpty && (!directAttention || status != .failed)) || waits || decision
+                || deliveryApproval || pipelineTray
+            if (candidateNeeds || userCheck) && !inScope && !isMain { listed(); continue }
+            // U8-LISTED-NOT-COUNTED: quiet tasks, dock-owned cardless pipelines and Main's out-of-scope rows are listed
+            // with a zero owner-attention count.
+            let rowUncounted = (todo.quiet && !deliveryApproval) || dockOwned || outOfScopeMain
+            if !asks.isEmpty, !directAttention || status != .failed {
+                asking.append((row, asks.map { $0.createdAt ?? .distantPast }.min()))
+                if rowUncounted { listedNotCounted.insert(row.id) }
+                listed()
+            } else if pipelineTray {
+                // U8-PIPELINE-ONCE: a scope-homed cardless pipeline counts once on its owning surface; when the dock
+                // owns it (no scope home), the tray row is listed but uncounted and the dock counts it once.
+                deciding.append((row, rank(todo, status), when))
+                if rowUncounted { listedNotCounted.insert(row.id) }
+                listed()
+            } else if legacyWaits || legacyDecision || legacyDelivery {
                 if waits || decision || deliveryApproval {
                     // Delivery acceptance is its own gate. A dismissed direct decision leaves; a live direct question stays.
                     let hidden = directAttention ? decisionHidden(todo) : (status != .needsYou && decision && decisionHidden(todo))
                     if deliveryApproval || !hidden {
                         let needsStatus: Status = deliveryApproval && status != .interrupted ? .needsYou : status
                         deciding.append((.task(id: todo.id, status: needsStatus, agents: active.count), rank(todo, status), when))
+                        if rowUncounted { listedNotCounted.insert(row.id) }
                     }
                 }
                 listed()
@@ -598,7 +739,7 @@ nonisolated enum AssistantEntries {
                       finishedScope: finishedScope,
                       // newest finished first; the same moment by id, so every client lists them in one order (the web's)
                       finished: finished.sorted { a, b in a.at != b.at ? a.at > b.at : a.row.id < b.row.id },
-                      starting: starting, placementWaits: placementWaits)
+                      starting: starting, placementWaits: placementWaits, listedNotCounted: listedNotCounted)
     }
 }
 
@@ -650,6 +791,8 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
     /// Needs You's rows grouped by supervising conversation (`grouped`); empty when the tray is one list, as it always
     /// was. Grouping never changes the rows or the count.
     var needsYouGroups: [NeedsYouGroup] = []
+    /// Row ids listed in a tray but counted nowhere on owner-attention surfaces (U8-LISTED-NOT-COUNTED).
+    var listedNotCounted: Set<String> = []
     /// The progress summary the hub pins in this conversation (#25535): the Summary entry's card; nil without one.
     var summary: ExtensionAssistantView?
     /// In Progress rows folded into their parent's row (`foldRunning`): still counted.
@@ -673,6 +816,7 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
         shelved = entries.shelved
         finished = entries.finished
         finishedScope = entries.finishedScope
+        listedNotCounted = entries.listedNotCounted
     }
 
     func rows(_ tray: ActionTray) -> [Row] {
@@ -693,6 +837,7 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
         case .summary: SummaryCard.count(summary)
         case .running: running.count + runningFolded
         case .finished: finishedScope == .conversation ? finished.count : finished.filter(\.fresh).count
+        case .needsYou: needsYou.filter { !listedNotCounted.contains($0.id) }.count
         default: rows(tray).count
         }
     }

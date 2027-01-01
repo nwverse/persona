@@ -66,9 +66,11 @@ var HubOwn = []string{"cmd/persona-hub", "internal/hub", "internal/hubcli", "int
 // route, process or model call; the hub links internal/extension, which validates the manifest's schedules with it.
 // sessionhost is the stdlib-only, IO-free persona.handover/v2 contract package linked by internal/proto for
 // NodeInfo.Handover; it pulls in no manager business package.
+// browsercookieswire is the stdlib-only cookie and storage-state wire record contract linked by internal/proto and
+// internal/browsercookies; it pulls in no manager business package.
 // nodegraphwire is the stdlib-only contract of the L0 Node & Connection graph (its types, sentinel errors and the
-// well-formedness checks every store runs): the shared database's NodeGraphStore uses it, and the graph kernel
-// (internal/nodegraph, application) stays out of the hub.
+// well-formedness checks every store runs); the graph kernel (internal/nodegraph) and its Postgres store
+// (internal/nodegraph/pgstore) stay out of the hub.
 // bgjobwire is the contract for read-only background job observations and supervision records (importing sdk/go/wire and
 // internal/wireids), shared by internal/db (which persona-hub links) and the manager.
 // extension/negotiation is the stdlib-only wire capability negotiation contract linked via internal/extension.
@@ -80,6 +82,7 @@ var HubOwn = []string{"cmd/persona-hub", "internal/hub", "internal/hubcli", "int
 // causaltrace is the stdlib-only bounded causal tracing, sanitized slog adapter, and atomic bus counter leaf library shared across hub, manager, and node.
 // timelinewire is the source-neutral timeline display metadata contract shared by manager projections and the hub's session-cache transport.
 // db/todohistory handles history storage inside shared database transactions. It imports only the standard library and pgx.
+// db/workspace holds the database's workspace reservation and segment helpers, importing pgx, uuid and internal/proto.
 // db/settingmap is internal/db's shared setting-map SQL helper (#35891).
 // osproc/sandboxinit holds the existing launcher shared through extension/sandbox.
 // On Linux its only local dependency is acceptloop. Other systems use osproc for platform-specific operations.
@@ -91,8 +94,8 @@ var HubOwn = []string{"cmd/persona-hub", "internal/hub", "internal/hubcli", "int
 // permissionmodel/modelwire is the stdlib-only 3+1 permission policy wire contract: assistantwire,
 // which the hub links, projects its types on the assistant view, and the manager uses the same types.
 var Shared = []string{"internal/acceptloop", "internal/agentdesc", "internal/agentviewwire", "internal/aiwire", "internal/apierr", "internal/approval", "internal/assistantwire",
-	"internal/bgjobwire", "internal/breakerreg", "internal/browsersite", "internal/bus", "internal/buswire", "internal/capabilitywire", "internal/captureswire", "internal/causaltrace", "internal/changelogwire", "internal/channel", "internal/clitext", "internal/compat", "internal/connectorwire", "internal/conversationlog",
-	"internal/conversationlog/logread", "internal/conversationlog/logwire", "internal/cronrule", "internal/db", "internal/db/settingmap", "internal/db/todohistory",
+	"internal/bgjobwire", "internal/breakerreg", "internal/browsercookieswire", "internal/browsersite", "internal/bus", "internal/buswire", "internal/capabilitywire", "internal/captureswire", "internal/causaltrace", "internal/changelogwire", "internal/channel", "internal/clitext", "internal/compat", "internal/connectorwire", "internal/conversationlog",
+	"internal/conversationlog/logread", "internal/conversationlog/logwire", "internal/cronrule", "internal/db", "internal/db/settingmap", "internal/db/todohistory", "internal/db/workspace",
 	"internal/devicewire", "internal/dialogwire", "internal/errreport", "internal/extension/negotiation", "internal/extwire", "internal/hubclient", "internal/i18n",
 	"internal/identity", "internal/kbwire", "internal/larkmeetingwire", "internal/larksyncwire", "internal/lazyre", "internal/link", "internal/linkwire", "internal/mailwire", "internal/managerconf", "internal/meetingwire", "internal/memguard", "internal/memtrim", "internal/modapi", "internal/modelretry", "internal/modelretry/httpstatus", "internal/netaddr",
 	"internal/netproxy", "internal/nodegraphwire", "internal/nodeproto", "internal/operations/backup", "internal/osproc", "internal/osproc/sandboxinit", "internal/permissionmodel/modelwire", "internal/pgdocker", "internal/preview", "internal/procinfo", "internal/procs", "internal/prompts",

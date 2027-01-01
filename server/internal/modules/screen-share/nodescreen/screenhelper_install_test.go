@@ -708,8 +708,7 @@ func TestInstallHelperResetsThePreflightCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, _ := res.(map[string]any)
-	if got["version"] != "0.1.0" || got["sha256"] != src.BinarySHA256 {
+	if res == nil || res.Version() != "0.1.0" || res.SHA256() != src.BinarySHA256 {
 		t.Fatalf("result = %+v", res)
 	}
 	if !streamPreflightIsReset() {
