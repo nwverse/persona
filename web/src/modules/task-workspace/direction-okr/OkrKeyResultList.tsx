@@ -22,7 +22,7 @@ export interface OkrKeyResultListProps {
   onSelectTask?: (id: string, manager?: string) => void;
 }
 
-function statusLabel(status: OkrKRStatus): string {
+export function okrKRStatusLabel(status: OkrKRStatus): string {
   switch (status) {
     case "met":
       return t("task-workspace.okr_kr_status_met");
@@ -35,7 +35,7 @@ function statusLabel(status: OkrKRStatus): string {
   }
 }
 
-function statusTone(status: OkrKRStatus): "green" | "accent" | "danger" | "muted" {
+export function okrKRStatusTone(status: OkrKRStatus): "green" | "accent" | "danger" | "muted" {
   switch (status) {
     case "met":
       return "green";
@@ -78,8 +78,8 @@ function KeyResultRow({
         className="flex w-full min-w-0 items-center gap-2 text-left"
       >
         {result.status && (
-          <span className="tw-okr-pill shrink-0" data-tone={statusTone(result.status)}>
-            {statusLabel(result.status)}
+          <span className="tw-okr-pill shrink-0" data-tone={okrKRStatusTone(result.status)}>
+            {okrKRStatusLabel(result.status)}
           </span>
         )}
         {result.scale && (
