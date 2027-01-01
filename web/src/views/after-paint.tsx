@@ -16,14 +16,11 @@ import type * as Divider from "./chat/EngineSwitchDivider";
 import type * as Forward from "./chat/ForwardCard";
 import type * as ModelDivider from "./chat/ModelChangeDivider";
 import type * as Notice from "./chat/ItemsLoadErrorNotice";
-import type * as Outbox from "./chat/OutboxBubbles";
 import type * as QuoteMod from "./chat/Quote";
 import type * as ReplyModelMod from "./chat/ReplyModel";
 import type * as SentMod from "./assistant/Sent";
 import type * as SideReq from "./chat/SideRequestLabel";
 import type * as Peer from "./chat/PeerMessages";
-import { splitQuotes } from "../lib/drafts";
-import { parseUserText } from "../lib/turns";
 import { ENGINE_DIVIDER_HEIGHT, MODEL_DIVIDER_HEIGHT } from "./chat/virtual/estimate";
 import type * as NavHistory from "./NavHistoryMenu";
 
@@ -80,7 +77,6 @@ const loadForward = () => import("./chat/ForwardCard");
 const LazyForwardBars = lazy<ComponentProps<typeof Forward.ForwardBars>>(() => import("./chat/ForwardCard").then((m) => m.ForwardBars));
 const LazyForwardBlock = lazyPage<ComponentProps<typeof Forward.ForwardBlock>>(() => loadForward().then((m) => m.ForwardBlock));
 const LazyForwardCards = lazyPage<ComponentProps<typeof Forward.ForwardCards>>(() => loadForward().then((m) => m.ForwardCards));
-const LazyOutboxBubbles = lazyPage<ComponentProps<typeof Outbox.OutboxBubbles>>(() => import("./chat/OutboxBubbles").then((m) => m.OutboxBubbles));
 const LazyContextGroup = lazyPage<ComponentProps<typeof ContextGrp.ContextGroup>>(() => import("./chat/ContextGroup").then((m) => m.ContextGroup));
 const LazyQuoteStack = lazyPage<ComponentProps<typeof QuoteMod.QuoteStack>>(() => import("./chat/Quote").then((m) => m.QuoteStack));
 const LazyReplyModelLabel = lazyPage<ComponentProps<typeof ReplyModelMod.ReplyModelLabel>>(() => import("./chat/ReplyModel").then((m) => m.ReplyModelLabel));
@@ -141,32 +137,6 @@ export function ForwardCards(props: ComponentProps<typeof LazyForwardCards>) {
   return <AfterPaintBoundary><LazyForwardCards {...props} /></AfterPaintBoundary>;
 }
 
-/** Outbox send/failure bubbles (chat/OutboxBubbles.tsx), prefetched after the first paint (including under Data Saver)
- *  so failed-send controls and their 13 strings stay off the first screen; keeps a parsed placeholder bubble with
- *  `data-outbox` and the user-bubble tokens until the chunk resolves without pulling `lib/outbox` here. */
-export function OutboxBubbles(props: ComponentProps<typeof LazyOutboxBubbles>) {
-  const fallback = props.entries.length ? (
-    <>
-      {props.entries.map((entry) => {
-        const parsed = parseUserText(entry.text).text;
-        const text = splitQuotes(parsed)?.rest ?? parsed;
-        return (
-          <div key={entry.id} data-outbox={entry.id} className="flex flex-col gap-1.5">
-            <div className="flex justify-end">
-              {text ? (
-                <div className="max-w-[88%] rounded-card bg-user-bubble px-4 py-2.5 text-[length:var(--chat-body)] leading-[1.6] whitespace-pre-wrap text-ink [overflow-wrap:anywhere]">
-                  {text}
-                </div>
-              ) : null}
-            </div>
-          </div>
-        );
-      })}
-    </>
-  ) : null;
-  return <AfterPaintBoundary fallback={fallback}><LazyOutboxBubbles {...props} /></AfterPaintBoundary>;
-}
-
 /** Folded context-group row under a bubble (chat/ContextGroup.tsx), prefetched after the first paint. */
 export function ContextGroup(props: ComponentProps<typeof LazyContextGroup>) {
   return <AfterPaintBoundary><LazyContextGroup {...props} /></AfterPaintBoundary>;
@@ -224,7 +194,7 @@ const botBlocked = { preload: () => import("../lib/bot-blocked") };
  *  asks for with Data Saver on too: they are drawn when the network or the server is failing, when their own fetch
  *  would likely fail as well. And what closes the chats of a blocked bot, which is no convenience to save. */
 export function preloadAfterPaint(only?: "notice"): Promise<unknown> {
-  const parts = only === "notice" ? [LazyNotice, LazyHint, LazyOutboxBubbles, botBlocked] : [SplitDropZones, LazyNotice, LazyHint, LazyOutboxBubbles, LazyContextGroup, LazyQuoteStack, LazyReplyModelLabel, LazySentLine, LazyCompactDivider, NavHistoryMenu, LazyNavHistoryTooltip, LazyEngineSwitchDivider, LazyModelChangeDivider, LazyCardReplyNote, LazySideRequestFrame, LazyCollapsedComposerModel, LazyPeerMessage, LazyLoopTick, LazyForwardBars, LazyForwardBlock, LazyForwardCards, { preload: turnErrorHelp.load }, botBlocked];
+  const parts = only === "notice" ? [LazyNotice, LazyHint, botBlocked] : [SplitDropZones, LazyNotice, LazyHint, LazyContextGroup, LazyQuoteStack, LazyReplyModelLabel, LazySentLine, LazyCompactDivider, NavHistoryMenu, LazyNavHistoryTooltip, LazyEngineSwitchDivider, LazyModelChangeDivider, LazyCardReplyNote, LazySideRequestFrame, LazyCollapsedComposerModel, LazyPeerMessage, LazyLoopTick, LazyForwardBars, LazyForwardBlock, LazyForwardCards, { preload: turnErrorHelp.load }, botBlocked];
   const all = Promise.all(parts.map((part) => part.preload()));
   all.catch(() => window.addEventListener("online", () => void preloadAfterPaint(only).catch(() => {}), { once: true }));
   return all;

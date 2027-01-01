@@ -58,11 +58,10 @@ vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" })
 const { ChatView } = await import("../shell/chat/ChatView");
 const { QueuePanel } = await import("../shell/chat/QueuePanel");
 const { preloadQueuePanel } = await import("../shell/chat/QueueStrip");
-const { preloadAfterPaint } = await import("../after-paint");
 const { configureMessageFeedback, resetMessageFeedback } = await import("../../lib/message-send");
 const { outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, SENT_GRACE_MS } = await import("../../lib/outbox");
 const { setOutbox } = await import("../../lib/store");
-await Promise.all([preloadQueuePanel(), preloadAfterPaint("notice")]);
+await preloadQueuePanel();
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 describe("queue-handoff pure transitions", () => {
