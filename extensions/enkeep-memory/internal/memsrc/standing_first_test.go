@@ -15,10 +15,20 @@ import (
 
 func standingFirstFixture(nStanding, nNonStanding int) (*store.State, []Extra) {
 	st := &store.State{Entries: make(map[string]*entry.Entry, nStanding+nNonStanding)}
+	distinctRules := []string{
+		"Always check greenhouse thermometer readings before opening glass roof vents.",
+		"Never unload stoneware pottery kiln shelves while pyrometer reads above ninety degrees.",
+		"Always wipe brass orchard pruning shears with linseed oil after trimming cedar.",
+		"Never archive library lantern repair receipts without stamping the cabinet shelf code.",
+		"Always inspect sailboat forestay turnbuckles and cotter pins before leaving harbor.",
+	}
 	ledItems := make([]entry.ResidentLedgerItem, 0, nStanding)
 	for i := 0; i < nStanding; i++ {
 		id := fmt.Sprintf("lr-stand-%02d", i)
-		text := fmt.Sprintf("Always check greenhouse gauge %02d before opening the vents.", i)
+		text := distinctRules[i%len(distinctRules)]
+		if i >= len(distinctRules) {
+			text = fmt.Sprintf("%s (variant %02d)", text, i)
+		}
 		ledItems = append(ledItems, entry.ResidentLedgerItem{
 			ID:                 id,
 			Kind:               entry.LedgerKindRule,
