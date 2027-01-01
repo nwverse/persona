@@ -156,43 +156,39 @@ impl Item {
     // FormalReplies marks automated stretches even when the source cannot authorize folding.
     // Resolve the opening once so the two decisions see the same legacy injection and owner level.
     fn provenance(&self) -> (Result<Origin, Lock>, bool) {
-        let text = self.text().trim();
-        let body = crate::turns::leading_context_stripped(text);
-        let leading = &text[..text.len() - body.len()];
-        let mut source = self.source.as_deref();
-        let persisted;
-        if let Some(raw) = crate::turns::leading_context_body(text, text::source_attributes) {
-            let Some(meta) = crate::projection_input::message_source(raw) else {
-                return (Err(Lock::OwnerContent), false);
-            };
-            // An ordinary app or peer message may just be quoting a source block. A structured
-            // source always wins; only old unbound text rows need the persisted source fallback.
-            if source.is_none()
-                && self.kind == Kind::Text
-                && self.client_msg_id.as_deref().unwrap_or_default().is_empty()
-                && self.from.as_deref().unwrap_or_default().is_empty()
-            {
-                persisted = Source {
-                    kind: Origin::deserialize(Value::String(meta.kind)).unwrap_or(Origin::Unknown),
-                    title: meta.title,
-                    owner_quoted: Some(meta.owner_quoted),
-                    owner_subscribed: Some(meta.owner_subscribed),
-                };
-                source = Some(&persisted);
-            }
-        }
-        if source.is_some_and(|s| s.owner_quoted == Some(true) || s.owner_subscribed == Some(true)) {
+        let opening = text::opening(self.text());
+        let unbound = self.kind == Kind::Text
+            && self.client_msg_id.as_deref().unwrap_or_default().is_empty()
+            && self.from.as_deref().unwrap_or_default().is_empty();
+        let metadata = opening.source.and_then(crate::projection_input::message_source);
+        // An owner sentinel or malformed source vetoes text inference only. A quoted envelope
+        // cannot erase the hub's explicit source or injection, including a failure's display mark.
+        let pasted = opening.source.is_some() && metadata.is_none();
+        let prompt = if self.injected.is_some() || !pasted {
+            self.prompt(opening.body)
+        } else {
+            None
+        };
+        let persisted = metadata.filter(|_| unbound).map(|meta| Source {
+            kind: Origin::deserialize(Value::String(meta.kind)).unwrap_or(Origin::Unknown),
+            title: meta.title,
+            owner_quoted: Some(meta.owner_quoted),
+            owner_subscribed: Some(meta.owner_subscribed),
+        });
+        let source = self.source.as_deref().or(persisted.as_ref());
+        if source.is_some_and(|s| s.owner_quoted == Some(true) || s.owner_subscribed == Some(true))
+            || prompt == Some(Prompt::User)
+        {
             return (Err(Lock::OwnerContent), false);
         }
-        let prompt = self.prompt(body);
-        let automated =
-            prompt != Some(Prompt::User) && (prompt.is_some() || source.is_some_and(|s| s.kind != Origin::Unknown));
-        // A historical relay can carry the owner's quote only in its leading context blocks.
-        if !automated || leading.contains("kind=\"owner-request\"") {
+        let relay = opening.relay && unbound && !pasted;
+        let automated = prompt.is_some() || source.is_some_and(|s| s.kind != Origin::Unknown) || relay;
+        if !automated || opening.quoted {
             return (Err(Lock::OwnerContent), automated);
         }
         let origin = match source {
             Some(source) => source.kind,
+            None if relay && self.injected.is_none() => Origin::Conversation,
             None => match prompt {
                 Some(Prompt::Supervision) => Origin::Supervision,
                 Some(Prompt::Followup | Prompt::Continuation) => Origin::Followup,

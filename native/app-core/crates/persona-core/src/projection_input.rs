@@ -79,6 +79,62 @@ pub(super) fn message_source(body: &str) -> Option<MessageSource> {
     (!owner && !source.kind.is_empty()).then_some(source)
 }
 
+/// Match the ASCII word boundary in the hub's source and relay attribute patterns.
+pub(super) fn attribute_tails<'a>(attrs: &'a str, prefix: &'static str) -> impl Iterator<Item = &'a str> {
+    attrs.match_indices(prefix).filter_map(move |(i, _)| {
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        (i == 0 || !word(attrs.as_bytes()[i - 1])).then_some(&attrs[i + prefix.len()..])
+    })
+}
+
+/// A title alone is not provenance. Match both lines of prompts.ParseRelaySource, including
+/// identical sender and reply IDs. This parser is shared with builds without the search feature.
+pub(super) fn is_relay(attrs: &str, body: &str) -> bool {
+    // i18n-ignore: persisted protocol text from server/internal/prompts/assistant/relay.md.
+    if !attrs.contains(r#"kind="context""#)
+        || !attribute_tails(attrs, "title=\"来自对话「")
+            .any(|s| s.lines().next().is_some_and(|line| line.contains("」\"")))
+    {
+        return false;
+    }
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
+    }
+    // i18n-ignore: match only complete historical machine-generated relay envelopes.
+    let Some((product, rest)) = body
+        .strip_prefix("这条消息不是用户本人发的，是 ")
+        .and_then(|s| s.split_once(" 的另一段对话（"))
+    else {
+        return false;
+    };
+    let Some((sender, rest)) = rest.split_once("）用 ") else {
+        return false;
+    };
+    let Some((tool, rest)) = rest.split_once(" 发来的，第 ") else {
+        return false;
+    };
+    let Some((hop, rest)) = rest.split_once(" 跳（最多 ") else {
+        return false;
+    };
+    let Some((max, rest)) = rest.split_once(" 跳）。\n按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 ")
+    else {
+        return false;
+    };
+    let Some(reply) = rest.strip_suffix("；只是确认收到就不要回，免得两段对话来回发。") else {
+        return false;
+    };
+    !sender.is_empty()
+        && sender == reply
+        && !sender.contains(['（', '）', '；', ' ', '\t', '\n', '\r', '\x0c'])
+        && tool.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && digits(hop)
+        && digits(max)
+        && crate::compat::relay_products().iter().any(|p| p == product)
+}
+
 /// Like the hub, require a canonical, single-line JSON record. Extra keys, duplicate keys,
 /// whitespace, raw XML characters, wrong key order and missing fields all stay ordinary prose.
 pub(super) fn canonical_marker<T: serde::de::DeserializeOwned + Serialize>(head: &str, tag: &str) -> Option<T> {

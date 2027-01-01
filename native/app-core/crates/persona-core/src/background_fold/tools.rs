@@ -1,7 +1,7 @@
 //! Tool evidence belongs to a matched call, never to arbitrary JSON in a command's output.
 
 use super::{Evidence, Item, Lock, Value};
-use crate::projection_input::Record;
+use crate::projection_input::embedded_fields;
 use crate::state::utc_timestamp;
 use serde::Deserialize;
 
@@ -146,7 +146,7 @@ impl<'a> Call<'a> {
         let body = receipt_body(result.text());
         match self.name {
             "supervision_finish" | "interaction_answer" => {
-                let Ok(receipt) = serde_json::from_str::<Record<Finish>>(body) else {
+                let Some(receipt) = Finish::read(body) else {
                     return;
                 };
                 if receipt.visibility == "user" && (!failed || self.name == "supervision_finish") {
@@ -209,13 +209,36 @@ impl<'a> Call<'a> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default)]
 struct Finish {
     visibility: String,
-    #[serde(default)]
     noop: bool,
-    #[serde(default)]
     downgraded: bool,
+}
+
+impl Finish {
+    fn read(body: &str) -> Option<Self> {
+        // The hub can acknowledge a no-op without emitting visibility. Missing and null
+        // fields leave Go's zero values intact; a conflicting duplicate cannot prove silence.
+        let mut receipt = Self::default();
+        let mut seen = std::collections::BTreeSet::new();
+        embedded_fields(body, |key, value| {
+            if matches!(key, "visibility" | "noop" | "downgraded") && !seen.insert(key.to_owned()) {
+                receipt.noop = true;
+            }
+            if value.is_null() {
+                return Some(());
+            }
+            match key {
+                "visibility" => receipt.visibility = value.as_str()?.to_owned(),
+                "noop" => receipt.noop |= value.as_bool()?,
+                "downgraded" => receipt.downgraded |= value.as_bool()?,
+                _ => (),
+            }
+            Some(())
+        })?;
+        Some(receipt)
+    }
 }
 
 // Runtime timestamps wrap the receipt. Do not treat an embedded JSON example as a receipt.
@@ -297,7 +320,7 @@ fn no_error(receipt: &Value) -> bool {
 }
 
 fn quiet_receipt(body: &str) -> bool {
-    strict_object(body).is_some_and(|r| {
+    strict_object(body.trim()).is_some_and(|r| {
         r["quiet"] == true
             && no_error(&r)
             && r.get("ok").is_none_or(|ok| ok == true)
@@ -312,7 +335,7 @@ fn quiet_receipt(body: &str) -> bool {
 // just the phrase: an appended owner request must never count as an internal escalation.
 fn internal_escalation(body: &str) -> bool {
     if body.trim_start().starts_with('{') {
-        return strict_object(body).is_some_and(|r| {
+        return strict_object(body.trim()).is_some_and(|r| {
             r["background"] == true
                 && r.as_object().is_some_and(|fields| {
                     fields

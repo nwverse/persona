@@ -306,6 +306,8 @@ state enters the call. The [shared cases](../../spec/fixtures/background-fold/RE
 runs, conversation relays and supervision. It does not split pages, classify feed cards or replace the hub's
 live verdict. A legacy opening without `injected` can carry a user-level supervision digest, a resume after a
 usage limit or a wake in its text. These stay visible. Quoting a marker alone does not establish provenance.
+A pasted owner envelope stops inference from text, not an explicit hub source. An old relay must include
+matching sender and reply IDs; only an adjacent owner quote with a message ID protects that relay.
 Unknown origins and incomplete calls stay visible; invalid identities, mixed rounds and ambiguous tool pairings
 reject the request rather than borrowing another call's result.
 

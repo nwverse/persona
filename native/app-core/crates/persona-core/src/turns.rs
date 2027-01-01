@@ -174,29 +174,26 @@ pub(crate) fn find_balanced_context_end(text: &str) -> Option<(usize, usize)> {
     best_close
 }
 
-pub(crate) fn leading_context_body(text: &str, matches: impl Fn(&str) -> bool) -> Option<&str> {
-    let mut rest = text.trim_start();
-    while let Some((_, after_open)) = context_prefix(rest) {
-        let Some((attributes, after_attributes)) = after_open.split_once('>') else {
-            break;
-        };
-        if attributes.contains('<') || attributes.ends_with('/') {
-            break;
-        }
-        let Some((close_start, close_end)) = find_balanced_context_end(after_attributes) else {
-            break;
-        };
-        if matches(attributes) {
-            return Some(&after_attributes[..close_start]);
-        }
-        rest = after_attributes[close_end..].trim_start();
+/// One complete leading block, without searching through prose or exposing nested blocks.
+pub(crate) fn leading_context(text: &str) -> Option<(&str, &str, &str)> {
+    let (_, after_open) = context_prefix(text.trim_start())?;
+    let (attrs, contents) = after_open.split_once('>')?;
+    if attrs.contains('<') || attrs.ends_with('/') {
+        return None;
     }
-    None
+    let (start, end) = find_balanced_context_end(contents)?;
+    Some((attrs, &contents[..start], &contents[end..]))
 }
 
-pub(crate) fn protects_user(text: &str) -> bool {
-    let Some(body) = leading_context_body(text, |attrs| attrs.contains("kind=\"message-source\"")) else {
-        return false;
+pub(crate) fn protects_user(mut text: &str) -> bool {
+    let body = loop {
+        let Some((attrs, body, rest)) = leading_context(text) else {
+            return false;
+        };
+        if attrs.contains("kind=\"message-source\"") {
+            break body;
+        }
+        text = rest;
     };
     let Ok(metadata) = serde_json::from_str::<Value>(body) else {
         return true;
@@ -218,21 +215,11 @@ pub(crate) fn protects_user(text: &str) -> bool {
             .is_some_and(|kind| !kind.trim().is_empty())
 }
 
-pub(crate) fn leading_context_stripped(text: &str) -> &str {
-    let mut rest = text.trim();
-    while let Some((_, after_open)) = context_prefix(rest) {
-        let Some((attributes, after_attributes)) = after_open.split_once('>') else {
-            break;
-        };
-        if attributes.contains('<') || attributes.ends_with('/') {
-            break;
-        }
-        let Some((_, close_end)) = find_balanced_context_end(after_attributes) else {
-            break;
-        };
-        rest = after_attributes[close_end..].trim();
+pub(crate) fn leading_context_stripped(mut text: &str) -> &str {
+    while let Some((_, _, rest)) = leading_context(text) {
+        text = rest;
     }
-    rest
+    text.trim()
 }
 
 /// The supervision subset of `Injected.of`: no generic substring matching and no inference from an app/peer input.

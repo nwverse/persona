@@ -2,13 +2,48 @@
 //! line as in assistantwire.CutOff; a quotation in a progress update is not a failed answer.
 
 use super::{Item, Kind, Role};
-use crate::projection_input::title_marker;
+use crate::projection_input::{attribute_tails, is_relay, title_marker};
+use crate::turns::leading_context;
 
-// Go's sourceKindRe requires a word boundary, not a suffix such as otherkind.
-pub(super) fn source_attributes(attrs: &str) -> bool {
-    attrs
-        .match_indices(r#"kind="message-source""#)
-        .any(|(i, _)| i == 0 || !matches!(attrs.as_bytes()[i - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_'))
+pub(super) struct Opening<'a> {
+    pub body: &'a str,
+    pub source: Option<&'a str>,
+    pub relay: bool,
+    pub quoted: bool,
+}
+
+/// Only the block immediately after the first complete relay can carry the owner's own words.
+pub(super) fn opening(text: &str) -> Opening<'_> {
+    let mut opening = Opening {
+        body: text,
+        source: None,
+        relay: false,
+        quoted: false,
+    };
+    while let Some((attrs, body, rest)) = leading_context(opening.body) {
+        if opening.source.is_none() && attribute_tails(attrs, r#"kind="message-source""#).next().is_some() {
+            opening.source = Some(body);
+        }
+        if !opening.relay && is_relay(attrs, body.trim()) {
+            opening.relay = true;
+            opening.quoted = leading_context(rest).is_some_and(|(attrs, _, _)| owner_quote(attrs));
+        }
+        opening.body = rest;
+    }
+    opening.body = opening.body.trim();
+    opening
+}
+
+fn owner_quote(attrs: &str) -> bool {
+    let Some(rest) = attrs.trim_ascii().strip_prefix(r#"kind="owner-request""#) else {
+        return false;
+    };
+    rest.starts_with(|c: char| c.is_ascii_whitespace())
+        && rest
+            .trim_ascii_start()
+            .strip_prefix("message_id=\"")
+            .and_then(|s| s.strip_suffix('"'))
+            .is_some_and(|id| !id.is_empty() && !id.contains('"'))
 }
 
 /// Only the distinctions from prompts.ParseInjected needed for a settled background round.

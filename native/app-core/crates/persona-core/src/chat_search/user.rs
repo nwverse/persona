@@ -103,7 +103,7 @@ fn origin(item: &Message, raw: &str) -> Origin {
                 return if explicit { Origin::Delivery } else { Origin::Owner };
             };
             source = Some(metadata);
-        } else if is_relay(block.attrs, block.body) {
+        } else if crate::projection_input::is_relay(block.attrs, block.body) {
             relay = true;
         }
     }
@@ -276,24 +276,6 @@ impl Attributes {
         }
         attrs
     }
-}
-
-/// A matching title alone is not provenance. Check the complete persisted envelope and
-/// require the destination of the reply to match the sender (prompts.ParseRelaySource).
-fn is_relay(attrs: &str, body: &str) -> bool {
-    // i18n-ignore: protocol text from server/internal/prompts/assistant/relay.md.
-    if !attrs.contains(r#"kind="context""#) || !pattern!(r#"\btitle="来自对话「.*?」""#).is_match(attrs) {
-        return false;
-    }
-    // i18n-ignore: match both versions of the relay template, never ordinary quoted prose.
-    let relay = pattern!(&format!(
-        concat!(
-            r"^这条消息不是用户本人发的，是 (?:{}) 的另一段对话（([^\s（）]+)）用 [a-z][a-z0-9_]* 发来的，第 [0-9]+ 跳（最多 [0-9]+ 跳）。\n",
-            r"按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 ([^\s；]+)；只是确认收到就不要回，免得两段对话来回发。$"
-        ),
-        crate::compat::relay_products().join("|")
-    ));
-    relay.captures(body).is_some_and(|m| m[1] == m[2])
 }
 
 impl Attributes {
