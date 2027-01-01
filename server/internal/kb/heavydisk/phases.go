@@ -26,14 +26,17 @@ func WithPhases(ctx context.Context, admission *Session) context.Context {
 // BeginPhase takes one nonwaiting, bounded disk claim. Call end before invoking
 // observers or remote callbacks. A busy host defers publication without writing.
 func BeginPhase(ctx context.Context) (context.Context, func(), error) {
+	l, _ := ctx.Value(phaseKey{}).(*Lock)
+	if l == nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		return ctx, func() {}, nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, PhaseTimeout)
 	if err := ctx.Err(); err != nil {
 		cancel()
 		return nil, nil, err
-	}
-	l, _ := ctx.Value(phaseKey{}).(*Lock)
-	if l == nil {
-		return ctx, cancel, nil
 	}
 	s, err := l.Begin(ctx)
 	if err != nil {
