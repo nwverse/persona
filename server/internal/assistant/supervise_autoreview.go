@@ -771,6 +771,13 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 // autoReviewTurnEnded: a session on machine finished a turn; when it is a running review's reviewer, its answer ends
 // the review (and any deduplicated Singleflight followers). Called from TurnEnded, on its own.
 func (s *Service) autoReviewTurnEnded(ctx context.Context, machine, sid string) {
+	if ref, ok := s.manualReviewer(machine, sid); ok && !s.hasPendingSessionInteraction(machine, sid) {
+		reply, _, _ := s.codeReviewCoord().ReadReplyAndBudget(ctx, s.codeReviewHost(), machine, sid)
+		if err := s.reviewHost().Record(ctx, ref, supervisequeue.UpReportDone, cmp.Or(reply, "Review ended without a final report"), nil, time.Now().UTC(), false); err != nil {
+			s.logf("manual review completion: %v", err)
+		}
+		return
+	}
 	runs := s.runsOfReviewer(ctx, machine, sid)
 	if len(runs) == 0 {
 		return
@@ -948,7 +955,7 @@ func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t
 	cap, modelLed := s.maxReworkRounds(ctx), s.autonomousOrchestration(ctx)
 	text := agentdelivery.ReworkText(r.Round, cap, todobook.MaxTotalReworkRounds, r.ReworkKind, checks, note, leader)
 	reply := reworkescalation.ManualReply(leader)
-	if retry == "" {
+	if retry == "" && !v.ManualRework() {
 		action, handled, retryCtx := s.reworkEscalate(ctx, t, v, reworkescalation.LadderKind(r.ReworkKind, r.QualityDefect), text)
 		if handled {
 			if err := codereview.RoutedManual(ctx, token, edit); err != nil {
@@ -976,9 +983,14 @@ func (s *Service) autoReviewTick(ctx context.Context, now time.Time) {
 	}
 	coord, host := s.codeReviewCoord(), s.codeReviewHost()
 	limits := codereview.BudgetLimits(s.reviewConfig(ctx))
-	runs := s.todosWhere(ctx, "*", func(t *Todo) bool { return t.Supervision != nil && t.Supervision.AutoReview != nil })
+	runs := s.todosWhere(ctx, "*", func(t *Todo) bool {
+		return t.Supervision != nil && (t.Supervision.AutoReview != nil || t.Supervision.HasRunningReview())
+	})
 	activeRuns := make(map[string]bool)
 	for _, t := range runs {
+		if err := s.reviewHost().Reconcile(ctx, t, now, max(autoReviewStartWait, taskStartTimeout+taskFailTimeout), s.session, s.autoReviewTurnEnded); err != nil {
+			s.logf("review recovery: %v", err)
+		}
 		v := t.Supervision
 		if v == nil || v.AutoReview == nil {
 			continue

@@ -194,6 +194,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			}
 		}
 	}
+	if _, err := s.enforceReviewParentGate(ctx, p.Conversation, p.Tasks, true); err != nil {
+		return nil, planInvalid{err}
+	}
 	if settled, settledPlan, ovErr := s.resolvePlanStartOverlaps(ctx, p, from, retryVersion, opts); ovErr != nil {
 		return nil, ovErr
 	} else if settled {
@@ -450,6 +453,14 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			continue
 		}
 		var todo Todo
+		if t.manualReview {
+			if err := s.startManualReview(ctx, t); err != nil {
+				t.Error = err.Error()
+				_ = s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.Error = t.Error })
+				return nil, err
+			}
+			continue
+		}
 		createdWithBlockers := false
 		if t.ReuseTodo != "" {
 			// The todo is already there with its own title, notes and task card in the conversation's feed (a Lark topic

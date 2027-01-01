@@ -35,7 +35,9 @@ No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{
           "why"
         ],
         "properties": {
+          "review_scope": {"type":"string","enum":["external_or_untracked"],"description":"Only for a review with no tracked parent. Open task references override this exception."},
           "task_type": {
+            "description": "With review slots enabled, send review with the original todo_id alone for a fresh read-only reviewer. Keep the author for task_review rework. Omit continues. distinct_from cannot replace todo_id.",
             "type": "string",
             "enum": ["architecture", "complex_plan", "plan", "research", "development", "frontend", "review", "visual", "diagnose", "unknown"]
           },

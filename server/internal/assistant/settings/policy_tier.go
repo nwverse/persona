@@ -210,6 +210,7 @@ func fleetSetting(key string) bool {
 		"assistant.main_handoff_skips_background",
 		"assistant.background_supervisor_keeps_context",
 		"assistant.auto_review_focus_prompt",
+		"assistant.review_slot_gate",
 		"assistant.max_rework_rounds",
 		"assistant.review_sample_percent",
 		"assistant.agent_tasks",

@@ -36,6 +36,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
+	"github.com/nwverse/persona/server/internal/assistant/task/manualreview"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -189,6 +190,16 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if previewParents {
 		return s.previewPlanParents(ctx, machine, sessionID, a.Tasks)
 	}
+	gateWarnings, err := s.enforceReviewParentGate(ctx, sessionID, a.Tasks, false)
+	if err != nil {
+		return "", err
+	}
+	if a.Tasks[0].manualReview {
+		if err := manualreview.RejectSession(args); err != nil {
+			return "", err
+		}
+	}
+	schedulerWarnings = append(schedulerWarnings, gateWarnings...)
 	modelLed := s.autonomousOrchestration(ctx)
 	// Inspect the original fields before goal clipping or any workspace/brief side effects.
 	policyWarnings, err := s.checkPlanRepositoryDuplicateWarnings(ctx, a.Tasks, nil)
@@ -606,7 +617,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	multiReuse := s.todosConfig(ctx).AllowMultiAgentReuseOn()
 	for i, t := range a.Tasks {
-		if t.ReuseTodo == "" {
+		if t.manualReview || t.ReuseTodo == "" {
 			continue
 		}
 		if !multiReuse && reused[t.ReuseTodo] {
@@ -928,6 +939,10 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	fmt.Fprintf(&b, "Queued %d task(s) for dispatch without asking (plan %s):\n", len(started.Tasks), started.ID)
 	seat, _ := s.activeSupervisor(ctx, sessionID)
 	for i, t := range started.Tasks {
+		if t.manualReview && t.Error == "" {
+			fmt.Fprintf(&b, "- Independent read-only review started on todo %s. The original author remains assigned.\n", t.ReuseTodo)
+			continue
+		}
 		reason := "delegated by the direction lead"
 		if orchestrates && !seat.IsDirection() {
 			reason = "released by you as their supervisor"
@@ -966,7 +981,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	b.WriteString(s.planReceiptNotes(ctx, started.Tasks, reuse+dups, conflictHints))
 	links := s.planReceiptLinks(ctx, started.Tasks)
-	if wait > 0 && len(started.Tasks) == 1 && scope == nil && started.Tasks[0].Error == "" && started.Tasks[0].Queue == nil {
+	if wait > 0 && len(started.Tasks) == 1 && scope == nil && !started.Tasks[0].manualReview && started.Tasks[0].Error == "" && started.Tasks[0].Queue == nil {
 		t := started.Tasks[0]
 		receipt, _ := agentwait.Wait(ctx, s, b.String()+links, t.WaitInputID, wait, agentwait.PollInterval, func(ctx context.Context) (string, string, error) {
 			todo, ok, err := s.todo(ctx, t.TodoID)

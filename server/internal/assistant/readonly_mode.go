@@ -18,6 +18,9 @@ func (t *PlanTask) ownerApproved() bool {
 
 // startReadonlyMode is the readonly_mode t's own start follows.
 func (t *PlanTask) startReadonlyMode(setting string) string {
+	if t.manualReview {
+		return ""
+	}
 	return permconfirm.StartReadonlyMode(setting, t.roleInitial, t.ownerApproved(), t.PermissionConfirmation)
 }
 
