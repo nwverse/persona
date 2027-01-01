@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
 func TestDispositionDanglingLedgerRefAllowsCreateAndExistingStillBlocks(t *testing.T) {
@@ -642,4 +643,79 @@ func TestDispositionHalfWriteUndoBeforeRepairAndMixedPending(t *testing.T) {
 	if entry.IsPendingDisposition(st2.S.Entries[e1.ID]) || entry.IsPendingDisposition(st2.S.Entries[e2.ID]) {
 		t.Fatal("entries still pending after fresh batch")
 	}
+}
+
+func TestDispositionUndrainedEventHandlingNormalWriteVsRepair(t *testing.T) {
+	t.Run("normal_write_finishes_when_undrained_event_arrives_after_ledger_commit", func(t *testing.T) {
+		rule := dispRule("rule-undrained-normal", ledger.StatusActive)
+		e := dispEntry("entry-undrained-normal", "2026-12-28")
+		a, st := newDispositionApp(t, map[string]*entry.Entry{e.ID: e}, rule)
+		lateEntry := e.Clone()
+		afterDispositionLedgerCommit = func() error {
+			_, _, err := st.LiveDelta().Append(store.LiveDeltaEvent{
+				Kind: store.LiveDeltaFastObserve, At: "2026-12-29T12:00:00Z", Day: "2026-12-29",
+				RunID: "synth-late-event", Entry: lateEntry, FastHot: true,
+			})
+			return err
+		}
+		defer func() { afterDispositionLedgerCommit = nil }()
+
+		out, err := callDecide(a, dispositionDecision{
+			Action: "harden", RuleID: rule.ID, CorrectionIDs: []string{e.ID}, ExpectedRevision: dispRev(0),
+		})
+		if err != nil {
+			t.Fatalf("normal write failed after ledger commit due to late undrained event: %v", err)
+		}
+		opID := out["op_id"].(string)
+		got := st.S.Entries[e.ID]
+		if got.LedgerRef != rule.ID || entry.IsPendingDisposition(got) || got.LatestDisposition() == nil || got.LatestDisposition().OpID != opID {
+			t.Fatalf("normal write did not finish registration: ref=%q pending=%v disp=%+v", got.LedgerRef, entry.IsPendingDisposition(got), got.LatestDisposition())
+		}
+	})
+
+	t.Run("repair_rejects_undrained_event_without_mutating_ledger_or_entry", func(t *testing.T) {
+		rule := dispRule("rule-undrained-repair", ledger.StatusActive)
+		e := dispEntry("entry-undrained-repair", "2026-12-28")
+		a, _ := newDispositionApp(t, map[string]*entry.Entry{e.ID: e}, rule)
+		dir := a.ledgerHolder().Dir()
+		batch := []dispositionDecision{
+			{Action: "harden", RuleID: rule.ID, CorrectionIDs: []string{e.ID}, ExpectedRevision: dispRev(0)},
+		}
+
+		afterDispositionLedgerCommit = func() error { return errors.New("injected half-write stop") }
+		defer func() { afterDispositionLedgerCommit = nil }()
+		if _, err := callDecide(a, batch...); err == nil {
+			t.Fatal("expected injected half-write stop")
+		}
+		afterDispositionLedgerCommit = nil
+
+		reloaded := reopenDispositionApp(t, dir)
+		beforeLedgerBytes, err := os.ReadFile(filepath.Join(dir, ledger.File))
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeEntryJSON, _ := json.Marshal(reloaded.c.St.S.Entries[e.ID])
+
+		if _, _, err := reloaded.c.St.LiveDelta().Append(store.LiveDeltaEvent{
+			Kind: store.LiveDeltaFastObserve, At: "2026-12-29T12:00:00Z", Day: "2026-12-29",
+			RunID: "synth-repair-blocked", Entry: reloaded.c.St.S.Entries[e.ID].Clone(), FastHot: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := callDecide(reloaded, batch...); err == nil || !strings.Contains(err.Error(), "not persisted yet") {
+			t.Fatalf("repair with undrained event error = %v, want not persisted yet", err)
+		}
+		afterLedgerBytes, err := os.ReadFile(filepath.Join(dir, ledger.File))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(afterLedgerBytes, beforeLedgerBytes) {
+			t.Fatal("rejected repair mutated ledger-state.json")
+		}
+		afterEntryJSON, _ := json.Marshal(reloaded.c.St.S.Entries[e.ID])
+		if string(afterEntryJSON) != string(beforeEntryJSON) {
+			t.Fatalf("rejected repair mutated entry:\n got=%s\nwant=%s", afterEntryJSON, beforeEntryJSON)
+		}
+	})
 }

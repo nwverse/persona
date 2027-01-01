@@ -607,9 +607,6 @@ func correctionPendingDay(e *entry.Entry) string {
 }
 
 func (a *app) registerDispositions(opID, at string, ds []dispositionDecision, links map[string]string, targets []string) error {
-	if err := a.undrainedCorrectionEvent(a.c.St.S, targets); err != nil {
-		return err
-	}
 	for _, id := range targets {
 		if a.c.St.S.Entries[id] == nil {
 			return fmt.Errorf("ledger op %s committed but correction %s is unavailable", opID, id)
@@ -663,6 +660,9 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage, cal
 	if prev, missing, ok := matchActiveDisposition(h.Snapshot(), st, in.Decisions); ok {
 		if len(missing) == 0 {
 			return dispositionJSON(map[string]any{"ok": true, "op_id": prev.ID, "duplicate": true, "message": "batch already applied"})
+		}
+		if err := a.undrainedCorrectionEvent(st, missing); err != nil {
+			return "", err
 		}
 		if err := a.registerDispositions(prev.ID, prev.At, in.Decisions, prev.Disposition.LedgerRefWrites, missing); err != nil {
 			return "", err
