@@ -737,13 +737,51 @@ fn wait_edges() -> Vec<Value> {
             }
         }
     }
+    for supervisor in ["", "lead"] {
+        for kind in ["park", "runtime", "none"] {
+            for retry in [false, true] {
+                let mut task = json!({"id":"p","title":"Parent","agents":[{"machine_id":"m","session_id":"s"}]});
+                if kind == "park" {
+                    task["supervision"] = parked("external_event");
+                }
+                if kind == "runtime" {
+                    task["phase"] = json!("waiting");
+                    task["wait_state"] = json!({"waiting_on":"dependency","reason":"Not yet","wait_target":{"kind":"todo","ref":"child","summary":"Step"}});
+                }
+                task["supervision"]["supervisor"] = json!(supervisor);
+                let mut session = json!({"machine_id":"m","session_id":"s","state":"idle","turn_error":"503","turn_error_kind":"transient","state_since":NOW});
+                if retry {
+                    session["work"] = json!({"phase":"blocked","on":"transient","wake_at":LATER});
+                }
+                let input = json!({"now":NOW,"todo":task,"sessions":[session]});
+                assert_eq!(
+                    wait(&input).is_object(),
+                    !supervisor.is_empty() && kind != "none" && !retry,
+                    "{input}"
+                );
+                rows.push(input);
+            }
+        }
+    }
+    for linked in [
+        "2026-11-18T08:59:59Z",
+        "2026-11-18T09:00:00Z",
+        "2026-11-18T09:00:00.000000001Z",
+    ] {
+        let input = json!({"now":NOW,"todo":{"id":"p","title":"Parent","supervision":parked("date"),"agents":[
+            {"machine_id":"m","session_id":"fresh","linked_at":linked},{"machine_id":"m","session_id":"failed"}]},
+            "sessions":[{"machine_id":"m","session_id":"failed","turn_error":"503","state":"idle","state_since":"2026-11-18T09:00:00Z"},
+                {"machine_id":"m","session_id":"fresh","state":"idle","state_since":"2026-11-18T08:30:00Z"}]});
+        assert_eq!(wait(&input).is_object(), linked.ends_with(".000000001Z"));
+        rows.push(input);
+    }
     rows
 }
 
 #[test]
 fn precedence_step_ranking_and_half_open_time_bounds() {
     assert_eq!(wait_matrix().len(), 644);
-    assert_eq!(wait_edges().len(), 56);
+    assert_eq!(wait_edges().len(), 71);
 }
 
 /// Original inputs plus deterministic matrices. The extra view corpus exercises the absence

@@ -334,14 +334,24 @@ impl Row {
         let mut limited = None;
         let mut blocked = None;
         let mut finished = false;
+        let mut interrupted = false;
+        let mut newer_activity = None;
         for link in self.agents.iter().filter(|a| a.active()) {
             let Some(&session) = sessions.get(&link.key) else {
                 continue;
             };
             match session.read(now) {
                 Run::Active => return Active,
+                Run::Ignored => continue,
+                Run::Interrupted(at) => {
+                    // Links are newest first. A clean run supersedes an older error only
+                    // if the new link or its progress came strictly after the interruption.
+                    interrupted |= newer_activity <= Some(at);
+                    continue;
+                }
                 Run::Limited(reset) => {
                     limited.get_or_insert((session, link, reset));
+                    continue;
                 }
                 Run::Blocked(work) => {
                     blocked.get_or_insert((session, work));
@@ -349,6 +359,12 @@ impl Row {
                 Run::Finished => finished = true,
                 Run::Idle => (),
             }
+            newer_activity = newer_activity.max(session.since()).max(link.linked_at);
+        }
+        // Without a supervisor the interruption is an owner ask. Otherwise a park or
+        // runtime wait still stands unless the worker is actually running or retrying.
+        if interrupted && !sv.is_some_and(Supervision::supervised) {
+            return Active;
         }
         if let Some(sv) = sv
             && review == ReviewState::Parked
@@ -364,11 +380,11 @@ impl Row {
         {
             return Waiting(wait);
         }
-        if finished
-            || accepted
-            || self.delivery.as_ref().is_some_and(|d| d.state == DeliveryState::Live)
-            || ask.is_some_and(|a| matches!(a.outcome, None | Some(Outcome::Done)))
-        {
+        let settled = accepted || self.delivery.as_ref().is_some_and(|d| d.state == DeliveryState::Live);
+        if interrupted && !settled && !matches!(review, ReviewState::Parked | ReviewState::UserCheck) {
+            return Active;
+        }
+        if finished || settled || ask.is_some_and(|a| matches!(a.outcome, None | Some(Outcome::Done))) {
             return Idle;
         }
         if let Some(pr) = self.open_pull(now) {

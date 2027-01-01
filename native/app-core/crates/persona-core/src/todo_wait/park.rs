@@ -3,10 +3,12 @@
 use serde::{Deserialize, Serialize};
 
 use super::{Projection, Reason, Record, ReviewState, Time, TodoID, word};
-use crate::ids_wire::MachineID;
+use crate::ids_wire::{ConversationID, MachineID};
 
 #[derive(Deserialize)]
 pub(super) struct Supervision {
+    #[serde(default)]
+    supervisor: ConversationID,
     #[serde(default, deserialize_with = "word")]
     pub state: ReviewState,
     pub parked: Option<Record<Park>>,
@@ -15,6 +17,10 @@ pub(super) struct Supervision {
 }
 
 impl Supervision {
+    pub(super) fn supervised(&self) -> bool {
+        !self.supervisor.as_str().is_empty()
+    }
+
     pub(super) fn cancelled_after(&self, failed: Time) -> bool {
         self.state == ReviewState::Cancelled
             && self

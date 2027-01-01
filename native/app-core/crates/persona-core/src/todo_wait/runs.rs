@@ -10,6 +10,7 @@ pub(super) struct Binding {
     pub key: SessionKey,
     #[serde(default)]
     title: String,
+    pub linked_at: Option<Time>,
     released_at: Option<Time>,
     dismissed_at: Option<Time>,
     #[serde(default)]
@@ -175,6 +176,8 @@ struct Check {
 
 pub(super) enum Run<'a> {
     Active,
+    Ignored,
+    Interrupted(Time),
     Limited(Option<Time>),
     Blocked(&'a Work),
     Finished,
@@ -184,7 +187,7 @@ pub(super) enum Run<'a> {
 impl Session {
     pub(super) fn read(&self, now: Time) -> Run<'_> {
         if self.archived || self.deleted {
-            return Run::Idle;
+            return Run::Ignored;
         }
         let state = self.state.unwrap_or(match self.status {
             Some(Status::Offline) => State::Offline,
@@ -201,14 +204,23 @@ impl Session {
         {
             return Run::Active;
         }
+        let retrying = state != State::Unread
+            && work.is_some_and(|w| {
+                w.phase == Phase::Blocked
+                    && w.on == Some(On::Transient)
+                    && w.wake_at.is_some_and(|at| now.0 < at.0 + 5 * MINUTE)
+            });
         if matches!(state, State::Unread | State::Idle) {
             if !self.turn_error.is_empty() {
                 let reset = self.turn_error_resets_at.or_else(|| work?.resets_at);
-                if self.turn_error_kind == Some(Stop::UsageLimit) && reset.is_none_or(|t| now.0 < t.0 + 10 * MINUTE) {
+                let grace = reset
+                    .filter(|_| self.turn_error_kind == Some(Stop::UsageLimit))
+                    .map(|t| Time(t.0 + 10 * MINUTE));
+                if self.turn_error_kind == Some(Stop::UsageLimit) && grace.is_none_or(|end| now < end) {
                     return Run::Limited(reset);
                 }
-                if !work.is_some_and(|w| w.deferred) {
-                    return Run::Active;
+                if !retrying && !work.is_some_and(|w| w.deferred) {
+                    return Run::Interrupted(self.since().max(grace).unwrap_or(super::GO_ZERO));
                 }
             }
             if self.awaits_reply {
@@ -232,14 +244,14 @@ impl Session {
                 Some(On::Agent) => return Run::Blocked(work),
                 Some(On::External) if work.wait.is_empty() && work.agent.is_none() => return Run::Active,
                 Some(On::External) if work.resets_at.is_none() => return Run::Blocked(work),
-                Some(On::Transient) if work.wake_at.is_some_and(|at| now.0 < at.0 + 5 * MINUTE) => return Run::Active,
+                Some(On::Transient) if retrying => return Run::Active,
                 _ => (),
             }
         }
         Run::Idle
     }
 
-    fn since(&self) -> Option<Time> {
+    pub(super) fn since(&self) -> Option<Time> {
         self.work
             .as_ref()
             .and_then(|w| w.turn_at)
