@@ -296,6 +296,10 @@ func TestBackFromLead(t *testing.T) {
 			if tc.taken || tc.failed {
 				return
 			}
+			// A late retry of the first send is not a second message.
+			if taken, err := w.lane.Take(t.Context(), message("m1", text)); !taken || err != nil {
+				t.Errorf("the first one goes to the conversation as well: %v, %v", taken, err)
+			}
 			// A retry goes the same way, and another device that asks for it as well is refused, until the first one failed.
 			for i, again := range []assistantwire.SendParams{back("m1", "m2", text), message("m2", text), back("m1", "m3", text), back("m1", "m3", text)} {
 				if i == 3 {

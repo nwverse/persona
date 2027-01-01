@@ -32,6 +32,7 @@ func (s *memStore) FrontLaneClaim(_ context.Context, conversation, id string) (d
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, ok := s.rows[conversation+"/"+id]
+	c.ToldBy = s.told[id]
 	return c, ok, s.broken
 }
 

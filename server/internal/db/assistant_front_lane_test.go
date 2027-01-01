@@ -122,7 +122,7 @@ func TestFrontLaneLeadClaims(t *testing.T) {
 			t.Errorf("giving %s back as %s = %v, %v, want %v", step.id, step.by, got, err, step.want)
 		}
 	}
-	if c, _, _ := d.FrontLaneClaim(ctx, "main", "m1"); c.Claim != FrontLaneMain || c.Lead != "" || c.Said != "" {
+	if c, _, _ := d.FrontLaneClaim(ctx, "main", "m1"); c.Claim != FrontLaneMain || c.Lead != "" || c.Said != "" || c.ToldBy != "m6" {
 		t.Errorf("the claim given back = %+v", c)
 	}
 }
