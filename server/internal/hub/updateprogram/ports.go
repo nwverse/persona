@@ -22,6 +22,8 @@ type Activity interface {
 	RefusalBusy(refusal error, shown []BusyItem) []BusyItem
 	// CheckIdle asks every computer. reserve: they take no new work once they have agreed.
 	CheckIdle(reserve bool) error
+	// CheckRefreshIdle is CheckIdle for the replacement of the front process: only the computers where that cuts work.
+	CheckRefreshIdle(reserve bool) error
 	// CheckAssistantIdle asks the built-in assistant's own computers, right before the update stops it.
 	CheckAssistantIdle() error
 	OnlineNodes() []string
