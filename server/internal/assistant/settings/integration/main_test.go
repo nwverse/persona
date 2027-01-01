@@ -7,9 +7,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 func TestMain(m *testing.M) {
+	testkit.LocalHTTPOnly()
 	if len(os.Args) > 1 {
 		if run, ok := builtinext.LookupProgram(os.Args[1]); ok {
 			if err := run(context.Background(), "dev"); err != nil {
@@ -20,3 +22,5 @@ func TestMain(m *testing.M) {
 	}
 	os.Exit(dbtest.Main(m))
 }
+
+func TestIntegrationTestsBlockExternalHTTP(t *testing.T) { testkit.AssertLocalHTTPOnly(t) }

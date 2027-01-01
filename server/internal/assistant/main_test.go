@@ -16,22 +16,12 @@ import (
 	"github.com/nwverse/persona/server/internal/testkit"
 )
 
-// The tests that need Postgres run on a database of their own (dbtest, #583); without PERSONA_TEST_DATABASE_URL they
-// skip. Run with a throw-away HOME (testhome): nothing in the package may write the default ~/.persona. Every inbox
-// list checks the item bytes GET /api/v1/inbox kept against a fresh encoding (inboxMemoVerify): a change of an item
-// that forgets nothing (touched, chainAdd, saveInboxPrepared) fails the run.
-//
-// Retries that give a real model or hub time to recover wait a millisecond here: the fakes answer a retry as they
-// answered the first try, so the real pause (three seconds for the done judge, half a second per phone tool list) only
-// added about a minute and a half to the package's run (#7644). The tests of the retries themselves set their own.
-//
-// Waits that give a real agent, node or transcript time to show something are shorter here too: a screen card's head
-// start for the card its agent asks for itself, a missing launcher's rediscovery (its budget and polls), and the
-// re-reads of a supervision message's transcript (all three, a microsecond apart). A fake shows at once what it will
-// ever show, so the forty tests that only pass through one of these waited out about seventy seconds for nothing. The
-// model usage a turn leaves is written after a millisecond, not a second, as many tests wait for their last write. A
-// test about one of them gives itself the product's value (productionWait) or sets its own.
+// Postgres tests run on their own database (dbtest, #583; skipped without PERSONA_TEST_DATABASE_URL) in a
+// throw-away HOME (testhome). Every inbox GET verifies its cached bytes (inboxMemoVerify), outbound HTTP stays local
+// (testkit.LocalHTTPOnly, #52654), and real-model/agent retries and waits are shortened for fakes (#7644; tests of
+// those waits restore them via productionWait).
 func TestMain(m *testing.M) {
+	testkit.LocalHTTPOnly()
 	integration.RunChild()
 	testkit.LimitEachTest(5 * time.Minute) // a hung test fails by name, not the run at -timeout (#24464)
 	inboxMemoVerify = true
@@ -122,3 +112,6 @@ func TestTestsRunInAThrowAwayHome(t *testing.T) {
 		t.Fatalf("not isolated: active %v, PERSONA_HOME %q", testhome.Active(), os.Getenv("PERSONA_HOME"))
 	}
 }
+
+// The package's tests never send HTTP requests off this machine (#52654); this keeps TestMain wired in CI.
+func TestTestsBlockExternalHTTP(t *testing.T) { testkit.AssertLocalHTTPOnly(t) }
