@@ -284,6 +284,17 @@ func isPersonaDispatchedHint(hint SessionQuoteHint) bool {
 	return hint.ByPersona || orig == "notice" || rel == "persona" || rel == "persona_strong"
 }
 
+// OwnerSessionHint applies the per-row session-class precedence used by author
+// classification: the evidence row's own class wins when present; an empty class
+// falls back to the whole-conversation hint. Persona dispatch, relay, revocation
+// and weak-path signals remain untouched and still fail closed.
+func OwnerSessionHint(ev Evidence, hint SessionQuoteHint) SessionQuoteHint {
+	if strings.TrimSpace(string(ev.SessionClass)) != "" {
+		hint.SessionClass = ev.SessionClass
+	}
+	return hint
+}
+
 // ResolveEvidenceSessionProvenance is the single source of truth for managed, revoked, and unverified status.
 func ResolveEvidenceSessionProvenance(ev Evidence, hint SessionQuoteHint) EvidenceSessionProvenance {
 	// A per-message unresolved-speaker mark is decisive: session metadata may neither promote

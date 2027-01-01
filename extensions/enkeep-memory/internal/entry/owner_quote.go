@@ -146,6 +146,7 @@ func hasOwnerRoleOrDirectAuthority(ev Evidence) bool {
 // ClassifyOwnerQuote classifies whether ev represents a genuine owner-authored
 // direct quote under the supplied session hint and strictness profile.
 func ClassifyOwnerQuote(ev Evidence, hint SessionQuoteHint, prof OwnerQuoteProfile) OwnerQuoteClass {
+	hint = OwnerSessionHint(ev, hint)
 	if isHardNotOwner(ev) {
 		return OwnerQuoteNotOwner
 	}
@@ -194,6 +195,7 @@ func IsOwnerQuoteWithLookup(ev Evidence, lookup SessionHintLookup, prof OwnerQuo
 // IsAutomatedOwnerQuote reports whether ev/hint is classified as automated or
 // dispatched under prof.
 func IsAutomatedOwnerQuote(ev Evidence, hint SessionQuoteHint, prof OwnerQuoteProfile) bool {
+	hint = OwnerSessionHint(ev, hint)
 	if ResolveEvidenceSessionProvenance(ev, hint).Managed {
 		return true
 	}
@@ -203,6 +205,7 @@ func IsAutomatedOwnerQuote(ev Evidence, hint SessionQuoteHint, prof OwnerQuotePr
 // IsExcludedOwnerQuote reports whether ev is excluded by Step 1 hard exclusions
 // or automated/dispatched/scheduled/unverified signals under prof.
 func IsExcludedOwnerQuote(ev Evidence, hint SessionQuoteHint, prof OwnerQuoteProfile) bool {
+	hint = OwnerSessionHint(ev, hint)
 	p := ResolveEvidenceSessionProvenance(ev, hint)
 	if isHardNotOwner(ev) || ev.Authority == AuthAIInferred || p.Managed || p.Unverified || (prof == ProfileStrict && isWeakAutomatedSignal(hint)) {
 		return true
@@ -212,6 +215,7 @@ func IsExcludedOwnerQuote(ev Evidence, hint SessionQuoteHint, prof OwnerQuotePro
 
 // IsExcludedOwnerQuoteAllowSeed is like IsExcludedOwnerQuote but permits confirmed seed rows.
 func IsExcludedOwnerQuoteAllowSeed(ev Evidence, hint SessionQuoteHint, prof OwnerQuoteProfile) bool {
+	hint = OwnerSessionHint(ev, hint)
 	p := ResolveEvidenceSessionProvenance(ev, hint)
 	if isHardNotOwnerBase(ev) || ev.Authority == AuthAIInferred || strings.TrimSpace(ev.Source) == SrcMemory || p.Managed || p.Unverified || (prof == ProfileStrict && isWeakAutomatedSignal(hint)) {
 		return true
