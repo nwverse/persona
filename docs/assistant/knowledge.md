@@ -382,7 +382,9 @@ Before it touches the disk, it takes the data directory's heavy-disk lock (`<dat
 separate disk phases: context-aware candidate scans and local publication reacquire the lock without waiting, with a five-second
 cooperative budget. Prompt preparation, model calls, project busy queries, deduplication, Moments linking and remote index callbacks
 hold no disk claim. Project calls retain their six-minute model budget; chat compression retains three minutes, deduplication two
-minutes and Moments linking three minutes. Caller cancellation propagates to each model call and the project busy query (at most
+minutes and Moments linking three minutes. Person-note index mirrors are collected during local compression writes and published only after the disk claim ends; derived person scores use the same cancelable index path. Disk admission errors, including a phase deadline with a healthy parent context, leave project refresh due without model-failure backoff. Mid-phase host contention emits the same deduplicated `reason=lock_held` yield log as admission.
+
+Caller cancellation propagates to each model call and the project busy query (at most
 five seconds). Project and chat index publication also carries the caller context with a five-second cap.
 
 A host job that wins the lock during inference defers publication: projects stay dirty, chat messages stay pending, and the scan

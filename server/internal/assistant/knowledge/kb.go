@@ -739,7 +739,7 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 	// the knowledge base's own and runs without the recording module too (kb.RetentionWithoutRecordingModule); the
 	// sweeps and the summaries are the module's and do nothing without it.
 	s.guarded(ctx, func() {
-		s.admittedDiskStep(ctx, e, kbHeavyRecPrune, true, func(context.Context) {
+		s.admittedDiskStep(ctx, e, kbHeavyRecPrune, true, func() {
 			if n := e.PruneRecordings(time.Now()); n > 0 {
 				s.host.Logf("kb: pruned %d recording(s)", n)
 			}
@@ -759,7 +759,7 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 	}
 	daily := !s.archiveControl.paused() && time.Since(r.prune) >= 24*time.Hour
 	if daily { // a day's prune deferred for the heavy-disk lock or pressure stays due, the posts' daily upkeep with it
-		daily = s.admittedDiskStep(ctx, e, kbHeavyPrune, true, func(context.Context) {
+		daily = s.admittedDiskStep(ctx, e, kbHeavyPrune, true, func() {
 			r.prune = time.Now()
 			s.guarded(ctx, func() {
 				if n := e.Prune(time.Now()); n > 0 {

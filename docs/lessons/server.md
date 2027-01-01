@@ -8,6 +8,9 @@ Carry the lock capability separately from a held session. Reacquire only for dis
 work due if a host job wins meanwhile, and validate the original snapshot before writing. A cancellation timer must
 never release a claim underneath an unfinished atomic write. Prove the boundary with a blocked synthetic model and
 an independent nonblocking flock descriptor before releasing the model; an elapsed-time assertion alone misses it.
+Also trace nested persistence helpers: a person-note writer can hide an index mirror inside a nominally local commit.
+Return the persisted snapshot, collect mirrors, and publish them after disk release with the caller context. Test both
+the person and chat callback while blocked; a project-only index test does not exercise compression.
 
 
 ## Check the computers before taking the update snapshot (#52440)

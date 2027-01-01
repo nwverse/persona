@@ -2,6 +2,8 @@ package heavydisk
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 )
 
@@ -9,6 +11,9 @@ import (
 // File operations already in the kernel must finish before release; a timer must
 // never unlock underneath a writer. Scans check cancellation between files.
 const PhaseTimeout = 5 * time.Second
+
+// ErrPhase marks disk admission failures separately from model failures.
+var ErrPhase = errors.New("disk phase admission deferred")
 
 type phaseKey struct{}
 
@@ -29,19 +34,19 @@ func BeginPhase(ctx context.Context) (context.Context, func(), error) {
 	l, _ := ctx.Value(phaseKey{}).(*Lock)
 	if l == nil {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("%w: %w", ErrPhase, err)
 		}
 		return ctx, func() {}, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, PhaseTimeout)
 	if err := ctx.Err(); err != nil {
 		cancel()
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: %w", ErrPhase, err)
 	}
 	s, err := l.Begin(ctx)
 	if err != nil {
 		cancel()
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: %w", ErrPhase, err)
 	}
 	return WithSession(ctx, s), func() { s.End(); cancel() }, nil
 }

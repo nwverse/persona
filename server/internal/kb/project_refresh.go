@@ -252,7 +252,7 @@ func (e *Engine) RefreshProjectsWithError(ctx context.Context, max int) (int, er
 				e.logf("project %s: %v: skipped in-flight rewrite", p.Slug, err)
 				continue
 			}
-			if errors.Is(err, heavydisk.ErrBusy) || ctx.Err() != nil {
+			if errors.Is(err, heavydisk.ErrPhase) || errors.Is(err, heavydisk.ErrBusy) || ctx.Err() != nil {
 				return n, err
 			}
 			if deferred(ctx, err) { // the connection is held, no model, or the run ended: the rest wait (still dirty)

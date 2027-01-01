@@ -516,9 +516,11 @@ func (e *Engine) writeChatDigest(ctx context.Context, c *Chat, w compressWindow,
 			}
 		}
 	}
+	var noteIndexes []*Person
 	for _, p := range d.People {
-		if pid, noteWritten := e.notePersonNoteWritten(c, p.Name, p.Note); noteWritten {
-			dirtyPeople[pid] = true
+		if person, noteWritten := e.notePersonNoteWritten(c, p.Name, p.Note); noteWritten {
+			dirtyPeople[person.ID] = true
+			noteIndexes = append(noteIndexes, person)
 		}
 	}
 	var prevImp string
@@ -555,6 +557,9 @@ func (e *Engine) writeChatDigest(ctx context.Context, c *Chat, w compressWindow,
 	}
 	// The remaining derived writes and remote index callbacks need no disk exclusivity.
 	heavydisk.SessionFrom(ctx).End()
+	for _, person := range noteIndexes {
+		e.indexContext(ctx, KindPerson, person.ID, person.Name, person.Tagging, person.Note, person.LastSeen)
+	}
 	e.indexContext(ctx, KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
 	// A DM is mostly about the other person: their profile follows it. Group-only contacts inherit a bounded derived
 	// signal from their scored chats and live projects so they do not stay at relevance=0 indefinitely.
@@ -582,7 +587,7 @@ func (e *Engine) writeChatDigest(ctx context.Context, c *Chat, w compressWindow,
 			if !scoreInputChanged && !projectLinked[pid] && fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
 				continue
 			}
-			if e.syncDerivedPersonScore(pid, now) {
+			if e.syncDerivedPersonScore(ctx, pid, now) {
 				dirtyPeople[pid] = true
 			}
 		}
@@ -613,7 +618,7 @@ func shouldUpdateDerivedPersonScore(p *Person, imp string, rel int) bool {
 
 // syncDerivedPersonScore updates an unlocked group-only person's importance/relevance from their linked scored chats
 // and live projects when no direct DM/mail chat sets their score. It reports whether meta.json was written.
-func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) bool {
+func (e *Engine) syncDerivedPersonScore(ctx context.Context, pid string, now time.Time) bool {
 	p, written, _ := e.Store.updatePerson(pid, false, nil, func(p *Person) bool {
 		if p.Locked || p.Status == "ignored" {
 			return false
@@ -629,7 +634,7 @@ func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) bool {
 		return true
 	})
 	if written && p != nil {
-		e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+		e.indexContext(ctx, KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
 		return true
 	}
 	return false

@@ -49,7 +49,7 @@ func waitDiskSignal[T any](t *testing.T, ch <-chan T) T {
 func TestProjectModelWaitReleasesDiskAndValidatesWriteback(t *testing.T) {
 	for _, scenario := range []string{"success", "concurrent edit", "host takes lock"} {
 		t.Run(scenario, func(t *testing.T) {
-			c, e, _, tool := heavyDiskFixture(t)
+			c, e, log, tool := heavyDiskFixture(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			m := diskBlockingModel{make(chan context.Context, 1), make(chan struct{})}
@@ -91,6 +91,9 @@ func TestProjectModelWaitReleasesDiskAndValidatesWriteback(t *testing.T) {
 				t.Fatal("concurrent edit was overwritten")
 			}
 			if scenario == "host takes lock" {
+				if log.count("step=project_scan action=yield reason=lock_held") != 1 {
+					t.Fatal("project contention did not log its yield")
+				}
 				tool.unlock()
 				if !scans.due(time.Now()) {
 					t.Fatal("deferred publication consumed the scan cadence")
@@ -223,7 +226,7 @@ func TestProjectIndexCallbackRunsAfterDiskRelease(t *testing.T) {
 func TestMixedMaintenanceAdmissionDoesNotHoldDiskForCallbacks(t *testing.T) {
 	c, e, _, tool := heavyDiskFixture(t)
 	called := false
-	if !c.admittedDiskStep(t.Context(), e, kbHeavyRecPrune, false, func(context.Context) {
+	if !c.admittedDiskStep(t.Context(), e, kbHeavyRecPrune, false, func() {
 		called = true
 		tool.lock()
 		tool.unlock()
@@ -231,7 +234,7 @@ func TestMixedMaintenanceAdmissionDoesNotHoldDiskForCallbacks(t *testing.T) {
 		t.Fatal("mixed maintenance did not run")
 	}
 	tool.lock()
-	if c.admittedDiskStep(t.Context(), e, kbHeavyPrune, false, func(context.Context) {
+	if c.admittedDiskStep(t.Context(), e, kbHeavyPrune, false, func() {
 		t.Error("host exclusion did not defer maintenance admission")
 	}) {
 		t.Fatal("maintenance started while the host held the disk")
@@ -275,6 +278,84 @@ func TestProjectBusyQueryDoesNotHoldDiskAndReceivesCancellation(t *testing.T) {
 	}
 	if !scans.due(time.Now()) {
 		t.Fatal("canceled busy query consumed the scan cadence")
+	}
+	tool.unlock()
+}
+
+func TestCompressionIndexCallbacksReleaseDiskAndPropagateCancellation(t *testing.T) {
+	for _, kind := range []string{kb.KindPerson, kb.KindChat} {
+		t.Run(kind, func(t *testing.T) {
+			c, e, _, tool := heavyDiskFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			src := ConnectorSource{id: "example", connector: "example"}
+			if _, err := e.Ingest(ctx, src, kb.SourceChat{ID: "garden", Name: "Garden", Kind: "group"}, []kb.SourceMessage{{
+				ID: "first", SenderID: "example", SenderName: "Example", Type: "TEXT", Text: "Synthetic update", At: time.Now().Add(-time.Hour),
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.SetChatCompressor(ctx, chatCompressorFunc(func(context.Context, prompts.KBCompressInput) (kbwire.ChatDigest, error) {
+				return kbwire.ChatDigest{Summary: "Synthetic summary", People: []kbwire.ChatPersonNote{{Name: "Example", Note: "A new synthetic note"}}}, nil
+			})); err != nil {
+				t.Fatal(err)
+			}
+			started := make(chan context.Context, 1)
+			e.Index = func(_, _, _ string, _ kb.Tagging, _ string, _ time.Time) {
+				t.Error("compression used the uncancelable index callback")
+			}
+			e.IndexContext = func(indexCtx context.Context, indexedKind, _, _ string, _ kb.Tagging, _ string, _ time.Time) {
+				if indexedKind != kind {
+					return
+				}
+				started <- indexCtx
+				<-indexCtx.Done()
+			}
+			ended := make(chan struct{})
+			go func() { defer close(ended); c.kbCompressionLane(ctx, e, &kbCompressionScans{}) }()
+			indexCtx := waitDiskSignal(t, started)
+			tool.lock() // Independent nonblocking flock while the callback is still blocked.
+			cancel()
+			waitDiskSignal(t, ended)
+			if !errors.Is(indexCtx.Err(), context.Canceled) {
+				t.Fatalf("index cancellation = %v", indexCtx.Err())
+			}
+			tool.unlock()
+			person, ok := e.Store.Person(kb.PersonID("example", "example"))
+			if !ok || person.Note != "A new synthetic note" {
+				t.Fatalf("person note was not committed: %+v", person)
+			}
+		})
+	}
+}
+
+func TestCompressionHostContentionLogsYieldAndKeepsWorkDue(t *testing.T) {
+	c, e, log, tool := heavyDiskFixture(t)
+	ctx := t.Context()
+	src := ConnectorSource{id: "example", connector: "example"}
+	if _, err := e.Ingest(ctx, src, kb.SourceChat{ID: "garden", Name: "Garden", Kind: "group"}, []kb.SourceMessage{{ID: "first", SenderID: "example", SenderName: "Example", Type: "TEXT", Text: "Synthetic update", At: time.Now().Add(-time.Hour)}}); err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	if err := c.SetChatCompressor(ctx, chatCompressorFunc(func(ctx context.Context, _ prompts.KBCompressInput) (kbwire.ChatDigest, error) {
+		close(started)
+		select {
+		case <-release:
+			return kbwire.ChatDigest{Summary: "Synthetic summary"}, nil
+		case <-ctx.Done():
+			return kbwire.ChatDigest{}, ctx.Err()
+		}
+	})); err != nil {
+		t.Fatal(err)
+	}
+	scans := &kbCompressionScans{}
+	ended := make(chan struct{})
+	go func() { defer close(ended); c.kbCompressionLane(ctx, e, scans) }()
+	waitDiskSignal(t, started)
+	tool.lock()
+	close(release)
+	waitDiskSignal(t, ended)
+	if !scans.due(time.Now()) || log.count("step=archive_scan action=yield reason=lock_held") != 1 {
+		t.Fatal("host contention did not remain due with a yield log")
 	}
 	tool.unlock()
 }

@@ -297,6 +297,9 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 	}
 	chats, err := e.DueForCompressionContext(ctx, time.Now())
 	if err != nil {
+		if errors.Is(err, heavydisk.ErrBusy) {
+			c.heavyDisk.yield(c.kbLogf(), kbHeavyScan, "lock_held")
+		}
 		return true // A host job or canceled scan leaves compression due.
 	}
 	for i, chat := range chats {
@@ -315,6 +318,7 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 			return e.CompressWith(ctx, chat, compressor)
 		}()
 		if errors.Is(err, heavydisk.ErrBusy) {
+			c.heavyDisk.yield(c.kbLogf(), kbHeavyScan, "lock_held")
 			return true
 		}
 		if ai.IsPaused(err) || ai.IsNotConfigured(err) {
@@ -357,6 +361,9 @@ func (c *Component) kbProjectUpkeep(ctx context.Context, e *kb.Engine, scans *kb
 			return
 		}
 		if refreshErr != nil {
+			if errors.Is(refreshErr, heavydisk.ErrBusy) {
+				c.heavyDisk.yield(c.kbLogf(), kbHeavyProjects, "lock_held")
+			}
 			scans.ran(now, true)
 			return
 		}
