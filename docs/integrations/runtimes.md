@@ -722,7 +722,8 @@ never grants supervision. Inventory is descriptive; the execution path checks ag
 | Antigravity CLI | Isolated worker policy directory in each Assistant conversation's own process; checked against agy 1.5.14 (#12883) |
 | OpenCode ACP companion | Isolated worker; pinned-version startup verification of process instructions, preferring ACP append when advertised |
 | OpenCode plugin | No isolated instruction channel; supervision refused |
-| DSH / Grok | No verified separate channel; supervision refused |
+| Grok Build ACP (`grok-chat`) | Dedicated Assistant workers on the verified build, with a no-prompt native system-message check at startup. Creation appends ACP `_meta.rules`; changes cold-load the same native session with the original base and the new instructions (#52198, `integrations/grok/README.md`). |
+| DSH | No verified separate channel; supervision refused |
 | Cursor ACP / TRAE ACP | No verified channel or per-session MCP identity contract; supervision refused |
 | Cursor SDK | Optional separate runtime under evaluation; no capability is advertised until account and permission contracts pass |
 | pi / omp / other runtimes | Only an explicitly advertised, verified runtime channel permits supervision; unknown capability is refused |
@@ -2097,7 +2098,7 @@ the policy-capable pi-web companion use the contracts merged in #12569
 `assistant policy/context and tool authority are isolated to the actual pi session`
 in `integrations/pi/test/assistant.test.js`. Tests use fake runtimes/models.
 
-Unproven supervision channels (plugin paths, DSH, Grok, Cursor ACP and TRAE)
+Unproven supervision channels (plugin paths, DSH, unverified Grok builds, Cursor ACP and TRAE)
 remain refused by the isolation rules. Their refusal does
 not imply that Codex or a verified pi companion is ineligible.
 

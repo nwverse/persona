@@ -1,23 +1,34 @@
-// Lazy-loaded sandboxed renderer for Antigravity `<agent-embed src="file:///...html">` blocks.
-// Fetches the local HTML through the hub's authenticated file endpoint (capped at 2 MB), injects
-// theme tokens + ResizeObserver + strict CSP, and degrades to a clickable file card on failure.
+// Lazy-loaded sandboxed renderer for `<agent-embed src="file:///...html">` blocks.
+// Fetches the local HTML through the hub's authenticated file endpoint (capped at 2 MB), inlines
+// relative sibling assets within `htmlReadScope`, injects theme tokens + ResizeObserver + lightbox
+// bridge + strict CSP, and degrades to a clickable file card on failure.
 
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../i18n";
-import { errorText, fileDownloadURL, HubTimeoutError, isAbort, READ_TIMEOUT_MS } from "../lib/api";
+import { credentialOwner, errorText, fileDownloadURL, HubTimeoutError, isAbort, READ_TIMEOUT_MS, subscribeCredentialOwner } from "../lib/api";
 import { fetchWithAuth } from "../lib/url-sign";
 import { AGENT_EMBED_MAX_BYTES, isTrustedAgentEmbedPath } from "../lib/agent-embed";
 import {
   AGENT_EMBED_NARROW_BREAKPOINT_PX,
   buildAgentEmbedDocument,
   mapPersonaToAntigravityThemeVars,
+  parseAgentEmbedLightboxMessage,
   releaseAgentEmbedPendingShrink,
   stepAgentEmbedResize,
+  type AgentEmbedLightboxRequest,
+  type AgentEmbedResizeState,
 } from "../lib/agent-embed-doc";
+import { isAgentEmbedPathApproved, rememberAgentEmbedPathApproval } from "../lib/agent-embed-trust";
 import { boundedBlobReader } from "../lib/bounded-blob";
 import { fileName } from "../lib/files";
+import { inlineSiblings } from "../lib/html-inline";
+import { relativeRefs } from "../lib/html-preview";
+import { htmlReadScope } from "../lib/html-read-scope";
 import { observePageThemeTokens, readPageThemeTokens, type ThemeSnapshot } from "../lib/html-runtime/theme-tokens";
 import { openPanel } from "../lib/panel";
+import { useStore } from "../lib/store";
+import { ImageViewer } from "../views/chat/LazyImageViewer";
+import type { ViewerImage } from "../views/chat/ImageViewer";
 import { Icon } from "./icons";
 import { FileGlyph } from "../views/session/files/file-glyph";
 import { ReplyStreaming } from "./reply-streaming";
@@ -141,12 +152,42 @@ type LoadState =
   | { status: "ready"; html: string; initialTheme: ThemeSnapshot }
   | { status: "error"; reason: string };
 
+function initialResizeState(): AgentEmbedResizeState {
+  return {
+    settled: false,
+    renderedHeight: DEFAULT_AGENT_EMBED_HEIGHT,
+    pendingShrink: null,
+    lastResizeDir: 0,
+    oscillationFlips: 0,
+    runawayGrowthSteps: 0,
+    lastGrowthDelta: 0,
+    runawayFirstDelta: 0,
+    oscillationWindowStartMs: 0,
+    lastResizeEventMs: 0,
+    oscillationPeakHeight: DEFAULT_AGENT_EMBED_HEIGHT,
+    oscillationLockedHeight: null,
+  };
+}
+
 export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
   const streaming = useContext(ReplyStreaming);
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const machineHome = useStore((s) => s.machines.find((m) => m.id === mid)?.home ?? null);
   const trusted = useMemo(() => isTrustedAgentEmbedPath(path), [path]);
-  const targetKey = `${mid}\0${path}`;
-  const [approvedTarget, setApproved] = useState<string | null>(null);
-  const approved = trusted || approvedTarget === targetKey;
+  const targetKey = `${mid}\0${path}\0${owner}`;
+  const rememberedApproved = useMemo(
+    () => !trusted && isAgentEmbedPathApproved(mid, path),
+    [trusted, mid, path, owner],
+  );
+  const [approvedTarget, setApprovedState] = useState<string | null>(null);
+  const setApproved = useCallback(
+    (next: string | null) => {
+      if (next === targetKey) rememberAgentEmbedPathApproval(mid, path);
+      setApprovedState(next);
+    },
+    [mid, path, targetKey],
+  );
+  const approved = trusted || rememberedApproved || approvedTarget === targetKey;
   const [reloadCount, setReloadCount] = useState(0);
   const [stateEntry, setStateEntry] = useState<{ key: string; state: LoadState }>({
     key: targetKey,
@@ -154,13 +195,12 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
   });
   const state: LoadState = stateEntry.key === targetKey ? stateEntry.state : { status: "idle" };
   const [renderedHeight, setRenderedHeight] = useState<number>(DEFAULT_AGENT_EMBED_HEIGHT);
+  const [lightbox, setLightbox] = useState<AgentEmbedLightboxRequest | null>(null);
   const narrow = useNarrowViewport();
   const boxRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const renderedHeightRef = useRef<number>(DEFAULT_AGENT_EMBED_HEIGHT);
+  const resizeStateRef = useRef<AgentEmbedResizeState>(initialResizeState());
   const rawMeasuredHeightRef = useRef<number | null>(null);
-  const settledRef = useRef<boolean>(false);
-  const pendingShrinkRef = useRef<number | null>(null);
   const pendingAnchorRef = useRef<{ sc: HTMLElement; boxTopBefore: number; scTopBefore: number } | null>(null);
   const reservedShrinkRef = useRef<{ sc: HTMLElement; amount: number } | null>(null);
   const nonceRef = useRef<string>("");
@@ -189,7 +229,7 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
   }, []);
 
   const applyMeasuredHeight = useCallback(
-    (rawH: number) => {
+    (rawH: number, nowMs = Date.now()) => {
       rawMeasuredHeightRef.current = rawH;
       const boxEl = boxRef.current;
       const sc = findScrollParent(boxEl);
@@ -197,23 +237,17 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
       const visible = anchorBefore ? anchorBefore.visible : true;
       const scrollable = Boolean(sc && sc.scrollHeight > sc.clientHeight);
       const belowSpace = sc ? availableBelowSpace(sc) : 0;
-      const prevH = renderedHeightRef.current;
-      const next = stepAgentEmbedResize(
-        {
-          settled: settledRef.current,
-          renderedHeight: prevH,
-          pendingShrink: pendingShrinkRef.current,
-        },
-        {
-          rawHeight: rawH,
-          narrowViewport: narrow,
-          visible,
-          scrollable,
-          belowSpace,
-        },
-      );
-      settledRef.current = next.state.settled;
-      pendingShrinkRef.current = next.state.pendingShrink;
+      const prevState = resizeStateRef.current;
+      const prevH = prevState.renderedHeight;
+      const next = stepAgentEmbedResize(prevState, {
+        rawHeight: rawH,
+        narrowViewport: narrow,
+        visible,
+        scrollable,
+        belowSpace,
+        nowMs,
+      });
+      resizeStateRef.current = next.state;
       if (!next.changed) return;
       if (sc && scrollable && next.state.renderedHeight < prevH) {
         recordOwnReservedShrink(sc, prevH - next.state.renderedHeight);
@@ -232,7 +266,6 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
       } else {
         pendingAnchorRef.current = null;
       }
-      renderedHeightRef.current = next.state.renderedHeight;
       setRenderedHeight(next.state.renderedHeight);
     },
     [narrow, clearOwnReservedShrink, recordOwnReservedShrink],
@@ -266,25 +299,19 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
     const sc = findScrollParent(boxRef.current);
     if (!sc) return;
     const tryRelease = () => {
-      if (pendingShrinkRef.current === null) return;
+      const prevState = resizeStateRef.current;
+      if (prevState.pendingShrink === null) return;
       const boxEl = boxRef.current;
       const anchorBefore = boxEl ? measureScrollAnchor(boxEl, sc) : null;
       const scrollable = sc.scrollHeight > sc.clientHeight;
       const belowSpace = availableBelowSpace(sc);
-      const prevH = renderedHeightRef.current;
-      const next = releaseAgentEmbedPendingShrink(
-        {
-          settled: settledRef.current,
-          renderedHeight: prevH,
-          pendingShrink: pendingShrinkRef.current,
-        },
-        {
-          visible: Boolean(anchorBefore?.visible),
-          belowSpace,
-          scrollable,
-        },
-      );
-      pendingShrinkRef.current = next.state.pendingShrink;
+      const prevH = prevState.renderedHeight;
+      const next = releaseAgentEmbedPendingShrink(prevState, {
+        visible: Boolean(anchorBefore?.visible),
+        belowSpace,
+        scrollable,
+      });
+      resizeStateRef.current = next.state;
       if (!next.changed) return;
       if (scrollable && next.state.renderedHeight < prevH) {
         recordOwnReservedShrink(sc, prevH - next.state.renderedHeight);
@@ -298,7 +325,6 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
       } else {
         pendingAnchorRef.current = null;
       }
-      renderedHeightRef.current = next.state.renderedHeight;
       setRenderedHeight(next.state.renderedHeight);
     };
     sc.addEventListener("scroll", tryRelease, { passive: true });
@@ -314,21 +340,25 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
     };
   }, [state.status, targetKey, reloadCount, recordOwnReservedShrink]);
 
-  // Reset approval and cached fetch key when the target path or machine changes.
+  // Reset approval, lightbox, and cached fetch key when the target path, machine, or credential owner changes.
   useEffect(() => {
-    setApproved((prev) => (prev === targetKey ? prev : null));
+    setApprovedState((prev) => (prev === targetKey ? prev : null));
+    setLightbox(null);
     loadedKeyRef.current = "";
     setStateEntry((prev) => (prev.key === targetKey ? prev : { key: targetKey, state: { status: "idle" } }));
   }, [targetKey]);
 
-  // Fetch local HTML once streaming completes and the path is trusted or user-approved.
+  // Fetch local HTML (and inline relative sibling assets within htmlReadScope) once streaming completes
+  // and the path is trusted or user-approved.
+  const homeScopeKey = path.startsWith("~/") ? (machineHome ?? "") : "";
   useEffect(() => {
     if (streaming || !approved) return;
-    const fetchKey = `${targetKey}\0${reloadCount}`;
+    const fetchKey = `${targetKey}\0${reloadCount}\0${homeScopeKey}`;
     if (loadedKeyRef.current === fetchKey) return;
 
     let alive = true;
     const closed = new AbortController();
+    const targetOwner = owner;
     setStateEntry({ key: targetKey, state: { status: "loading" } });
 
     const run = async () => {
@@ -351,17 +381,70 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
           maxBytes: AGENT_EMBED_MAX_BYTES,
           mimeTypes: ALLOWED_HTML_MIMES,
         })(res, attempt.signal);
-        const html = await readBlobText(blob);
-        if (!alive || closed.signal.aborted) return;
+        let html = await readBlobText(blob);
+        clearTimeout(timer);
+        if (!alive || closed.signal.aborted || credentialOwner() !== targetOwner) return;
+
+        // Inline relative sibling resources (images, stylesheets, scripts, icons) inside the page's
+        // confined read scope so multi-asset local HTML reports render completely offline under
+        // strict `default-src 'none'` CSP without exposing parent/hidden/out-of-scope files.
+        if (relativeRefs(html) > 0) {
+          const scope = htmlReadScope(path, undefined, machineHome);
+          const within = scope.roots.length > 0 ? scope.roots.map((r) => r.folder) : undefined;
+          try {
+            const inlined = await inlineSiblings(
+              html,
+              path,
+              async (siblingPath, maxBytes) => {
+                closed.signal.throwIfAborted();
+                const sibAttempt = new AbortController();
+                const onSibClosed = () => sibAttempt.abort();
+                closed.signal.addEventListener("abort", onSibClosed, { once: true });
+                const sibTimer = setTimeout(() => sibAttempt.abort(), READ_TIMEOUT_MS);
+                try {
+                  let sibRes = await fetchWithAuth(fileDownloadURL(mid, siblingPath, "", { within }), {
+                    signal: sibAttempt.signal,
+                  });
+                  // Older nodes without `within` support reply 409 `node_outdated`; fall back while
+                  // keeping the client-side `htmlReadScope` enforcement active.
+                  if (
+                    within &&
+                    sibRes.status === 409 &&
+                    (await sibRes.clone().json().catch(() => null))?.code === "node_outdated"
+                  ) {
+                    sibRes = await fetchWithAuth(fileDownloadURL(mid, siblingPath, ""), {
+                      signal: sibAttempt.signal,
+                    });
+                  }
+                  if (!sibRes.ok) {
+                    await sibRes.body?.cancel();
+                    return null;
+                  }
+                  const mime = sibRes.headers.get("Content-Type")?.split(";")[0].trim() ?? "";
+                  return await boundedBlobReader({ maxBytes, mimeTypes: [mime] })(sibRes, sibAttempt.signal);
+                } finally {
+                  clearTimeout(sibTimer);
+                  closed.signal.removeEventListener("abort", onSibClosed);
+                }
+              },
+              closed.signal,
+              scope,
+              machineHome,
+            );
+            html = inlined.html;
+          } catch (inlineErr) {
+            if (closed.signal.aborted || isAbort(inlineErr)) return;
+            // Degrade gracefully to the primary HTML document if sibling inlining fails unexpectedly.
+          }
+        }
+
+        if (!alive || closed.signal.aborted || credentialOwner() !== targetOwner) return;
         const snap = readPageThemeTokens();
         latestThemeRef.current = snap;
         loadedKeyRef.current = fetchKey;
         clearOwnReservedShrink();
         rawMeasuredHeightRef.current = null;
-        settledRef.current = false;
-        pendingShrinkRef.current = null;
-        pendingAnchorRef.current = null;
-        renderedHeightRef.current = DEFAULT_AGENT_EMBED_HEIGHT;
+        resizeStateRef.current = initialResizeState();
         setRenderedHeight(DEFAULT_AGENT_EMBED_HEIGHT);
         setStateEntry({ key: targetKey, state: { status: "ready", html, initialTheme: snap } });
       } catch (err) {
@@ -383,7 +466,7 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
       alive = false;
       closed.abort();
     };
-  }, [mid, path, targetKey, streaming, approved, reloadCount]);
+  }, [mid, path, targetKey, owner, machineHome, homeScopeKey, streaming, approved, reloadCount, clearOwnReservedShrink]);
 
   const doc = useMemo(() => {
     if (state.status !== "ready") return null;
@@ -419,15 +502,21 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.status, nonce]);
 
-  // Listen for ResizeObserver height updates from this iframe only.
+  // Listen for ResizeObserver height updates and image lightbox requests from this iframe only.
   useEffect(() => {
     if (state.status !== "ready") return;
     const onMessage = (event: MessageEvent) => {
       if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return;
       const data = event.data as { __personaAgentEmbed?: unknown; nonce?: unknown; kind?: unknown; height?: unknown } | null;
-      if (!data || data.__personaAgentEmbed !== true || data.nonce !== nonce) return;
-      if (data.kind === "resize" && typeof data.height === "number" && Number.isFinite(data.height) && data.height > 0) {
-        applyMeasuredHeight(Math.ceil(data.height));
+      if (data && data.__personaAgentEmbed === true && data.nonce === nonce && data.kind === "resize") {
+        if (typeof data.height === "number" && Number.isFinite(data.height) && data.height > 0) {
+          applyMeasuredHeight(Math.ceil(data.height));
+        }
+        return;
+      }
+      const lightboxRequest = parseAgentEmbedLightboxMessage(event.data, nonce);
+      if (lightboxRequest) {
+        setLightbox(lightboxRequest);
       }
     };
     window.addEventListener("message", onMessage);
@@ -438,6 +527,18 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
   const openLocalFile = () => {
     openPanel({ kind: "file", mid, path, cwd, ...(readOnly ? { readOnly: true } : {}) });
   };
+  const viewerImages = useMemo<ViewerImage[]>(
+    () =>
+      lightbox
+        ? lightbox.images.map((img, i) => ({
+            id: `agent-embed:${targetKey}:${i}`,
+            src: img.src,
+            label: img.name || name,
+            name: img.name,
+          }))
+        : [],
+    [lightbox, targetKey, name],
+  );
 
   // While streaming, hold off fetching until the reply finishes.
   if (streaming) {
@@ -546,6 +647,14 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
         style={{ height: `${renderedHeight}px` }}
         className="block w-full border-0 bg-transparent"
       />
+      {lightbox && viewerImages.length > 0 && (
+        <ImageViewer
+          images={viewerImages}
+          start={lightbox.index}
+          onClose={() => setLightbox(null)}
+          openInFiles={() => openLocalFile()}
+        />
+      )}
     </div>
   );
 }

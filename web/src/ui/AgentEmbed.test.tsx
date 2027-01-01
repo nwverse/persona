@@ -3,7 +3,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { READ_TIMEOUT_MS, setToken } from "../lib/api";
-import { GSTATIC_TAILWIND_URL } from "../lib/agent-embed-doc";
+import { AGENT_EMBED_MAX_HEIGHT_WIDE, GSTATIC_TAILWIND_URL } from "../lib/agent-embed-doc";
+import { clearAgentEmbedPathApprovals } from "../lib/agent-embed-trust";
 import { closePanel, getPanel } from "../lib/panel";
 import { resetPathPresence } from "../lib/path-presence";
 import { AgentEmbed, AGENT_EMBED_SANDBOX } from "./AgentEmbed";
@@ -52,6 +53,8 @@ const settle = async () => {
 };
 
 beforeEach(async () => {
+  localStorage.clear();
+  clearAgentEmbedPathApprovals();
   resetPathPresence();
   forgetMarkdown();
   closePanel();
@@ -63,9 +66,12 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   closePanel();
   act(() => root.unmount());
   host.remove();
+  clearAgentEmbedPathApprovals();
+  localStorage.clear();
   resetPathPresence();
   vi.restoreAllMocks();
 });
@@ -249,16 +255,26 @@ describe("Markdown <agent-embed> integration", () => {
     });
     expect(iframe.style.height).toBe("160px");
 
-    // Matching nonce updates height, clamped at 800px on wide viewport.
+    // Matching nonce expands naturally past 800px and clamps at 20,000px on wide viewport.
     await act(async () => {
       window.dispatchEvent(
         new MessageEvent("message", {
           source: iframe.contentWindow as Window,
-          data: { __personaAgentEmbed: true, nonce, kind: "resize", height: 1200 },
+          data: { __personaAgentEmbed: true, nonce, kind: "resize", height: 3200 },
         }),
       );
     });
-    expect(iframe.style.height).toBe("800px");
+    expect(iframe.style.height).toBe("3200px");
+
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe.contentWindow as Window,
+          data: { __personaAgentEmbed: true, nonce, kind: "resize", height: 28000 },
+        }),
+      );
+    });
+    expect(iframe.style.height).toBe(`${AGENT_EMBED_MAX_HEIGHT_WIDE}px`);
 
     // Theme class toggle triggers postMessage to iframe without recreating srcdoc.
     const beforeSrcDoc = iframe.getAttribute("srcdoc");
@@ -717,5 +733,297 @@ describe("Markdown <agent-embed> integration", () => {
         localRoot.unmount();
       });
     }
+  });
+
+  it("inlines relative sibling images/CSS within htmlReadScope and blocks path traversal / dotfiles", async () => {
+    const OrigBlob = globalThis.Blob;
+    class JsdomTextBlob extends OrigBlob {
+      override text(): Promise<string> {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result ?? ""));
+          reader.onerror = () => reject(reader.error ?? new Error("blob read failed"));
+          reader.readAsText(this, "utf-8");
+        });
+      }
+    }
+    vi.stubGlobal("Blob", JsdomTextBlob);
+    const html = [
+      "<!DOCTYPE html><html><head>",
+      '<link rel="stylesheet" href="assets/style.css">',
+      "</head><body>",
+      '<img src="shots/overview.png" alt="Overview">',
+      '<img src="../secret.png" alt="Traversal">',
+      '<img src=".hidden/key.png" alt="Hidden">',
+      "</body></html>",
+    ].join("");
+    const requestedUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes("report.html")) return makeHtmlResponse(html);
+      if (url.includes("assets%2Fstyle.css")) return makeHtmlResponse("body{color:red}", 200, "text/css");
+      if (url.includes("shots%2Foverview.png")) return makeHtmlResponse("PNGDATA", 200, "image/png");
+      return makeHtmlResponse("not found", 404, "text/plain");
+    });
+
+    await act(async () => {
+      root.render(
+        <AgentEmbed
+          mid="m1"
+          cwd="/Users/alice/repo"
+          path="/Users/alice/.persona/assistant/reports/report.html"
+        />,
+      );
+    });
+    await settle();
+
+    // Auto-loaded from trusted ~/.persona/assistant/ without clicking.
+    const iframe = host.querySelector("iframe");
+    expect(iframe).not.toBeNull();
+    const srcDoc = iframe?.getAttribute("srcdoc") ?? "";
+    expect(srcDoc).toContain("body{color:red}");
+    expect(srcDoc).toContain("data:image/png;base64,");
+    // Out-of-scope parent traversal and dotfile paths were never fetched.
+    expect(requestedUrls.some((u) => u.includes("secret.png"))).toBe(false);
+    expect(requestedUrls.some((u) => u.includes(".hidden"))).toBe(false);
+    // Sibling fetches carry the `within` confinement parameter matching the page's folder.
+    const siblingRequests = requestedUrls.filter((u) => !u.includes("report.html"));
+    expect(siblingRequests.length).toBe(2);
+    for (const u of siblingRequests) {
+      expect(u).toContain(`within=${encodeURIComponent("/Users/alice/.persona/assistant/reports")}`);
+    }
+  });
+
+  it("falls back to reading sibling assets without within when an older node responds 409 node_outdated", async () => {
+    const OrigBlob = globalThis.Blob;
+    class JsdomTextBlob extends OrigBlob {
+      override text(): Promise<string> {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result ?? ""));
+          reader.onerror = () => reject(reader.error ?? new Error("blob read failed"));
+          reader.readAsText(this, "utf-8");
+        });
+      }
+    }
+    vi.stubGlobal("Blob", JsdomTextBlob);
+    const html = '<!DOCTYPE html><html><head><link rel="stylesheet" href="app.css"></head><body>ok</body></html>';
+    const urls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.includes("report.html")) return makeHtmlResponse(html);
+      if (url.includes("within=")) {
+        return new Response(JSON.stringify({ code: "node_outdated" }), {
+          status: 409,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return makeHtmlResponse("main{display:grid}", 200, "text/css");
+    });
+
+    await act(async () => {
+      root.render(
+        <AgentEmbed
+          mid="m1"
+          cwd="/Users/alice"
+          path="/Users/alice/.persona/assistant/reports/report.html"
+        />,
+      );
+    });
+    await settle();
+
+    const cssUrls = urls.filter((u) => u.includes("app.css"));
+    expect(cssUrls.map((u) => u.includes("within="))).toEqual([true, false]);
+    expect(host.querySelector("iframe")?.getAttribute("srcdoc")).toContain("main{display:grid}");
+  });
+
+  it("remembers explicit user click approval for a non-default path across remounts and isolates credential switches", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(() => Promise.resolve(makeHtmlResponse("<div>Custom delivery</div>")));
+
+    await act(async () => {
+      root.render(<AgentEmbed mid="m1" cwd="/tmp" path="/tmp/my-delivery.html" />);
+    });
+    await settle();
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-agent-embed="gated"]')).not.toBeNull();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>("[data-agent-embed-load]")?.click();
+    });
+    await settle();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(host.querySelector("iframe")).not.toBeNull();
+
+    // Unmount and remount (simulating page reload): remembered approval auto-loads without clicking again.
+    await act(async () => {
+      root.render(<div />);
+    });
+    await act(async () => {
+      root.render(<AgentEmbed mid="m1" cwd="/tmp" path="/tmp/my-delivery.html" />);
+    });
+    await settle();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(host.querySelector("iframe")).not.toBeNull();
+    expect(host.querySelector('[data-agent-embed="gated"]')).toBeNull();
+
+    // Switching credentials (different hub/account token) must NOT inherit prior approvals.
+    setToken("tok-other-account");
+    await act(async () => {
+      root.render(<div />);
+    });
+    await act(async () => {
+      root.render(<AgentEmbed mid="m1" cwd="/tmp" path="/tmp/my-delivery.html" />);
+    });
+    await settle();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(host.querySelector('[data-agent-embed="gated"]')).not.toBeNull();
+  });
+
+  it("opens Persona native ImageViewer on verified lightbox message and ignores malicious/forged messages", async () => {
+    const png1 = "data:image/png;base64,iVBORw0KGgo=";
+    const png2 = "data:image/png;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==";
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(makeHtmlResponse(`<img src="${png1}" alt="Chart 1">`));
+    await import("../views/chat/ImageViewer");
+
+    await act(async () => {
+      root.render(
+        <AgentEmbed
+          mid="m1"
+          cwd="/Users/alice"
+          path="/Users/alice/.gemini/antigravity/brain/c1/gallery.html"
+        />,
+      );
+    });
+    await settle();
+
+    const iframe = host.querySelector("iframe")!;
+    const nonce = /"nonce":"([^"]+)"/.exec(iframe.getAttribute("srcdoc") ?? "")![1];
+    const fakeWindow = { postMessage: vi.fn() };
+    Object.defineProperty(iframe, "contentWindow", { configurable: true, value: fakeWindow });
+
+    // Forged nonce and nonce-less compatible notification must not open ImageViewer.
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: fakeWindow as unknown as Window,
+          data: { __personaAgentEmbed: true, nonce: "bad-nonce", kind: "open-image", src: png1 },
+        }),
+      );
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: fakeWindow as unknown as Window,
+          data: { method: "t3/notifications/open-image", params: { src: png1, name: "Spoof" } },
+        }),
+      );
+    });
+    await settle();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    // Malicious external / javascript: src must not open ImageViewer.
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: fakeWindow as unknown as Window,
+          data: {
+            __personaAgentEmbed: true,
+            nonce,
+            kind: "open-image",
+            src: "javascript:alert(1)",
+            images: [{ src: "https://evil.example/a.png" }],
+          },
+        }),
+      );
+    });
+    await settle();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    // Verified nonce + valid data:image/* gallery opens Persona native ImageViewer at index 1.
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: fakeWindow as unknown as Window,
+          data: {
+            __personaAgentEmbed: true,
+            nonce,
+            kind: "open-image",
+            src: png2,
+            name: "Second Slide",
+            images: [
+              { src: png1, name: "First Slide" },
+              { src: png2, name: "Second Slide" },
+            ],
+            index: 1,
+          },
+        }),
+      );
+    });
+    await settle();
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain("2 / 2");
+    expect(dialog?.querySelector("img")?.getAttribute("src")).toBe(png2);
+
+    // Closing the dialog dismisses the lightbox cleanly.
+    const closeBtn = dialog?.querySelector<HTMLButtonElement>('button[aria-label]');
+    await act(async () => {
+      closeBtn?.click();
+    });
+    await settle();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("locks iframe height during rapid grow/shrink oscillation so vh feedback loops terminate", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(makeHtmlResponse("<div>Oscillating vh widget</div>"));
+
+    await act(async () => {
+      root.render(
+        <AgentEmbed
+          mid="m1"
+          cwd="/Users/alice"
+          path="/Users/alice/.gemini/antigravity/brain/c1/osc.html"
+        />,
+      );
+    });
+    await settle();
+
+    const iframe = host.querySelector("iframe")!;
+    const nonce = /"nonce":"([^"]+)"/.exec(iframe.getAttribute("srcdoc") ?? "")![1];
+    const fakeWindow = { postMessage: vi.fn() };
+    Object.defineProperty(iframe, "contentWindow", { configurable: true, value: fakeWindow });
+
+    const nowSpy = vi.spyOn(Date, "now");
+    let clock = 10_000;
+    const sendResize = async (height: number, deltaMs = 40) => {
+      clock += deltaMs;
+      nowSpy.mockReturnValue(clock);
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: fakeWindow as unknown as Window,
+            data: { __personaAgentEmbed: true, nonce, kind: "resize", height },
+          }),
+        );
+      });
+    };
+
+    await sendResize(800);
+    await sendResize(1200);
+    await sendResize(820);
+    await sendResize(1240);
+    await sendResize(840);
+    await sendResize(1260);
+    expect(iframe.style.height).toBe("1260px");
+
+    // Once locked at peak, further oscillating shrink/grow messages are ignored.
+    await sendResize(700);
+    expect(iframe.style.height).toBe("1260px");
+    await sendResize(2400);
+    expect(iframe.style.height).toBe("1260px");
   });
 });
