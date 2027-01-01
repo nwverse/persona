@@ -237,8 +237,8 @@ func TestRetireUsesSessionHostWithRuntimeDefault(t *testing.T) {
 					writeTranscript(t, home, cwd, sidA, time.Now(), `{"type":"assistant","message":{"role":"assistant","content":"done"},"uuid":"a1"}`)
 					seedLiveAgent(n, sidA, host.Agent{Agent: "claude", PaneID: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1", AgentStatus: proto.StatusDone})
 					recordtest.Put(n.state, sidA, recordtest.Row{Pane: "w1:p1", Launcher: "cc", Cwd: cwd})
-					n.runtimes = newRuntimeRegistry()
-					n.runtimes.known[sidB] = knownSession{runtime: proto.EnginePaseo, label: "Paseo", at: time.Now()}
+					n.runtimes = newRuntimeDir()
+					rememberRuntimeSession(t, n.runtimes, proto.EnginePaseo, "Paseo", sidB)
 					seedLiveAgent(n, sidB, host.Agent{Agent: "claude", PaneID: "w1:p9", AgentStatus: proto.StatusDone})
 					recordtest.Put(n.state, sidB, recordtest.Row{Pane: "w1:p9"}) // stale terminal state cannot override runtime ownership
 					if !closeTerminal {

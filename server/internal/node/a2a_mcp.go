@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -19,11 +20,11 @@ import (
 // A local runtime can give its provider process a narrowly scoped MCP ticket.
 // Providers discover tools during startup. Calls require a session owned by
 // the runtime that issued the ticket.
-func (rh *RuntimeHost) a2aMCPToken(h *runtimeConn, params json.RawMessage) (any, error) {
+func (rh *RuntimeHost) a2aMCPToken(h *runtimeowner.Conn, params json.RawMessage) (any, error) {
 	var p struct {
 		SessionID string `json:"session_id"`
 	}
-	if h.isDaemon() || h.id() == "" || json.Unmarshal(params, &p) != nil || !runtimeIDRe.MatchString(p.SessionID) {
+	if h.IsDaemon() || h.ID() == "" || json.Unmarshal(params, &p) != nil || !runtimeowner.ValidID(p.SessionID) {
 		return nil, errors.New("A2A MCP requires a local runtime and a session ID")
 	}
 	n := rh.current()
@@ -33,11 +34,11 @@ func (rh *RuntimeHost) a2aMCPToken(h *runtimeConn, params json.RawMessage) (any,
 	if err := n.allowRuntimeToken(h, p.SessionID); err != nil {
 		return nil, err
 	}
-	token, err := a2aMCPDigest(h.id(), p.SessionID)
+	token, err := a2aMCPDigest(h.ID(), p.SessionID)
 	if err != nil {
 		return nil, errors.New("A2A MCP authorization is unavailable")
 	}
-	return map[string]string{"token": h.id() + ":" + token}, nil
+	return map[string]string{"token": h.ID() + ":" + token}, nil
 }
 
 func a2aMCPDigest(runtimeID, sessionID string) (string, error) {
@@ -59,21 +60,19 @@ func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
 		return proto.TextResult("A2A requires the runtime to own this session", true)
 	}
 	runtimeID, token, ok := strings.Cut(req.A2AToken, ":")
-	if !ok || !runtimeIDRe.MatchString(runtimeID) || !runtimeIDRe.MatchString(req.SessionID) || n.runtimes == nil {
+	if !ok || !runtimeowner.ValidID(runtimeID) || !runtimeowner.ValidID(req.SessionID) || n.runtimes == nil {
 		return unavailable()
 	}
 	expected, err := a2aMCPDigest(runtimeID, req.SessionID)
 	if err != nil || !hmac.Equal([]byte(expected), []byte(token)) {
 		return unavailable()
 	}
-	n.runtimes.mu.Lock()
-	h := n.runtimes.byRuntime(runtimeID)
-	n.runtimes.mu.Unlock()
-	owner, _, known := n.runtimes.belongs(req.SessionID)
+	h := n.runtimes.Runtime(runtimeID)
+	owner, _, known := n.runtimes.Belongs(req.SessionID)
 	if list && (h == nil || n.peer == nil) {
 		return map[string]any{"error": "A2A is temporarily unavailable"}
 	}
-	if h == nil || n.peer == nil || h.isDaemon() || owner != h && (known || !list) {
+	if h == nil || n.peer == nil || h.IsDaemon() || owner != h && (known || !list) {
 		return unavailable()
 	}
 	if err := n.awaitStateLoaded(ctx); err != nil {
@@ -119,7 +118,7 @@ func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
 	return res
 }
 
-func (n *Node) allowRuntimeToken(h *runtimeConn, id string) error {
+func (n *Node) allowRuntimeToken(h *runtimeowner.Conn, id string) error {
 	if n.state != nil && !n.recordsLoaded() {
 		return errors.New("A2A MCP is temporarily unavailable")
 	}

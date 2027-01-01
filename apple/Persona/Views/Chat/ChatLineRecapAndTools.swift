@@ -424,10 +424,10 @@ extension ChatLines {
                                      timelinePolicy: timelinePolicy, phoneProcess: phoneProcess)
         }
         func isAutomatedFeed(_ item: FeedItem) -> Bool {
-            item.sentByPersona && !item.relayedAnswer
+            item.sentByPersona && !item.relayedAnswer && item.body?["relay"]?.string != "answer"
         }
         func feedCategory(_ item: FeedItem) -> BackgroundFoldCategory {
-            if item.inboxForwardStatus != nil || (item.text ?? "").hasPrefix("Inbox auto-forward (") {
+            if FeedEvidence.isInboxAutoForward(item) {
                 return .autoForward
             }
             return item.kind == .routed ? .autoRouted : .notice
@@ -507,12 +507,11 @@ extension ChatLines {
                 guard enabled else { return false }
                 if isAutomatedFeed(item) {
                     if let feedEvidence { return feedEvidence.allows(item, policy: timelinePolicy) }
-                    if let timelinePolicy {
-                        guard let meta = matchingFeedTimelineMeta(for: item, in: timelineEntries),
-                              case .inside = timelinePolicy.assess(meta) else { return false }
-                        return true
+                    if let evidence = dispatchEvidence() {
+                        return evidence.allows(item, policy: timelinePolicy)
                     }
-                    return true
+                    if timelinePolicy != nil { return false }
+                    return FeedEvidence.passesBodySafety(item)
                 }
                 guard item.kind == .plan || item.kind == .task else { return false }
                 guard let evidence = dispatchEvidence() else { return false }

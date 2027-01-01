@@ -13,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/usagezst/zsttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -38,9 +40,9 @@ func TestSessionInfoReportsSavedStopCause(t *testing.T) {
 
 func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome string, archived bool) codexapptest.StopVetoEnv {
 	if n.runtimes == nil {
-		n.useRuntimeHost(&RuntimeHost{reg: newRuntimeRegistry()})
+		n.useRuntimeHost(&RuntimeHost{reg: newRuntimeDir()})
 	}
-	var rt *runtimeConn
+	var rt *runtimeowner.Conn
 	return codexapptest.StopVetoEnv{
 		ID: id, Home: n.home, ExtHome: extHome, RawThread: runtimeThread, ServerHome: serverHome,
 		Archived: archived, ProbeMaxAge: sessionProbeInventoryMaxAge,
@@ -72,26 +74,32 @@ func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome s
 		ExternalStart: func() func() { _, finish := n.beginExternalStartup(t.Context(), id); return finish },
 		RuntimeKnown: func(on bool) {
 			if on {
-				n.runtimes.known[id] = knownSession{runtime: "worker", label: "Worker", at: time.Now()}
+				rememberRuntimeSession(t, n.runtimes, "worker", "Worker", id)
 				return
 			}
-			delete(n.runtimes.known, id)
+			saved := n.runtimes.RetainedCodexHomes()
+			n.useRuntimeHost(&RuntimeHost{reg: newRuntimeDir()})
+			n.runtimes.NoteCodexHomes(saved...)
 		},
 		RuntimeLive: func(on bool) {
 			if on {
-				rt = &runtimeConn{ready: true, sessionsListed: true, sessions: []proto.Session{{SessionID: "worker"}}, codexThreads: map[string]string{"worker": runtimeThread}}
-				n.runtimes.conns[0], n.runtimes.owner["worker"] = rt, rt
+				rt = linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "worker", Name: "Worker"})
+				n.runtimes.TakeSessionList(rt, runtimeowner.NewListPush([]proto.Session{{SessionID: "worker"}}).
+					WithExtras(&runtimewire.RowExtras{Threads: map[string]string{"worker": runtimeThread}}), nil)
 				return
 			}
-			delete(n.runtimes.conns, 0)
-			delete(n.runtimes.owner, "worker")
+			if rt != nil {
+				n.runtimes.Remove(rt)
+				rt = nil
+			}
 		},
 		RuntimeAway: func(on bool) {
 			if on {
-				n.runtimes.leftRows(rt, "worker")
 				return
 			}
-			n.runtimes.backAgain("worker")
+			h2 := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "worker", Name: "Worker"})
+			n.runtimes.TakeSessionList(h2, runtimeowner.NewListPush(nil), nil)
+			n.runtimes.Remove(h2)
 		},
 		ResetPool: func(cfg proto.CodexConfig, handed bool) {
 			resetCodexPool(n)
@@ -159,7 +167,7 @@ func TestSessionInfoChecksUnlistedAppServerThreads(t *testing.T) {
 
 func TestSessionInfoCheckStoppedUnregisteredOpaqueCodex(t *testing.T) {
 	codexapptest.CheckOpaqueSuite(t, func(t *testing.T, saved bool) codexapptest.StopVetoEnv {
-		rh := &RuntimeHost{reg: newRuntimeRegistry()}
+		rh := &RuntimeHost{reg: newRuntimeDir()}
 		newNode := func(cfg proto.CodexConfig, extHome, opaqueID string) (codexapptest.StopVetoEnv, string, string) {
 			n, f, _ := codexHistoryNode(t)
 			n.useRuntimeHost(rh)

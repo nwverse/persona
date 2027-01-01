@@ -298,7 +298,7 @@ func TestRuntimeAssistantAlwaysKeysSecurityBoundaries(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "space session listed", func() bool { _, _, ok := n.runtimes.rowOf(spaceSid); return ok })
+		waitFor(t, "space session listed", func() bool { _, _, ok := n.runtimes.RowOf(spaceSid); return ok })
 
 		allow := true
 		hub.mu.Lock()
@@ -348,7 +348,7 @@ func TestRuntimeAssistantAlwaysKeysSecurityBoundaries(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "inbox session listed", func() bool { _, _, ok := n.runtimes.rowOf(inboxSid); return ok })
+		waitFor(t, "inbox session listed", func() bool { _, _, ok := n.runtimes.RowOf(inboxSid); return ok })
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -407,7 +407,7 @@ func TestRuntimeNonAssistantAGYAlwaysKeysParity(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "regular session listed", func() bool { _, _, ok := n.runtimes.rowOf(regSid); return ok })
+	waitFor(t, "regular session listed", func() bool { _, _, ok := n.runtimes.RowOf(regSid); return ok })
 
 	allow := true
 	hub.mu.Lock()
@@ -558,7 +558,7 @@ func TestRuntimeRemoteAgentNeverGetsAlwaysKeys(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "remote session listed", func() bool { _, _, ok := n.runtimes.rowOf(sid); return ok })
+		waitFor(t, "remote session listed", func() bool { _, _, ok := n.runtimes.RowOf(sid); return ok })
 
 		allow := true
 		hub.mu.Lock()
@@ -595,7 +595,7 @@ func TestRuntimeRemoteAgentNeverGetsAlwaysKeys(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "latched remote session listed", func() bool { _, _, ok := n.runtimes.rowOf(sid); return ok })
+		waitFor(t, "latched remote session listed", func() bool { _, _, ok := n.runtimes.RowOf(sid); return ok })
 
 		allow := true
 		hub.mu.Lock()

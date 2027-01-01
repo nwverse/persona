@@ -20,9 +20,6 @@ func isAgyDesktopRow(s proto.Session) bool { return runtimeextras.IsAgyDesktopRo
 func agyDesktopConversation(sessionID string) (string, bool) {
 	return runtimeextras.AgyDesktopConversation(sessionID, sessionassistant.UUIDPattern.MatchString)
 }
-func isAgyDesktopSessionID(sessionID string) bool {
-	return runtimeextras.IsAgyDesktopSessionID(sessionID, sessionassistant.UUIDPattern.MatchString)
-}
 
 // enrichAgyDesktopSession backfills missing cwd, space metadata, stand-in titles, and context windows for
 // Antigravity Desktop runtime rows. Manual titles and non-stand-in titles are always preserved.

@@ -114,7 +114,7 @@ func echoLiteralRuntime(t *testing.T) (*Node, *runtimeHub, *fakeRuntime) {
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{
 		"session_id": piSID, "status": "idle", "cwd": "/w",
 	}}})
-	waitFor(t, "the pi runtime's session", func() bool { return n.runtimes.ownerOf(piSID) != nil })
+	waitFor(t, "the pi runtime's session", func() bool { return n.runtimes.OwnerOf(piSID) != nil })
 	return n, hub, host
 }
 

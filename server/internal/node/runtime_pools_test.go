@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -18,12 +20,14 @@ import (
 func TestRuntimePoolsReportedWithLaunchers(t *testing.T) {
 	rh := testRuntimeHost(t, "test", "")
 	rh.logger = log.New(io.Discard, "", 0)
-	h := rh.reg.add(nil)
-	h.acceptHello(runtimeHello{Runtime: "agy", Name: "Antigravity", Launcher: "agy"})
-	h.hello.Launchers = []runtimeLauncher{{Name: "agy"}, {Name: "agy-pro"}}
-	h.ready = true
+	h := linkRuntime(t, rh.reg, nil, 0, runtimewire.Hello{
+		Runtime:   "agy",
+		Name:      "Antigravity",
+		Launcher:  "agy",
+		Launchers: []runtimewire.Launcher{{Name: "agy"}, {Name: "agy-pro"}},
+	})
 
-	if got := rh.reg.runtimePools(); got != nil {
+	if got := rh.reg.RuntimePools(); got != nil {
 		t.Fatalf("before any push = %+v, want none", got)
 	}
 	rh.event(h, "runtime.pools", json.RawMessage(`{"pools":[
@@ -32,7 +36,7 @@ func TestRuntimePoolsReportedWithLaunchers(t *testing.T) {
 		{"name":"bad-limit","limit":0,"busy":0},
 		{"name":"bad-count","limit":2,"busy":-1}]}`))
 	want := []proto.RuntimePool{{Runtime: "agy", Name: "shared", Launchers: []string{"agy", "agy-pro"}, Limit: 4, Busy: 4, Waiting: 1}}
-	got := rh.reg.runtimePools()
+	got := rh.reg.RuntimePools()
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("pools = %+v, want %+v", got, want)
 	}
@@ -41,44 +45,41 @@ func TestRuntimePoolsReportedWithLaunchers(t *testing.T) {
 	}
 
 	rh.event(h, "runtime.pools", json.RawMessage(`{"pools":[{"name":"shared","limit":4,"busy":1}]}`))
-	if got := rh.reg.runtimePools(); len(got) != 1 || got[0].Busy != 1 || got[0].Full() {
+	if got := rh.reg.RuntimePools(); len(got) != 1 || got[0].Busy != 1 || got[0].Full() {
 		t.Fatalf("after a freed slot = %+v", got)
 	}
 
-	h.mu.Lock()
-	h.updateOnly = true
-	h.mu.Unlock()
-	if got := rh.reg.runtimePools(); got != nil {
-		t.Fatalf("an update-only connection reports %+v, want none", got)
+	upd := rh.reg.Add(nil)
+	if !rh.reg.GrantUpdateOnly(upd, runtimewire.Hello{Runtime: "upd", Package: &runtimewire.HelloPackage{Name: "pkg"}}) {
+		t.Fatal("grantUpdateOnly failed on fresh connection")
 	}
-	h.mu.Lock()
-	h.updateOnly = false
-	h.mu.Unlock()
+	rh.event(upd, "runtime.pools", json.RawMessage(`{"pools":[{"name":"u","limit":1,"busy":1}]}`))
+	rh.reg.SetPools(upd, []runtimereg.PoolReport{{Name: "u", Limit: 1, Busy: 1}})
+	for _, p := range rh.reg.RuntimePools() {
+		if p.Runtime == "upd" {
+			t.Fatalf("an update-only connection reported pool %+v", p)
+		}
+	}
 
-	newer := rh.reg.add(nil)
-	newer.acceptHello(runtimeHello{Runtime: "agy", Name: "Antigravity", Launcher: "agy"})
-	newer.ready = true
-	newer.setPools([]runtimereg.PoolReport{{Name: "shared", Limit: 8, Busy: 2}})
-	if got := rh.reg.runtimePools(); len(got) != 1 || got[0].Limit != 8 {
+	newer := linkRuntime(t, rh.reg, nil, 0, runtimewire.Hello{Runtime: "agy", Name: "Antigravity", Launcher: "agy"})
+	rh.reg.SetPools(newer, []runtimereg.PoolReport{{Name: "shared", Limit: 8, Busy: 2}})
+	if got := rh.reg.RuntimePools(); len(got) != 1 || got[0].Limit != 8 {
 		t.Fatalf("the newest connection of a runtime wins: %+v", got)
 	}
 
-	daemon := rh.reg.add(nil)
-	daemon.acceptHello(runtimeHello{Runtime: "remote", Launcher: "remote"})
-	daemon.ready, daemon.daemon = true, "remote"
+	daemon := linkDaemon(t, rh.reg, nil, "remote", runtimewire.Hello{Runtime: "remote", Launcher: "remote"})
 	rh.event(daemon, "runtime.pools", json.RawMessage(`{"pools":[{"name":"p","limit":1,"busy":1}]}`))
-	daemon.setPools([]runtimereg.PoolReport{{Name: "p", Limit: 1, Busy: 1}})
-	for _, p := range rh.reg.runtimePools() {
+	rh.reg.SetPools(daemon, []runtimereg.PoolReport{{Name: "p", Limit: 1, Busy: 1}})
+	for _, p := range rh.reg.RuntimePools() {
 		if p.Runtime == "remote" {
 			t.Fatalf("a daemon's pools are another computer's: %+v", p)
 		}
 	}
 
-	early := rh.reg.add(nil)
-	early.acceptHello(runtimeHello{Runtime: "other"})
-	early.setPools([]runtimereg.PoolReport{{Name: "p", Limit: 1}})
+	early := rh.reg.Add(nil)
+	rh.reg.SetPools(early, []runtimereg.PoolReport{{Name: "p", Limit: 1}})
 	rh.event(early, "runtime.pools", json.RawMessage(`{"pools":[{"name":"p","limit":1,"busy":1}]}`))
-	for _, p := range rh.reg.runtimePools() {
+	for _, p := range rh.reg.RuntimePools() {
 		if p.Runtime == "other" {
 			t.Fatalf("a runtime before hello reports %+v", p)
 		}
@@ -89,8 +90,8 @@ func TestRuntimePoolsReportedWithLaunchers(t *testing.T) {
 // node/agentexec/runtimereg (pools_rules_whitebox_test.go). The nil-registry guard
 // stays here because it exercises the root registry receiver.
 func TestRuntimePoolsNilRegistryReportsNone(t *testing.T) {
-	var nilReg *runtimeRegistry
-	if nilReg.runtimePools() != nil {
+	var nilReg *runtimeowner.Directory
+	if nilReg.RuntimePools() != nil {
 		t.Fatal("a node without a registry reports no pools")
 	}
 }

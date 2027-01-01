@@ -381,7 +381,7 @@ func TestCursorACPRealLiveMCPAndToolAttribution(t *testing.T) {
 	})
 
 	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
-		return n.runtimes.connected(cursor.ACPRuntimeID)
+		return n.runtimes.Connected(cursor.ACPRuntimeID)
 	})
 
 	liveCall := func(method string, params any) (json.RawMessage, error) {

@@ -34,7 +34,7 @@ func (n *Node) sampleMetrics(ctx context.Context) {
 			s.ClaudeProcs = &procs
 		}
 		s.Problems, s.Disks = n.health.Problems(start, n.home, n.dir, n.logf), n.health.Disks() // local health and writable disks
-		s.RuntimePools = n.runtimes.runtimePools()
+		s.RuntimePools = n.runtimes.RuntimePools()
 		s.FrameGateBackpressure = termhost.FrameGateBackpressureSample() // lock-free local terminal totals
 		took += time.Since(start)
 		if i == 30 { // the cost, once per node start (docs/server/machines.md "Overhead")

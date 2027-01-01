@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
@@ -176,10 +177,12 @@ func TestOrcaUpdateInventoryRefusesWhatItCannotCover(t *testing.T) {
 			case "foreign-orca-runtime":
 				n.runtimeHost = &RuntimeHost{}
 				n.runtimeHost.orca().instance = "bridge-instance"
-				n.runtimes.conns[1] = saidHello(&runtimeConn{ready: true, hello: runtimeHello{Runtime: orcaRuntimeID, Instance: "another-instance"}})
+				linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: orcaRuntimeID, Instance: "another-instance"})
 			case "orca-known-without-orca-host":
 				n.hosts = host.NewRegistry(&inventoryHost{bareHost: bareHost{kind: host.Herdr}})
-				n.runtimes.known["chat-session"] = knownSession{runtime: orcaRuntimeID}
+				h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: orcaRuntimeID})
+				n.runtimes.Claim(h, "chat-session")
+				n.runtimes.Remove(h)
 			}
 			o.SetWorktrees(trees...)
 			orcaArgv(t, argv)
@@ -198,8 +201,8 @@ func TestOrcaUpdateInventoryCoversTheOrcaBridge(t *testing.T) {
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x"))
 	n.runtimeHost = &RuntimeHost{}
 	n.runtimeHost.orca().instance = "bridge-instance"
-	n.runtimes.conns[1] = saidHello(&runtimeConn{ready: true, hello: runtimeHello{Runtime: orcaRuntimeID, Instance: "bridge-instance"}})
-	n.runtimes.known["chat-session"] = knownSession{runtime: orcaRuntimeID}
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: orcaRuntimeID, Instance: "bridge-instance"})
+	n.runtimes.Claim(h, "chat-session")
 	out, err := doctor.CollectUpdateInventory(context.Background(), inventoryOwners{n}, target, emptyUpdateCensus)
 	if err != nil || !out.Complete {
 		t.Fatalf("the built-in bridge with no chats: %+v %v", out, err)
@@ -248,13 +251,11 @@ func TestOrcaUpdateInventoryWithTheRunningBridge(t *testing.T) {
 	})
 	waitFor(t, "the bridge connected", func() bool {
 		instance := n.runtimeHost.orcaBridgeInstance()
-		n.runtimes.mu.Lock()
-		defer n.runtimes.mu.Unlock()
-		for _, c := range n.runtimes.conns {
-			c.mu.Lock()
-			ok := c.ready && c.hello.Instance == instance
-			c.mu.Unlock()
-			if ok && instance != "" {
+		if instance == "" {
+			return false
+		}
+		for _, p := range n.runtimes.Peers() {
+			if p.Hello().Instance == instance {
 				return true
 			}
 		}
@@ -266,9 +267,7 @@ func TestOrcaUpdateInventoryWithTheRunningBridge(t *testing.T) {
 	if err != nil || !out.Complete {
 		t.Fatalf("the running Orca bridge refused an idle machine: %+v %v", out, err)
 	}
-	n.runtimes.mu.Lock()
-	n.runtimes.conns[1<<20] = saidHello(&runtimeConn{ready: true, hello: runtimeHello{Runtime: "dsh", Instance: "x"}})
-	n.runtimes.mu.Unlock()
+	linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "dsh", Instance: "x"})
 	if out, err := doctor.CollectUpdateInventory(context.Background(), inventoryOwners{n}, target, emptyUpdateCensus); err == nil || out.Complete {
 		t.Fatal("another runtime next to the bridge became complete")
 	}
