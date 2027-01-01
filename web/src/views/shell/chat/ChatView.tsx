@@ -6409,7 +6409,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const persistentStatus = (isMain || isNonMainAssistant) && !embedded && !notFound && (
     <PersistentAssistantStatus sid={sid} manager={session?.manager ?? assistantManager}
       direction={isNonMainAssistant ? session : undefined} section={section?.kind === "auto" ? section.ordinal : undefined}
-      foregroundActive={foregroundActive || streaming || outgoing > 0 || awaiting}
+      foregroundActive={foregroundWorkPending || streaming || outgoing > 0 || awaiting}
       showRuntime={chromePlacements.showRunningStatusBar} runtimePortal={runtimeSlot} />
   );
 

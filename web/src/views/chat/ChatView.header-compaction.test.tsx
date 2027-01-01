@@ -248,6 +248,13 @@ describe("ChatView inline runtime status", () => {
     expect((await renderDirection(supervisedOnly))?.getAttribute("aria-label")).toBe(t("lib-state-labels.working"));
     transcriptState.streaming = "";
 
+    // A completed answer without an optional turn boundary is history, not a live foreground turn.
+    transcriptState.items = [{
+      id: "old-answer", seq: 1, role: "assistant", kind: "text", text: "Done.", ts: "2026-12-31T00:00:00Z",
+    } as Item];
+    expect(await renderDirection(supervisedOnly)).toBeNull();
+    transcriptState.items = [];
+
     const commandWait: Session = {
       ...supervisedOnly,
       background: [{ id: "shell", kind: "shell", command: "gh pr checks --watch" }],
