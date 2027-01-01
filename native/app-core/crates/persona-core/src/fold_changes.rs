@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::Serialize;
@@ -27,6 +28,7 @@ pub struct Change {
 pub fn project(input: &Input) -> Projection {
     let mut changes = Vec::new();
     let mut positions = BTreeMap::new();
+    let mut diff = Diff::default();
     for (tool, args, _) in input.successful_calls(Results::Last) {
         let Some(args) = args.as_object() else { continue };
         let Some(path) = ["file_path", "notebook_path", "path"]
@@ -39,7 +41,7 @@ pub fn project(input: &Input) -> Projection {
         let (add, del) = match tool {
             Tool::Edit => match args.get("diff").and_then(Value::as_str) {
                 Some(patch) => patch_counts(patch, text(args, "change")),
-                None => edit_counts(args),
+                None => diff.edit_counts(args),
             },
             Tool::Write => (text(args, "content").split_terminator('\n').count(), 0),
             Tool::MultiEdit => args
@@ -48,13 +50,13 @@ pub fn project(input: &Input) -> Projection {
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_object)
-                .map(edit_counts)
+                .map(|edit| diff.edit_counts(edit))
                 .fold((0, 0), |(a, d), (add, del)| (a + add, d + del)),
             _ => continue,
         };
         let index = *positions.entry(clean(path)).or_insert_with_key(|path| {
             changes.push(Change {
-                path: path.clone(),
+                path: path.as_ref().to_owned(),
                 add: 0,
                 del: 0,
                 exact: true,
@@ -70,7 +72,17 @@ pub fn project(input: &Input) -> Projection {
 }
 
 // Go path.Clean, not the host platform's path rules. An absolute path cannot ascend past root.
-fn clean(path: &str) -> String {
+fn clean(path: &str) -> Cow<'_, str> {
+    // Clean paths already have one nonempty component between separators. Check
+    // after one leading slash so a second slash still takes the normalization path.
+    if path
+        .strip_prefix('/')
+        .unwrap_or(path)
+        .split('/')
+        .all(|p| !matches!(p, "" | "." | ".."))
+    {
+        return Cow::Borrowed(path);
+    }
     let rooted = path.starts_with('/');
     let mut parts = Vec::new();
     for part in path.split('/') {
@@ -83,11 +95,11 @@ fn clean(path: &str) -> String {
             _ => parts.push(part),
         }
     }
-    match (rooted, parts.is_empty()) {
+    Cow::Owned(match (rooted, parts.is_empty()) {
         (true, _) => format!("/{}", parts.join("/")),
         (false, true) => ".".into(),
         _ => parts.join("/"),
-    }
+    })
 }
 
 fn text<'a>(args: &'a Map<String, Value>, key: &str) -> &'a str {
@@ -139,43 +151,73 @@ fn patch_counts(patch: &str, change: &str) -> (usize, usize) {
 
 // A final LF starts an extra line only when the opposite text is nonempty and lacks a final LF.
 // split_terminator, unlike str::lines, preserves a CR before an LF.
-fn lines<'a>(s: &'a str, other: &str) -> impl Iterator<Item = &'a str> + Clone {
-    let extra = s.ends_with('\n') && !other.is_empty() && !other.ends_with('\n');
-    s.split_terminator('\n').chain(extra.then_some(""))
+fn lines<'a>(s: &'a str, other: &str) -> (usize, impl Iterator<Item = &'a str>) {
+    let terminated = s.ends_with('\n');
+    let extra = terminated && !other.is_empty() && !other.ends_with('\n');
+    // Count delimiters before allocating, without walking the full split iterator twice.
+    let count = s.bytes().filter(|&b| b == b'\n').count() + usize::from(extra || (!s.is_empty() && !terminated));
+    (count, s.split_terminator('\n').chain(extra.then_some("")))
 }
 
-fn edit_counts(args: &Map<String, Value>) -> (usize, usize) {
-    const LINE_LIMIT: usize = 60_000;
-    const EDIT_LIMIT: usize = 6_000;
-    let (old, new) = (text(args, "old_string"), text(args, "new_string"));
-    let (a, b) = (lines(old, new), lines(new, old));
-    let (n, m) = (a.clone().count(), b.clone().count());
-    // Check the combined size before allocating line tables, even for identical inputs.
-    if n + m > LINE_LIMIT || n.abs_diff(m) > EDIT_LIMIT || n == 0 || m == 0 {
-        return (m, n);
-    }
-    let (a, b): (Vec<_>, Vec<_>) = (a.collect(), b.collect());
-    // Myers' forward pass. Keep only the furthest x on each diagonal; no edit trace is needed.
-    let limit = EDIT_LIMIT.min(n + m);
-    let offset = limit + 1;
-    let mut v = vec![0; 2 * limit + 3];
-    for d in 0..=limit {
-        for k in (offset - d..=offset + d).step_by(2) {
-            let mut x = if k == offset - d || (k != offset + d && v[k - 1] < v[k + 1]) {
-                v[k + 1]
-            } else {
-                v[k - 1] + 1
-            };
-            let mut y = x + offset - k;
-            while x < n && y < m && a[x] == b[y] {
-                x += 1;
-                y += 1;
-            }
-            v[k] = x;
-            if x >= n && y >= m {
-                return ((m + d - n) / 2, (n + d - m) / 2);
+// Reuse line tables and the Myers frontier across Edit and MultiEdit calls in this run.
+// References never outlive the parsed input. Keep both original limits before filling buffers.
+#[derive(Default)]
+struct Diff<'a> {
+    old: Vec<&'a str>,
+    new: Vec<&'a str>,
+    frontier: Vec<usize>,
+}
+
+impl<'a> Diff<'a> {
+    fn edit_counts(&mut self, args: &'a Map<String, Value>) -> (usize, usize) {
+        const LINE_LIMIT: usize = 60_000;
+        const EDIT_LIMIT: usize = 6_000;
+        let (old, new) = (text(args, "old_string"), text(args, "new_string"));
+        let ((n, a), (m, b)) = (lines(old, new), lines(new, old));
+        if n + m > LINE_LIMIT || n.abs_diff(m) > EDIT_LIMIT || n == 0 || m == 0 {
+            return (m, n);
+        }
+        // Equal ends are in a longest common subsequence. Keep the original lengths
+        // for the full-replacement fallback if the edit cap is exceeded.
+        self.old.clear();
+        self.new.clear();
+        self.old.reserve(n);
+        self.new.reserve(m);
+        self.old.extend(a);
+        self.new.extend(b);
+        let prefix = self.old.iter().zip(&self.new).take_while(|(x, y)| x == y).count();
+        let (mut a, mut b) = (&self.old[prefix..], &self.new[prefix..]);
+        while !a.is_empty() && a.last() == b.last() {
+            a = &a[..a.len() - 1];
+            b = &b[..b.len() - 1];
+        }
+        if a.is_empty() || b.is_empty() {
+            return (b.len(), a.len());
+        }
+        let limit = EDIT_LIMIT.min(a.len() + b.len());
+        let offset = limit + 1;
+        let v = &mut self.frontier;
+        v.resize(2 * limit + 3, 0);
+        // The first diagonal is seeded here. Every other read is from depth d - 1.
+        v[offset + 1] = 0;
+        for d in 0..=limit {
+            for k in (offset - d..=offset + d).step_by(2) {
+                let mut x = if k == offset - d || (k != offset + d && v[k - 1] < v[k + 1]) {
+                    v[k + 1]
+                } else {
+                    v[k - 1] + 1
+                };
+                let mut y = x + offset - k;
+                while x < a.len() && y < b.len() && a[x] == b[y] {
+                    x += 1;
+                    y += 1;
+                }
+                v[k] = x;
+                if x >= a.len() && y >= b.len() {
+                    return ((m + d - n) / 2, (n + d - m) / 2);
+                }
             }
         }
+        (m, n)
     }
-    (m, n)
 }
