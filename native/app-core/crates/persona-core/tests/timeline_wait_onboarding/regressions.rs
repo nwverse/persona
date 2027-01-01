@@ -1,0 +1,293 @@
+//! Review regressions. Requests alone go to the real Go classifiers; the same cases run in normal CI.
+
+use super::{LATER, NOW, Value, json, parked, timeline, wait};
+
+pub(super) struct Case {
+    name: String,
+    pub input: Value,
+    want: Value,
+}
+
+const EXTENSION: &str =
+    include_str!("../../../../../../server/internal/assistant/testdata/prompts/extension_event.minimal.golden");
+const OWNER: &str = r#"<persona-context kind="message-source">{"author":"user"}</persona-context>"#;
+
+fn opening(text: &str) -> Value {
+    json!({"id":"u#0","seq":1,"kind":"text","role":"user","text":text})
+}
+
+fn position(origin: Option<&str>, mark: Option<&str>) -> Value {
+    if origin.is_some() && mark.is_none() {
+        return json!({"inputs":[]});
+    }
+    let mut row = json!({"id":"u#0","seq":1});
+    if let Some(kind) = origin {
+        row["origin"] = json!(kind);
+    }
+    if let Some(mark) = mark {
+        row["marks"] = json!([mark]);
+    }
+    json!({"inputs":[row]})
+}
+
+fn add_turn(rows: &mut Vec<Case>, name: &str, item: Value, origin: Option<&str>) {
+    for starred in [false, true] {
+        let stars = if starred { vec!["u#0"] } else { vec![] };
+        rows.push(Case {
+            name: format!("{name}/star={starred}"),
+            input: json!({"items":[item],"starred_item_ids":stars,"origin_format":"wire"}),
+            want: position(origin, starred.then_some("starred")),
+        });
+    }
+}
+
+pub(super) fn history() -> Vec<Case> {
+    let mut rows = Vec::new();
+    for prefix in [
+        "[Image #1] ",
+        "[Image #007][Image #4]",
+        "<attached_images>\npath: ~/pic.png\n</attached_images>\n",
+        "<persona-file path=\"file.txt\" /> ",
+        "<persona-file path=\"a.pdf\">\n</persona-file>",
+        "![alt](path.png) ",
+        "![alt][ref] ",
+        "<IMG src=\"pic.png\"> ",
+        "data:image/png;base64,YQ== ",
+        "[Image #2]\n<attached_images>pic.png</attached_images><persona-file path=\"a.txt\"/> ",
+    ] {
+        let command = format!("{prefix}/loop daily");
+        add_turn(
+            &mut rows,
+            &format!("attachment/{prefix}"),
+            opening(&command),
+            Some("scheduled_task"),
+        );
+        add_turn(
+            &mut rows,
+            "words before attachment",
+            opening(&format!("Keep {command}")),
+            None,
+        );
+        add_turn(&mut rows, "attachment only", opening(prefix), None);
+    }
+    for text in [
+        "[Image #x] /loop daily",
+        "[Image #1 /loop",
+        "<persona-filed> /loop",
+        "![unclosed /loop",
+        "<attached_images>/loop daily",
+        "<imgish> /loop",
+        "<persona-file>caption</persona-file> /loop daily",
+    ] {
+        add_turn(&mut rows, "attachment lookalike", opening(text), None);
+    }
+    let mut queued = opening("[Image #1] /loop daily");
+    queued["queued"] = json!(true);
+    rows.push(Case {
+        name: "attachment/queued".into(),
+        input: json!({"items":[queued],"starred_item_ids":["u#0"]}),
+        want: json!({"inputs":[]}),
+    });
+
+    // i18n-ignore: original historical protocol headers, not user-facing copy.
+    for (name, text, origin) in [
+        ("answer-again", "<persona-answer-again />\nAsk again", "system"),
+        (
+            "inbox",
+            "<persona-inbox>{\"title\":\"a\\u0026b\"}</persona-inbox>\nNews",
+            "system",
+        ),
+        (
+            "old inbox",
+            "📥 收件箱事件「fixture」有了下文\n这是 Persona 的收件箱通知",
+            "system",
+        ),
+        (
+            "approval",
+            "<persona-approval-result>{\"id\":\"i\",\"status\":\"approved\",\"kind\":\"approval\",\"summary\":\"step\"}</persona-approval-result>\nDone",
+            "system",
+        ),
+        (
+            "old approval",
+            "Approval i is denied and is no longer pending. Stop.",
+            "system",
+        ),
+        (
+            "old question",
+            "Question i was cancelled by a restart or upgrade and is no longer pending.",
+            "system",
+        ),
+        (
+            "consumed",
+            "Approval i is no longer pending. Its one-time continuation was already consumed or is no longer available.",
+            "system",
+        ),
+        (
+            "ask-later",
+            "🔔 你 earlier 用 ask_user 问过用户（wait: false，当时没有等回答）：\n（这是 Persona 的通知，不是用户在这里发的消息。）",
+            "system",
+        ),
+        ("extension", EXTENSION.trim(), "extension"),
+    ] {
+        add_turn(&mut rows, name, opening(text), Some(origin));
+        add_turn(
+            &mut rows,
+            &format!("{name}/snapshot"),
+            opening(&format!("<persona-context>history</persona-context>\n{text}")),
+            Some(origin),
+        );
+        add_turn(
+            &mut rows,
+            &format!("{name}/owner"),
+            opening(&format!("{OWNER}\n{text}")),
+            None,
+        );
+        let mut app = opening(text);
+        app["client_msg_id"] = json!("app-send");
+        add_turn(&mut rows, &format!("{name}/app"), app, None);
+    }
+    for text in [
+        "<persona-answer-again />",
+        "<persona-answer-again /> quoted\nbody",
+        "<persona-inbox>{}</persona-inbox>\nbody",
+        "<persona-inbox>{\"title\":\"a&b\"}</persona-inbox>\nbody",
+        "Approval i is approved and is no longer pending.com",
+        "<persona-approval-result>{\"id\":\"i\",\"status\":\"approved\",\"kind\":\"question\",\"summary\":\"bad\"}</persona-approval-result>\nbody",
+        EXTENSION.trim().rsplit_once('\n').unwrap().0,
+        EXTENSION.lines().next().unwrap(),
+    ] {
+        add_turn(&mut rows, "quoted or malformed notice", opening(text), None);
+    }
+    for (first, second) in [("user", "info"), ("info", "user"), ("triage", "user")] {
+        let text = format!(
+            "📋 督办：你派出去的任务有 1 个要你处理\n这是 Persona 的督办消息\n<persona-supervision level=\"{first}\" />\n<persona-supervision level=\"{second}\" />"
+        ); // i18n-ignore: supervision template
+        let item = opening(&text);
+        rows.push(Case {
+            name: format!("supervision/{first}"),
+            input: json!({"origin_format":"wire","items":[item,
+            {"id":"q","seq":2,"role":"assistant","kind":"tool_use","tool_name":"AskUserQuestion","tool_use_id":"q"},
+            {"id":"r","seq":3,"role":"user","kind":"tool_result","tool_use_id":"q","text":"The user answered: yes"}]}),
+            want: if first == "user" {
+                position(Some("supervision"), Some("decision"))
+            } else {
+                json!({"inputs":[]})
+            },
+        });
+    }
+    rows
+}
+
+pub(super) fn reply_steps() -> Vec<Case> {
+    let mut rows = Vec::new();
+    for parent in ["park", "runtime", "pr", "run", "ledger", "idle"] {
+        for state in ["unread", "idle", "needs_you", "working"] {
+            for sibling in [false, true] {
+                let mut task = json!({"id":"p","title":"Parent"});
+                let mut sessions = vec![
+                    json!({"machine_id":"m","session_id":"child","state":state,"awaits_reply":true,"updated_at":NOW}),
+                ];
+                let mut steps = vec![
+                    json!({"id":"a","title":"Question","part_of":"p","agents":[{"machine_id":"m","session_id":"child"}]}),
+                ];
+                if sibling {
+                    steps.push(json!({"id":"b","title":"Other","part_of":"p","supervision":parked("date")}));
+                }
+                let own = match parent {
+                    "park" => {
+                        task["supervision"] = parked("someone_else");
+                        json!({"kind":"person_reply","reason":"Waiting","since":NOW,"until":LATER})
+                    }
+                    "runtime" => {
+                        task["phase"] = json!("waiting");
+                        task["wait_state"] = json!({"waiting_on":"external","wait_target":{"ref":"Event"}});
+                        json!({"kind":"external_event","waiting_on":"Event"})
+                    }
+                    "pr" => {
+                        let url = "https://example.com/a/b/pull/7";
+                        task["pr_url"] = json!(url);
+                        task["pr_status"] = json!({"url":url,"state":"open","checked_at":NOW});
+                        json!({"kind":"pr_merge","url":url,"waiting_on":"PR #7"})
+                    }
+                    "run" => {
+                        task["agents"] = json!([{"machine_id":"m","session_id":"parent"}]);
+                        sessions.push(json!({"machine_id":"m","session_id":"parent","state":"idle","updated_at":NOW,"work":{"phase":"blocked","on":"agent","wait":"Dependency"}}));
+                        json!({"kind":"agent","reason":"Dependency","since":NOW})
+                    }
+                    "ledger" => {
+                        task["waiting_kind"] = json!("external");
+                        task["waiting_on"] = json!("Check");
+                        Value::Null
+                    }
+                    _ => Value::Null,
+                };
+                let want = if matches!(state, "working" | "needs_you") {
+                    Value::Null
+                } else if sibling && own.is_null() {
+                    json!({"kind":"date","reason":"Waiting","since":NOW,"until":LATER,"wake_at":LATER,"step":"Other"})
+                } else {
+                    own
+                };
+                rows.push(Case {
+                    name: format!("reply/{parent}/{state}/sibling={sibling}"),
+                    input: json!({"now":NOW,"todo":task,"steps":steps,"sessions":sessions}),
+                    want,
+                });
+            }
+        }
+    }
+    rows
+}
+
+#[test]
+fn historical_openings() {
+    for case in history() {
+        assert_eq!(timeline(&case.input), case.want, "{}", case.name);
+    }
+}
+
+#[test]
+fn child_reply_is_less_urgent_than_a_wait() {
+    for case in reply_steps() {
+        assert_eq!(wait(&case.input), case.want, "{}", case.name);
+    }
+}
+
+pub(super) fn check(go: &Value, history: &[Case], replies: &[Case]) {
+    let mut errors = Vec::new();
+    let mut differences = Vec::new();
+    assert_eq!(go["historical"].as_array().unwrap().len(), history.len() * 2);
+    for (i, case) in history.iter().enumerate() {
+        let raw = &go["historical"][i * 2];
+        let projected = &go["historical"][i * 2 + 1];
+        if raw != projected {
+            differences.push(case.name.as_str());
+        }
+        let actual = timeline(&case.input);
+        if actual != *projected || *projected != case.want {
+            errors.push(format!(
+                "{}: Rust={actual}, Go={projected}, raw={raw}, expected={}",
+                case.name, case.want
+            ));
+        }
+    }
+    assert_eq!(go["replySteps"].as_array().unwrap().len(), replies.len());
+    for (i, case) in replies.iter().enumerate() {
+        let actual = wait(&case.input);
+        let reference = &go["replySteps"][i];
+        if actual != *reference || *reference != case.want {
+            errors.push(format!(
+                "{}: Rust={actual}, Go={reference}, expected={}",
+                case.name, case.want
+            ));
+        }
+    }
+    println!(
+        "Review regressions: {} historical inputs (Go raw vs hub differences: {differences:?}), {} parent waits; {} mismatches",
+        history.len(),
+        replies.len(),
+        errors.len()
+    );
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    assert_eq!(differences, ["supervision/user"]);
+}

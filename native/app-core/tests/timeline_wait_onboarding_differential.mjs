@@ -17,7 +17,11 @@ try {
     join(root, `native/app-core/tests/${name}_go_test.go`),
   ]));
   writeFileSync(overlay, JSON.stringify({ Replace }));
-  for (const key of ['timeline', 'waits', 'traces']) writeFileSync(join(dir, key + '.json'), JSON.stringify(input[key]));
+  // Exercise the raw transcript reader and the hub's actual legacy annotation pass separately.
+  const history = input.history.flatMap(row => [row, { ...row, annotate: true }]);
+  writeFileSync(join(dir, 'timeline.json'), JSON.stringify([...input.timeline, ...history]));
+  writeFileSync(join(dir, 'waits.json'), JSON.stringify([...input.waits, ...input.replySteps]));
+  writeFileSync(join(dir, 'traces.json'), JSON.stringify(input.traces));
   execFileSync('python3', ['scripts/heavy_slot.py', 'run', '--kind', 'go', '--', 'go', '-C', 'server', 'test',
     '-count=1', '-overlay', overlay, '-run', '^TestNative(Timeline|Wait|Setup)Replay$',
     ...packages.map(([pkg]) => './internal/assistant/' + pkg)], {
@@ -27,6 +31,10 @@ try {
   const timeline = results('timeline');
   const waits = results('wait');
   const traces = results('setup');
+  const historical = timeline.splice(input.timeline.length);
+  const replySteps = waits.splice(input.waits.length);
+  assert.equal(historical.length, history.length);
+  assert.equal(replySteps.length, input.replySteps.length);
   assert.equal(timeline.length, input.timeline.length);
   assert.equal(waits.length, input.waits.length);
   assert.equal(traces.length, input.traces.length);
@@ -55,7 +63,7 @@ try {
       }
     }
   }
-  process.stdout.write(JSON.stringify({ timeline, harmony, display, waits, traces }));
+  process.stdout.write(JSON.stringify({ timeline, harmony, display, waits, traces, historical, replySteps }));
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

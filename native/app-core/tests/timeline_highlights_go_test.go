@@ -13,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/views"
+	"github.com/nwverse/persona/server/internal/hub/transcripttext"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -50,11 +52,12 @@ func TestNativeTimelineReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	var rows []struct {
-		Items   []proto.Item              `json:"items"`
-		Pending []string                  `json:"pending_tool_use_ids"`
-		Starred []string                  `json:"starred_item_ids"`
-		Inputs  []proto.UserInputPosition `json:"inputs"`
-		Stars   []saved.Star              `json:"stars"`
+		Annotate bool                      `json:"annotate"`
+		Items    []proto.Item              `json:"items"`
+		Pending  []string                  `json:"pending_tool_use_ids"`
+		Starred  []string                  `json:"starred_item_ids"`
+		Inputs   []proto.UserInputPosition `json:"inputs"`
+		Stars    []saved.Star              `json:"stars"`
 	}
 	if err := json.Unmarshal(raw, &rows); err != nil {
 		t.Fatal(err)
@@ -62,6 +65,9 @@ func TestNativeTimelineReplay(t *testing.T) {
 	results := make([]nativeTimeline, len(rows))
 	for i, row := range rows {
 		if row.Items != nil {
+			if row.Annotate {
+				row.Items = transcripttext.Project(row.Items, i18n.ZhHans, func(string) string { return "" })
+			}
 			results[i].Inputs = transcript.UserInputPositionsWithHighlights(row.Items, true, row.Pending, row.Starred)
 			continue
 		}

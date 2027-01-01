@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "timeline_wait_onboarding/regressions.rs"]
+mod regressions;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Write};
 use std::process::{Command, Stdio};
@@ -821,6 +824,8 @@ fn differential_against_go_and_harmony() {
         .collect();
     let mut traces: Vec<_> = cases("onboarding", SETUP, 8).iter().map(setup_request).collect();
     traces.extend(setup_matrix());
+    let history = regressions::history();
+    let reply_steps = regressions::reply_steps();
     let mut child = Command::new("node")
         .arg("../../tests/timeline_wait_onboarding_differential.mjs")
         .env("TZ", "UTC")
@@ -831,7 +836,9 @@ fn differential_against_go_and_harmony() {
     let mut pipe = BufWriter::new(child.stdin.take().unwrap());
     serde_json::to_writer(
         &mut pipe,
-        &json!({"timeline":turns,"waits":waits,"nativeWaits":native,"traces":traces}),
+        &json!({"timeline":turns,"waits":waits,"nativeWaits":native,"traces":traces,
+            "history": history.iter().map(|r| &r.input).collect::<Vec<_>>(),
+            "replySteps": reply_steps.iter().map(|r| &r.input).collect::<Vec<_>>() }),
     )
     .unwrap();
     pipe.flush().unwrap();
@@ -839,6 +846,7 @@ fn differential_against_go_and_harmony() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "reference process: {}", output.status);
     let go: Value = serde_json::from_slice(&output.stdout).unwrap();
+    regressions::check(&go, &history, &reply_steps);
     assert_eq!(go["timeline"].as_array().unwrap().len(), turns.len());
     assert_eq!(go["harmony"].as_array().unwrap().len(), turns.len());
     assert_eq!(go["display"].as_array().unwrap().len(), turns.len());
