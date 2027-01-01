@@ -6974,7 +6974,7 @@ are on (`DevMode.showTouchesInUse`).
   - Motion, sampling and bounds: `0.10 s` press-in settle from `1.18×` to `1.0×` (`pressDuration`, `pressInitialScale`),
     `0.28 s` trail lifetime (`trailLifetime`), `0.22 s` release fade-out to `0.84×` (`fadeDuration`, `releaseFinalScale`),
     bounded to `24` samples per finger (`maxTrailPoints`) with `2 pt` distance coalescing (`minSampleDistance`) and a `60 s`
-    orphan safety timeout (`staleActiveTimeout`).
+    orphan safety timeout (`staleActiveTimeout`) for dropped callbacks while live stationary presses stay active via heartbeat.
 - **Reduce Motion**: when `UIAccessibility.isReduceMotionEnabled` is on, both the press-in and release scale transitions are
   omitted (`scale` stays `1.0`) while the tap indicator and fading trail remain visible for recordings.
 - **Non-intercepting and zero-idle behavior**: the CoreAnimation overlay (`TouchOverlayWindow` at `.alert + 100`,

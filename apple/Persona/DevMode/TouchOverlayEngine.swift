@@ -217,6 +217,13 @@ nonisolated struct TouchOverlayEngine: Sendable {
         end(id: id, at: nil, now: now)
     }
 
+    /// Keeps an active stationary touch alive (e.g., during a long push-to-talk hold) while its `UITouch` is still live.
+    mutating func heartbeat(id: TouchOverlayID, now: TimeInterval) {
+        guard var track = tracks[id], track.phase.isActive else { return }
+        track.lastUpdatedAt = max(track.lastUpdatedAt, now)
+        tracks[id] = track
+    }
+
     /// Cancels every active touch originating from `windowID` (e.g., when a sheet or popover window hides).
     mutating func cancelWindow(_ windowID: TouchOverlayWindowID, now: TimeInterval) {
         for id in order {

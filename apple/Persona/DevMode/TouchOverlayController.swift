@@ -209,9 +209,31 @@ final class TouchOverlayController {
             existing.syncReferenceWindow(window)
             return existing
         }
-        let created = SceneHost(scene: scene, referenceWindow: window, config: config)
+        let created = SceneHost(scene: scene, referenceWindow: window, config: config) { [weak self] in
+            self?.liveTouchState(in: scene) ?? (live: [], ended: [])
+        }
         scenes[key] = created
         return created
+    }
+
+    private func liveTouchState(in scene: UIWindowScene) -> (live: Set<TouchOverlayID>, ended: Set<TouchOverlayID>) {
+        var live: Set<TouchOverlayID> = []
+        var ended: Set<TouchOverlayID> = []
+        for entry in watched.values {
+            guard let window = entry.window, window.windowScene === scene, let watcher = entry.watcher else { continue }
+            let state = watcher.reconcileLiveTouches()
+            live.formUnion(state.live)
+            ended.formUnion(state.ended)
+        }
+        return (live, ended)
+    }
+
+    /// Converts a point from `sourceWindow` into `overlayWindow` through window-base coordinates
+    /// so touches in secondary windows (alerts, popovers, sheets) with distinct frames or transforms stay aligned.
+    static func convertPoint(_ point: CGPoint, from sourceWindow: UIWindow, to overlayWindow: UIWindow) -> CGPoint {
+        if sourceWindow === overlayWindow { return point }
+        let basePoint = sourceWindow.convert(point, to: nil as UIWindow?)
+        return overlayWindow.convert(basePoint, from: nil as UIWindow?)
     }
 
     private func pruneDeadWatchedWindows() {
@@ -226,15 +248,22 @@ private final class SceneHost {
     private weak var scene: UIWindowScene?
     private weak var referenceWindow: UIWindow?
     private var engine: TouchOverlayEngine
+    private let liveTouchProvider: @MainActor () -> (live: Set<TouchOverlayID>, ended: Set<TouchOverlayID>)
     private(set) var overlayWindow: TouchOverlayWindow?
     private var displayLink: CADisplayLink?
 
     var isAnimating: Bool { displayLink != nil }
 
-    init(scene: UIWindowScene, referenceWindow: UIWindow, config: TouchOverlayConfig) {
+    init(
+        scene: UIWindowScene,
+        referenceWindow: UIWindow,
+        config: TouchOverlayConfig,
+        liveTouchProvider: @escaping @MainActor () -> (live: Set<TouchOverlayID>, ended: Set<TouchOverlayID>)
+    ) {
         self.scene = scene
         self.referenceWindow = referenceWindow
         self.engine = TouchOverlayEngine(config: config)
+        self.liveTouchProvider = liveTouchProvider
     }
 
     func syncReferenceWindow(_ window: UIWindow) {
@@ -249,7 +278,7 @@ private final class SceneHost {
     func convert(touch: UITouch, in sourceWindow: UIWindow) -> CGPoint {
         let local = touch.location(in: sourceWindow)
         guard let overlayWindow = ensureOverlayWindow() else { return local }
-        return sourceWindow.convert(local, to: overlayWindow)
+        return TouchOverlayController.convertPoint(local, from: sourceWindow, to: overlayWindow)
     }
 
     func begin(id: TouchOverlayID, windowID: TouchOverlayWindowID, at point: CGPoint, now: TimeInterval) {
@@ -340,6 +369,13 @@ private final class SceneHost {
     }
 
     private func renderFrame(now: TimeInterval) {
+        let reconciliation = liveTouchProvider()
+        for id in reconciliation.live {
+            engine.heartbeat(id: id, now: now)
+        }
+        for id in reconciliation.ended {
+            engine.cancel(id: id, now: now)
+        }
         engine.prune(now: now)
         if engine.isIdle {
             stopDisplayLink()
@@ -391,8 +427,12 @@ private final class SceneHost {
 /// Observes every touch delivered to its host `UIWindow` without ever recognizing, preventing, delaying, or cancelling.
 @MainActor
 final class TouchOverlayWatcher: UIGestureRecognizer, UIGestureRecognizerDelegate {
+    private struct WeakTouch {
+        weak var touch: UITouch?
+    }
+
     private weak var controller: TouchOverlayController?
-    private var activeIDs: Set<TouchOverlayID> = []
+    private var activeTouches: [TouchOverlayID: WeakTouch] = [:]
 
     init(controller: TouchOverlayController) {
         self.controller = controller
@@ -404,11 +444,39 @@ final class TouchOverlayWatcher: UIGestureRecognizer, UIGestureRecognizerDelegat
         delegate = self
     }
 
+    /// Reconciles live `UITouch` objects against UIKit's current touch phase so stationary long presses stay alive
+    /// while any touch whose end/cancel callback was dropped fades out promptly.
+    func reconcileLiveTouches() -> (live: Set<TouchOverlayID>, ended: Set<TouchOverlayID>) {
+        guard !activeTouches.isEmpty else { return ([], []) }
+        var live: Set<TouchOverlayID> = []
+        var ended: Set<TouchOverlayID> = []
+        for (id, box) in activeTouches {
+            guard let touch = box.touch else {
+                ended.insert(id)
+                continue
+            }
+            switch touch.phase {
+            case .began, .moved, .stationary:
+                live.insert(id)
+            case .ended, .cancelled, .regionExited:
+                ended.insert(id)
+            case .regionEntered, .regionMoved:
+                live.insert(id)
+            @unknown default:
+                live.insert(id)
+            }
+        }
+        for id in ended {
+            activeTouches.removeValue(forKey: id)
+        }
+        return (live, ended)
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let window = view as? UIWindow else { return }
         for touch in touches {
             let id = TouchOverlayID(touch)
-            activeIDs.insert(id)
+            activeTouches[id] = WeakTouch(touch: touch)
             controller?.touchBegan(id: id, touch: touch, in: window)
         }
     }
@@ -417,7 +485,7 @@ final class TouchOverlayWatcher: UIGestureRecognizer, UIGestureRecognizerDelegat
         guard let window = view as? UIWindow else { return }
         for touch in touches {
             let id = TouchOverlayID(touch)
-            activeIDs.insert(id)
+            activeTouches[id] = WeakTouch(touch: touch)
             controller?.touchMoved(id: id, touch: touch, in: window)
         }
     }
@@ -426,10 +494,10 @@ final class TouchOverlayWatcher: UIGestureRecognizer, UIGestureRecognizerDelegat
         guard let window = view as? UIWindow else { return }
         for touch in touches {
             let id = TouchOverlayID(touch)
-            activeIDs.remove(id)
+            activeTouches.removeValue(forKey: id)
             controller?.touchEnded(id: id, touch: touch, in: window)
         }
-        if activeIDs.isEmpty {
+        if activeTouches.isEmpty {
             state = .failed
         }
     }
@@ -438,19 +506,19 @@ final class TouchOverlayWatcher: UIGestureRecognizer, UIGestureRecognizerDelegat
         guard let window = view as? UIWindow else { return }
         for touch in touches {
             let id = TouchOverlayID(touch)
-            activeIDs.remove(id)
+            activeTouches.removeValue(forKey: id)
             controller?.touchCancelled(id: id, in: window)
         }
-        if activeIDs.isEmpty {
+        if activeTouches.isEmpty {
             state = .failed
         }
     }
 
     override func reset() {
         super.reset()
-        guard !activeIDs.isEmpty else { return }
-        let remaining = activeIDs
-        activeIDs.removeAll()
+        guard !activeTouches.isEmpty else { return }
+        let remaining = Array(activeTouches.keys)
+        activeTouches.removeAll()
         if let window = view as? UIWindow {
             for id in remaining {
                 controller?.touchCancelled(id: id, in: window)

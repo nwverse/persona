@@ -207,10 +207,38 @@ struct TouchOverlayTests {
         engine.prune(now: 10.2)
         #expect(engine.isIdle)
 
+        // A live stationary long press kept alive via heartbeat does not expire past staleActiveTimeout.
+        engine.begin(id: t1, windowID: mainWindow, at: CGPoint(x: 40, y: 80), now: 20.0)
+        for step in 1...5 {
+            let t = 20.0 + Double(step) * 5.0
+            engine.heartbeat(id: t1, now: t)
+            engine.prune(now: t)
+            #expect(engine.activeCount == 1)
+            #expect(engine.renderStates(at: t).count == 1)
+        }
+
         // removeAll immediately wipes both active and ending tracks.
-        engine.begin(id: t1, windowID: mainWindow, at: CGPoint(x: 10, y: 10), now: 20.0)
         engine.removeAll()
         #expect(engine.isIdle)
+    }
+
+    @Test func convertPointMapsSecondaryWindowCoordinatesThroughWindowBase() {
+        let overlayWindow = TouchOverlayWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let secondaryWindow = UIWindow(frame: CGRect(x: 40, y: 120, width: 200, height: 300))
+
+        let converted = TouchOverlayController.convertPoint(
+            CGPoint(x: 15, y: 25),
+            from: secondaryWindow,
+            to: overlayWindow
+        )
+        #expect(converted == CGPoint(x: 55, y: 145))
+
+        let sameWindow = TouchOverlayController.convertPoint(
+            CGPoint(x: 15, y: 25),
+            from: overlayWindow,
+            to: overlayWindow
+        )
+        #expect(sameWindow == CGPoint(x: 15, y: 25))
     }
 
     @Test func invalidPointsUnknownTouchesAndReduceMotionHandledSafely() {
