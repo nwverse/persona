@@ -669,6 +669,16 @@ pub unsafe extern "C" fn persona_core_project_token_count(input: *const u8, leng
     unsafe { replay_json(input, length, persona_core_domain::token_count::project_json) }
 }
 
+/// Replays one tool display request. Even a missing label has an owned JSON result (`null`).
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(all(feature = "tool-names", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_tool_names(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::tool_names::project_json) }
+}
+
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or
 /// an empty buffer when the operation is not allowed to produce one (invalid page, out-of-range option). Pure
 /// function, same buffer ownership as `persona_core_project_sort`.

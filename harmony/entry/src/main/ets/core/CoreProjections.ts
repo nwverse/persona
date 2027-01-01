@@ -43,6 +43,8 @@ export interface CoreProjectionHooks {
   /** Optional replays only. Keep the existing view store and token reader in production. */
   coreProjectCountsViews?: (input: string) => string;
   coreProjectTokenCount?: (input: string) => string;
+  /** Optional tool display replay only. An empty string signals unavailability. */
+  coreProjectToolNames?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -86,6 +88,7 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectFileKinds) next.coreProjectFileKinds = source.coreProjectFileKinds;
   if (source.coreProjectCountsViews) next.coreProjectCountsViews = source.coreProjectCountsViews;
   if (source.coreProjectTokenCount) next.coreProjectTokenCount = source.coreProjectTokenCount;
+  if (source.coreProjectToolNames) next.coreProjectToolNames = source.coreProjectToolNames;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -141,6 +144,7 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectFileKinds) merged.coreProjectFileKinds = hooks.coreProjectFileKinds;
   if (hooks.coreProjectCountsViews) merged.coreProjectCountsViews = hooks.coreProjectCountsViews;
   if (hooks.coreProjectTokenCount) merged.coreProjectTokenCount = hooks.coreProjectTokenCount;
+  if (hooks.coreProjectToolNames) merged.coreProjectToolNames = hooks.coreProjectToolNames;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;
@@ -201,6 +205,11 @@ export function projectCountsViewsOrFallback<T>(input: string, decode: (json: st
 
 export function projectTokenCountOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectTokenCount, input, decode, pureTS);
+}
+
+/** Replay only. A decoded null, empty subject or empty arguments array is a successful result. */
+export function projectToolNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectToolNames, input, decode, pureTS);
 }
 
 export type LinkUrlClass = 'public' | 'private' | 'metadata' | 'invalid';

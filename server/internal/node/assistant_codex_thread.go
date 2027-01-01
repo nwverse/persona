@@ -229,7 +229,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 			return nodekit.ErrVisitorMismatch
 		}
 		if st, ok := n.state.Get(id); ok && st.SegmentOperation() != "" && st.AwaitingFirstMessage() {
-			return nodeassistant.W122SegmentMissingGeneration(ctx)
+			return nodeassistant.SegmentMissingGeneration(ctx)
 		}
 		if link.ResumeHome != "" {
 			return errors.New("Codex returned a different thread on resume")

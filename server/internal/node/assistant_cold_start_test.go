@@ -423,7 +423,7 @@ esac
 ` + fakeCLI
 	replaceFakeClaude(t, script)
 	out := sendRound(t, n, "timeout-round")
-	if out["context"] != nodeassistant.W123RoundKept || out["why"] != nodeassistant.W123RoundWhyStartFailed {
+	if out["context"] != nodeassistant.RoundKept || out["why"] != nodeassistant.RoundWhyStartFailed {
 		t.Fatalf("round fallback = %v", out)
 	}
 	starts := roundStarts(t, argv)

@@ -297,6 +297,29 @@ struct DirectionTreeTests {
         #expect(mixed.labelWithDeferred == "等你 1、2 项已暂缓")
     }
 
+    /// U8-LISTED-NOT-COUNTED on the sidebar: a direction whose listed rows are only Can wait or briefing-held
+    /// decisions shows the neutral deferred count and never a Needs You count; deferred counts never fold into the
+    /// owner-attention label or the section header.
+    @Test func listedNotCountedDirectionCountsNeverFoldIntoNeedsYou() throws {
+        let deferredOnly = DirectionTree.Counts(needsYou: 0, canWait: 2)
+        #expect(deferredOnly.label == nil)
+        let deferredLabel = try #require(deferredOnly.deferredLabel)
+        #expect(deferredOnly.labelWithDeferred == deferredLabel)
+        #expect(DirectionTreeRegularPresentation.countsSummary(deferredOnly) == deferredLabel)
+        let direction = DirectionTree.Direction(id: "lead", name: "Lead", counts: deferredOnly)
+        #expect(DirectionTreeRegularPresentation.aggregateSummary(for: [direction]) == deferredLabel)
+
+        let mixed = DirectionTree.Counts(needsYou: 1, canWait: 2)
+        #expect(mixed.label == DirectionCountsText.label(needsYou: 1))
+        #expect(mixed.deferredLabel == deferredLabel)
+        #expect(mixed.labelWithDeferred == [mixed.label, mixed.deferredLabel].compactMap { $0 }
+            .joined(separator: String(localized: ", [List Separator]")))
+        let summary = try #require(DirectionTreeRegularPresentation.countsSummary(mixed))
+        #expect(summary.contains(deferredLabel))
+        #expect(DirectionTree.Counts(needsYou: 0, canWait: 0).deferredLabel == nil)
+        #expect(DirectionTree.Counts(needsYou: 0, canWait: 0).labelWithDeferred == nil)
+    }
+
     // MARK: The sidebar
 
     /// The sidebar lists the leaders alone (the main conversation's row stands for the secretary group), with the

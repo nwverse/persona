@@ -20,6 +20,16 @@ type MemoryInstallation struct {
 	PermissionDigest string    `json:"permissions_digest"`
 }
 
+// MemoryStandingInstallation adds process-local standing-prefix readiness to
+// the extension detail's memory_installation object.
+type MemoryStandingInstallation struct {
+	MemoryInstallation
+	StandingReady      bool  `json:"standing_ready"`
+	StandingEntries    int   `json:"standing_entries"`
+	StandingAgeMS      int64 `json:"standing_age_ms"`
+	StandingRefreshing bool  `json:"standing_refreshing"`
+}
+
 // MemoryOwnerID identifies the owner namespace granted to a dataset writer.
 type MemoryOwnerID string
 

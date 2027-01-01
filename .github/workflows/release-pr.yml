@@ -325,6 +325,8 @@ jobs:
               'lint-core-module': 'verified',
               'lint-feature-chat': 'verified',
               'lint-feature-settings': 'verified',
+              'lint-feature-agents': 'verified',
+              'lint-feature-assistant': 'verified',
               'lint-feature-other': 'verified',
               'lint-app': 'verified',
               'lint-platform': 'verified',

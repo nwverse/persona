@@ -68,6 +68,7 @@ SIGNATURES = {
     "coreProjectFileKinds": [("input", "string")],
     "coreProjectCountsViews": [("input", "string")],
     "coreProjectTokenCount": [("input", "string")],
+    "coreProjectToolNames": [("input", "string")],
     "coreProjectAnswer": [("input", "string")],
     "coreDisplayAnswer": [("label", "string")],
     "coreProjectStreamChunks": [("input", "string")],

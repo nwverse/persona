@@ -60,6 +60,9 @@ const PAGES = [
   "./ReadGroup.tsx",
   "./ShortcutSettings.tsx",
   "./HubSettings.tsx",
+  "./HubVersionCard.tsx",
+  "./HubUpdateSettingsGroup.tsx",
+  "./HubChangelogSettings.tsx",
   "./WorkflowBoardRow.tsx",
   "./ExtensionDownloadMirrors.tsx",
   "./KnowledgeTopics.tsx",
@@ -237,6 +240,7 @@ describe("the settings search's index", () => {
     finds(t("settings-hubsettings.hide_update_notice"), "hub", "hub-hide-update-notice");
     finds(t("settings-hubsettings.channel"), "hub", "hub-channel");
     finds(t("settings-hubsettings.check_interval"), "hub", "hub-check-interval");
+    finds(t("whats-new.auto_popup"), "hub", "changelog-auto-popup");
     finds(t("approval-impact.setting"), "general", "outward-confirmation");
     for (const key of ["mirrors", "registry_mirror", "catalog_mirror"]) {
       const result = searchSettings(t(`settings-hubsettings.${key}`)).groups;
@@ -628,6 +632,25 @@ describe("the settings search's index", () => {
     expect(findAnchors("settings-agents.sidebar_terminals", [])).toContain("sidebar-terminals");
     expect(searchSettings(t("terminal-full.mode_group"), false, false, null, true, []).groups.map((g) => g.anchor))
       .not.toContain("terminal-mode");
+  });
+
+  it("routes commit search hints to hub-version/hub-update and gates changelog-auto-popup on hub_changelog and write sessions", () => {
+    const { t, searchSettings, searchV2Settings } = english;
+    expect(searchSettings(t("settings-hubsettings.current_commit")).groups).toContainEqual(
+      expect.objectContaining({ tab: "hub", anchor: "hub-version" }),
+    );
+    expect(searchSettings(t("settings-hubsettings.latest_commit")).groups).toContainEqual(
+      expect.objectContaining({ tab: "hub", anchor: "hub-update" }),
+    );
+    expect(searchSettings(t("settings-hubsettings.current_commit")).groups.some((g) => g.anchor === "hub-channel")).toBe(false);
+    expect(searchSettings(t("settings-hubsettings.latest_commit")).groups.some((g) => g.anchor === "hub-channel")).toBe(false);
+
+    const changelogQuery = t("whats-new.auto_popup");
+    const v2Anchors = (opts: { hubFeatures?: readonly string[]; readOnlySession?: boolean }) =>
+      searchV2Settings(changelogQuery, false, false, false, null, true, opts).items.map((item) => item.anchor);
+    expect(v2Anchors({ hubFeatures: [] })).not.toContain("changelog-auto-popup");
+    expect(v2Anchors({ hubFeatures: ["hub_changelog"], readOnlySession: true })).not.toContain("changelog-auto-popup");
+    expect(v2Anchors({ hubFeatures: ["hub_changelog"], readOnlySession: false })).toContain("changelog-auto-popup");
   });
 
   it("supports uncapped searchV2Settings results for broad queries while keeping default limit at 40", () => {

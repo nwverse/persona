@@ -1285,13 +1285,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if strings.HasPrefix(method, "assistant.segment.") {
 		switch method {
 		case "assistant.segment.turn", "assistant.segment.interrupt":
-			return nodeassistant.W122SegmentInterrupt(n.segmentOps().Turns(n.state, runtimeowner.SessionID), ctx, method, params, n.checkLiveAssistantDir)
+			return nodeassistant.SegmentInterrupt(n.segmentOps().Turns(n.state, runtimeowner.SessionID), ctx, method, params, n.checkLiveAssistantDir)
 		case "assistant.segment.check", "assistant.segment.prepare", "assistant.segment.receipt", "assistant.segment.input", "assistant.segment.retire", "assistant.segment.restore":
 			return n.assistantSegment(ctx, method, params)
 		}
 	}
 	if method == "assistant.send" || method == "session.send" || method == proto.MethodSessionSendUnseen || method == assistantwire.DeviceAssistantAnswerAgain || method == assistantwire.DeviceSessionSendOnce {
-		if err := nodeassistant.W122SegmentSendRefusal(ctx, n.state, params); err != nil {
+		if err := nodeassistant.SegmentSendRefusal(ctx, n.state, params); err != nil {
 			return nil, err
 		}
 	}
@@ -1526,7 +1526,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		ctx = termflow.WithRelay(ctx, p.A2AWakeOnSend, a2aOpt)
-		if err := nodeassistant.W122SegmentSendRefusal(ctx, n.state, params); err != nil {
+		if err := nodeassistant.SegmentSendRefusal(ctx, n.state, params); err != nil {
 			return nil, err
 		}
 		ctx = promptLanguageContext(ctx, params)
