@@ -166,7 +166,8 @@ func (s *tieredScan) lanes(o searchOrder, extra []scanCandidate) scanLanes {
 		lanes[3] = append(lanes[3], scanCandidate{d: d})
 	}
 	lanes[4] = extra
-	for _, lane := range lanes[1:] {
+	for laneIdx := 1; laneIdx < len(lanes); laneIdx++ {
+		lane := lanes[laneIdx]
 		for start := 0; start < len(lane); start += scanBatch {
 			if s.stopped() {
 				return l
@@ -180,6 +181,12 @@ func (s *tieredScan) lanes(o searchOrder, extra []scanCandidate) scanLanes {
 				if t := s.spill[d.rel]; t != nil {
 					c.st = fileTime{mod: t.stat.mod, size: t.stat.size, ok: true}
 					return
+				}
+				if !c.extra && s.knownStats != nil {
+					if st, ok := s.knownStats[d.rel]; ok && st.ok {
+						c.st = st
+						return
+					}
 				}
 				if !c.extra && s.req.directory != nil && !s.req.dirty[d.rel] {
 					c.st = s.req.directory.snap.stamp(d.rel)
@@ -196,7 +203,21 @@ func (s *tieredScan) lanes(o searchOrder, extra []scanCandidate) scanLanes {
 				}
 			})
 		}
+		// Drop non-day entries that the active index filter already rules out before sorting,
+		// so huge overflow scans do not spend O(N log N) sorting excluded files.
+		if s.filter != nil {
+			kept := lane[:0]
+			for _, c := range lane {
+				if !c.extra && c.st.ok && !s.req.dirty[c.d.rel] && s.filter.skip(c.d.rel, c.st) {
+					s.stats.noteIndexExcluded()
+					continue
+				}
+				kept = append(kept, c)
+			}
+			lane = kept
+		}
 		sortByTime(lane)
+		lanes[laneIdx] = lane
 	}
 	return l
 }
@@ -386,7 +407,12 @@ func (s *tieredScan) readCandidate(c *scanCandidate) (*findText, bool) {
 	countOnly := false
 	if !c.extra {
 		if d.day && s.filter != nil {
-			if s.req.directory != nil && !s.req.dirty[d.rel] {
+			if !st.ok && s.knownStats != nil {
+				if ks, ok := s.knownStats[d.rel]; ok && ks.ok {
+					st = ks
+				}
+			}
+			if !st.ok && s.req.directory != nil && !s.req.dirty[d.rel] {
 				st = s.req.directory.snap.stamp(d.rel)
 			}
 			if !st.ok {
