@@ -137,17 +137,18 @@ impl TodoFiled {
         (parent != &self.id && !self.id.as_str().starts_with("todo_od_")).then_some(parent)
     }
 
-    fn needs_attention(&self, step_alert: bool) -> bool {
+    fn needs_attention(&self, step_alert: impl FnOnce() -> bool) -> bool {
         if self.quiet || self.section != Section::NeedsYou {
             return false;
         }
         // Missing is not an explicit release. Only the row's own held decision is suppressed.
         let held = self.reason == Reason::CanWait && self.for_briefing != Some(false);
-        step_alert
-            || !held
+        // Consult the step index only if this row cannot alert on its own.
+        !held
             || !(self.ask_present || self.supervision_needs_user)
             || self.delivery_owner
             || self.independent_ask
+            || step_alert()
     }
 }
 
@@ -322,7 +323,7 @@ fn add_list<'a>(list: &'a List, out: &mut Projection<'a>) -> Result<(), &'static
         if list.reader == Reader::Hub
             && !row.closed
             && let Some(parent) = row.step_parent()
-            && row.needs_attention(false)
+            && row.needs_attention(|| false)
         {
             alerted_parents.insert(parent);
         }
@@ -334,14 +335,20 @@ fn add_list<'a>(list: &'a List, out: &mut Projection<'a>) -> Result<(), &'static
     }
     let mut projects = BTreeMap::new();
     for row in &list.rows {
-        if let Some(parent) = row.step_parent()
-            && let Ok(i) = by_id.binary_search_by_key(&parent, |row| &row.id)
-            && !by_id[i].closed
-        {
+        if row.step_parent().is_some_and(|parent| {
+            // A short scan costs less than several ordered string comparisons on small lists.
+            if by_id.len() <= 16 {
+                by_id.iter().any(|p| p.id == *parent && !p.closed)
+            } else {
+                by_id
+                    .binary_search_by_key(&parent, |p| &p.id)
+                    .is_ok_and(|i| !by_id[i].closed)
+            }
+        }) {
             continue;
         }
         out.sections[row.section as usize] += 1;
-        let needs = usize::from(row.needs_attention(!row.closed && alerted_parents.contains(&row.id)));
+        let needs = usize::from(row.needs_attention(|| !row.closed && alerted_parents.contains(&row.id)));
         out.alerts += needs;
         if !row.closed && row.section != Section::Someday {
             out.open += 1;
