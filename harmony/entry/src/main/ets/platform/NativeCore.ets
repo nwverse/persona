@@ -107,8 +107,28 @@ function ensureProjectionTargetsAttached(): void {
   });
 }
 
+// Probe each optional export separately. An older module can throw on lookup as well as on call.
+function displayReplay(available: () => boolean, project: (input: string) => string): ((input: string) => string) | undefined {
+  try {
+    if (!available()) return undefined;
+  } catch (_) {
+    return undefined;
+  }
+  return (input: string): string => {
+    try {
+      return project(input);
+    } catch (_) {
+      return '';
+    }
+  };
+}
+
 function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
+  hooks.coreProjectModelNames = displayReplay(() => typeof native.coreProjectModelNames === 'function',
+    (input: string): string => native.coreProjectModelNames(input));
+  hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
+    (input: string): string => native.coreProjectFileKinds(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -240,24 +260,6 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
           return native.coreProjectSideFold(input);
         } catch (_) {
           // Signal the pure-TS fallback. A successful empty inventory is still JSON.
-          return '';
-        }
-      };
-    }
-    if (typeof native.coreProjectModelNames === 'function') {
-      hooks.coreProjectModelNames = (input: string): string => {
-        try {
-          return native.coreProjectModelNames(input);
-        } catch (_) {
-          return '';
-        }
-      };
-    }
-    if (typeof native.coreProjectFileKinds === 'function') {
-      hooks.coreProjectFileKinds = (input: string): string => {
-        try {
-          return native.coreProjectFileKinds(input);
-        } catch (_) {
           return '';
         }
       };

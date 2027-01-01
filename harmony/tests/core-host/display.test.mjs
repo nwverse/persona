@@ -62,6 +62,25 @@ for (const { domain, key, project, binding, cases, count, invalid } of suites) {
     await host.end();
   });
 
+  test(`probing a missing ${domain} symbol cannot suppress other native hooks`, t => {
+    const other = suites.find(suite => suite.key !== key);
+    t.after(() => {
+      delete native[key];
+      delete native[other.key];
+      delete native.coreProjectInbox;
+      resetNativeCoreProjections();
+    });
+    Object.defineProperty(native, key, { configurable: true, get() { throw new Error('older module'); } });
+    native[other.key] = other.binding;
+    native.coreProjectInbox = () => 'available';
+    const bound = registerNativeCoreProjections();
+    assert.ok(!bound.includes(key));
+    assert.ok(bound.includes(other.key));
+    assert.equal(getCoreProjections().coreProjectInbox(''), 'available');
+    const [input, expected] = other.cases[0];
+    assert.deepEqual(other.project(JSON.stringify(input), JSON.parse, () => assert.fail('lost hook')), expected);
+  });
+
   test(`${domain} retains the caller's pure TypeScript reader on absence, rejection, exception and reset`, t => {
     t.after(() => {
       delete native[key];
