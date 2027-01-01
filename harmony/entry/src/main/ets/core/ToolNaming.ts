@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue, TranscriptItem } from './Domain';
 import { legacyProduct } from './WireCompatibility.ts';
+import { projectedToolName } from './ToolNamesProjection.ts';
 
 /**
  * Names for MCP tool steps in plain words (#30953).
@@ -52,6 +53,10 @@ export function nameWords(id: string): string[] {
 
 /** "create_issue" is "Create issue", "getPRComments" "Get PR comments". */
 export function humanizeTool(id: string): string {
+  return projectedToolName('humanize', id, humanizeTS) ?? humanizeTS(id);
+}
+
+function humanizeTS(id: string): string {
   const words = nameWords(id).map((word: string) => own(SPELLED, word.toLowerCase()) ??
     (word.length > 1 && /^[A-Z0-9]+$/.test(word) ? word : word.toLowerCase()));
   if (!words.length) return '';
@@ -61,6 +66,10 @@ export function humanizeTool(id: string): string {
 
 /** "github" is "GitHub", "chrome-devtools" "Chrome DevTools", "Claude_Browser" "Claude Browser"; a plugin's server once. */
 export function mcpServerName(server: string): string {
+  return projectedToolName('server_name', server, serverTS) ?? serverTS(server);
+}
+
+function serverTS(server: string): string {
   let name = server;
   for (const prefix of ['plugin_', 'claude_ai_']) if (name.startsWith(prefix) && name.length > prefix.length) name = name.slice(prefix.length);
   let words = nameWords(name);
@@ -97,19 +106,31 @@ function isPersonaServer(server: string): boolean {
 
 /** Another server's MCP tool as "<Server> · <Tool>" (`spec/fixtures/tool-names` "mcp_label"); Persona's own and built-in tools have none. */
 export function mcpLabel(raw: string): string | undefined {
+  return projectedToolName('mcp_label', raw, labelTS);
+}
+
+function labelTS(raw: string): string | undefined {
   const parts = mcpName(raw);
   if (!parts || isPersonaServer(parts.server)) return undefined;
-  const tool = humanizeTool(parts.tool);
-  const server = mcpServerName(parts.server);
+  // A cold label must not consult its own component caches or start two additional tasks.
+  const tool = humanizeTS(parts.tool);
+  const server = serverTS(parts.server);
   return tool && server ? server + ' · ' + tool : tool || server;
 }
 
 /** An MCP tool's name for a row: Persona's own as "Persona · mail send", another server's in words ("GitHub · Create issue"). */
 export function mcpDisplayName(raw: string): string {
+  // A server without a verb has just one component. Reuse the server reader directly rather
+  // than dispatching a whole-label projection as well.
+  if (raw && raw.length <= 512 && raw.trimEnd().endsWith('__')) {
+    const bare = mcpName(raw);
+    if (bare && !bare.tool && !isPersonaServer(bare.server)) return mcpServerName(bare.server);
+  }
+  const projected = mcpLabel(raw);
+  if (projected !== undefined) return projected;
   const parts = mcpName(raw);
-  if (!parts) return '';
-  if (isPersonaServer(parts.server)) return parts.tool ? 'Persona · ' + parts.tool.replace(/_/g, ' ') : 'Persona';
-  return mcpLabel(raw) || '';
+  if (!parts || !isPersonaServer(parts.server)) return '';
+  return parts.tool ? 'Persona · ' + parts.tool.replace(/_/g, ' ') : 'Persona';
 }
 
 /** The Claude desktop app's in-app browser server, however it is relayed. */

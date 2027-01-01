@@ -311,6 +311,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/machines/{mid}/browser/profiles/{profile}/cookies", withMachine(h.profileBrowserCookies))
 	api.HandleFunc("POST /api/v1/machines/{mid}/browser/profiles/{profile}/cookies", withMachine(h.profileBrowserCookies))
 	api.HandleFunc("DELETE /api/v1/machines/{mid}/browser/profiles/{profile}/cookies", withMachine(h.profileBrowserCookies))
+	api.HandleFunc("POST /api/v1/machines/{mid}/browser/profiles/{profile}/storage-state", withMachine(h.profileBrowserStorageState))
 	api.HandleFunc("POST /api/v1/machines/{mid}/browser/profiles/cookies/sync", withMachine(h.syncProfileBrowserCookies))
 	api.HandleFunc("GET /api/v1/machines/{mid}/iphone", withMachine(h.getIPhone))
 	api.HandleFunc("PUT /api/v1/machines/{mid}/iphone", withMachine(h.putIPhone))

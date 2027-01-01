@@ -143,3 +143,16 @@ func TestSaveMachineEntriesAfterLockWait(t *testing.T) {
 		})
 	}
 }
+
+func TestMissingEntryIsTheFirstWithoutAMachine(t *testing.T) {
+	s := New[string, *busConnStub](&reportTestHost{})
+	s.ReplaceConfigEntries([]Entry{{ID: "here"}, {ID: ""}, {ID: "later"}}, true)
+	s.AddRosterMachine("here", "here")
+	if id, missing := s.MissingEntry(); !missing || id != "" {
+		t.Fatalf("missing %q, %v: an entry without an id is missing too", id, missing)
+	}
+	s.ReplaceConfigEntries([]Entry{{ID: "here"}}, true)
+	if id, missing := s.MissingEntry(); missing {
+		t.Fatalf("%q is not missing", id)
+	}
+}
