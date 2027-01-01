@@ -436,6 +436,124 @@ if args == ['tool', 'dist', 'list']:
         self.assertTrue(web_env["PATH"].startswith(str(self.root / "web" / "node_modules" / ".bin") + os.pathsep))
         self.assertLessEqual(webdev.target_worker_count(), webdev.BUILD_TARGET_WORKERS)
 
+    def test_web_build_memory_gate(self):
+        gib = 1024 ** 3
+        with patch.object(webdev, "physical_memory_bytes", return_value=16 * gib):
+            self.assertFalse(webdev.web_build_overlaps())
+        with patch.object(webdev, "physical_memory_bytes", return_value=24 * gib):
+            self.assertTrue(webdev.web_build_overlaps())
+        with patch.object(webdev, "physical_memory_bytes", return_value=32 * gib):
+            self.assertTrue(webdev.web_build_overlaps())
+        with patch.object(webdev, "physical_memory_bytes", return_value=None):
+            self.assertFalse(webdev.web_build_overlaps())
+
+    def test_web_build_serializes_on_low_memory(self):
+        active = 0
+        max_active = 0
+        labels = []
+        lock = threading.Lock()
+
+        def fake_run(label, argv, **kwargs):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+                labels.append(label)
+            time.sleep(0.05)
+            with lock:
+                active -= 1
+            return b""
+
+        class FakePool:
+            def __init__(self):
+                self.failed = threading.Event()
+                self.error = None
+
+            def fail(self, error):
+                self.error = error
+                self.failed.set()
+
+        with patch.object(webdev, "run_timed", side_effect=fake_run):
+            webdev.run_web_build(self.root / "web", {}, webdev.ProcessRegistry(), FakePool(), parallel=False)
+        self.assertEqual(max_active, 1)
+        self.assertEqual(labels, ["web_pake", "web_typecheck", "web_vite", "web_subapps"])
+
+    def test_web_build_overlaps_on_large_memory(self):
+        active = 0
+        max_active = 0
+        lock = threading.Lock()
+
+        def fake_run(label, argv, **kwargs):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            if label in ("web_typecheck", "web_vite"):
+                time.sleep(0.2)
+            with lock:
+                active -= 1
+            return b""
+
+        class FakePool:
+            def __init__(self):
+                self.failed = threading.Event()
+                self.error = None
+
+            def fail(self, error):
+                self.error = error
+                self.failed.set()
+
+        started = time.monotonic()
+        with patch.object(webdev, "run_timed", side_effect=fake_run):
+            webdev.run_web_build(self.root / "web", {}, webdev.ProcessRegistry(), FakePool(), parallel=True)
+        self.assertGreaterEqual(max_active, 2)
+        self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_early_go_waits_for_web_on_low_memory(self):
+        root = self.root / "pool-low-memory"
+        root.mkdir()
+        artifacts = root / "artifacts"
+        artifacts.mkdir()
+        server = root / "server"
+        server.mkdir()
+        target = ("persona-node", "linux-amd64", "linux", "amd64")
+        pool = webdev.TargetBuildPool(
+            [target], server, {}, "public", "", {}, root, artifacts,
+            webdev.Progress("building"), 1, 1, webdev.ProcessRegistry(), False)
+        started = threading.Event()
+        with patch.object(pool, "build_target", side_effect=lambda target: started.set()):
+            pool.start()
+            try:
+                self.assertFalse(started.wait(0.2))
+                pool.runtime_ready.set()
+                pool.web_ready.set()
+                self.assertTrue(started.wait(2))
+            finally:
+                pool.runtime_ready.set()
+                pool.web_ready.set()
+                pool.join()
+
+    def test_early_go_overlaps_web_on_large_memory(self):
+        root = self.root / "pool-large-memory"
+        root.mkdir()
+        artifacts = root / "artifacts"
+        artifacts.mkdir()
+        server = root / "server"
+        server.mkdir()
+        target = ("persona-node", "linux-amd64", "linux", "amd64")
+        pool = webdev.TargetBuildPool(
+            [target], server, {}, "public", "", {}, root, artifacts,
+            webdev.Progress("building"), 1, 1, webdev.ProcessRegistry(), True)
+        started = threading.Event()
+        with patch.object(pool, "build_target", side_effect=lambda target: started.set()):
+            pool.runtime_ready.set()
+            pool.start()
+            try:
+                self.assertTrue(started.wait(2))
+            finally:
+                pool.web_ready.set()
+                pool.join()
+
     def test_optional_platform_build_failure_is_skipped(self):
         self.build_fixture()
         commit = self.git("rev-parse", "HEAD")
@@ -492,7 +610,8 @@ if args == ['tool', 'dist', 'list']:
         (self.repo / "web/package.json").write_text('{"name":"fixtureprivateword"}')
         self.git("commit", "-am", "Add a private build input")
         started = time.monotonic()
-        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config), "FIXTURE_NODE_SLEEP": "5"}), \
+        with patch.object(webdev, "physical_memory_bytes", return_value=32 * 1024 ** 3), \
+                patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config), "FIXTURE_NODE_SLEEP": "5"}), \
                 self.assertRaises(subprocess.CalledProcessError):
             self.build_head("parallel-web-failure")
         self.assertLess(time.monotonic() - started, 4, "vite/pake were not cancelled after typecheck failed")
@@ -505,8 +624,9 @@ if args == ['tool', 'dist', 'list']:
         work.mkdir()
         commit = self.git("rev-parse", "HEAD")
         started = time.monotonic()
-        with patch.dict(os.environ, {
-                "FIXTURE_TYPECHECK_SLEEP": "1", "FIXTURE_VITE_SLEEP": "1"}):
+        with patch.object(webdev, "physical_memory_bytes", return_value=32 * 1024 ** 3), \
+                patch.dict(os.environ, {
+                    "FIXTURE_TYPECHECK_SLEEP": "1", "FIXTURE_VITE_SLEEP": "1"}):
             webdev.build({
                 "platforms": [], "work": str(work), "candidate": {"commit": commit},
                 "version": "web-dev-fixture", "build": 202611130001, "platform": "linux-amd64",
