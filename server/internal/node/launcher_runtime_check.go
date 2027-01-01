@@ -204,7 +204,7 @@ func (n *Node) agyNativeNotLoggedIn(ctx context.Context) bool {
 	if _, managed := n.managed.Catalog(agyAgent); managed {
 		return false
 	}
-	n.ensureLaunchersLoaded(ctx)
+	n.EnsureLaunchersLoaded(ctx)
 	return n.launcherConfig().AgyNativeNotLoggedIn(agyRuntimeGOOS)
 }
 

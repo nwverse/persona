@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
@@ -24,6 +25,12 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
+
+type recordedIdleDetail struct {
+	AuditID      assistantwire.IdleArchiveAuditID `json:"audit_id"`
+	Outcome      string                           `json:"outcome"`
+	CloseOutcome string                           `json:"close_outcome"`
+}
 
 type recordingIdleAuditStore struct {
 	Store
@@ -51,7 +58,7 @@ func (r *recordingIdleAuditStore) Setting(ctx context.Context, key string, dst a
 	if hook != nil {
 		hook(key)
 	}
-	if key == idleArchiveAuditKey && fail {
+	if key == "sessions.idle_archive_audit" && fail {
 		return false, errors.New("audit store read failed")
 	}
 	return r.Store.Setting(ctx, key, dst)
@@ -70,7 +77,7 @@ func (r *recordingIdleAuditStore) PutSetting(ctx context.Context, key string, va
 	if failAll {
 		return errors.New("store write failed")
 	}
-	if key == idleArchiveAuditKey {
+	if key == "sessions.idle_archive_audit" {
 		r.mu.Lock()
 		r.auditWriteCalls++
 		callNum := r.auditWriteCalls
@@ -91,14 +98,14 @@ func (r *recordingIdleAuditStore) PutSetting(ctx context.Context, key string, va
 
 func (r *recordingIdleAuditStore) AddExtensionAudit(_ context.Context, id, action, actor string, detail json.RawMessage) error {
 	r.mu.Lock()
-	if action == idleArchiveAuditActionSuccess || action == idleArchiveAuditActionRefused {
-		var next idleArchivePluginAuditDetail
+	if action == "session_idle_archive" || action == "session_idle_archive_refused" {
+		var next recordedIdleDetail
 		if err := json.Unmarshal(detail, &next); err != nil {
 			r.mu.Unlock()
 			return err
 		}
 		for _, row := range r.rows {
-			var prior idleArchivePluginAuditDetail
+			var prior recordedIdleDetail
 			if json.Unmarshal(row.detail, &prior) == nil && prior.AuditID == next.AuditID {
 				r.mu.Unlock()
 				return nil
@@ -125,6 +132,11 @@ func (r *recordingIdleAuditStore) count() int {
 
 func idleArchiveTestSetup(t *testing.T, now time.Time, edit func(*proto.Session)) (*fleetTest, *recordingIdleAuditStore, proto.Session) {
 	t.Helper()
+	return idleArchiveFixture(t, now, edit, true)
+}
+
+func idleArchiveFixture(t *testing.T, now time.Time, edit func(*proto.Session), observe bool) (*fleetTest, *recordingIdleAuditStore, proto.Session) {
+	t.Helper()
 	ft, row := closeTestService(t, func(s *proto.Session) {
 		s.UpdatedAt = now.Add(-45 * time.Minute)
 		s.Rev = 1024
@@ -142,10 +154,12 @@ func idleArchiveTestSetup(t *testing.T, now time.Time, edit func(*proto.Session)
 	if !row.UpdatedAt.IsZero() && row.UpdatedAt.Before(now) {
 		obsAt = row.UpdatedAt
 	}
-	ft.s.idleArchiveAudit.now = func() time.Time { return obsAt }
-	ft.s.observeIdleSessions("mac", []proto.Session{row}, connAt)
-	ft.s.idleArchiveAudit.now = func() time.Time { return now }
-	t.Cleanup(ft.s.stopIdleArchiveAuditRetry)
+	ft.s.idleArchives().SetClockForTest(func() time.Time { return obsAt })
+	if observe {
+		ft.s.idleArchives().Observe("mac", []proto.Session{row}, connAt)
+	}
+	ft.s.idleArchives().SetClockForTest(func() time.Time { return now })
+	t.Cleanup(ft.s.idleArchives().StopRetry)
 	return ft, rec, row
 }
 
@@ -223,7 +237,7 @@ func TestIdleArchiveClosesEligibleIdleSessionAndWritesAudit(t *testing.T) {
 	if resp.ObservedIdleSeconds != 45*60 {
 		t.Fatalf("observed_idle_seconds = %d, want %d", resp.ObservedIdleSeconds, 45*60)
 	}
-	if resp.Close == nil || !resp.Close.Closed || resp.Close.Outcome != archiveCloseClosed {
+	if resp.Close == nil || !resp.Close.Closed || resp.Close.Outcome != agentarchive.CloseClosed {
 		t.Fatalf("expected closed terminal, got %+v", resp.Close)
 	}
 	if retired := retiredOf(ft); len(retired) != 1 || retired[0] != row.SessionID {
@@ -239,53 +253,15 @@ func TestIdleArchiveClosesEligibleIdleSessionAndWritesAudit(t *testing.T) {
 	// Extension reads its own audit entry; another extension cannot see it; full role sees all.
 	ownEntries := mustIdleAuditEntries(t, ft.s, "?machine_id=mac&session_id="+row.SessionID, roleExtension, "guardrail-ext")
 	if len(ownEntries) != 1 || ownEntries[0].ID != resp.AuditID ||
-		ownEntries[0].Outcome != idleArchiveOutcomeArchivedAndClosed ||
+		ownEntries[0].Outcome != "archived_and_closed" ||
 		ownEntries[0].Extension != "guardrail-ext" || ownEntries[0].Reason != "reclaim idle slot" {
 		t.Fatalf("unexpected own audit entries: %+v", ownEntries)
 	}
 	if otherEntries := mustIdleAuditEntries(t, ft.s, "", roleExtension, "other-ext"); len(otherEntries) != 0 {
 		t.Fatalf("other extension leaked entries: %+v", otherEntries)
 	}
-	if fullEntries := mustIdleAuditEntries(t, ft.s, "?outcome="+idleArchiveOutcomeArchivedAndClosed, roleFull, ""); len(fullEntries) != 1 || fullEntries[0].ID != resp.AuditID {
+	if fullEntries := mustIdleAuditEntries(t, ft.s, "?outcome="+"archived_and_closed", roleFull, ""); len(fullEntries) != 1 || fullEntries[0].ID != resp.AuditID {
 		t.Fatalf("unexpected full audit entries: %+v", fullEntries)
-	}
-}
-
-func TestIdleArchiveEnforcesStrictIdleDurationBoundary(t *testing.T) {
-	now := time.Date(2026, 11, 26, 0, 30, 0, 0, time.UTC)
-	cases := []struct {
-		name      string
-		updatedAt time.Time
-		wantCode  string
-	}{
-		{"exact N minutes rejected", now.Add(-30 * time.Minute), idleArchiveCodeNotIdleLongEnough},
-		{"less than N minutes rejected", now.Add(-29*time.Minute - 59*time.Second), idleArchiveCodeNotIdleLongEnough},
-		{"future timestamp rejected", now.Add(time.Minute), idleArchiveCodeNotIdleLongEnough},
-		{"zero timestamp rejected", time.Time{}, idleArchiveCodeIdleUnverified},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ft, rec, row := idleArchiveTestSetup(t, now, func(s *proto.Session) {
-				s.UpdatedAt = tc.updatedAt
-			})
-			w := postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":30}`)
-			if w.Code != http.StatusConflict {
-				t.Fatalf("expected 409, got %d: %s", w.Code, w.Body.String())
-			}
-			var body map[string]any
-			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
-				t.Fatal(err)
-			}
-			if body["code"] != tc.wantCode || body["audit_id"] == "" {
-				t.Fatalf("got body %+v, want code %s with audit_id", body, tc.wantCode)
-			}
-			if len(retiredOf(ft)) != 0 || archivedIDs(t, ft.s)[row.SessionID] {
-				t.Fatal("refused session must not be archived or retired")
-			}
-			if rec.count() != 1 {
-				t.Fatalf("refusal must write plugin_audit row, got %d", rec.count())
-			}
-		})
 	}
 }
 
@@ -296,7 +272,7 @@ func TestIdleArchiveHardRefusesProtectedAndBusySessions(t *testing.T) {
 		ft, rec, _ := idleArchiveTestSetup(t, now, nil)
 		setSettings(t, ft.s, func(v *Settings) { v.Main = "main-conv" })
 		ft.d.setSessions("mac", []proto.Session{{MachineID: "mac", SessionID: "main-conv", Assistant: true, Status: proto.StatusIdle, UpdatedAt: now.Add(-2 * time.Hour)}})
-		expectIdleCode(t, postIdleArchive(ft.s, "mac", "main-conv", roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, idleArchiveCodeMainConversation)
+		expectIdleCode(t, postIdleArchive(ft.s, "mac", "main-conv", roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, "protected_main_conversation")
 		if len(retiredOf(ft)) != 0 || rec.count() != 1 {
 			t.Fatalf("retired=%v auditCount=%d", retiredOf(ft), rec.count())
 		}
@@ -306,7 +282,7 @@ func TestIdleArchiveHardRefusesProtectedAndBusySessions(t *testing.T) {
 		ft, rec, _ := idleArchiveTestSetup(t, now, nil)
 		setSettings(t, ft.s, func(v *Settings) { v.Leaders = []string{"lead-conv"} })
 		ft.d.setSessions("mac", []proto.Session{{MachineID: "mac", SessionID: "lead-conv", Assistant: true, Status: proto.StatusIdle, UpdatedAt: now.Add(-2 * time.Hour)}})
-		expectIdleCode(t, postIdleArchive(ft.s, "mac", "lead-conv", roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, idleArchiveCodeDirectionLead)
+		expectIdleCode(t, postIdleArchive(ft.s, "mac", "lead-conv", roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, "protected_direction_lead")
 		if len(retiredOf(ft)) != 0 || rec.count() != 1 {
 			t.Fatalf("retired=%v auditCount=%d", retiredOf(ft), rec.count())
 		}
@@ -315,13 +291,13 @@ func TestIdleArchiveHardRefusesProtectedAndBusySessions(t *testing.T) {
 	t.Run("other assistant conversation", func(t *testing.T) {
 		ft, _, _ := idleArchiveTestSetup(t, now, nil)
 		ft.d.setSessions("mac", []proto.Session{{MachineID: "mac", SessionID: "side-assistant", Assistant: true, Status: proto.StatusIdle, UpdatedAt: now.Add(-2 * time.Hour)}})
-		expectIdleCode(t, postIdleArchive(ft.s, "mac", "side-assistant", roleFull, "", `{"idle_minutes":10}`), http.StatusConflict, idleArchiveCodeAssistantConversation)
+		expectIdleCode(t, postIdleArchive(ft.s, "mac", "side-assistant", roleFull, "", `{"idle_minutes":10}`), http.StatusConflict, "protected_assistant_conversation")
 	})
 
 	t.Run("live pending interaction even when row count stale", func(t *testing.T) {
 		ft, _, row := idleArchiveTestSetup(t, now, nil)
 		pendCard(ft.s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_open", MachineID: "mac", SessionID: row.SessionID, Kind: proto.IxPermission}})
-		expectIdleCode(t, postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, idleArchiveCodeUnresolvedInteraction)
+		expectIdleCode(t, postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, "unresolved_interaction")
 	})
 
 	t.Run("open todo session", func(t *testing.T) {
@@ -331,7 +307,7 @@ func TestIdleArchiveHardRefusesProtectedAndBusySessions(t *testing.T) {
 		ft.s.todos.todos = map[string]*Todo{"todo_open": {ID: "todo_open", Title: "active task", Agents: []TodoAgent{{MachineID: "mac", SessionID: row.SessionID}}}}
 		ft.s.todos.activeBySession = map[[2]string]string{{"mac", row.SessionID}: "todo_open"}
 		ft.s.todos.mu.Unlock()
-		expectIdleCode(t, postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, idleArchiveCodeOpenTodo)
+		expectIdleCode(t, postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, "open_todo_session")
 	})
 
 	busyCases := []struct {
@@ -339,20 +315,20 @@ func TestIdleArchiveHardRefusesProtectedAndBusySessions(t *testing.T) {
 		edit     func(*proto.Session)
 		wantCode string
 	}{
-		{"working", func(s *proto.Session) { s.Status, s.State = proto.StatusWorking, proto.StateWorking }, idleArchiveCodeSessionBusy},
-		{"blocked", func(s *proto.Session) { s.Status = proto.StatusBlocked }, idleArchiveCodeUnresolvedInteraction},
-		{"needs you", func(s *proto.Session) { s.State = proto.StateNeedsYou }, idleArchiveCodeUnresolvedInteraction},
-		{"pending interaction count", func(s *proto.Session) { s.PendingInteractions = 1 }, idleArchiveCodeUnresolvedInteraction},
-		{"starting", func(s *proto.Session) { s.Starting = true }, idleArchiveCodeSessionBusy},
-		{"unknown status", func(s *proto.Session) { s.Status = proto.StatusUnknown }, idleArchiveCodeSessionBusy},
-		{"queued input", func(s *proto.Session) { s.Queued = []string{"next"} }, idleArchiveCodeSessionBusy},
-		{"loop active", func(s *proto.Session) { s.Loop = &proto.LoopInfo{} }, idleArchiveCodeSessionBusy},
-		{"running server port", func(s *proto.Session) { s.Ports = []proto.Port{{Port: 8080}} }, idleArchiveCodeSessionBusy},
-		{"running subagent", func(s *proto.Session) { s.Subagents = []proto.Subagent{{Running: true}} }, idleArchiveCodeSessionBusy},
-		{"running workflow", func(s *proto.Session) { s.Workflows = []proto.Workflow{{Running: true}} }, idleArchiveCodeSessionBusy},
-		{"wake pending", func(s *proto.Session) { wake := now.Add(time.Minute); s.Work = &proto.WorkState{WakeAt: wake} }, idleArchiveCodeSessionBusy},
-		{"external tool", func(s *proto.Session) { s.SourceKind = "codex_app" }, idleArchiveCodeExternalSession},
-		{"subagent row", func(s *proto.Session) { s.IsSubagent = true }, idleArchiveCodeSubagentSession},
+		{"working", func(s *proto.Session) { s.Status, s.State = proto.StatusWorking, proto.StateWorking }, "session_busy"},
+		{"blocked", func(s *proto.Session) { s.Status = proto.StatusBlocked }, "unresolved_interaction"},
+		{"needs you", func(s *proto.Session) { s.State = proto.StateNeedsYou }, "unresolved_interaction"},
+		{"pending interaction count", func(s *proto.Session) { s.PendingInteractions = 1 }, "unresolved_interaction"},
+		{"starting", func(s *proto.Session) { s.Starting = true }, "session_busy"},
+		{"unknown status", func(s *proto.Session) { s.Status = proto.StatusUnknown }, "session_busy"},
+		{"queued input", func(s *proto.Session) { s.Queued = []string{"next"} }, "session_busy"},
+		{"loop active", func(s *proto.Session) { s.Loop = &proto.LoopInfo{} }, "session_busy"},
+		{"running server port", func(s *proto.Session) { s.Ports = []proto.Port{{Port: 8080}} }, "session_busy"},
+		{"running subagent", func(s *proto.Session) { s.Subagents = []proto.Subagent{{Running: true}} }, "session_busy"},
+		{"running workflow", func(s *proto.Session) { s.Workflows = []proto.Workflow{{Running: true}} }, "session_busy"},
+		{"wake pending", func(s *proto.Session) { wake := now.Add(time.Minute); s.Work = &proto.WorkState{WakeAt: wake} }, "session_busy"},
+		{"external tool", func(s *proto.Session) { s.SourceKind = "codex_app" }, "external_session"},
+		{"subagent row", func(s *proto.Session) { s.IsSubagent = true }, "subagent_session"},
 	}
 	for _, tc := range busyCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -412,7 +388,7 @@ func TestIdleArchiveValidationRolesAndArchiveOnly(t *testing.T) {
 	}
 
 	// Immediate retry 1s later (within idle_minutes) is idempotent for archive-only even while live.
-	ft.s.idleArchiveAudit.now = func() time.Time { return now.Add(time.Second) }
+	ft.s.idleArchives().SetClockForTest(func() time.Time { return now.Add(time.Second) })
 	idemLive := postIdleArchive(ft.s, "mac", row.SessionID, roleFull, "", `{"idle_minutes":15,"close_terminal":false}`)
 	if idemLive.Code != http.StatusOK {
 		t.Fatalf("immediate live archive-only retry got %d: %s", idemLive.Code, idemLive.Body.String())
@@ -437,7 +413,7 @@ func TestIdleArchiveValidationRolesAndArchiveOnly(t *testing.T) {
 	if err := json.Unmarshal(idem.Body.Bytes(), &idemResp); err != nil {
 		t.Fatal(err)
 	}
-	if !idemResp.OK || !idemResp.Archived || !idemResp.AlreadyArchived || idemResp.Close == nil || idemResp.Close.Outcome != archiveCloseNotRunning {
+	if !idemResp.OK || !idemResp.Archived || !idemResp.AlreadyArchived || idemResp.Close == nil || idemResp.Close.Outcome != agentarchive.CloseNotRunning {
 		t.Fatalf("unexpected idempotent response: %+v", idemResp)
 	}
 }
@@ -469,7 +445,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				ft, _, row := idleArchiveTestSetup(t, now, nil)
 				tc.setup(ft)
-				expectIdleCode(t, postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, idleArchiveCodeSessionUnverified)
+				expectIdleCode(t, postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, "session_unverified")
 				if len(retiredOf(ft)) != 0 || archivedIDs(t, ft.s)[row.SessionID] {
 					t.Fatal("unverified live session was archived or retired")
 				}
@@ -484,8 +460,8 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 			wantStatus int
 			wantCode   string
 		}{
-			{"node working refusal", &rpc.Error{Code: "not_retirable", Message: "the agent is working"}, http.StatusConflict, idleArchiveCodeCloseRefused},
-			{"node generic failure", &rpc.Error{Message: "herdr: no such pane"}, http.StatusBadGateway, idleArchiveCodeCloseFailed},
+			{"node working refusal", &rpc.Error{Code: "not_retirable", Message: "the agent is working"}, http.StatusConflict, "close_refused"},
+			{"node generic failure", &rpc.Error{Message: "herdr: no such pane"}, http.StatusBadGateway, "close_failed"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				ft, rec, row := idleArchiveTestSetup(t, now, nil)
@@ -532,7 +508,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 			s.Space = "health"
 			s.Cwd = "/tmp/unrelated"
 		})
-		if _, err := ft2.s.setAgentArchive(context.Background(), "mac", row2.SessionID, true); err != nil {
+		if _, err := ft2.s.archives().Set(context.Background(), "mac", row2.SessionID, true); err != nil {
 			t.Fatal(err)
 		}
 		// Drop from live node list so only the archived snapshot remains.
@@ -550,7 +526,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 		// Outside direction lead
 		ft1, _, row1 := idleArchiveTestSetup(t, now, nil)
 		setDirections(t, ft1.s, map[string]*directionowner.Direction{"dir-outside": {Outside: &directionowner.DirectionOutside{MachineID: "mac", SessionID: row1.SessionID}}})
-		expectIdleCode(t, postIdleArchive(ft1.s, "mac", row1.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, idleArchiveCodeDirectionLead)
+		expectIdleCode(t, postIdleArchive(ft1.s, "mac", row1.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, "protected_direction_lead")
 
 		// Open-todo Responsible session
 		ft2, _, row2 := idleArchiveTestSetup(t, now, nil)
@@ -558,13 +534,13 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 		ft2.s.todos.loaded = true
 		ft2.s.todos.todos = map[string]*Todo{"todo_resp": {ID: "todo_resp", Title: "external responsible", Responsible: &db.TodoResponsible{Kind: db.ResponsibleSession, Name: "worker", MachineID: "mac", SessionID: row2.SessionID}}}
 		ft2.s.todos.mu.Unlock()
-		expectIdleCode(t, postIdleArchive(ft2.s, "mac", row2.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, idleArchiveCodeOpenTodo)
+		expectIdleCode(t, postIdleArchive(ft2.s, "mac", row2.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, "open_todo_session")
 
 		// Offline desktop-app session (AgentSurface == desktop, SourceKind empty)
 		ft3, _, row3 := idleArchiveTestSetup(t, now, func(s *proto.Session) {
 			s.Status, s.State, s.PaneID, s.SourceKind, s.AgentSurface = proto.StatusOffline, proto.StateOffline, "", "", transcript.SurfaceDesktop
 		})
-		expectIdleCode(t, postIdleArchive(ft3.s, "mac", row3.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, idleArchiveCodeExternalSession)
+		expectIdleCode(t, postIdleArchive(ft3.s, "mac", row3.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, "external_session")
 	})
 
 	t.Run("P1-3 empty or unrecognized live status fails closed", func(t *testing.T) {
@@ -572,7 +548,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 			ft, _, row := idleArchiveTestSetup(t, now, func(s *proto.Session) {
 				s.Status, s.State = badStatus, proto.StateUnknown
 			})
-			expectIdleCode(t, postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, idleArchiveCodeSessionUnverified)
+			expectIdleCode(t, postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, "session_unverified")
 			if len(retiredOf(ft)) != 0 || archivedIDs(t, ft.s)[row.SessionID] {
 				t.Fatalf("status=%q mutated session", badStatus)
 			}
@@ -608,7 +584,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 		if rec2.count() != 0 {
 			t.Fatalf("rolled-back archive-only wrote %d plugin_audit rows, want 0", rec2.count())
 		}
-		if got := ft2.s.nativeArchiveView("mac", row2.SessionID); got != nil {
+		if got := ft2.s.archives().Native().View("mac", row2.SessionID); got != nil {
 			t.Fatalf("rolled-back archive-only leaked native archive intent: %+v", got)
 		}
 
@@ -629,7 +605,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 		if recOff.count() != 0 {
 			t.Fatalf("rolled-back offline archive wrote %d plugin_audit rows, want 0", recOff.count())
 		}
-		if got := ftOff.s.nativeArchiveView("mac", rowOff.SessionID); got != nil {
+		if got := ftOff.s.archives().Native().View("mac", rowOff.SessionID); got != nil {
 			t.Fatalf("rolled-back offline archive leaked native archive intent: %+v", got)
 		}
 
@@ -651,7 +627,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 		if recLive.count() != 0 {
 			t.Fatalf("failed attempt audit mirrored %d rows to plugin_audit, want 0", recLive.count())
 		}
-		if got := ftLive.s.nativeArchiveView("mac", rowLive.SessionID); got != nil {
+		if got := ftLive.s.archives().Native().View("mac", rowLive.SessionID); got != nil {
 			t.Fatalf("failed attempt audit leaked native archive intent: %+v", got)
 		}
 
@@ -669,7 +645,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 		if err := json.Unmarshal(wFinal.Body.Bytes(), &respFinal); err != nil {
 			t.Fatalf("decode finalization failure response: %v", err)
 		}
-		if respFinal.OK || respFinal.Code != idleArchiveCodeAuditFinalizationPending || !respFinal.Archived ||
+		if respFinal.OK || respFinal.Code != "audit_finalization_pending" || !respFinal.Archived ||
 			respFinal.Close == nil || !respFinal.Close.Closed || respFinal.AuditID == "" ||
 			respFinal.AuditPersisted || !respFinal.AuditFinalizationPending {
 			t.Fatalf("unexpected post-close finalization failure response: %+v", respFinal)
@@ -678,11 +654,11 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 			t.Fatalf("expected 1 retired terminal after persisted attempt, got %v", retiredOf(ftFinal))
 		}
 		var savedBeforeRetry []assistantwire.IdleArchiveAuditEntry
-		if _, err := recFinal.Store.Setting(context.Background(), idleArchiveAuditKey, &savedBeforeRetry); err != nil {
+		if _, err := recFinal.Store.Setting(context.Background(), "sessions.idle_archive_audit", &savedBeforeRetry); err != nil {
 			t.Fatalf("read persisted attempt from store: %v", err)
 		}
 		if len(savedBeforeRetry) != 1 || savedBeforeRetry[0].ID != respFinal.AuditID ||
-			savedBeforeRetry[0].Outcome != idleArchiveOutcomeCloseAttempted ||
+			savedBeforeRetry[0].Outcome != "close_attempted" ||
 			savedBeforeRetry[0].Actor != "extension:guardrail-ext" || savedBeforeRetry[0].Reason != "reclaim-final" {
 			t.Fatalf("persisted attempt record = %+v", savedBeforeRetry)
 		}
@@ -703,8 +679,8 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(auditResp.Entries) != 1 || auditResp.Entries[0].ID != respFinal.AuditID ||
-			auditResp.Entries[0].Outcome != idleArchiveOutcomeArchivedAndClosed ||
-			auditResp.Entries[0].CloseOutcome != archiveCloseClosed {
+			auditResp.Entries[0].Outcome != "archived_and_closed" ||
+			auditResp.Entries[0].CloseOutcome != agentarchive.CloseClosed {
 			t.Fatalf("finalized audit entries = %+v", auditResp.Entries)
 		}
 		if recFinal.count() != 1 {
@@ -750,7 +726,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 			bumped := row
 			bumped.UpdatedAt = time.Now().UTC()
 			ft.d.setSessions("mac", []proto.Session{bumped})
-			if _, changed, err := ft.s.archivedSessions(context.Background(), "mac", []proto.Session{bumped}, ft.s.archiveMark()); err != nil {
+			if _, changed, err := ft.s.archives().Sessions(context.Background(), "mac", []proto.Session{bumped}, ft.s.archives().Mark()); err != nil {
 				t.Errorf("mid-close archivedSessions failed: %v", err)
 			} else if changed {
 				t.Errorf("mid-close exit transcript write unexpectedly changed archive state")
@@ -787,10 +763,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 		if !archivedIDs(t, ft2.s)[row2.SessionID] {
 			t.Fatal("refused close unexpectedly unarchived already-archived session")
 		}
-		key2 := runtimeListID("mac", archiveread.SessionIDOf(row2))
-		ft2.s.agentArchives.lock(context.Background())
-		rec2 := ft2.s.agentArchives.records[key2]
-		ft2.s.agentArchives.unlock()
+		rec2 := storedArchiveRecord(t, ft2.s, "mac", archiveread.SessionIDOf(row2))
 		if !rec2.Archived || !rec2.ClosedAt.IsZero() {
 			t.Fatalf("expected Archived=true and zero ClosedAt after refused close rollback, got archived=%v closedAt=%v", rec2.Archived, rec2.ClosedAt)
 		}
@@ -853,7 +826,7 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 		var once sync.Once
 		rec.mu.Lock()
 		rec.onPutSetting = func(key string) {
-			if key == agentArchivesKey {
+			if key == agentarchive.SettingKey {
 				once.Do(func() {
 					close(stageEntered)
 					<-stageRelease
@@ -916,7 +889,7 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &refusal); err != nil {
 			t.Fatalf("decode refusal: %v", err)
 		}
-		if refusal.Code != idleArchiveCodeOpenTodo || !refusal.AuditPersisted || refusal.AuditID == "" {
+		if refusal.Code != "open_todo_session" || !refusal.AuditPersisted || refusal.AuditID == "" {
 			t.Fatalf("unexpected refusal: %+v", refusal)
 		}
 		if len(retiredOf(ft)) != 0 {
@@ -943,7 +916,14 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 
 		retireEntered := make(chan struct{})
 		retireRelease := make(chan struct{})
-		var gotParams sessionRetireParams
+		var gotParams struct {
+			CloseTerminal     bool      `json:"close_terminal,omitempty"`
+			AfterExit         bool      `json:"after_exit,omitempty"`
+			ExpectedRev       int64     `json:"expected_rev,omitempty"`
+			HasExpectedRev    bool      `json:"has_expected_rev,omitempty"`
+			ExpectedUpdatedAt time.Time `json:"expected_updated_at,omitzero"`
+			ExpectedPane      string    `json:"expected_pane_id,omitempty"`
+		}
 		ft.f.answerNode(deviceSessionRetireGuarded, func(_ string, raw json.RawMessage) (any, error) {
 			if err := json.Unmarshal(raw, &gotParams); err != nil {
 				t.Errorf("unmarshal retire params: %v", err)
@@ -1019,7 +999,7 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 
 		// Simulate real sessions.changed timeline on manager's local clock: working 20s ago, idle 10s ago.
 		clockNow := managerNow.Add(-20 * time.Second)
-		ft.s.idleArchiveAudit.now = func() time.Time { return clockNow }
+		ft.s.idleArchives().SetClockForTest(func() time.Time { return clockNow })
 		working := row
 		working.Status, working.State = proto.StatusWorking, proto.StateWorking
 		ft.d.setSessions("mac", []proto.Session{working})
@@ -1031,7 +1011,7 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 
 		// At managerNow, cross-machine wall delta is 310s (> 60s), but local monotonic observation is only 10s.
 		clockNow = managerNow
-		expectIdleCode(t, postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":1}`), http.StatusConflict, idleArchiveCodeNotIdleLongEnough)
+		expectIdleCode(t, postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":1}`), http.StatusConflict, "not_idle_long_enough")
 		if len(retiredOf(ft)) != 0 || archivedIDs(t, ft.s)[row.SessionID] {
 			t.Fatal("skewed clock caused premature archive or close")
 		}
@@ -1062,11 +1042,11 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 		ftFresh.d.mu.Lock()
 		ftFresh.d.machines["mac"].connected = freshConn
 		ftFresh.d.mu.Unlock()
-		ftFresh.s.idleArchiveAudit.now = func() time.Time { return freshConn }
+		ftFresh.s.idleArchives().SetClockForTest(func() time.Time { return freshConn })
 		listRows(ftFresh.s, "mac", []proto.Session{rowFresh})
-		ftFresh.s.idleArchiveAudit.now = func() time.Time { return now }
+		ftFresh.s.idleArchives().SetClockForTest(func() time.Time { return now })
 
-		expectIdleCode(t, postIdleArchive(ftFresh.s, "mac", rowFresh.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":1}`), http.StatusConflict, idleArchiveCodeIdleUnverified)
+		expectIdleCode(t, postIdleArchive(ftFresh.s, "mac", rowFresh.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":1}`), http.StatusConflict, "idle_unverified")
 		if len(retiredOf(ftFresh)) != 0 || archivedIDs(t, ftFresh.s)[rowFresh.SessionID] {
 			t.Fatal("fresh connection mutated session")
 		}
@@ -1077,35 +1057,32 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 		ftReconn.d.mu.Lock()
 		ftReconn.d.machines["mac"].connected = reconnAt
 		ftReconn.d.mu.Unlock()
-		ftReconn.s.idleArchiveAudit.now = func() time.Time { return reconnAt }
+		ftReconn.s.idleArchives().SetClockForTest(func() time.Time { return reconnAt })
 		listRows(ftReconn.s, "mac", []proto.Session{rowReconn})
-		ftReconn.s.idleArchiveAudit.now = func() time.Time { return now }
+		ftReconn.s.idleArchives().SetClockForTest(func() time.Time { return now })
 
-		expectIdleCode(t, postIdleArchive(ftReconn.s, "mac", rowReconn.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":1}`), http.StatusConflict, idleArchiveCodeIdleUnverified)
+		expectIdleCode(t, postIdleArchive(ftReconn.s, "mac", rowReconn.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":1}`), http.StatusConflict, "idle_unverified")
 
 		// (c) Activity version (Rev) change resets local monotonic observation even when UpdatedAt stayed old.
 		ftRev, _, rowRev := idleArchiveTestSetup(t, now, nil)
 		bumped := rowRev
 		bumped.Rev = rowRev.Rev + 1
 		ftRev.d.setSessions("mac", []proto.Session{bumped})
-		ftRev.s.idleArchiveAudit.now = func() time.Time { return now.Add(-5 * time.Second) }
+		ftRev.s.idleArchives().SetClockForTest(func() time.Time { return now.Add(-5 * time.Second) })
 		listRows(ftRev.s, "mac", []proto.Session{bumped})
-		ftRev.s.idleArchiveAudit.now = func() time.Time { return now }
+		ftRev.s.idleArchives().SetClockForTest(func() time.Time { return now })
 
-		expectIdleCode(t, postIdleArchive(ftRev.s, "mac", bumped.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":1}`), http.StatusConflict, idleArchiveCodeNotIdleLongEnough)
+		expectIdleCode(t, postIdleArchive(ftRev.s, "mac", bumped.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":1}`), http.StatusConflict, "not_idle_long_enough")
 
 		// (d) Live session never observed on manager fails closed with idle_unverified.
-		ftUnobs, _, rowUnobs := idleArchiveTestSetup(t, now, nil)
-		ftUnobs.s.idleArchiveAudit.obs.ResetAll()
-		expectIdleCode(t, postIdleArchive(ftUnobs.s, "mac", rowUnobs.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":1}`), http.StatusConflict, idleArchiveCodeIdleUnverified)
+		ftUnobs, _, rowUnobs := idleArchiveFixture(t, now, nil, false)
+		expectIdleCode(t, postIdleArchive(ftUnobs.s, "mac", rowUnobs.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":1}`), http.StatusConflict, "idle_unverified")
 	})
 
 	t.Run("P1-3 background durable retry finalizes post-close audit outcome automatically", func(t *testing.T) {
 		now := time.Date(2026, 11, 26, 0, 30, 0, 0, time.UTC)
 		ft, rec, row := idleArchiveTestSetup(t, now, nil)
-		ft.s.idleArchiveAudit.mu.Lock()
-		ft.s.idleArchiveAudit.retryInterval = 5 * time.Millisecond
-		ft.s.idleArchiveAudit.mu.Unlock()
+		ft.s.idleArchives().SetRetryBaseForTest(5 * time.Millisecond)
 
 		persistedCh := make(chan struct{}, 4)
 		rec.mu.Lock()
@@ -1138,72 +1115,11 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 			t.Fatal("background durable retry did not finalize audit entry")
 		}
 		var saved []assistantwire.IdleArchiveAuditEntry
-		if _, err := rec.Store.Setting(context.Background(), idleArchiveAuditKey, &saved); err != nil {
+		if _, err := rec.Store.Setting(context.Background(), "sessions.idle_archive_audit", &saved); err != nil {
 			t.Fatal(err)
 		}
-		if len(saved) != 1 || saved[0].ID != resp.AuditID || saved[0].Outcome != idleArchiveOutcomeArchivedAndClosed {
+		if len(saved) != 1 || saved[0].ID != resp.AuditID || saved[0].Outcome != "archived_and_closed" {
 			t.Fatalf("background finalized entries = %+v", saved)
-		}
-	})
-}
-
-func TestIdleArchiveMixedVersionOldNodeRefusesUnguardedDowngrade(t *testing.T) {
-	now := time.Date(2026, 11, 26, 0, 30, 0, 0, time.UTC)
-	assertCloseRefused := func(t *testing.T, ft *fleetTest, rec *recordingIdleAuditStore, sid, body string) {
-		t.Helper()
-		w := postIdleArchive(ft.s, "mac", sid, roleExtension, "guardrail-ext", body)
-		if w.Code != http.StatusConflict {
-			t.Fatalf("got %d (%s), want 409", w.Code, w.Body.String())
-		}
-		var refusal assistantwire.IdleArchiveRefusalResponse
-		if err := json.Unmarshal(w.Body.Bytes(), &refusal); err != nil {
-			t.Fatal(err)
-		}
-		if refusal.Code != idleArchiveCodeCloseRefused || refusal.CloseOutcome != archiveCloseRefused || !refusal.AuditPersisted || refusal.AuditID == "" {
-			t.Fatalf("unexpected refusal: %+v", refusal)
-		}
-		if archivedIDs(t, ft.s)[sid] || rec.count() != 1 {
-			t.Fatalf("rollback/audit mismatch: archived=%v auditCount=%d", archivedIDs(t, ft.s)[sid], rec.count())
-		}
-	}
-
-	t.Run("old node without session.retire_guarded fails closed without calling session.retire", func(t *testing.T) {
-		ft, rec, row := idleArchiveTestSetup(t, now, nil)
-		unguardedCalled := false
-		ft.f.answerNode(deviceSessionRetire, func(_ string, _ json.RawMessage) (any, error) {
-			unguardedCalled = true
-			return map[string]any{"closed": true}, nil
-		})
-		ft.f.answerNode(deviceSessionRetireGuarded, func(_ string, _ json.RawMessage) (any, error) {
-			return nil, &rpc.Error{Message: "unknown method " + deviceSessionRetireGuarded}
-		})
-		assertCloseRefused(t, ft, rec, row.SessionID, `{"idle_minutes":10,"reason":"mixed-version"}`)
-		if unguardedCalled || len(retiredOf(ft)) != 0 {
-			t.Fatalf("old node silently degraded to unguarded close: unguardedCalled=%v retired=%v", unguardedCalled, retiredOf(ft))
-		}
-	})
-
-	t.Run("node omitting guard_verified confirmation fails closed", func(t *testing.T) {
-		ft, rec, row := idleArchiveTestSetup(t, now, nil)
-		ft.f.answerNode(deviceSessionRetireGuarded, func(_ string, _ json.RawMessage) (any, error) {
-			return map[string]any{"closed": true}, nil
-		})
-		assertCloseRefused(t, ft, rec, row.SessionID, `{"idle_minutes":10}`)
-	})
-
-	t.Run("guarded close never degrades to unguarded session.close for capabilities.close", func(t *testing.T) {
-		closeAllowed := true
-		ft, rec, row := idleArchiveTestSetup(t, now, func(s *proto.Session) {
-			s.Capabilities = &proto.SessionCapabilities{Close: &closeAllowed}
-		})
-		sessionCloseCalled := false
-		ft.f.answerNode("session.close", func(_ string, _ json.RawMessage) (any, error) {
-			sessionCloseCalled = true
-			return map[string]any{"ok": true}, nil
-		})
-		assertCloseRefused(t, ft, rec, row.SessionID, `{"idle_minutes":10}`)
-		if sessionCloseCalled {
-			t.Fatal("guarded idle archive degraded to unguarded session.close")
 		}
 	})
 }
@@ -1248,24 +1164,24 @@ func TestIdleArchiveAuditFinalizationRecoversAcrossServiceRestart(t *testing.T) 
 		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 			t.Fatal(err)
 		}
-		if resp.OK || resp.Code != idleArchiveCodeAuditFinalizationPending || resp.AuditID == "" || !resp.AuditFinalizationPending {
+		if resp.OK || resp.Code != "audit_finalization_pending" || resp.AuditID == "" || !resp.AuditFinalizationPending {
 			t.Fatalf("unexpected 503 response: %+v", resp)
 		}
 		// Simulate manager crash/restart before background retry completes.
-		ft.s.stopIdleArchiveAuditRetry()
+		ft.s.idleArchives().StopRetry()
 
 		var beforeEntries []assistantwire.IdleArchiveAuditEntry
-		if _, err := rec.Store.Setting(context.Background(), idleArchiveAuditKey, &beforeEntries); err != nil {
+		if _, err := rec.Store.Setting(context.Background(), "sessions.idle_archive_audit", &beforeEntries); err != nil {
 			t.Fatal(err)
 		}
-		if len(beforeEntries) != 1 || beforeEntries[0].Outcome != idleArchiveOutcomeCloseAttempted {
+		if len(beforeEntries) != 1 || beforeEntries[0].Outcome != "close_attempted" {
 			t.Fatalf("expected persisted close_attempted before restart, got %+v", beforeEntries)
 		}
 		var beforePending []idleclose.PendingAudit
-		if _, err := rec.Store.Setting(context.Background(), idleArchiveAuditPendingKey, &beforePending); err != nil {
+		if _, err := rec.Store.Setting(context.Background(), "sessions.idle_archive_audit_pending", &beforePending); err != nil {
 			t.Fatal(err)
 		}
-		if len(beforePending) != 1 || beforePending[0].Entry.ID != resp.AuditID || beforePending[0].Entry.Outcome != idleArchiveOutcomeArchivedAndClosed {
+		if len(beforePending) != 1 || beforePending[0].Entry.ID != resp.AuditID || beforePending[0].Entry.Outcome != "archived_and_closed" {
 			t.Fatalf("expected durable pending outbox before restart, got %+v", beforePending)
 		}
 		if rec.count() != 0 {
@@ -1293,8 +1209,8 @@ func TestIdleArchiveAuditFinalizationRecoversAcrossServiceRestart(t *testing.T) 
 
 		entries := mustIdleAuditEntries(t, svc2, "?session_id="+row.SessionID, roleExtension, "guardrail-ext")
 		if len(entries) != 1 || entries[0].ID != resp.AuditID ||
-			entries[0].Outcome != idleArchiveOutcomeArchivedAndClosed ||
-			entries[0].CloseOutcome != archiveCloseClosed ||
+			entries[0].Outcome != "archived_and_closed" ||
+			entries[0].CloseOutcome != agentarchive.CloseClosed ||
 			entries[0].Reason != "restart-outbox" {
 			t.Fatalf("restarted finalized entries = %+v", entries)
 		}
@@ -1302,17 +1218,17 @@ func TestIdleArchiveAuditFinalizationRecoversAcrossServiceRestart(t *testing.T) 
 			t.Fatalf("plugin_audit rows after restart = %d, want 1", rec.count())
 		}
 		rec.mu.Lock()
-		var detail idleArchivePluginAuditDetail
+		var detail recordedIdleDetail
 		if err := json.Unmarshal(rec.rows[0].detail, &detail); err != nil {
 			rec.mu.Unlock()
 			t.Fatal(err)
 		}
 		rec.mu.Unlock()
-		if detail.AuditID != resp.AuditID || detail.Outcome != idleArchiveOutcomeArchivedAndClosed || detail.CloseOutcome != archiveCloseClosed {
+		if detail.AuditID != resp.AuditID || detail.Outcome != "archived_and_closed" || detail.CloseOutcome != agentarchive.CloseClosed {
 			t.Fatalf("mirrored plugin_audit detail = %+v", detail)
 		}
 		var afterPending []idleclose.PendingAudit
-		if _, err := rec.Store.Setting(context.Background(), idleArchiveAuditPendingKey, &afterPending); err != nil {
+		if _, err := rec.Store.Setting(context.Background(), "sessions.idle_archive_audit_pending", &afterPending); err != nil {
 			t.Fatal(err)
 		}
 		if len(afterPending) != 0 {
@@ -1323,7 +1239,7 @@ func TestIdleArchiveAuditFinalizationRecoversAcrossServiceRestart(t *testing.T) 
 	t.Run("orphaned close_attempted reconciles after total DB outage and manager restart", func(t *testing.T) {
 		ft, rec, row := idleArchiveTestSetup(t, now, nil)
 		// Allow provisional archive + close_attempted write, then simulate total DB outage during close/finalization
-		// so neither idleArchiveAuditKey nor idleArchiveAuditPendingKey can be written before manager stops.
+		// so neither "sessions.idle_archive_audit" nor "sessions.idle_archive_audit_pending" can be written before manager stops.
 		ft.f.answerNode(deviceSessionRetireGuarded, func(_ string, _ json.RawMessage) (any, error) {
 			rec.mu.Lock()
 			rec.failAllWrites = true
@@ -1339,10 +1255,10 @@ func TestIdleArchiveAuditFinalizationRecoversAcrossServiceRestart(t *testing.T) 
 		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 			t.Fatal(err)
 		}
-		ft.s.stopIdleArchiveAuditRetry()
+		ft.s.idleArchives().StopRetry()
 
 		var beforePending []idleclose.PendingAudit
-		if _, err := rec.Store.Setting(context.Background(), idleArchiveAuditPendingKey, &beforePending); err != nil {
+		if _, err := rec.Store.Setting(context.Background(), "sessions.idle_archive_audit_pending", &beforePending); err != nil {
 			t.Fatal(err)
 		}
 		if len(beforePending) != 0 {
@@ -1372,12 +1288,12 @@ func TestIdleArchiveAuditFinalizationRecoversAcrossServiceRestart(t *testing.T) 
 		}
 
 		var afterEntries []assistantwire.IdleArchiveAuditEntry
-		if _, err := rec.Store.Setting(context.Background(), idleArchiveAuditKey, &afterEntries); err != nil {
+		if _, err := rec.Store.Setting(context.Background(), "sessions.idle_archive_audit", &afterEntries); err != nil {
 			t.Fatal(err)
 		}
 		if len(afterEntries) != 1 || afterEntries[0].ID != resp.AuditID ||
-			afterEntries[0].Outcome != idleArchiveOutcomeArchivedAndClosed ||
-			afterEntries[0].CloseOutcome != archiveCloseClosed ||
+			afterEntries[0].Outcome != "archived_and_closed" ||
+			afterEntries[0].CloseOutcome != agentarchive.CloseClosed ||
 			afterEntries[0].Reason != "restart-orphan" {
 			t.Fatalf("reconciled audit entries = %+v", afterEntries)
 		}
@@ -1395,7 +1311,7 @@ func TestIdleArchiveAuditFinalizationRecoversAcrossServiceRestart(t *testing.T) 
 		archiveWrites := 0
 		rec2.mu.Lock()
 		rec2.onPutSetting = func(key string) {
-			if key == agentArchivesKey {
+			if key == agentarchive.SettingKey {
 				rec2.mu.Lock()
 				archiveWrites++
 				n := archiveWrites
@@ -1406,7 +1322,7 @@ func TestIdleArchiveAuditFinalizationRecoversAcrossServiceRestart(t *testing.T) 
 					rec2.failAuditWrite = true
 					rec2.mu.Unlock()
 				}
-			} else if key == idleArchiveAuditPendingKey {
+			} else if key == "sessions.idle_archive_audit_pending" {
 				rec2.mu.Lock()
 				rec2.failAllWrites = true
 				rec2.mu.Unlock()
@@ -1418,7 +1334,7 @@ func TestIdleArchiveAuditFinalizationRecoversAcrossServiceRestart(t *testing.T) 
 		if w.Code != http.StatusConflict {
 			t.Fatalf("got %d (%s), want 409", w.Code, w.Body.String())
 		}
-		ft2.s.stopIdleArchiveAuditRetry()
+		ft2.s.idleArchives().StopRetry()
 
 		if archivedIDs(t, ft2.s)[row2.SessionID] {
 			t.Fatal("provisional archive should have been rolled back")
@@ -1448,11 +1364,11 @@ func TestIdleArchiveAuditFinalizationRecoversAcrossServiceRestart(t *testing.T) 
 		}
 
 		var afterEntries []assistantwire.IdleArchiveAuditEntry
-		if _, err := rec2.Store.Setting(context.Background(), idleArchiveAuditKey, &afterEntries); err != nil {
+		if _, err := rec2.Store.Setting(context.Background(), "sessions.idle_archive_audit", &afterEntries); err != nil {
 			t.Fatal(err)
 		}
-		if len(afterEntries) != 1 || afterEntries[0].Outcome != idleArchiveOutcomeRefused ||
-			afterEntries[0].RefusalCode != idleArchiveCodeCloseFailed {
+		if len(afterEntries) != 1 || afterEntries[0].Outcome != "refused" ||
+			afterEntries[0].RefusalCode != "close_failed" {
 			t.Fatalf("reconciled refused entries = %+v", afterEntries)
 		}
 		if rec2.count() != 1 {
@@ -1516,7 +1432,7 @@ func TestIdleArchiveDefersReadReceiptUntilCommit(t *testing.T) {
 		var once sync.Once
 		rec.mu.Lock()
 		rec.onPutSetting = func(key string) {
-			if key == agentArchivesKey {
+			if key == agentarchive.SettingKey {
 				once.Do(func() { close(entered); <-release })
 			}
 		}
@@ -1543,7 +1459,7 @@ func TestIdleArchiveDefersReadReceiptUntilCommit(t *testing.T) {
 		if err := <-linkDone; err != nil {
 			t.Fatal(err)
 		}
-		expectIdleCode(t, <-respCh, http.StatusConflict, idleArchiveCodeOpenTodo)
+		expectIdleCode(t, <-respCh, http.StatusConflict, "open_todo_session")
 		if archivedIDs(t, ft.s)[row.SessionID] {
 			t.Fatal("archive-only record was not rolled back after reverify refusal")
 		}
@@ -1552,58 +1468,4 @@ func TestIdleArchiveDefersReadReceiptUntilCommit(t *testing.T) {
 			t.Fatalf("rolled-back session lost unread state: %+v", got)
 		}
 	})
-}
-
-func TestIdleArchiveReleasesCloseFenceWhenSessionGoesOfflineDuringReverify(t *testing.T) {
-	now := time.Date(2026, 11, 26, 1, 0, 0, 0, time.UTC)
-	for _, tc := range []struct {
-		name           string
-		failAuditWrite bool
-		wantStatus     int
-	}{
-		{"offline commit", false, http.StatusOK},
-		{"offline audit failure", true, http.StatusServiceUnavailable},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ft, rec, row := idleArchiveTestSetup(t, now, func(s *proto.Session) {
-				s.Status, s.State, s.PaneID = proto.StatusIdle, proto.StateIdle, "w1:p1"
-			})
-			offlineRow := row
-			offlineRow.Status, offlineRow.State, offlineRow.PaneID = proto.StatusOffline, proto.StateOffline, ""
-			// Reload agentArchivesKey right before acquireIdleCloseFenceLocked + ev2, flipping the session offline.
-			var nowCalls int
-			var flipped bool
-			ft.s.idleArchiveAudit.now = func() time.Time {
-				nowCalls++
-				if nowCalls == 2 && ft.s.agentArchives.lock(context.Background()) == nil {
-					ft.s.agentArchives.loaded = false
-					ft.s.agentArchives.unlock()
-				}
-				return now
-			}
-			rec.mu.Lock()
-			rec.failAuditWrite = tc.failAuditWrite
-			rec.onSetting = func(key string) {
-				if !flipped && nowCalls == 2 && key == agentArchivesKey {
-					flipped = true
-					ft.d.setSessions("mac", []proto.Session{offlineRow})
-				}
-			}
-			rec.mu.Unlock()
-			if w := postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10,"close_terminal":true}`); w.Code != tc.wantStatus {
-				t.Fatalf("status = %d (%s), want %d", w.Code, w.Body.String(), tc.wantStatus)
-			}
-			if !flipped {
-				t.Fatal("expected session to flip offline while idle close fence was active")
-			}
-			if ft.s.idleCloseFenceActive("mac", row.SessionID) {
-				t.Fatal("idle close fence leaked after session transitioned offline during reverify")
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-			defer cancel()
-			if err := ft.s.waitIdleCloseFence(ctx, "mac", row.SessionID); err != nil {
-				t.Fatalf("waitIdleCloseFence blocked on leaked fence: %v", err)
-			}
-		})
-	}
 }

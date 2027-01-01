@@ -3,6 +3,7 @@
 package node
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -188,7 +189,8 @@ func TestTaskInstructionsClaudeFileRestoreAndHook(t *testing.T) {
 	if !ok || !strings.Contains(strings.Join(argv, " "), "--append-system-prompt-file") || strings.Contains(strings.Join(argv, " "), rules) {
 		t.Fatalf("restore=%q %v", argv, ok)
 	}
-	if out := n.closeoutStart(t.Context(), sockRequest{Kind: "hook", Pane: "w1:p1"}, startHook(startID)); out != nil || asked.Load() != 0 {
+	rawStart, _ := json.Marshal(startHook(startID))
+	if out, err := n.hookRequest(t.Context(), sockRequest{Kind: "hook", Pane: "w1:p1", Input: rawStart}, nil, nil); err != nil || out != nil || asked.Load() != 0 {
 		t.Fatalf("duplicate guidance=%v asks=%d", out, asked.Load())
 	}
 }

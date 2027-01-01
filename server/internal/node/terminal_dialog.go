@@ -58,7 +58,7 @@ func (n *Node) dialogKeys(ctx context.Context, id, rev, option string) (d *scree
 
 // dialogIn is the dialog on pane's screen, nil when there is none; one too long to read refuses an answer.
 func (n *Node) dialogIn(ctx context.Context, pane string) (*screen.Dialog, error) {
-	text, err := n.dialogScreen(ctx, pane)
+	text, err := n.DialogScreen(ctx, pane)
 	if errors.Is(err, errDialogCut) {
 		return nil, sessionexec.Refusal(termflow.NotDelivered, dialogCutMessage, nil)
 	}
@@ -82,7 +82,7 @@ func (n *Node) answerable(id, pane, rev string, d *screen.Dialog) (*screen.Dialo
 	if !sameDialog(d, rev) {
 		return nil, n.promptChanged(id, pane, rev, d)
 	}
-	if n.activeAskTable().Replaced(id, d) {
+	if n.flow.Asks().Replaced(id, d) {
 		n.logf("session %s: its hook waits on another question than dialog %s, which its screen shows", id, rev)
 		return nil, n.promptChanged(id, pane, rev, nil)
 	}
@@ -128,13 +128,13 @@ func (n *Node) dialogMulti(ctx context.Context, id, rev string, want []string, t
 func (n *Node) dialogPorts(id string) claude.DialogPorts {
 	return claude.DialogPorts{SendKeys: n.paneIO().SendKeys, SendText: n.paneIO().SendText,
 		Read: func(ctx context.Context, pane string) (*screen.Dialog, error) {
-			text, err := n.dialogScreen(ctx, pane)
+			text, err := n.DialogScreen(ctx, pane)
 			if err != nil {
 				n.logf("session %s: reading pane %s for its dialog: %v", id, pane, err)
 				return nil, err
 			}
 			d := screen.ParseDialog(text)
-			if n.activeAskTable().Replaced(id, d) {
+			if n.flow.Asks().Replaced(id, d) {
 				return nil, nil
 			}
 			return d, nil

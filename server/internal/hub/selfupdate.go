@@ -71,7 +71,7 @@ func newUpdater(h *Hub) *updater {
 	u.Exec, u.FrontWait = execHubBinary, updateprogram.NewFrontWait(h.machineName, h.logf)
 	if h.slot != nil {
 		u.Exec = h.slotExec
-		u.FrontWait.WatchSlot(h.slot, u.CanHandoverIdle, func() error { return h.verifyIdleRoster(true) })
+		u.FrontWait.WatchSlot(h.slot, u.CanHandoverIdle, func() error { return h.verifyIdleRoster(true) }, hubActivity{h}.CheckRefreshIdle)
 		u.Handover = func(ctx context.Context, target string, build int64) error {
 			return hubedge.RunChildHandoverSwitch(ctx, h.slot, target, build, !u.ForceRequested(), h.cfg != nil && h.cfg.Assistant.StartsBuiltin(),
 				func() bool { return h.bus.handover.IsHolding(busAssistant) },

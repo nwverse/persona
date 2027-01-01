@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -806,6 +807,344 @@ func TestRapidCronText(t *testing.T) {
 	for _, key := range []string{"text", "ambiguous_empty"} {
 		if hits[key] == 0 {
 			t.Fatalf("Text branch %q was never exercised by the deterministic witnesses", key)
+		}
+	}
+}
+
+type rapidCalendarDay struct {
+	index   int
+	year    int
+	month   int
+	day     int
+	weekday int
+}
+
+// rapid28YearCalendar spans 2024-01-01 through 2051-12-31 (a complete 28-year Gregorian cycle with no
+// skipped century leap year), realizing every (month, day, weekday, leap-year) combination.
+var rapid28YearCalendar = sync.OnceValue(func() []rapidCalendarDay {
+	start := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2052, 1, 1, 0, 0, 0, 0, time.UTC)
+	days := make([]rapidCalendarDay, 0, 10227)
+	for i, d := 0, start; d.Before(end); i, d = i+1, d.AddDate(0, 0, 1) {
+		days = append(days, rapidCalendarDay{
+			index:   i,
+			year:    d.Year(),
+			month:   int(d.Month()),
+			day:     d.Day(),
+			weekday: int(d.Weekday()),
+		})
+	}
+	return days
+})
+
+// rapidOracleCadence computes the exact cadence of spec independently from Rule.Is* by simulating
+// every calendar day across the 28-year cycle from the generated field sets alone.
+func rapidOracleCadence(spec rapidCronSpec) string {
+	if len(spec.minutes) != 1 {
+		return "custom"
+	}
+	cal := rapid28YearCalendar()
+	var inMonth [13]bool
+	for _, m := range spec.months {
+		inMonth[m] = true
+	}
+	var inDom [32]bool
+	for _, d := range spec.dom {
+		inDom[d] = true
+	}
+	var inDow [7]bool
+	for _, w := range spec.dow {
+		inDow[w] = true
+	}
+	andDays := spec.domStar || spec.dowStar
+
+	matchedCount := 0
+	allSameDom := true
+	firstDom := -1
+	weeklyOK := true
+	monthlyOK := true
+	var first, prev rapidCalendarDay
+
+	for _, d := range cal {
+		if !inMonth[d.month] {
+			continue
+		}
+		var dayOK bool
+		if andDays {
+			dayOK = inDom[d.day] && inDow[d.weekday]
+		} else {
+			dayOK = inDom[d.day] || inDow[d.weekday]
+		}
+		if !dayOK {
+			continue
+		}
+		if matchedCount == 0 {
+			first = d
+			firstDom = d.day
+		} else {
+			if d.day != firstDom {
+				allSameDom = false
+			}
+			if d.index-prev.index != 7 {
+				weeklyOK = false
+			}
+			if monthlyOK {
+				months := (d.year-prev.year)*12 + (d.month - prev.month)
+				if months == 1 {
+					// ok
+				} else if months == 2 {
+					skippedDays := time.Date(prev.year, time.Month(prev.month)+2, 0, 0, 0, 0, 0, time.UTC).Day()
+					if skippedDays >= firstDom {
+						monthlyOK = false
+					}
+				} else {
+					monthlyOK = false
+				}
+			}
+		}
+		prev = d
+		matchedCount++
+	}
+	if matchedCount == 0 {
+		return "custom"
+	}
+	everyDay := matchedCount == len(cal)
+	if len(spec.hours) == 24 {
+		if everyDay {
+			return "hourly"
+		}
+		return "custom"
+	}
+	if len(spec.hours) != 1 {
+		return "custom"
+	}
+	if everyDay {
+		return "daily"
+	}
+	if weeklyOK && first.index < 7 && len(cal)-1-prev.index < 7 {
+		return "weekly"
+	}
+	if monthlyOK && allSameDom && first.year == 2024 && first.month == 1 && prev.year == 2051 && prev.month == 12 {
+		return "monthly"
+	}
+	return "custom"
+}
+
+func rapidDrawCadenceSpec(t *rapid.T) rapidCronSpec {
+	type fieldChoice struct {
+		expr string
+		set  []int
+		star bool
+	}
+	allDays := rapidInts(1, 31)
+	allMonths := rapidInts(1, 12)
+	allDow := rapidInts(0, 6)
+	allHours := rapidInts(0, 23)
+
+	if rapid.IntRange(0, 9).Draw(t, "use_alias") == 0 {
+		return rapid.SampledFrom([]rapidCronSpec{
+			{name: "alias_hourly", expr: "@hourly", minutes: []int{0}, hours: allHours, dom: allDays, months: allMonths, dow: allDow, domStar: true, dowStar: true},
+			{name: "alias_daily", expr: "@daily", minutes: []int{0}, hours: []int{0}, dom: allDays, months: allMonths, dow: allDow, domStar: true, dowStar: true},
+			{name: "alias_midnight", expr: "@midnight", minutes: []int{0}, hours: []int{0}, dom: allDays, months: allMonths, dow: allDow, domStar: true, dowStar: true},
+			{name: "alias_weekly", expr: "@weekly", minutes: []int{0}, hours: []int{0}, dom: allDays, months: allMonths, dow: []int{0}, domStar: true},
+			{name: "alias_monthly", expr: "@monthly", minutes: []int{0}, hours: []int{0}, dom: []int{1}, months: allMonths, dow: allDow, dowStar: true},
+			{name: "alias_yearly", expr: "@yearly", minutes: []int{0}, hours: []int{0}, dom: []int{1}, months: []int{1}, dow: allDow, dowStar: true},
+		}).Draw(t, "alias")
+	}
+
+	minChoice := rapid.SampledFrom([]fieldChoice{
+		{"0", []int{0}, false},
+		{"15", []int{15}, false},
+		{"30", []int{30}, false},
+		{"0,30", []int{0, 30}, false},
+		{"*/15", rapidStep(0, 45, 15), true},
+	}).Draw(t, "minute")
+
+	hourChoice := rapid.SampledFrom([]fieldChoice{
+		{"*", allHours, true},
+		{"*/1", allHours, true},
+		{"0-23", allHours, false},
+		{"9", []int{9}, false},
+		{"18", []int{18}, false},
+		{"9-18", rapidInts(9, 18), false},
+		{"0-9", rapidInts(0, 9), false},
+		{"9,18", []int{9, 18}, false},
+		{"*/2", rapidStep(0, 22, 2), true},
+	}).Draw(t, "hour")
+
+	domChoice := rapid.SampledFrom([]fieldChoice{
+		{"*", allDays, true},
+		{"?", allDays, true},
+		{"*/1", allDays, true},
+		{"*/2", rapidStep(1, 31, 2), true},
+		{"*/31", []int{1}, true},
+		{"*/30", []int{1, 31}, true},
+		{"1-31", allDays, false},
+		{"1-30", rapidInts(1, 30), false},
+		{"25-31", rapidInts(25, 31), false},
+		{"1", []int{1}, false},
+		{"15", []int{15}, false},
+		{"29", []int{29}, false},
+		{"30", []int{30}, false},
+		{"31", []int{31}, false},
+		{"1,15", []int{1, 15}, false},
+	}).Draw(t, "dom")
+
+	monthChoice := rapid.SampledFrom([]fieldChoice{
+		{"*", allMonths, true},
+		{"1-12", allMonths, false},
+		{"1-11", rapidInts(1, 11), false},
+		{"1-6", rapidInts(1, 6), false},
+		{"*/2", rapidStep(1, 12, 2), true},
+		{"1,3-12", []int{1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, false},
+		{"1,3-11", []int{1, 3, 4, 5, 6, 7, 8, 9, 10, 11}, false},
+		{"1,3,5,7,8,10,12", []int{1, 3, 5, 7, 8, 10, 12}, false},
+		{"1,3,5,7,8,10", []int{1, 3, 5, 7, 8, 10}, false},
+		{"2", []int{2}, false},
+	}).Draw(t, "month")
+
+	dowChoice := rapid.SampledFrom([]fieldChoice{
+		{"*", allDow, true},
+		{"?", allDow, true},
+		{"*/1", allDow, true},
+		{"*/2", rapidStep(0, 6, 2), true},
+		{"0-6", allDow, false},
+		{"1-7", allDow, false},
+		{"1-6", rapidInts(1, 6), false},
+		{"1-5", rapidInts(1, 5), false},
+		{"1", []int{1}, false},
+		{"5", []int{5}, false},
+		{"7", []int{0}, false},
+		{"1,3", []int{1, 3}, false},
+	}).Draw(t, "dow")
+
+	expr := fmt.Sprintf("%s %s %s %s %s", minChoice.expr, hourChoice.expr, domChoice.expr, monthChoice.expr, dowChoice.expr)
+	return rapidCronSpec{
+		name:    "cadence_gen",
+		expr:    expr,
+		minutes: minChoice.set,
+		hours:   hourChoice.set,
+		dom:     domChoice.set,
+		months:  monthChoice.set,
+		dow:     dowChoice.set,
+		domStar: domChoice.star,
+		dowStar: dowChoice.star,
+	}
+}
+
+func rapidCheckCronCadence(tb rapidCronTB, spec rapidCronSpec, hits map[string]int) {
+	tb.Helper()
+	rule, err := Parse(spec.expr, 1)
+	if err != nil {
+		// Combinations like day 30/31 in February alone legitimately fail Parse with cron_never.
+		var msg *i18n.Message
+		if errors.As(err, &msg) && msg.Key == "assistant-schedule.cron_never" {
+			return
+		}
+		tb.Fatalf("Parse(%q): %v", spec.expr, err)
+	}
+	want := rapidOracleCadence(spec)
+	if rule.IsHourly() != (want == "hourly") ||
+		rule.IsDaily() != (want == "daily") ||
+		rule.IsWeekly() != (want == "weekly") ||
+		rule.IsMonthly() != (want == "monthly") {
+		tb.Fatalf("Parse(%q): hourly=%v daily=%v weekly=%v monthly=%v, oracle want %q",
+			spec.expr, rule.IsHourly(), rule.IsDaily(), rule.IsWeekly(), rule.IsMonthly(), want)
+	}
+	if hits != nil {
+		hits[want]++
+	}
+	// Cross-check the oracle's matcher against Rule.Next: for any classified unbroken cadence,
+	// 14 consecutive runs from 2024-01-25 (crossing both leap Feb 2024 and non-leap Feb 2025)
+	// must exist and obey the exact spacing; for custom schedules (which may fire less than once
+	// every 5 years from 2024, such as Feb 1 when Friday), probe a fixed deterministic anchor.
+	if want == "custom" {
+		fixedAnchor := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+		if at := rule.Next(fixedAnchor, time.UTC); !at.IsZero() && !rapidCronMatches(spec, at, time.UTC) {
+			tb.Fatalf("Parse(%q).Next(%v) = %v disagrees with spec matcher", spec.expr, fixedAnchor, at)
+		}
+	} else {
+		anchor := time.Date(2024, 1, 25, 0, 0, 0, 0, time.UTC)
+		runs := rule.NextRuns(anchor, time.UTC, 14)
+		if len(runs) != 14 {
+			tb.Fatalf("Parse(%q).NextRuns(%v, 14) returned %d runs", spec.expr, anchor, len(runs))
+		}
+		for i, at := range runs {
+			if !rapidCronMatches(spec, at, time.UTC) {
+				tb.Fatalf("Parse(%q).NextRuns[%d] = %v disagrees with spec matcher", spec.expr, i, at)
+			}
+			if i == 0 {
+				continue
+			}
+			prev := runs[i-1]
+			switch want {
+			case "hourly":
+				if at.Sub(prev) != time.Hour {
+					tb.Fatalf("Parse(%q) classified hourly, but runs %v -> %v gap is %v", spec.expr, prev, at, at.Sub(prev))
+				}
+			case "daily":
+				if at.Sub(prev) != 24*time.Hour {
+					tb.Fatalf("Parse(%q) classified daily, but runs %v -> %v gap is %v", spec.expr, prev, at, at.Sub(prev))
+				}
+			case "weekly":
+				if at.Sub(prev) != 7*24*time.Hour {
+					tb.Fatalf("Parse(%q) classified weekly, but runs %v -> %v gap is %v", spec.expr, prev, at, at.Sub(prev))
+				}
+			case "monthly":
+				months := (at.Year()-prev.Year())*12 + int(at.Month()-prev.Month())
+				ok := at.Day() == prev.Day() && at.Hour() == prev.Hour() && at.Minute() == prev.Minute() &&
+					(months == 1 || (months == 2 && time.Date(prev.Year(), prev.Month()+2, 0, 0, 0, 0, 0, time.UTC).Day() < prev.Day()))
+				if !ok {
+					tb.Fatalf("Parse(%q) classified monthly, but runs %v -> %v violate monthly step", spec.expr, prev, at)
+				}
+			}
+		}
+	}
+	// Verify MatchesClock against spec's exact hour and minute sets (plus out-of-range bounds).
+	for _, probe := range [][2]int{
+		{spec.hours[0], spec.minutes[0]},
+		{0, 0}, {9, 0}, {18, 30}, {23, 59},
+		{-1, 0}, {24, 0}, {0, -1}, {0, 60},
+	} {
+		h, m := probe[0], probe[1]
+		wantMatch := h >= 0 && h <= 23 && m >= 0 && m <= 59 &&
+			slices.Contains(spec.hours, h) && slices.Contains(spec.minutes, m)
+		if got := rule.MatchesClock(h, m); got != wantMatch {
+			tb.Fatalf("Parse(%q).MatchesClock(%d, %d) = %v, want %v", spec.expr, h, m, got, wantMatch)
+		}
+	}
+}
+
+func TestRapidCronCadence(t *testing.T) {
+	hits := map[string]int{}
+	for _, spec := range rapidCronTemplates() {
+		rapidCheckCronCadence(t, spec, hits)
+	}
+	// Deterministic edge witnesses ensuring every cadence class and tricky Vixie/month boundary runs.
+	allDays := rapidInts(1, 31)
+	allMonths := rapidInts(1, 12)
+	allDow := rapidInts(0, 6)
+	allHours := rapidInts(0, 23)
+	for _, spec := range []rapidCronSpec{
+		{name: "business_hours", expr: "0 9-18 * * 1-5", minutes: []int{0}, hours: rapidInts(9, 18), dom: allDays, months: allMonths, dow: rapidInts(1, 5), domStar: true},
+		{name: "half_year_hourly", expr: "0 * * 1-6 *", minutes: []int{0}, hours: allHours, dom: allDays, months: rapidInts(1, 6), dow: allDow, domStar: true, dowStar: true},
+		{name: "or_all_dom_daily", expr: "0 9 1-31 * 1", minutes: []int{0}, hours: []int{9}, dom: allDays, months: allMonths, dow: []int{1}},
+		{name: "or_all_dow_hourly", expr: "0 * 15 * 0-6", minutes: []int{0}, hours: allHours, dom: []int{15}, months: allMonths, dow: allDow},
+		{name: "or_miss_sun31", expr: "0 9 1-30 * 1-6", minutes: []int{0}, hours: []int{9}, dom: rapidInts(1, 30), months: allMonths, dow: rapidInts(1, 6)},
+		{name: "monthly_29_all", expr: "0 9 29 * *", minutes: []int{0}, hours: []int{9}, dom: []int{29}, months: allMonths, dow: allDow, dowStar: true},
+		{name: "monthly_29_nofeb", expr: "0 9 29 1,3-12 *", minutes: []int{0}, hours: []int{9}, dom: []int{29}, months: []int{1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, dow: allDow, dowStar: true},
+		{name: "monthly_31_exact7", expr: "0 9 31 1,3,5,7,8,10,12 *", minutes: []int{0}, hours: []int{9}, dom: []int{31}, months: []int{1, 3, 5, 7, 8, 10, 12}, dow: allDow, dowStar: true},
+		{name: "monthly_31_nodec", expr: "0 9 31 1,3,5,7,8,10 *", minutes: []int{0}, hours: []int{9}, dom: []int{31}, months: []int{1, 3, 5, 7, 8, 10}, dow: allDow, dowStar: true},
+		{name: "step31_monthly", expr: "0 9 */31 * *", minutes: []int{0}, hours: []int{9}, dom: []int{1}, months: allMonths, dow: allDow, domStar: true, dowStar: true},
+	} {
+		rapidCheckCronCadence(t, spec, hits)
+	}
+	rapid.Check(t, func(t *rapid.T) {
+		rapidCheckCronCadence(t, rapidDrawCadenceSpec(t), hits)
+	})
+	for _, c := range []string{"hourly", "daily", "weekly", "monthly", "custom"} {
+		if hits[c] == 0 {
+			t.Fatalf("cadence %q was never exercised", c)
 		}
 	}
 }

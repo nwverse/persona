@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -234,11 +235,11 @@ func TestDirectionFilingPersistsMovesOnOwnAndUndoAcrossRestart(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("filing book: found=%v err=%v", found, err)
 	}
-	record, ok := book[runtimeListID("mac", "chat-a")]
+	record, ok := book[archiveread.RuntimeListID("mac", "chat-a")]
 	if !ok || record.Direction != "conv_lead_a" || record.By != titleByUser || record.At.IsZero() || record.Title != "Original chat title" {
 		t.Fatalf("canonical owner record: %+v, found=%v; book=%+v", record, ok, book)
 	}
-	if _, exists := book[runtimeListID("old-mac", "chat-a")]; exists {
+	if _, exists := book[archiveread.RuntimeListID("old-mac", "chat-a")]; exists {
 		t.Fatalf("absorbed computer id was persisted: %+v", book)
 	}
 
@@ -513,7 +514,7 @@ func directionBookHas(t *testing.T, s *Service, machine, session string) bool {
 	if _, err := s.store().Setting(context.Background(), directionSessionsSettingKey, &book); err != nil {
 		t.Fatal(err)
 	}
-	entry, ok := book[runtimeListID(machine, session)]
+	entry, ok := book[archiveread.RuntimeListID(machine, session)]
 	_, removed := entry["removed_at"]
 	return ok && !removed
 }
@@ -560,7 +561,7 @@ func TestDirectionFilingExtensionScopeAndSpaceIsolation(t *testing.T) {
 	if found, err := e.s.store().Setting(context.Background(), directionSessionsSettingKey, &book); err != nil || !found {
 		t.Fatalf("read book: found=%v err=%v", found, err)
 	}
-	if rec := book[runtimeListID("server", "agent-public")]; rec.Direction != "conv_lead_a" || rec.By != titleByUser {
+	if rec := book[archiveread.RuntimeListID("server", "agent-public")]; rec.Direction != "conv_lead_a" || rec.By != titleByUser {
 		t.Fatalf("extension filing record = %+v, want by=%q", rec, titleByUser)
 	}
 

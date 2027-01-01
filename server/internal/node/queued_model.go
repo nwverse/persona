@@ -137,7 +137,7 @@ func (n *Node) terminalEditsWith(switches modelpool.Switches) modelpool.Terminal
 		n.books().Picks(),
 		n.state,
 		n.execution(),
-		n.hooks,
+		n.flow.Turns(),
 		switchflow.MaxAge,
 	)
 }
@@ -201,7 +201,7 @@ func (p terminalModeOps) TuiSetMode(ctx context.Context, id, pane, mode string) 
 	return p.n.drivePermission(ctx, id, pane, mode)
 }
 func (p terminalModeOps) FollowResumeMode(id, mode string) {
-	p.n.followClaudeResumeMode(id, mode, true)
+	p.n.FollowClaudeResumeMode(id, mode, true)
 }
 
 func (p terminalModelOps) CurrentModel(id string) (string, string) {

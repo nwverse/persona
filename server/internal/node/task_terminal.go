@@ -56,7 +56,7 @@ func (n *Node) TaskEditor(ctx context.Context, id, pane, agent string) (reclaim.
 		v, err := n.codexScreen(ctx, pane)
 		return reclaim.CodexEditor(v), err
 	}
-	text, err := n.dialogScreen(ctx, pane)
+	text, err := n.DialogScreen(ctx, pane)
 	if err != nil {
 		return reclaim.Editor{}, err
 	}

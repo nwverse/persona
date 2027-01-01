@@ -851,16 +851,16 @@ func TestGuestRuntimeGuardsRound5Regressions(t *testing.T) {
 	// P1-1: Claude hook isolation & mode guards for corrupted guests (st.Guest == nil in guestDir).
 	corruptGuestID := "33333333-4444-5555-6666-777777777777"
 	recordtest.Put(n.state, corruptGuestID, recordtest.Row{Launcher: "claude", Cwd: guestDir})
-	if (permissionGate{bashGate: bashGate{n: n}}).OwnWorkspace(hookInput{SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir, ToolName: "Read", ToolInput: hookwire.Payload(`{"file_path":"` + filepath.Join(guestDir, "a.txt") + `"}`)}) {
+	if (permissionGate{bashGate: bashGate{n: n}}).OwnWorkspace(hookwire.Input{SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir, ToolName: "Read", ToolInput: hookwire.Payload(`{"file_path":"` + filepath.Join(guestDir, "a.txt") + `"}`)}) {
 		t.Fatal("OwnWorkspace returned true for corrupted guest")
 	}
-	if (permissionGate{bashGate: bashGate{n: n}}).OutsideRead(hookInput{SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir, ToolName: "Read", ToolInput: hookwire.Payload(`{"file_path":"/tmp/x.txt"}`)}) {
+	if (permissionGate{bashGate: bashGate{n: n}}).OutsideRead(hookwire.Input{SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir, ToolName: "Read", ToolInput: hookwire.Payload(`{"file_path":"/tmp/x.txt"}`)}) {
 		t.Fatal("OutsideRead returned true for corrupted guest")
 	}
-	if out := n.compactRecoveryStart(context.Background(), sockRequest{}, hookInput{HookEventName: "SessionStart", Source: "compact", SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir}); out != nil {
+	if out := n.compactRecoveryStart(context.Background(), sockRequest{}, hookwire.Input{HookEventName: "SessionStart", Source: "compact", SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir}); out != nil {
 		t.Fatalf("compactRecoveryStart returned %+v for corrupted guest, want nil", out)
 	}
-	if resp, err := n.handleHook(context.Background(), sockRequest{Input: mustHistoryJSON(t, hookInput{HookEventName: "PermissionRequest", ToolName: "ExitPlanMode", SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir})}); err != nil || resp == nil {
+	if resp, err := n.hookRequest(context.Background(), sockRequest{Input: mustHistoryJSON(t, hookwire.Input{HookEventName: "PermissionRequest", ToolName: "ExitPlanMode", SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir})}, nil, nil); err != nil || resp == nil {
 		t.Fatalf("handleHook(ExitPlanMode, guest) = (%+v, %v), want deny decision", resp, err)
 	} else if !strings.Contains(string(mustHistoryJSON(t, resp)), `"deny"`) {
 		t.Fatalf("handleHook(ExitPlanMode, guest) = %s, want deny", string(mustHistoryJSON(t, resp)))
@@ -1309,9 +1309,9 @@ func TestGuestRuntimeGuardsRound8Regressions(t *testing.T) {
 	if _, err := loadingNode.deleteRoom(canceledCtx, json.RawMessage(`{"dir":".persona/guest-meeting/11111111-1111-1111-1111-111111111111","session_id":"agy-room-1"}`)); err == nil {
 		t.Fatal("assistantGuestDeleteCtx() succeeded with canceled context while state is loading")
 	}
-	exitPlanResp, err := loadingNode.handleHook(canceledCtx, sockRequest{
+	exitPlanResp, err := loadingNode.hookRequest(canceledCtx, sockRequest{
 		Input: json.RawMessage(`{"hook_event_name":"PermissionRequest","tool_name":"ExitPlanMode","session_id":"` + extID + `"}`),
-	})
+	}, nil, nil)
 	if err != nil {
 		t.Fatalf("handleHook ExitPlanMode error: %v", err)
 	}
@@ -1382,9 +1382,9 @@ func TestGuestRuntimeGuardsRound9Regressions(t *testing.T) {
 	loadingNode.state.BeginLoad()
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	bashResp, err := loadingNode.handleHook(canceledCtx, sockRequest{
+	bashResp, err := loadingNode.hookRequest(canceledCtx, sockRequest{
 		Input: json.RawMessage(`{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo hi"},"session_id":"agy-r9-loading"}`),
-	})
+	}, nil, nil)
 	if err != nil {
 		t.Fatalf("handleHook Bash while loading error: %v", err)
 	}
@@ -1393,9 +1393,9 @@ func TestGuestRuntimeGuardsRound9Regressions(t *testing.T) {
 	}
 	loadingNode.state.EndLoad()
 
-	guestBashResp, err := n.handleHook(context.Background(), sockRequest{
+	guestBashResp, err := n.hookRequest(context.Background(), sockRequest{
 		Input: json.RawMessage(`{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo hi"},"session_id":"` + partialGuestID + `","cwd":"` + guestCwd + `"}`),
-	})
+	}, nil, nil)
 	if err != nil {
 		t.Fatalf("handleHook Bash for partial guest error: %v", err)
 	}

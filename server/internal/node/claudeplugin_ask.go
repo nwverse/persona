@@ -29,7 +29,7 @@ func (n *Node) seePluginAsk(id, pane, text string) {
 
 func (n *Node) answerPluginAsk(id, pane, rev string, keys []string, k claude.PluginAskKeeper, plugin string) {
 	claude.AnswerPluginAskFlow(id, pane, rev, plugin, keys, k,
-		n.pluginAskSession, n.dialogScreen, n.paneIO().SendKeys, n.ForgetDialog,
+		n.pluginAskSession, n.DialogScreen, n.paneIO().SendKeys, n.ForgetDialog,
 		func() {
 			if n.events != nil {
 				n.events.Poke(true)
@@ -72,7 +72,7 @@ func (n *Node) pluginAskConfigDir(pid int) (string, bool) {
 
 func (n *Node) lookForPluginAsk(id string, a host.Agent) {
 	claude.LookForPluginAskFlow(id, a, n.pluginAskKeeper() != nil,
-		func(pane string, now time.Time) bool { return n.pluginAsks.Due(pane, now, paneDialogEvery) }, n.pluginAsks.DoneLooking, n.dialogScreen, n.seePluginAsk)
+		func(pane string, now time.Time) bool { return n.pluginAsks.Due(pane, now, paneDialogEvery) }, n.pluginAsks.DoneLooking, n.DialogScreen, n.seePluginAsk)
 }
 
 // pluginAskNode is the serving resident Node whose panes the keeper's InUse asks about.

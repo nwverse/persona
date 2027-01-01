@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 )
 
 // writeAgentTranscript writes an ordinary agent's transcript of lines user / assistant messages of about 1 KB each.
@@ -34,7 +36,7 @@ func writeAgentTranscript(t testing.TB, dir string, lines int) string {
 }
 
 func bashPreToolUse(path string) json.RawMessage {
-	raw, _ := json.Marshal(hookInput{HookEventName: "PreToolUse", SessionID: decidedSession, ToolName: "Bash", Cwd: "/work/repo", TranscriptPath: path,
+	raw, _ := json.Marshal(hookwire.Input{HookEventName: "PreToolUse", SessionID: decidedSession, ToolName: "Bash", Cwd: "/work/repo", TranscriptPath: path,
 		ToolInput: hookFixturePayload(map[string]string{"command": "go test ./..."})})
 	return raw
 }
@@ -50,7 +52,7 @@ func TestHookBashOfAnOrdinaryAgentSkipsTheCardWork(t *testing.T) {
 	t.Cleanup(func() { agentGone = oldGone })
 	path := writeAgentTranscript(t, t.TempDir(), 4)
 
-	out, err := n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: bashPreToolUse(path), Attempt: "a1", AgentPID: 4242, AgentStart: "linux:7"})
+	out, err := n.hookRequest(context.Background(), sockRequest{Kind: "hook", Input: bashPreToolUse(path), Attempt: "a1", AgentPID: 4242, AgentStart: "linux:7"}, nil, nil)
 	if out != nil || err != nil {
 		t.Fatalf("an ordinary agent's Bash got a decision: %v, %v", out, err)
 	}
@@ -78,7 +80,7 @@ func BenchmarkHookBashOrdinaryAgent(b *testing.B) {
 		n.mu.Lock()
 		n.transcriptMetaCache.Metas().Delete(path)
 		n.mu.Unlock()
-		if out, _ := n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: raw, Attempt: "a1", AgentPID: os.Getpid(), AgentStart: "x"}); out != nil {
+		if out, _ := n.hookRequest(context.Background(), sockRequest{Kind: "hook", Input: raw, Attempt: "a1", AgentPID: os.Getpid(), AgentStart: "x"}, nil, nil); out != nil {
 			b.Fatal(out)
 		}
 	}

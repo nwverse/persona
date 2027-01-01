@@ -16,18 +16,31 @@ func SameCriterion(got, want string) bool {
 	return textfmt.OneLine(got) == textfmt.OneLine(want)
 }
 
+// selectorProblem is one independent selector validation failure and its correction hint.
+type selectorProblem struct{ what, fix string }
+
 // ResolveReviewChecks replaces selectors with the stored text before checks are applied or persisted.
 // It reports whether a selector depended on the current list of criteria.
+// Every independent selector error is reported together, so one corrected submission can pass; a single
+// problem reads exactly as it always has. The checks slice is mutated only after every check validates.
 func ResolveReviewChecks(doneWhen []string, checks []assistantwire.ReviewCheck) (bool, error) {
+	problems := make([]selectorProblem, 0)
+	// resolvedText[i] is the current criterion a selector on check i names; selected marks selector checks.
+	resolvedText := make([]string, len(checks))
+	selected := make([]bool, len(checks))
 	resolved := map[string]bool{}
 	for i, check := range checks {
 		if check.Index != nil {
 			index := *check.Index
 			if index < 1 || index > len(doneWhen) {
-				return false, fmt.Errorf("check %d index %d is out of range for %d current done_when entries; nothing was written", i+1, index, len(doneWhen))
+				problems = append(problems, selectorProblem{
+					what: fmt.Sprintf("check %d index %d is out of range for %d current done_when entries", i+1, index, len(doneWhen)),
+					fix:  fmt.Sprintf("use a done_when index from 1 to %d", len(doneWhen)),
+				})
+				continue
 			}
-			checks[i].Criterion, checks[i].Index = doneWhen[index-1], nil
-			resolved[textfmt.OneLine(checks[i].Criterion)] = false
+			selected[i], resolvedText[i] = true, doneWhen[index-1]
+			resolved[textfmt.OneLine(resolvedText[i])] = false
 			continue
 		}
 		criterion := textfmt.OneLine(check.Criterion)
@@ -42,35 +55,94 @@ func ResolveReviewChecks(doneWhen []string, checks []assistantwire.ReviewCheck) 
 		}
 		prefix = strings.TrimSpace(prefix)
 		if prefix == "" {
-			return false, fmt.Errorf("check %d criterion prefix is empty; nothing was written", i+1)
+			problems = append(problems, selectorProblem{
+				what: fmt.Sprintf("check %d criterion prefix is empty", i+1),
+				fix:  "use the exact criterion text or its done_when index",
+			})
+			continue
 		}
-		match := -1
+		match, matches := -1, 0
 		for j, current := range doneWhen {
 			if strings.HasPrefix(textfmt.OneLine(current), prefix) {
-				if match != -1 {
-					return false, fmt.Errorf("check %d criterion prefix %q is ambiguous; use its done_when index; nothing was written", i+1, prefix)
-				}
-				match = j
+				match, matches = j, matches+1
 			}
+		}
+		if matches > 1 {
+			problems = append(problems, selectorProblem{
+				what: fmt.Sprintf("check %d criterion prefix %q is ambiguous; use its done_when index", i+1, prefix),
+			})
+			continue
 		}
 		if match == -1 {
-			return false, fmt.Errorf("check %d criterion prefix %q matches no current done_when entry; nothing was written", i+1, prefix)
+			problems = append(problems, selectorProblem{
+				what: fmt.Sprintf("check %d criterion prefix %q matches no current done_when entry", i+1, prefix),
+				fix:  "use the exact text of a current done_when entry or its done_when index",
+			})
+			continue
 		}
-		checks[i].Criterion = doneWhen[match]
-		resolved[textfmt.OneLine(checks[i].Criterion)] = false
+		selected[i], resolvedText[i] = true, doneWhen[match]
+		resolved[textfmt.OneLine(resolvedText[i])] = false
+	}
+	if len(problems) > 0 {
+		return false, selectorProblemsError(problems)
 	}
 	if len(resolved) > 0 {
-		for _, check := range checks {
+		// Duplicate detection depends on every selector resolving, so it runs only once the batch is valid.
+		seen := map[string]bool{}
+		var duplicates []string
+		for i, check := range checks {
 			criterion := textfmt.Clip(textfmt.OneLine(check.Criterion), 200)
-			if seen, ok := resolved[criterion]; ok {
-				if seen {
-					return false, fmt.Errorf("current done_when %q has duplicate checks; nothing was written", criterion)
-				}
-				resolved[criterion] = true
+			if selected[i] {
+				criterion = textfmt.Clip(textfmt.OneLine(resolvedText[i]), 200)
 			}
+			if _, ok := resolved[criterion]; !ok {
+				continue
+			}
+			if seen[criterion] {
+				if !slices.Contains(duplicates, criterion) {
+					duplicates = append(duplicates, criterion)
+				}
+				continue
+			}
+			seen[criterion] = true
+		}
+		if len(duplicates) > 0 {
+			problems = make([]selectorProblem, 0, len(duplicates))
+			for _, criterion := range duplicates {
+				problems = append(problems, selectorProblem{
+					what: fmt.Sprintf("current done_when %q has duplicate checks", criterion),
+					fix:  "keep exactly one check for each criterion",
+				})
+			}
+			return false, selectorProblemsError(problems)
 		}
 	}
+	for i := range checks {
+		if !selected[i] {
+			continue
+		}
+		checks[i].Criterion = resolvedText[i]
+		checks[i].Index = nil
+	}
 	return len(resolved) > 0, nil
+}
+
+// selectorProblemsError keeps the historical single-problem message and enumerates independent problems
+// when a batch has more than one, so one corrected submission can pass.
+func selectorProblemsError(problems []selectorProblem) error {
+	if len(problems) == 1 {
+		return fmt.Errorf("%s; nothing was written", problems[0].what)
+	}
+	parts := make([]string, len(problems))
+	for i, p := range problems {
+		if p.fix != "" {
+			parts[i] = fmt.Sprintf("(%d) %s; %s", i+1, p.what, p.fix)
+		} else {
+			parts[i] = fmt.Sprintf("(%d) %s", i+1, p.what)
+		}
+	}
+	return fmt.Errorf("review checks: %d problems, fix them all in one review: %s; nothing was written",
+		len(problems), strings.Join(parts, "; "))
 }
 
 // ApplyReviewChecks records the checked criteria and preserves evidence outside the owner-returned scope.
