@@ -31,7 +31,8 @@ spec/
     graph-layout/     an extension graph's layout, reading order and folds, checked by the web, iOS, Android and the hub
     input-clip/       the whole-input bound after the hub and runtime SDK's two string passes
     attention/        Persona Link's "Needs you" summary against the web badge
-    link-routing/     cross-machine link routing: wire config samples and URL host classification shared by Go and Web
+    link-routing/     cross-machine link routing: wire config samples and shared URL host classification
+    permission-title/ permission card localization keys and first-line fallback values
     counts/           every place a count is drawn, the count it draws, and how the clients' replays agree
     entries/          the Assistant's Needs you, In progress and Finished rows, platform differences and tray counts
     inbox/            Inbox item state, ordering, filtered sections, segment choices, landing and search
@@ -101,8 +102,9 @@ spec/
 | injected | 见各自 [README](fixtures/injected/README.md)：hub 注入给模型的消息（任务通知、定时任务……）怎么认 |
 | review | [README](fixtures/review/README.md): the node's real `git.review` answers, empty `header` and base `hash` left out, written by the node's test and decoded by iOS (#8733) |
 | comments | [README](fixtures/comments/README.md): the `> Comment N` / `Code comment N` / `Element comment N` blocks a message leads with, written and read back by the web app and the iOS app (#151) |
-| attention | [README](fixtures/attention/README.md): Persona Link's Needs you summary, checked by Go and Web. Rust, C11, host JNI and the ArkTS host compare all six ordered summaries. |
-| link-routing | Shared URL host classification (`url-classification.json`), replayed by the Go node policy and the Web link-routing engine, and the link-routing wire samples (`config.json`) checked by the hub and the web app |
+| attention | [README](fixtures/attention/README.md): Persona Link's "Needs you" summary counts what the web app's badge counts, checked by Go and the web app. Rust, C11, host JNI and the ArkTS host compare all six ordered summaries. |
+| link-routing | [50 URL classifications](fixtures/link-routing/url-classification.json) replayed by Go, Web and the [native core](../native/app-core/README.md#link-classification-and-permission-titles-52421) through Rust, C11, host JNI and the ArkTS host. The hub and Web still check the [wire samples](fixtures/link-routing/config.json). DNS and consent checks remain server-side. |
+| permission-title | [Title rules](fixtures/permission-title/README.md): all [16 cases](fixtures/permission-title/cases.json) replay through Rust, C11, host JNI and the ArkTS host, including empty keys and fallback values. The [native manifest](../native/app-core/tests/link_routing_permission_title_manifest.json) pins only names and order for both domains. No permission or UI change. |
 | counts | [README](fixtures/counts/README.md): the surface table, every place a count is drawn on each client, the count it draws and whether drawing the manager's view would show today's number, held to the code by `scripts/test/test_counts_surfaces.py`; and the agreement report, which compares what the iOS and Android needs-you replays count (`scripts/test/counts_agreement.py`, #11900) |
 | sidebar-chats | [Sidebar sections](fixtures/sidebar-chats/README.md): directions, pinned chats, ordered tag groups, Waiting and Recent. Web, Apple and [the Rust projection](../native/app-core/README.md#sidebar-chats-52106) share all 39 cases, replayed through C11, host JNI and the ArkTS host. Client-specific folding is separate. |
 | background-fold | [Settled background rounds](fixtures/background-fold/README.md): fold, lock and display mark for 20 shared cases. Go and Web are the reference readers. Rust, C11, host JNI and the ArkTS host replay the original inputs. |

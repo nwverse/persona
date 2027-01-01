@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `agent_bots` / `attention` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `model_names` / `file_kinds` / `recents`, `turns` / `task_index` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `agent_bots` / `attention` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `model_names` / `file_kinds` / `recents`, `turns` / `task_index` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -137,6 +137,7 @@ emulator results never fill the physical-device column.
 | `deep_links` | [28 paths, 4 link pairs and 78 parses](../../spec/fixtures/deep-links/README.md), 12 Settings owner paths, encoding, paired hub and refusal matrices | 110 + 12, debug/test only | 110 + 12, independent C11 client | | 110 + 12 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug comparison of shared parses and refusals; HarmonyOS replay only (#52246, #52322, #52366) | No device run |
 | `side_fold` | [15 inventories and pages](../../spec/fixtures/side-fold/README.md), bounded graph and state models | Full 15, debug/test only | Full 15, independent C11 client | | Full 15 through both the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52194) | No device run |
 | `card_actions` | [33 pending cards and 4 direction and review cases](../../spec/fixtures/card-actions/README.md), bounded decisions and interaction states | 33 + 4, debug/test only | 33 + 4, independent C11 client | | 33 + 4 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52322) | No device run |
+| `link_routing` / `permission_title` | [50 hosts](../../spec/fixtures/link-routing/url-classification.json) and [16 titles](../../spec/fixtures/permission-title/cases.json), malformed inputs and bounded matrices | All 66, debug/test only | All 66, independent C11 client | | All 66 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production consumer (#52421) | No device run |
 | `model_names` / `file_kinds` | [164 model operations](../../spec/fixtures/model-names/README.md), [208 extensions in two spellings and 10 plain files](../../spec/fixtures/file-kinds/README.md), rejection and bounded matrices | All 590, debug/test only | All 590, independent C11 client | | All 590 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52423) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -677,6 +678,54 @@ Call off the UI thread. On rejection `persona_core_project_side_fold` returns an
 from Android Release. The optional HarmonyOS hook signals unavailability with an empty string;
 `projectSideFoldOrFallback` keeps the caller's pure TypeScript reader on absence or failure. No page switches readers.
 
+## Link classification and permission titles (#52421)
+
+These are offline projections for native client developers. Pass one JSON object to `project_json`, off the UI
+thread. The [manifest](tests/link_routing_permission_title_manifest.json) pins names and order only; all four
+replays compare the complete JSON result with the original fixture. Neither projection makes an authorization
+decision, reads the clock or performs IO.
+
+- `link_routing`: `{url}` returns a JSON string, one of `public`, `private`, `metadata` or `invalid`. The 8,192-byte
+  limit applies to the UTF-8 URL, not its JSON envelope. Check the raw authority before browser canonicalization,
+  use IDNA for host mapping, and accept only strict decimal IPv4 and bracketed IPv6 literals. The node's full
+  metadata list and fixed-layout transition addresses take precedence over private-network consent. A `public`
+  name is **unresolved**. Only the hub and node can check DNS, rebinding and consent before opening a link.
+- `permission_title`: `{tool_name?, command?}` returns `{key}` or `{key, values: {what}}`. The twelve recognized
+  tool names take priority over the four shared method/path rules. An unrecognized command contributes its first
+  trimmed line, then the tool name; no information yields `{"key":""}`. This is a localization pick only.
+  A hub-written summary, actual preview, approval and execution remain with their existing owners.
+
+A malformed request, including a positional array or injected expectation, returns an empty owned C buffer, an
+empty JNI string or a NAPI error. The optional HarmonyOS hooks return an empty string on error and remain unbound
+when absent. `projectLinkRoutingOrFallback` treats unavailability and unknown results as `invalid`;
+`projectPermissionTitleOrFallback` invokes the caller's local reader on failure. A reader with platform-only
+routes must also decline the generic fallback key in its decoder to retain those matches. No page switches readers.
+
+`link-routing` enables the IDNA library for the default C build, host/debug JNI and the HarmonyOS binding. This
+adds Unicode data to builds that export the classifier. A smaller ASCII-only stub or normalizing width alone
+would misclassify some protected names. Keep the same parser behind the exported functions; do not infer a
+platform package or download size from a host library. Android Release disables default features and excludes
+both C/JNI pairs. The packaging test checks that the Release dependency graph used for notices excludes IDNA on
+both targets. The title projection and its Rust and C boundary tests do not require the URL feature.
+
+From `native/app-core`, with Go, Python 3, Node.js 24 and the Web client's locked dependencies installed:
+
+```sh
+cargo test --locked -p persona-core --test link_routing_permission_title -- --include-ignored --nocapture
+```
+
+The optional batch uses `netaddr.Validate` with the fixture resolver and both consent settings, Web's
+`classifyLinkURL` and `permissionTitleKey`, and HarmonyOS's `permissionTitleSpec`. Common cases must agree exactly:
+50 URLs plus 3,360 states, and 16 titles plus 1,635 states. Separate probes assert each reference result as well
+as the Rust result, so an upstream policy change fails the test rather than silently changing the comparison:
+
+- Go and Web differ on 81 probes. Rust follows the stricter classification for additional metadata addresses,
+  embedded IPv4, host mapping (including the node's simple lowercase before IDNA), malformed escapes, numeric
+  suffixes and names under `localhost`. On eight further inputs both references accept, Rust rejects empty ports,
+  empty labels and Unicode whitespace or controls.
+- HarmonyOS matches 11 extra commands involving task aliases, deletions or multiple trailing slashes. Rust follows
+  the shared Web table and falls back to the command. Platform-specific routes stay outside the shared core.
+
 ## Model names and file kinds (#52423)
 
 For client maintainers comparing local display rules, not for choosing a model or opening a file. Both projections
@@ -912,6 +961,7 @@ snapshots and 13 grouped trays, `persona_core_project_triage` for 75 decisions, 
 snapshots, `persona_core_project_fold_changes` and `persona_core_project_fold_sources` for the 13 and 11 work
 summaries (including swapped-manifest controls), `persona_core_project_side_fold` for all 15 inventories and pages,
 `persona_core_project_background_fold` for all 20 settled rounds,
+`persona_core_project_link_routing` for 50 classifications and `persona_core_project_permission_title` for 16 titles,
 `persona_core_project_answer` and
 `persona_core_display_answer` for all 15 question + 9 recommendation cases (complete conditional expected objects,
 invalid page/option and the U+200B boundaries), `persona_core_project_stream_chunks` for all 21 complete
@@ -939,7 +989,7 @@ Android's `:core:rustcore` tests build a host copy of
 the library and replay the same continuity, transport, sort, Needs You, agent bots, attention, entries, triage,
 sidebar chats, session search,
 chat search, Inbox, fold changes and sources, deep links, side fold, card actions, background folds, model names,
-file kinds, state and static-turn fixtures through the real JNI
+file kinds, link classification, permission titles, state and static-turn fixtures through the real JNI
 binding. `StateBindingFixtureTest` (#9691) compares the exact two `session_state` and eleven `hub_state` complete
 expected objects through `NativeBridge.projectState`. The pure fixture adapter in `persona_core::state` is shared with
 the ArkTS host helper; no second state machine, persisted client state or production adapter is introduced. The JNI
@@ -1216,8 +1266,9 @@ non-drawn preservation.
 The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAgentViews`, `coreProjectNeedsYou`,
 `coreProjectEntries`, `coreProjectTriage`, `coreProjectSidebarChats`, `coreProjectFoldChanges`, `coreProjectFoldSources`,
 `coreProjectBackgroundFold`, `coreProjectSessionSearch`, `coreProjectChatSearch`,
-`coreProjectInbox`, `coreProjectDeepLinks`, `coreProjectSideFold`, `coreProjectCardActions`, `coreProjectModelNames`,
-`coreProjectFileKinds`, `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
+`coreProjectInbox`, `coreProjectDeepLinks`, `coreProjectSideFold`, `coreProjectCardActions`, `coreProjectLinkRouting`,
+`coreProjectPermissionTitle`, `coreProjectModelNames`, `coreProjectFileKinds`, `coreProjectAnswer`,
+`coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),
 `coreProjectViewedImages` (#9577), `coreProjectRecents` (#9584), `coreProjectTaskIndex` and `coreProjectTurns`; their
 generated declarations are checked for drift. `coreDisplayAnswer` takes a bare option label, while the others take
@@ -1243,7 +1294,8 @@ a loaded NAPI module, NAPI argument conversion or callbacks, a HAP/HDC run or a 
 turn helper evidence does not replace #8808's real Linux NAPI addon loader. The production HarmonyOS `coreProjectSort`
 consumer is a separate merged adapter (#9066), exercised on the host by `agent-sort-adapter.test.mjs`.
 The HarmonyOS entries, triage, fold sources, deep links, card actions, side and background folding,
-chat search, model-name and file-kind hooks remain replay-only. For the equivalent client computations,
+chat search, link classification, permission title, model-name and file-kind hooks remain replay-only.
+For the equivalent client computations,
 see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmonyos-consumers-52150).
 
 ## Release hot paths on a Linux host

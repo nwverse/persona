@@ -178,6 +178,11 @@ pub(crate) fn escape_json(json: String) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+// ECMAScript trim and /\s+/ include the byte-order mark but not NEXT LINE.
+pub(super) fn web_whitespace(c: char) -> bool {
+    c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
+}
+
 /// Parse the wire instant once, before either filtering or sorting a snapshot.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(try_from = "String")]

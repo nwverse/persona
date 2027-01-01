@@ -24,6 +24,17 @@ GUARD.loader.exec_module(guard)
 
 
 class AndroidPackageReportTests(unittest.TestCase):
+    def test_release_dependency_graph_excludes_host_idna(self):
+        # Match the packaged library and notices, not the dev/test feature union.
+        for target in ('aarch64-linux-android', 'x86_64-linux-android'):
+            command = ['cargo', 'tree', '--locked', '--offline', '-p', 'persona-core-ffi',
+                       '--target', target, '-e', 'normal,build', '--prefix', 'none',
+                       '--no-default-features', '--features', 'release-android']
+            tree = subprocess.check_output(command, cwd=ROOT / 'native/app-core', text=True, timeout=60)
+            packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
+            self.assertIn('persona-core', packages)
+            self.assertNotIn('idna', packages, target)
+
     def test_release_rejects_extra_or_missing_jni_and_partial_abis(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -103,6 +114,8 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectDeepLinks', 'persona_core_project_deep_links',
                                'Java_persona_core_rustcore_NativeBridge_projectSideFold', 'persona_core_project_side_fold',
                                'Java_persona_core_rustcore_NativeBridge_projectCardActions', 'persona_core_project_card_actions',
+                               'Java_persona_core_rustcore_NativeBridge_projectLinkRouting', 'persona_core_project_link_routing',
+                               'Java_persona_core_rustcore_NativeBridge_projectPermissionTitle', 'persona_core_project_permission_title',
                                'Java_persona_core_rustcore_NativeBridge_projectModelNames', 'persona_core_project_model_names',
                                'Java_persona_core_rustcore_NativeBridge_projectFileKinds', 'persona_core_project_file_kinds'):
                     lib.write_text(valid + symbol + '\n')
