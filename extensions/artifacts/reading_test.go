@@ -428,3 +428,289 @@ func TestBlindClearsOnRecoveryAndTransientLookupErrorsAreRetained(t *testing.T) 
 		t.Fatalf("after SessionItems recovered on known host: files=%+v err=%v blind=%v", files, err, c.Blind(chat))
 	})
 }
+
+// Partial or non-contiguous history pages must never advance the durable/in-memory cursor past missing ranges or mark
+// the conversation whole; once complete coverage returns, the next normal read rereads the missing range and finds its
+// artifacts.
+func TestPartialOrGappedPagesDoNotAdvanceOrPersistCursor(t *testing.T) {
+	now := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+	wrote := func(seq int, path string) hubSessionItem {
+		return hubSessionItem{Seq: seq, TS: now, Kind: "tool_use", ToolName: "Write", ToolInput: json.RawMessage(`{"file_path":"` + path + `"}`)}
+	}
+	said := func(seq int, path string) hubSessionItem {
+		return hubSessionItem{Seq: seq, TS: now, Kind: "text", Role: "assistant", Text: "file: " + path}
+	}
+	intPtr := func(v int) *int { return &v }
+
+	t.Run("partial page does not advance cursor, mark whole, or persist cache, and recovers when full history returns", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "cache", savedFolder)
+		src := &filteredPagesSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}},
+				cwd:      "/work",
+			},
+			pages: map[int]itemsPage{
+				0: {
+					Items:     []hubSessionItem{wrote(10, "/work/trip/early.md"), said(12, "/work/trip/early.md")},
+					FromSeq:   intPtr(0),
+					ToSeq:     20,
+					MoreAfter: true,
+					History:   "h1",
+				},
+				20: {
+					// Partial durable fallback skips [21..79] and reports to_seq=100 for a later segment.
+					Items:     []hubSessionItem{wrote(90, "/work/trip/late.md"), said(95, "/work/trip/late.md")},
+					FromSeq:   intPtr(80),
+					ToSeq:     100,
+					MoreAfter: false,
+					Partial:   true,
+					History:   "h1",
+				},
+			},
+		}
+		clock := func() time.Time { return now }
+		c := NewCollector(src, "/home/alex-example", clock)
+		c.saved.dir = dir
+		c.firstWait = 5 * time.Second
+		focus := Focus{MachineID: "m1", ID: "s1"}
+
+		files, done, err := c.Show(context.Background(), focus, false)
+		if err != nil || !done {
+			t.Fatalf("partial read: files=%+v done=%v err=%v", files, done, err)
+		}
+		if len(files) != 2 {
+			t.Fatalf("partial read files = %+v, want 2 visible artifacts", files)
+		}
+		if saved := c.saved.load(focus); saved != nil {
+			t.Fatalf("partial read persisted cache cursor: %+v, want nil", saved)
+		}
+		c.mu.Lock()
+		cv := c.conversations[focus]
+		afterAfterPartial, wholeAfterPartial := cv.after, cv.whole
+		c.mu.Unlock()
+		if afterAfterPartial != 20 || wholeAfterPartial {
+			t.Fatalf("after partial read: after=%d whole=%v, want after=20 whole=false", afterAfterPartial, wholeAfterPartial)
+		}
+
+		// Full history becomes available with the missing artifact in [21..79].
+		src.mu.Lock()
+		src.requested = nil
+		src.pages[20] = itemsPage{
+			Items:     []hubSessionItem{wrote(50, "/work/trip/missed.md"), said(55, "/work/trip/missed.md")},
+			FromSeq:   intPtr(20),
+			ToSeq:     80,
+			MoreAfter: true,
+			Partial:   false,
+			History:   "h1",
+		}
+		src.pages[80] = itemsPage{
+			Items:     []hubSessionItem{wrote(90, "/work/trip/late.md"), said(95, "/work/trip/late.md")},
+			FromSeq:   intPtr(80),
+			ToSeq:     100,
+			MoreAfter: false,
+			Partial:   false,
+			History:   "h1",
+		}
+		src.mu.Unlock()
+
+		now = now.Add(time.Minute)
+		files, done, err = c.Show(context.Background(), focus, false)
+		if err != nil || !done {
+			t.Fatalf("recovery read: files=%+v done=%v err=%v", files, done, err)
+		}
+		if len(files) != 3 {
+			t.Fatalf("recovery read files = %+v, want 3 artifacts including missed.md", files)
+		}
+		var names []string
+		for _, f := range files {
+			names = append(names, f.Title)
+		}
+		if got := strings.Join(names, " "); !strings.Contains(got, "missed.md") {
+			t.Fatalf("recovery read missing missed.md: %q", got)
+		}
+		saved := c.saved.load(focus)
+		if saved == nil || saved.After != 100 {
+			t.Fatalf("after full recovery: saved=%+v, want After=100", saved)
+		}
+	})
+
+	t.Run("partial empty page with more_after does not skip past missing range", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "cache", savedFolder)
+		src := &filteredPagesSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}},
+				cwd:      "/work",
+			},
+			pages: map[int]itemsPage{
+				0: {
+					Items:     nil,
+					FromSeq:   intPtr(0),
+					ToSeq:     60,
+					MoreAfter: true,
+					Partial:   true,
+					History:   "h1",
+				},
+				60: {
+					Items:     []hubSessionItem{wrote(70, "/work/trip/tail.md"), said(75, "/work/trip/tail.md")},
+					FromSeq:   intPtr(60),
+					ToSeq:     100,
+					MoreAfter: false,
+					Partial:   false,
+					History:   "h1",
+				},
+			},
+		}
+		c := NewCollector(src, "/home/alex-example", func() time.Time { return now })
+		c.saved.dir = dir
+		c.firstWait = 5 * time.Second
+		focus := Focus{MachineID: "m1", ID: "s1"}
+
+		if _, done, err := c.Show(context.Background(), focus, false); err != nil || !done {
+			t.Fatalf("Show: done=%v err=%v", done, err)
+		}
+		if saved := c.saved.load(focus); saved != nil {
+			t.Fatalf("partial empty page persisted cache: %+v, want nil", saved)
+		}
+		c.mu.Lock()
+		cv := c.conversations[focus]
+		afterVal, wholeVal := cv.after, cv.whole
+		c.mu.Unlock()
+		if afterVal != 0 || wholeVal {
+			t.Fatalf("partial empty page advanced cursor: after=%d whole=%v, want after=0 whole=false", afterVal, wholeVal)
+		}
+	})
+
+	t.Run("disjoint from_seq greater than cursor does not advance cursor or persist gap", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "cache", savedFolder)
+		src := &filteredPagesSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}},
+				cwd:      "/work",
+			},
+			pages: map[int]itemsPage{
+				0: {
+					Items:     []hubSessionItem{wrote(10, "/work/trip/a.md"), said(11, "/work/trip/a.md")},
+					FromSeq:   intPtr(0),
+					ToSeq:     20,
+					MoreAfter: true,
+					History:   "h1",
+				},
+				20: {
+					// Disjoint continuation: from_seq=50 > requested after=20, leaving [21..50] unread.
+					Items:     []hubSessionItem{wrote(60, "/work/trip/b.md"), said(61, "/work/trip/b.md")},
+					FromSeq:   intPtr(50),
+					ToSeq:     100,
+					MoreAfter: false,
+					History:   "h1",
+				},
+			},
+		}
+		c := NewCollector(src, "/home/alex-example", func() time.Time { return now })
+		c.saved.dir = dir
+		c.firstWait = 5 * time.Second
+		focus := Focus{MachineID: "m1", ID: "s1"}
+
+		if _, done, err := c.Show(context.Background(), focus, false); err != nil || !done {
+			t.Fatalf("Show: done=%v err=%v", done, err)
+		}
+		if saved := c.saved.load(focus); saved != nil {
+			t.Fatalf("gapped page persisted cache: %+v, want nil", saved)
+		}
+		c.mu.Lock()
+		cv := c.conversations[focus]
+		afterVal, wholeVal := cv.after, cv.whole
+		c.mu.Unlock()
+		if afterVal != 20 || wholeVal {
+			t.Fatalf("gapped page advanced cursor: after=%d whole=%v, want after=20 whole=false", afterVal, wholeVal)
+		}
+	})
+
+	t.Run("partial tail after a previously complete read keeps earlier artifacts and rereads on recovery", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "cache", savedFolder)
+		src := &filteredPagesSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}},
+				cwd:      "/work",
+			},
+			pages: map[int]itemsPage{
+				0: {
+					Items:     []hubSessionItem{wrote(10, "/work/trip/first.md"), said(11, "/work/trip/first.md")},
+					FromSeq:   intPtr(0),
+					ToSeq:     20,
+					MoreAfter: false,
+					History:   "h1",
+				},
+			},
+		}
+		clock := func() time.Time { return now }
+		c := NewCollector(src, "/home/alex-example", clock)
+		c.saved.dir = dir
+		c.firstWait = 5 * time.Second
+		focus := Focus{MachineID: "m1", ID: "s1"}
+
+		// First complete read persists After=20.
+		if files, done, err := c.Show(context.Background(), focus, false); err != nil || !done || len(files) != 1 {
+			t.Fatalf("first read: files=%+v done=%v err=%v", files, done, err)
+		}
+		if saved := c.saved.load(focus); saved == nil || saved.After != 20 {
+			t.Fatalf("first saved = %+v, want After=20", saved)
+		}
+
+		// Second read gets a partial page for after=20: must not advance saved After or cv.after past 20.
+		src.mu.Lock()
+		src.pages[20] = itemsPage{
+			Items:     []hubSessionItem{wrote(90, "/work/trip/tail.md"), said(91, "/work/trip/tail.md")},
+			FromSeq:   intPtr(80),
+			ToSeq:     100,
+			MoreAfter: false,
+			Partial:   true,
+			History:   "h1",
+		}
+		src.mu.Unlock()
+		now = now.Add(time.Minute)
+		c.Show(context.Background(), focus, false)
+		for until := time.Now().Add(5 * time.Second); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
+			c.mu.Lock()
+			busy := c.conversations[focus].busy
+			c.mu.Unlock()
+			if busy == nil {
+				break
+			}
+		}
+		if saved := c.saved.load(focus); saved == nil || saved.After != 20 {
+			t.Fatalf("saved after partial tail = %+v, want After=20 preserved", saved)
+		}
+		c.mu.Lock()
+		afterVal, wholeVal := c.conversations[focus].after, c.conversations[focus].whole
+		c.mu.Unlock()
+		if afterVal != 20 || wholeVal {
+			t.Fatalf("after partial tail: after=%d whole=%v, want after=20 whole=false", afterVal, wholeVal)
+		}
+
+		// Third read when full history returns discovers [21..80] and persists After=100.
+		src.mu.Lock()
+		src.pages[20] = itemsPage{
+			Items:     []hubSessionItem{wrote(50, "/work/trip/middle.md"), said(51, "/work/trip/middle.md")},
+			FromSeq:   intPtr(20),
+			ToSeq:     80,
+			MoreAfter: true,
+			History:   "h1",
+		}
+		src.pages[80] = itemsPage{
+			Items:     []hubSessionItem{wrote(90, "/work/trip/tail.md"), said(91, "/work/trip/tail.md")},
+			FromSeq:   intPtr(80),
+			ToSeq:     100,
+			MoreAfter: false,
+			History:   "h1",
+		}
+		src.mu.Unlock()
+		now = now.Add(time.Minute)
+		files, done, err := c.Show(context.Background(), focus, false)
+		if err != nil || !done || len(files) != 3 {
+			t.Fatalf("recovery read: files=%+v done=%v err=%v, want 3 artifacts", files, done, err)
+		}
+		if saved := c.saved.load(focus); saved == nil || saved.After != 100 {
+			t.Fatalf("saved after recovery = %+v, want After=100", saved)
+		}
+	})
+}
