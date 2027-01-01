@@ -144,31 +144,25 @@ func (s *Service) recordAutopullReplenishTodoCreated(ctx context.Context, dirID,
 }
 
 func (s *Service) recordAutopullReplenishTodoDeleted(ctx context.Context, t Todo, now time.Time) {
-	var supervisor string
-	var supUpdated time.Time
-	if t.Supervision != nil {
-		key, err := s.directionFixed(ctx, t.Supervision.Supervisor)
-		if err != nil {
-			s.logf("autopull replenish deleted: direction identities unavailable: %v", err)
-			return
-		}
-		supervisor, supUpdated = key, t.Supervision.UpdatedAt
+	known := []string{t.DirectionID, t.Origin}
+	rawSupervisor := ""
+	var supervisionUpdatedAt time.Time
+	hasSupervision := t.Supervision != nil
+	if hasSupervision {
+		rawSupervisor = t.Supervision.Supervisor
+		supervisionUpdatedAt = t.Supervision.UpdatedAt
+		known = append(known, rawSupervisor)
 	}
-	directionID, err := s.directionFixed(ctx, t.DirectionID)
+	ids, err := s.directionIdentities(ctx, known)
 	if err != nil {
 		s.logf("autopull replenish deleted: direction identities unavailable: %v", err)
 		return
 	}
-	origin, err := s.directionFixed(ctx, t.Origin)
-	if err != nil {
-		s.logf("autopull replenish deleted: direction identities unavailable: %v", err)
-		return
-	}
-	ev := autopull.NewDeletedTodoEvent(
-		t.ID, t.Notes, directionID, supervisor, origin,
+	ev := autopull.NewReplenishDeletedTodoEvent(
+		t.ID, t.Notes, t.DirectionID, rawSupervisor, t.Origin, hasSupervision,
 		t.DoneAt != nil && !t.Cancelled() && t.DoneBy != db.DoneByCancelled && t.StartError == "",
 		t.Cancelled() || t.CancelledAt != nil || t.DoneBy == db.DoneByCancelled || (t.Supervision != nil && t.Supervision.State == todobook.ReviewCancelled),
-		t.CancelledAt, t.DoneAt, supUpdated, t.UpdatedAt, t.CreatedAt,
+		t.CancelledAt, t.DoneAt, supervisionUpdatedAt, t.UpdatedAt, t.CreatedAt, ids.Fixed,
 	)
 	s.autopull.RecordReplenishTodoDeleted(ctx, s.store(), s.logf, ev, now)
 }
