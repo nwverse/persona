@@ -3,6 +3,7 @@ package convswitch
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 
@@ -81,13 +82,20 @@ func (c *Component) LogicalRoutesOn(routes platform.Routes) {
 		}
 		apierr.WriteJSON(w, p)
 	})
-	start := func(w http.ResponseWriter, r *http.Request, machine string, request LogicalSwitchRequest) {
+	start := func(w http.ResponseWriter, r *http.Request, machine string, request LogicalSwitchRequest, queue bool) {
 		switches := c.host.ConversationSwitch()
 		if switches == nil {
 			apierr.Call(w, c.host.Refusal(r.Context(), "unavailable"))
 			return
 		}
-		op, err := switches.Begin(r.Context(), machine, r.PathValue("id"), request)
+		request.Owner = true
+		var op Receipt
+		var err error
+		if queue {
+			op, err = c.Queue(r.Context(), machine, r.PathValue("id"), request)
+		} else if op, err = switches.Begin(r.Context(), machine, r.PathValue("id"), request); err == nil && op.epoch != 0 { // a replay started nothing
+			c.replaceQueued(r.Context(), machine, r.PathValue("id"), request.OperationID)
+		}
 		if err != nil {
 			apierr.Call(w, err)
 			return
@@ -113,7 +121,7 @@ func (c *Component) LogicalRoutesOn(routes platform.Routes) {
 		}
 		start(w, r, string(body.MachineID), LogicalSwitchRequest{
 			OperationID: string(body.OperationID), ExpectedEpoch: body.ExpectedEpoch, FreshSegment: true, Carry: body.Carry,
-		})
+		}, false)
 	})
 	routes.Handle("POST /api/v1/assistant/conversations/{id}/switch", func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
@@ -123,6 +131,7 @@ func (c *Component) LogicalRoutesOn(routes platform.Routes) {
 		var p struct {
 			LogicalSwitchRequest
 			SourceMachine string `json:"source_machine_id"`
+			Queue         bool   `json:"queue"`
 		}
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536))
 		dec.DisallowUnknownFields()
@@ -140,7 +149,24 @@ func (c *Component) LogicalRoutesOn(routes platform.Routes) {
 			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-conversation_segments.unavailable"))
 			return
 		}
-		start(w, r, p.SourceMachine, p.LogicalSwitchRequest)
+		start(w, r, p.SourceMachine, p.LogicalSwitchRequest, p.Queue)
+	})
+	routes.Handle("DELETE /api/v1/assistant/conversations/{id}/switch/{operation}", func(w http.ResponseWriter, r *http.Request) {
+		if !requestrole.Full(r) {
+			apierr.Write(w, 403, i18n.Err("assistant-model_pick.err_role"))
+			return
+		}
+		op, err := c.CancelQueued(r.Context(), r.PathValue("id"), r.PathValue("operation"))
+		switch {
+		case errors.Is(err, ErrQueuedSwitchUnknown):
+			apierr.Write(w, http.StatusNotFound, err)
+		case errors.Is(err, ErrQueuedSwitchDone), errors.Is(err, ErrQueuedSwitchReplaced):
+			apierr.Write(w, http.StatusConflict, err)
+		case err != nil:
+			apierr.Call(w, err)
+		default:
+			apierr.WriteJSON(w, cancelledView{op.id, op.phase})
+		}
 	})
 	routes.Handle("GET /api/v1/assistant/conversations/{id}/switch/{operation}", func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
@@ -153,7 +179,7 @@ func (c *Component) LogicalRoutesOn(routes platform.Routes) {
 			return
 		}
 		k := OperationKey{ref: assistantwire.SessionRef{MachineID: r.URL.Query().Get("machine_id"), SessionID: r.PathValue("id")}, id: r.PathValue("operation"), public: true}
-		op, err := switches.Observe(r.Context(), k)
+		op, err := c.observe(r.Context(), switches, k)
 		if err != nil {
 			apierr.Call(w, err)
 			return

@@ -31,7 +31,7 @@ import type { Machine, ModelPick, Session } from "../../lib/types";
 import { Button, cx, Dialog, Menu, toast, useMenu, type MenuItem } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { ModelPanel, type ModelPanelProps } from "../../ui/model-panel/ModelPanel";
-import { ASSISTANT_SEGMENTS_FEATURE, assistantEngineId, assistantSpecSwitchNeeded, conversationSwitchState, followConversationSwitch, prepareConversationSwitch, submitConversationSwitch, type ConversationSwitchRequest, type ConversationSwitchState } from "../../lib/conversation-switch";
+import { ASSISTANT_SEGMENTS_FEATURE, assistantEngineId, assistantSpecSwitchNeeded, conversationSwitchState, followConversationSwitch, prepareConversationSwitch, queuedSwitchChanged, submitConversationSwitch, type ConversationSwitchRequest, type ConversationSwitchState } from "../../lib/conversation-switch";
 import { sessionWrite, setServiceTier } from "./session-mode-writes";
 import {
   channelLabel,
@@ -218,7 +218,7 @@ export interface AssistantModelPanelProps {
   onForget?: (provider: string, model: string) => void;
   /** Controlled explicit conversation switch hooks replacing `prepareConversationSwitch`, `submitConversationSwitch`, and `refreshAssistant`. */
   onPrepareSwitch?: (session: Session, pick: ModelPick, targetMachineId?: string) => Promise<ConversationSwitchRequest>;
-  onSubmitSwitch?: (session: Session, request: ConversationSwitchRequest) => Promise<void>;
+  onSubmitSwitch?: (session: Session, request: ConversationSwitchRequest) => Promise<string | undefined | void>;
   pendingSwitch?: PillSetup;
   /** What the chat was asked to switch to, or undefined once that switch was undone: it stays on its earlier connection. */
   onSwitchRequested?: (target?: PillSetup) => void;
@@ -484,6 +484,8 @@ function AssistantModelPanelView({
   const [switchError, setSwitchError] = useState("");
   const [switching, setSwitching] = useState(false);
   const [switchUncertain, setSwitchUncertain] = useState(false);
+  /** The hub refused this switch because the chat works, whatever its row says (background work, a waiting question). */
+  const [refusedBusy, setRefusedBusy] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [lastGood, setLastGood] = useState<LastGoodSpec | null>(null);
   const [inspected, setInspected] = useState<{ config: PanelConfig | null; view: "models" | "routes"; display: PanelConfig | null }>({ config: null, view: "routes", display: null });
@@ -498,11 +500,13 @@ function AssistantModelPanelView({
   const engine = (chat.session ? sessionAgent(chat.session).agent : "") || "claude";
   const runs = assistantEngineId(engine);
   const [loadedSupervision, setLoadedSupervision] = useState(false);
+  const [canQueue, setCanQueue] = useState(false);
   const roleMachine = chat.session?.machine_id;
   const roleSession = chat.session?.session_id;
   const loadSwitchStateRef = useRef(onLoadSwitchState);
   loadSwitchStateRef.current = onLoadSwitchState;
   useEffect(() => {
+    setCanQueue(false);
     if (controlledSupervision !== undefined) return;
     if (!canSwitch || !roleMachine || !roleSession) {
       setLoadedSupervision(false);
@@ -511,7 +515,9 @@ function AssistantModelPanelView({
     let current = true;
     setLoadedSupervision(false);
     void (loadSwitchStateRef.current ?? conversationSwitchState)({ machine_id: roleMachine, session_id: roleSession }).then((snapshot) => {
-      if (current) setLoadedSupervision(Boolean(snapshot.supervision_required));
+      if (!current) return;
+      setLoadedSupervision(Boolean(snapshot.supervision_required));
+      setCanQueue(Boolean(snapshot.queue_switch));
     }).catch(() => {});
     return () => { current = false; };
   }, [controlledSupervision, canSwitch, roleMachine, roleSession]);
@@ -670,6 +676,7 @@ function AssistantModelPanelView({
       switchRequest.current = null;
       setSwitchError("");
       setSwitchUncertain(false);
+      setRefusedBusy(false);
       return false; // Confirmation, not a model pick, owns the explicit operation.
     }
     keepHere(pick);
@@ -806,6 +813,7 @@ function AssistantModelPanelView({
     return () => { availableDuringPrepare.current = null; };
   }, [switchAvailable, confirmedPick, targetMachineId]);
 
+  const queuesSwitch = canQueue && (refusedBusy || chat.session?.status === "working" || chat.session?.state === "needs_you");
   const confirmSwitch = async () => {
     const session = latest();
     if (!session || !confirmedPick || !switchAvailable || switchFlight.current || executionMachineId(session) !== runningMachineId) return;
@@ -820,15 +828,24 @@ function AssistantModelPanelView({
         ? await (onPrepareSwitch ?? prepareConversationSwitch)(session, confirmedPick, destinationMachine)
         : await (onPrepareSwitch ?? prepareConversationSwitch)(session, confirmedPick));
       if (availableDuringPrepare.current !== confirmedPick) return;
+      if (queuesSwitch) request.queue = true;
       switchRequest.current = request;
       submitted = true;
-      await (onSubmitSwitch ?? submitConversationSwitch)(session, request);
+      const queued = await (onSubmitSwitch ?? submitConversationSwitch)(session, request) === "queued";
       setSwitchPick(null);
       setDestination(undefined);
       setTargetMachineId(currentMachine);
       switchRequest.current = null;
+      if (queued) {
+        // The notice over the composer follows it from here (QueuedSwitchNotice).
+        notify(t("chat-modelpanel.switch_queued", { name: switchShortName }));
+        queuedSwitchChanged(session);
+        onClose();
+        return;
+      }
       if (needsAccount) onSwitchRequested?.({ engine: "agy", provider: confirmedPick.launcher ?? "", model: confirmedPick.model ?? "" });
       else if (destination) onSwitchRequested?.(destination);
+      queuedSwitchChanged(session); // it replaces one that waited
       notify(t("chat-modelpanel.switch_requested", { name: switchShortName }));
       if (!onSubmitSwitch) void followConversationSwitch(session, request.operation_id, switchShortName, notify).then((undone) => { if (undone) onSwitchRequested?.(); });
       try {
@@ -840,6 +857,10 @@ function AssistantModelPanelView({
     } catch (error) {
       const notDelivered = error instanceof ApiError && error.body.delivered === "none";
       if (notDelivered) switchRequest.current = null;
+      if (notDelivered && error.code === "busy" && canQueue && !queuesSwitch) {
+        setRefusedBusy(true); // the dialog now offers to queue it, which says why
+        return;
+      }
       const uncertain = submitted && !notDelivered;
       setSwitchUncertain(uncertain);
       setSwitchError(uncertain ? t("chat-modelpanel.switch_unconfirmed", { error: errorText(error) }) : errorText(error));
@@ -877,6 +898,7 @@ function AssistantModelPanelView({
     switchRequest.current = null;
     setSwitchError("");
     setSwitchUncertain(false);
+    setRefusedBusy(false);
   };
   const targetMachineName = targetMachine?.name || targetMachineId;
   const machineOptionLabel = (m: Machine) => {
@@ -1186,11 +1208,12 @@ function AssistantModelPanelView({
       <DefaultQuotasModelPanel {...panelProps} mid={mid} launchers={info?.launchers} active={activeQuotaTarget} />
     )}
     <Dialog open={Boolean(switchPick)} title={t("chat-modelpanel.switch_title")} onClose={cancelSwitch}
-      footer={<><Button disabled={switching} onClick={cancelSwitch}>{t(switchUncertain ? "common.close" : "common.cancel")}</Button><Button tone="primary" disabled={switching || !switchAvailable} busy={switching} onClick={() => void confirmSwitch()}>{t("chat-modelpanel.switch_confirm")}</Button></>}>
+      footer={<><Button disabled={switching} onClick={cancelSwitch}>{t(switchUncertain ? "common.close" : "common.cancel")}</Button><Button tone="primary" disabled={switching || !switchAvailable} busy={switching} onClick={() => void confirmSwitch()}>{t(queuesSwitch ? "chat-modelpanel.switch_queue" : "chat-modelpanel.switch_confirm")}</Button></>}>
       <div className="space-y-2 text-meta leading-relaxed text-ink-2">
         {destination && <p>{t("chat-modelpanel.switch_retained", { engine: currentEngine })}</p>}
         {/* the connection it switches to is what this asks about: only its name stands out */}
         <p className="break-words">{switchLead}<span className="font-medium text-ink">{switchDisplayName}</span>{switchTail}</p>
+        {queuesSwitch && <p>{t("chat-modelpanel.switch_queue_explanation")}</p>}
         <p>{t("chat-modelpanel.switch_explanation")}</p>
       </div>
       {canChooseMachine && (

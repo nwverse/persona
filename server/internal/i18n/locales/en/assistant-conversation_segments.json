@@ -41,5 +41,10 @@
   "switching": "This conversation is moving to another launcher, so it can’t take messages for a moment. Nothing was delivered; your message can be sent again once the switch finishes. A switch that does not finish is rolled back within a few minutes.",
   "target_unhealthy": "Cannot switch to {launcher}: launcher health is {state}{reason}.",
   "target_unhealthy_alternatives": "Cannot switch to {launcher}: launcher health is {state}{reason}. Try a healthy launcher instead: {alternatives}.",
-  "visitor_switch_unsupported": "Visitor sessions cannot switch launchers. Start a new visitor session to use the current default launcher."
+  "visitor_switch_unsupported": "Visitor sessions cannot switch launchers. Start a new visitor session to use the current default launcher.",
+  "switch_already_done": "This conversation has already moved to the new connection, so the switch can’t be cancelled.",
+  "switch_overtaken": "The conversation changed in another way while the switch waited. Choose the connection again.",
+  "switch_computer_offline": "The chosen computer is offline.",
+  "switch_expired_kept_notice": "Switching “{title}” to {target} did not finish within {limit}, so it went back to {source}. The messages you wrote meanwhile were not sent. Send each one again or delete it.",
+  "switch_replaced": "A later choice has replaced this switch. Check the one that waits now."
 }

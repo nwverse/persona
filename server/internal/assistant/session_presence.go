@@ -85,26 +85,6 @@ func continuesAgentStateUnknownErr(key, todoID, machine, id string, cause error)
 	}
 }
 
-// currentConnectionListed reports whether machine's active node connection has
-// reported a session list outside reconnect/reload/warm grace. When no local
-// Devices registry is attached (remote hub / fake tests), it returns true so
-// callers proceed to the live node probe.
-func (s *Service) currentConnectionListed(machine string) bool {
-	physical := s.logicalHistory().PhysicalDevices()
-	if physical == nil {
-		return true
-	}
-	if live, ok := physical.(logicalhistory.CurrentConnectionListState); ok {
-		return live.CurrentConnectionListed(machine)
-	}
-	sum, known := physical.Summary(machine)
-	if !known || !sum.Online {
-		return false
-	}
-	shown, ok := physical.Shown(machine)
-	return ok && shown.Listed && shown.Until.IsZero()
-}
-
 // probeUnlistedSession verifies whether a session absent from the hub's cached
 // list is genuinely absent on machine. It returns sessionConfirmedMissing only
 // when the current connection has reported a session list AND the live node

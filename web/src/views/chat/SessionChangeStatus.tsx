@@ -7,6 +7,7 @@ import { BYPASS_MODE, effortTitle, listedModesOf, modeTitle, codexThread, native
 import type { Session } from "../../lib/types";
 import { cx } from "../../ui/atoms";
 import { permissionStatus } from "./PermissionPicker";
+import { QueuedSwitchNotice } from "./QueuedSwitchNotice";
 
 // Read the pill's catalog, so an alias of the same model does not create a permanent pending notice.
 function conversationChange(s: Session): string {
@@ -24,7 +25,16 @@ function conversationChange(s: Session): string {
   return t("chat-modelpill.current_and_next", { current: describe(current), next: describe(next) });
 }
 
-export function SessionChangeStatus({ session: s }: { session: Session }) {
+/** What the chat will change to, over its composer: an Assistant chat's queued connection switch, and, unless `quiet`,
+ *  the permission, model or effort that waits for the next turn. */
+export function SessionChangeStatus({ session, history, quiet }: { session: Session; history?: string; quiet?: boolean }) {
+  return <>
+    {session.assistant && <QueuedSwitchNotice session={session} history={history} />}
+    {!quiet && <ChangeLine session={session} />}
+  </>;
+}
+
+function ChangeLine({ session: s }: { session: Session }) {
   useModelLists();
   const listed = listedModesOf(s);
   const actual = listed && s.permission_mode ? sessionModeOption(s.permission_mode, s).title : s.permission_mode ? modeTitle(s.permission_mode) : t("chat-sessiondialogs.permission_unknown");

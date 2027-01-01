@@ -651,3 +651,13 @@ func TestHasPendingBatchTracksOnlyExplicitNonFreshSwitches(t *testing.T) {
 		t.Fatal("Refresh did not sync HasPendingBatch(chat-warm) from durable store")
 	}
 }
+
+func (s *statefulSingleSwitch) Admit(_ context.Context, machine, _ string, p LogicalSwitchRequest) (string, LogicalSwitchRequest, error) {
+	return machine, p, nil
+}
+
+func (s *statefulSingleSwitch) AtRest(context.Context, string, string) bool { return true }
+
+func (s *statefulSingleSwitch) Withhold(context.Context, OperationKey, LogicalSwitchRequest, string) error {
+	return nil
+}

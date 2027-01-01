@@ -35,5 +35,6 @@
   "not_background_blocked": "このメッセージはもうバックグラウンドタスク待ちではありません。",
   "stop_background_unsupported": "ここからバックグラウンドタスクを停止するには、このコンピューターの Persona Link を更新してください。",
   "auth_required_launcher": "このコンピューターの「{launcher}」は再サインインが必要です。サインインしてから再試行してください。",
-  "auth_required": "このコンピューターの Antigravity は再サインインが必要です。サインインしてから再試行してください。"
+  "auth_required": "このコンピューターの Antigravity は再サインインが必要です。サインインしてから再試行してください。",
+  "switch_failed": "未送信: 待っていた接続の切り替えに失敗しました。もう一度送ると現在の接続に届きます"
 }

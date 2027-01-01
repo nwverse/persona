@@ -84,6 +84,9 @@ func UndeliveredMessages(lang i18n.Lang, rows []db.ConversationUndeliveredInput,
 			if r.Input.State == db.ConversationInputExpired && r.Input.BlockedReason == db.ConversationDeliveryStartupRefused {
 				m.Error = i18n.T(lang, "assistant-undelivered.not_started")
 			}
+			if r.Input.State == db.ConversationInputExpired && r.Input.BlockedReason == db.ConversationDeliverySwitchFailed {
+				m.Error = i18n.T(lang, "assistant-undelivered.switch_failed")
+			}
 			list = append(list, m)
 		}
 		out[key] = list

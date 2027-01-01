@@ -292,7 +292,7 @@ func (s *Service) keyedStartStatus(ctx context.Context, machine string, key prot
 func (s *Service) expiredStartSession(ctx context.Context, t PlanTask, m Device) (proto.Session, error) {
 	unknown := retryRefused{i18n.Err("assistant-tasks.start_outcome_unknown")}
 	return startfailure.ExpiredStartOutcome(
-		t.startAttempt.Machine == m.ID && s.supportsStartIdempotency(m) && s.currentConnectionListed(m.ID),
+		t.startAttempt.Machine == m.ID && s.supportsStartIdempotency(m) && s.logicalHistory().CurrentConnectionListed(m.ID),
 		unknown,
 		func() (proto.StartStatus, error) { return s.keyedStartStatus(ctx, m.ID, t.startAttempt.Key) },
 		func(sid string) (proto.Session, bool) { return s.startedSession(ctx, m.ID, sid) })
@@ -301,6 +301,6 @@ func (s *Service) expiredStartSession(ctx context.Context, t PlanTask, m Device)
 // startedSession is taskapp.StartedRow for session sid on machine.
 func (s *Service) startedSession(ctx context.Context, machine, sid string) (row proto.Session, stopped bool) {
 	list, err := s.sessions(ctx, machine)
-	return taskapp.StartedRow(list, err == nil && s.currentConnectionListed(machine), sid, stoppedAgent,
+	return taskapp.StartedRow(list, err == nil && s.logicalHistory().CurrentConnectionListed(machine), sid, stoppedAgent,
 		func() bool { return s.todoAgentConfirmedMissing(ctx, TodoAgent{MachineID: machine, SessionID: sid}) })
 }

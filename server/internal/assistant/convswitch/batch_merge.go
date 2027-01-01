@@ -194,13 +194,28 @@ func (c *Component) Advance(ctx context.Context, state *ConversationSwitchState)
 		return nil
 	}
 	next := state.workingCopy()
-	changed := false
+	changed, freed := false, false
 	for i := range next.Batches {
 		batch := &next.Batches[i]
 		for j := range batch.Items {
-			if c.runConversationSwitchItem(ctx, switches, &next, batch, &batch.Items[j]) {
-				changed = true
+			item := &batch.Items[j]
+			before := *item
+			if !c.runConversationSwitchItem(ctx, switches, &next, batch, item) {
+				continue
 			}
+			if batch.UserQueued && item.Outcome == Refused {
+				if !c.conversationSwitches.tryStart(item.OperationID) {
+					*item = before
+					continue
+				}
+				defer c.conversationSwitches.finishStart(item.OperationID) // until this pass is saved
+				if !c.settleQueued(ctx, switches, batch.ID, before, item) {
+					*item = before
+					continue
+				}
+				freed = true
+			}
+			changed = true
 		}
 	}
 	now := time.Now()
@@ -221,6 +236,9 @@ func (c *Component) Advance(ctx context.Context, state *ConversationSwitchState)
 	}
 	for _, b := range changes.rotations {
 		c.host.AutoFresh().Committed(b)
+	}
+	if freed {
+		c.host.HistoryWake() // what is still queued goes to the connection the conversation has
 	}
 	return nil
 }

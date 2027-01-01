@@ -198,6 +198,11 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	if id == "" {
 		return nil, false, nil
 	}
+	ownerMsg, _ := p["client_msg_id"].(string)                                                // before a relay's once_id acquires a synthetic queue id
+	hold, err := s.convswitch().HoldOf(ctx, machine, id, ownerMsg, logicalSendMethod(method)) // a switch can fail from here on
+	if err != nil {
+		return nil, true, rpc.NotSent(err)
+	}
 	c, err := s.physicalLogicalConversation(ctx, st, machine, id)
 	if err != nil {
 		return nil, true, rpc.NotSent(err)
@@ -312,7 +317,6 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	if withDiagnostic {
 		p["text"] = diagnostic.plain
 	}
-	ownerMsg, _ := p["client_msg_id"].(string) // before a relay's once_id acquires a synthetic queue id
 	deliver := func(lease *logicalhistory.HeldLease, current *db.LogicalConversation) error {
 		ctx := lease.LeaseCtx()
 		active, ok = current.Active()
@@ -321,6 +325,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 		if a2aMachine != "" && active.MachineID != a2aMachine {
 			return logicalRefusal(ctx, "busy")
+		}
+		if err := s.convswitch().RefuseHeld(ctx, machine, id, a2aMachine != ""); err != nil {
+			return err
 		}
 		if method == "session.interrupt" || method == assistantwire.DeviceSessionRewind && p["stop"] == true {
 			sideEffect = true
@@ -370,7 +377,10 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 					p["client_msg_id"] = client
 				}
 			}
-			needsQueue := current.Switch != nil || pending
+			needsQueue, err := s.convswitch().Queues(ctx, machine, id, hold, ownerMsg, p, current.Switch != nil || pending)
+			if err != nil {
+				return err
+			}
 			if _, external := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); !needsQueue && queued && current.Epoch > 1 && (client != "" || !external) {
 				// The handoff an idle acceptance kept goes with this input (#14488): the queue attaches it once. A node's
 				// own send without a message id cannot be queued, and goes on without it as before.
@@ -398,7 +408,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				}
 				if seen != "" || needsQueue {
 					if seen == "" {
-						payload, e := marshalQueuedInput(ctx, method, logicalhistory.QueuedInputParams(p), false)
+						payload, e := hold.Keep(marshalQueuedInput(ctx, method, logicalhistory.QueuedInputParams(p), false))
 						if e != nil {
 							return e
 						}
@@ -1011,7 +1021,7 @@ func (s *Service) logicalSwitchRoutes() {
 		}
 		enabled := s.segmentsEnabled(ctx)
 		view := map[string]any{"enabled": enabled, "reference_carry": enabled, "epoch": epoch, "switch": operation,
-			"supervision_required": role, "blocked_input": s.logicalHistory().LogicalBlockedInput(ctx, st, c),
+			"supervision_required": role, "queue_switch": enabled, "blocked_input": s.logicalHistory().LogicalBlockedInput(ctx, st, c),
 			"direction_clear": enabled && s.logicalHistory().DirectionClearEligible(ctx, id) && s.logicalHistory().SupportsDirectionClear(physicalMachine)}
 		if row, known := s.session(ctx, machine, id); known {
 			ev := s.logicalHistory().ConversationExecutionViewWith(ctx, machine, id, row, false, s.pendingInteractions(), c != nil && c.Switch != nil)
@@ -1019,6 +1029,10 @@ func (s *Service) logicalSwitchRoutes() {
 			if reason := ev.Reason(); reason != "" {
 				view["execution_reason"] = reason
 			}
+		}
+		if err := s.convswitch().AddQueuedSwitch(ctx, view, machine, id, epoch); err != nil {
+			apierr.Call(w, err)
+			return
 		}
 		if enabled && c != nil {
 			if r.URL.Query().Get("agy_fallback_status") == "1" && s.convswitch().AgyFallbackHandoffPending(ctx, machine, id, epoch) {

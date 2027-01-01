@@ -414,3 +414,35 @@ func TestSuppressDirectOrYieldGuardsNonQueueBlockersAndInterjects(t *testing.T) 
 		}
 	}
 }
+
+// A queued connection switch holds back what the manager queued, so only the conversation's own work keeps it waiting.
+func TestBusyApartFromManager(t *testing.T) {
+	idle := proto.Session{Status: proto.StatusIdle, State: proto.StateIdle}
+	for name, tc := range map[string]struct {
+		change func(*proto.Session)
+		queued int
+		want   bool
+	}{
+		"at rest":                     {},
+		"messages the manager queued": {queued: 2, change: func(s *proto.Session) { s.Queued, s.QueuedRelayed = []string{"a", "b"}, 2 }},
+		"a message the computer took": {change: func(s *proto.Session) { s.Queued = []string{"a"} }, want: true},
+		"one of each":                 {queued: 1, change: func(s *proto.Session) { s.Queued, s.QueuedRelayed = []string{"a", "b"}, 1 }, want: true},
+		"a running turn":              {change: func(s *proto.Session) { s.Status = proto.StatusWorking }, want: true},
+		"a question":                  {change: func(s *proto.Session) { s.PendingInteractions = 1 }, want: true},
+		"a compaction":                {change: func(s *proto.Session) { s.Compaction = &proto.Compaction{State: proto.CompactionRunning} }, want: true},
+		"stopped by the owner":        {change: func(s *proto.Session) { s.Status = proto.StatusInterrupted }},
+		"starting":                    {change: func(s *proto.Session) { s.Starting = true }, want: true},
+	} {
+		row := idle
+		if tc.change != nil {
+			tc.change(&row)
+		}
+		v := reconcile.DeriveConversationState(reconcile.NewConversationSignals(row, false, tc.queued, true, false, false, false, false, ""))
+		if got := v.BusyApartFromManager(); got != tc.want {
+			t.Errorf("%s: busy = %v, want %v", name, got, tc.want)
+		}
+		if tc.queued > 0 && !v.BusyForSwitch() {
+			t.Errorf("%s: an ordinary switch no longer waits for the manager's queue", name)
+		}
+	}
+}

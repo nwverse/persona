@@ -171,6 +171,19 @@ func (c *Component) directionClearTurn(ctx context.Context, machine, session str
 	return &state, nil
 }
 
+// segmentWorks asks a computer whether session's turn still runs. No answer counts as running; an unknown state does not:
+// a process that has gone answers so. A node too old to be asked is taken by its row.
+func (c *Component) segmentWorks(ctx context.Context, machine, session string) bool {
+	if !c.SupportsDirectionClear(machine) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second) // a start waits for it
+	defer cancel()
+	state, err := c.directionClearTurn(ctx, machine, session)
+	return err != nil || state.Status == assistantwire.DirectionClearTurnWorking || state.Status == assistantwire.DirectionClearTurnBlocked ||
+		state.Reason == assistantwire.SegmentBusy || state.Reason == assistantwire.SegmentBackground || state.Reason == assistantwire.SegmentInteraction
+}
+
 func (c *Component) issueClearConfirmation(ctx context.Context, p assistantwire.DirectionClearRequest, id, machine, session string, state *assistantwire.DirectionClearTurn) (string, error) {
 	token := randomHex(32)
 	proof := directionClearPreflight{Machine: string(p.MachineID), Session: id, PhysicalMachine: machine, PhysicalSession: session,
