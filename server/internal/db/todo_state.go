@@ -289,7 +289,12 @@ func WriteTodoStateTx(ctx context.Context, tx pgx.Tx, prior TodoStateRow, next T
 	}
 	if legacy.DoneAt != nil && legacy.StartError == "" &&
 		(prior.Legacy.DoneAt == nil || prior.Legacy.StartError != "") {
-		if err := clearTodoQueuedPlansTx(ctx, tx, prior.id); err != nil {
+		if err := clearTodoQueuedPlansTx(ctx, tx, prior.id, true); err != nil {
+			return err
+		}
+	}
+	if prior.Legacy.DoneAt != nil && legacy.DoneAt == nil {
+		if err := clearClosedAdmissionsTx(ctx, tx, prior.id); err != nil {
 			return err
 		}
 	}

@@ -50,7 +50,7 @@ func TestAgentSendTellsManagerTheOwnerSpoke(t *testing.T) {
 					return ctx.Err()
 				}
 			})
-			m := h.byID["box"]
+			m := h.reg().MachineByID("box")
 			editSessions(m, func([]proto.Session) []proto.Session {
 				return []proto.Session{{SessionID: "s1", Agent: "codex", Status: proto.StatusWorking}}
 			})
@@ -169,7 +169,7 @@ func TestAssistantConversationSendCarriesOwnerText(t *testing.T) {
 					return ctx.Err()
 				}
 			})
-			m := h.byID["box"]
+			m := h.reg().MachineByID("box")
 			m.info.Home = "/home/me"
 			editSessions(m, func([]proto.Session) []proto.Session {
 				// convDir is this machine's assistant directory, so the session is an assistant one.

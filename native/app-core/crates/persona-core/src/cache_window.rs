@@ -46,7 +46,7 @@ impl WindowFields<'_> {
 }
 
 /// The unmarked, older-hub forms in `Injected.compute`. These literals match protocol data, not display text.
-fn automatic_prompt(text: &str) -> bool {
+pub(crate) fn automatic_prompt(text: &str) -> bool {
     let text = leading_context_stripped(text);
     let (head, body) = text.split_once('\n').unwrap_or((text, ""));
     if supervision_template(text) || head.starts_with("⚠️ 运行你的 node 刚重启过") {

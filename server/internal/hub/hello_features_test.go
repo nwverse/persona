@@ -269,7 +269,7 @@ func TestFeaturesFollowAMachineToItsNewManager(t *testing.T) {
 	registerMachine(h, newMachine(h, h.cfg.Machines[0]))
 	helloManager(t, h, assistantwire.AssistantID).presence.Capabilities = []string{assistantwire.CapabilityAgentSessionArchives, assistantwire.CapabilityAgentAutoname}
 	move := func(to string) {
-		_ = h.devices.owners.Transfer(context.Background(), nil, "m1", to, "") // moveMachineMoving commits it first too
+		h.restoreOwner("m1", to) // moveMachineMoving commits it first too
 		h.machineHandedOver("m1", to)
 	}
 	move("away")

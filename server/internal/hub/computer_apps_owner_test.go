@@ -154,7 +154,7 @@ func computerAppsRoutingHub(t *testing.T) *Hub {
 	h.bus.idents = &memIdents{}
 	h.cfg.Token = "synthetic-hub-token"
 	h.cfg.Machines = []MachineConfig{{ID: "example-machine", Name: "Example computer", Kind: "local"}}
-	h.byID["example-machine"] = newMachine(h, h.cfg.Machines[0])
+	h.reg().PutMachine("example-machine", newMachine(h, h.cfg.Machines[0]))
 	return h
 }
 func computerAppsRequest(h *Hub, method, path, manager string) *httptest.ResponseRecorder {
@@ -177,7 +177,7 @@ func TestComputerAppOwnerPreconditionAcrossActualHubRouting(t *testing.T) {
 	if read.Code != http.StatusOK || !strings.Contains(read.Body.String(), `"manager":"assistant"`) {
 		t.Fatalf("original list: %d %s", read.Code, read.Body)
 	}
-	if _, err := h.moveMachine(context.Background(), "example-machine", "m-1489bb"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "example-machine", "m-1489bb"); err != nil {
 		t.Fatal(err)
 	}
 	for _, method := range []string{http.MethodGet, http.MethodDelete} {
@@ -232,7 +232,7 @@ func TestComputerAppOwnerWriteRemainsWithManagerSelectedBeforeMove(t *testing.T)
 	case <-time.After(5 * time.Second):
 		t.Fatal("delete did not reach the original manager")
 	}
-	if _, err := h.moveMachine(context.Background(), "example-machine", "m-1489bb"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "example-machine", "m-1489bb"); err != nil {
 		t.Fatal(err)
 	}
 	once.Do(func() { close(release) })
@@ -302,7 +302,7 @@ func TestComputerAppMoveToLegacyReceiverRejectsBeforeRelay(t *testing.T) {
 		t.Fatalf("list proof: %d %s", read.Code, read.Body)
 	}
 	before := b.writes.Load()
-	if _, err := h.moveMachine(context.Background(), "example-machine", "m-1489bb"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "example-machine", "m-1489bb"); err != nil {
 		t.Fatal(err)
 	}
 	stale := computerAppsRequest(h, http.MethodDelete, path+"/revoke/org.example.editor?expected_manager=assistant", assistantwire.AssistantID)
@@ -323,7 +323,7 @@ func TestComputerAppLegacyDeleteKeepsCurrentOwnerRouting(t *testing.T) {
 	h := computerAppsRoutingHub(t)
 	a, _ := computerAppsManagerOnBus(t, h, assistantwire.AssistantID, nil)
 	b, _ := computerAppsManagerOnBus(t, h, "m-1489bb", nil, true)
-	if _, err := h.moveMachine(context.Background(), "example-machine", "m-1489bb"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "example-machine", "m-1489bb"); err != nil {
 		t.Fatal(err)
 	}
 	const path = "/api/v1/machines/example-machine/computer/apps/"

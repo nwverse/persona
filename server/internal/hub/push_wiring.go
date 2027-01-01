@@ -73,7 +73,7 @@ func (h *Hub) leaveToOrca(ix proto.Interaction) {
 // notices delivers alerts with this hub's cards, conversations and connected screens.
 func (h *Hub) notices() push.Notices {
 	return h.push.Notices(push.NoticeHost{
-		OwnsRef: h.ownsRef, RefMuted: h.mutedPushRef, SessionMuted: h.muted,
+		OwnsRef: h.reg().OwnsRef, RefMuted: h.mutedPushRef, SessionMuted: h.muted,
 		Card:             h.reported.cards.Find,
 		MainConversation: h.isMainForManager, ModuleOff: h.moduleChoiceOff, LinkDesktopOnline: h.linkDesktopOnline,
 		AgentFinished: func(manager, machineID, machine, sessionID, title string) {
@@ -155,7 +155,7 @@ func (h *Hub) pushGradingDeps() push.GradingDeps {
 		RejectOtherManager: func(w http.ResponseWriter) {
 			writeErrCode(w, http.StatusForbidden, codeOtherManager, errOtherManager)
 		},
-		OwnsRef: h.ownsRef, MainConversation: h.isMainForManager,
+		OwnsRef: h.reg().OwnsRef, MainConversation: h.isMainForManager,
 		SetGrading: h.setPushGrading, AssistantUpdated: h.assistantUpdated,
 	})
 }

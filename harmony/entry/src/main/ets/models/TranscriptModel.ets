@@ -13,6 +13,8 @@ import { HubRepository, segment } from './HubRepository';
 import { ResourceRow, Wire } from './Wire';
 import { LocalStore } from '../platform/LocalStore';
 import { boundedTranscriptCache } from '../core/TranscriptCache';
+import type { PackedTranscriptCache } from '../core/TranscriptCache';
+import type { StorageTail } from '../core/CoreStorageDriver';
 import {
   BoundedFeedMemoryCache,
   MAX_CACHED_CATCHUP_PAGES,
@@ -128,7 +130,7 @@ interface EffectWaiter {
 // A visible conversation owns its subscription, paging and continuity state.
 export class TranscriptModel {
   /** Optional off-thread snapshot packer (bound to `packTranscriptSnapshot` in `EntryAbility`). */
-  static snapshotPacker: ((snapshot: TranscriptSnapshot) => Promise<string>) | undefined = undefined;
+  static snapshotPacker: ((snapshot: TranscriptSnapshot, includeTail: boolean) => Promise<string | PackedTranscriptCache>) | undefined = undefined;
   decisionSource(toolUseId: string): string { return decisionSourceItem(this.currentItems(), toolUseId); }
   history(): string { return this.currentHistory() || ''; }
   tailBranches(): readonly TailBranchSummary[] { return this.latestTailBranches; }
@@ -172,6 +174,9 @@ export class TranscriptModel {
   private lastPersistedPayload: string = '';
   private persistSequence: number = 0;
   private pendingPersist: Promise<void> = Promise.resolve();
+  private cacheWatermark: number | null = null;
+  private lastPersistedWatermark?: number | null;
+  private readonly cacheEpoch: number;
   private readonly liveSubscription: boolean;
   private historyReaders: number = 0;
   private pendingItems: boolean = false;
@@ -247,6 +252,7 @@ export class TranscriptModel {
     liveSubscription: boolean = true, options?: TranscriptModelOptions) {
     this.row = row; this.repository = repository; this.local = local; this.key = key; this.publish = publish; this.failure = failure; this.preview = preview; this.toolsChanged = toolsChanged;
     this.liveSubscription = liveSubscription;
+    this.cacheEpoch = local.revision?.('transcript:' + key) ?? 0;
     this.onLoadState = options?.onLoadState;
     this.autoRetryEnabled = options?.autoRetry ?? true;
     this.retryDelaysMs = options?.retryDelaysMs ?? ITEMS_AUTO_RETRY_DELAYS_MS;
@@ -641,6 +647,7 @@ export class TranscriptModel {
       this.traceResets++;
     }
     this.pendingHistory = history;
+    this.cacheWatermark = null;
     this.pendingAuthoritativeHistory = null;
     this.publishedVersion = -1; this.cachedStamp = ''; this.publishedItems = []; this.bufferedOlder = undefined; this.warmedBefore = -1;
     this.backgroundFoldCache.clear(); this.backgroundFoldOps.clear();
@@ -722,7 +729,8 @@ export class TranscriptModel {
       const gen = this.driver.generation;
       const expectedFoldMode = this.currentFoldModeKey();
       const memCached = this.memoryCache().get(this.key);
-      const cached = memCached ? memCached : await this.local.get('transcript:' + this.key);
+      const key = 'transcript:' + this.key;
+      const cached = memCached || await (this.local.readCached?.(key, expectedFoldMode) ?? this.local.get(key));
       if (!this.active) return;
       let restored = false;
       if (cached && this.currentRead(epoch, gen)) {
@@ -790,6 +798,7 @@ export class TranscriptModel {
       this.clearUnanchoredOverlay();
       this.observeHistory(batch.history);
       this.observeTailBranches(data, true);
+      this.cacheWatermark = batch.committedToSeq ?? null;
       epoch = this.historyEpoch;
       const shouldReplaceAuthoritative = this.pendingAuthoritativeReplace ||
         (!!historyBefore && batch.history === historyBefore && typeof batch.toSeq === 'number' && batch.toSeq < coveredBefore);
@@ -941,6 +950,7 @@ export class TranscriptModel {
     }
     this.publishClear(data);
     this.observeTailBranches(data, isReplace);
+    if (isReplace || batch.committedToSeq !== undefined) this.cacheWatermark = batch.committedToSeq ?? null;
     const epoch = this.historyEpoch;
     const gen = this.driver.generation;
     if (isReplace) {
@@ -1314,6 +1324,7 @@ export class TranscriptModel {
         return;
       }
       this.catchupPages++;
+      if (batch.committedToSeq !== undefined) this.cacheWatermark = batch.committedToSeq ?? null;
       this.deferringCatchupPersist = continues;
       if (this.fillOpId === fillId) this.fillRunning = false;
       await this.driver.after(batch);
@@ -1445,25 +1456,28 @@ export class TranscriptModel {
       this.persistTimer = -1;
     }
   }
-  private writeSnapshotPayload(payload: string, sequence: number, live: () => boolean = (): boolean => true): Promise<void> {
+  private writeSnapshotPayload(payload: string, sequence: number, live: () => boolean = (): boolean => true,
+    tail?: StorageTail, committed?: number | null): Promise<void> {
     if (sequence !== this.persistSequence) return Promise.resolve();
-    if (payload === this.lastPersistedPayload) return Promise.resolve();
+    if (payload === this.lastPersistedPayload && (!tail || committed === this.lastPersistedWatermark)) return Promise.resolve();
     this.lastPersistedPayload = '';
     this.lastPersistAt = Date.now();
     const fullKey = 'transcript:' + this.key;
     const localRec = this.local as Object as Record<string, Object>;
     const hasEpoch = typeof localRec['revision'] === 'function' && typeof localRec['accepts'] === 'function';
-    const epoch = hasEpoch ? this.local.revision(fullKey) : 0;
+    const epoch = this.cacheEpoch;
+    if (hasEpoch && !this.local.accepts(fullKey, epoch)) return Promise.resolve();
     const cacheable = this._anchored && !this._partial;
     if (!cacheable) {
       this.memoryCache().delete(this.key);
     }
     const writePromise = hasEpoch
-      ? this.local.put(fullKey, payload, epoch)
+      ? this.local.put(fullKey, payload, epoch, tail, committed)
       : this.local.put(fullKey, payload);
     return writePromise.then(() => {
       if (live() && sequence === this.persistSequence) {
         this.lastPersistedPayload = payload;
+        this.lastPersistedWatermark = tail ? committed : undefined;
         if (cacheable && (!hasEpoch || this.local.accepts(fullKey, epoch))) {
           this.memoryCache().set(this.key, payload);
         }
@@ -1492,17 +1506,26 @@ export class TranscriptModel {
     };
     const packer = TranscriptModel.snapshotPacker;
     const cache = this.memoryCache(), writer = cache.beginWrite(this.key);
-    const publish = (payload: string): Promise<void> => writer.submit(
-      (): Promise<void> => this.writeSnapshotPayload(payload, sequence, (): boolean => writer.live));
+    const committed = this.cacheWatermark;
+    // A partial push can be displayed but must never be replayed into storage as a complete latest page.
+    const includeTail = this._anchored && !this._partial && this.driver.verified && !this.deferringCatchupPersist &&
+      this.local.supportsCoreStorage?.() === true;
+    const publish = (packed: string | PackedTranscriptCache): Promise<void> => writer.submit((): Promise<void> => {
+      const payload = typeof packed === 'string' ? packed : packed.local;
+      const tail: StorageTail | undefined = typeof packed !== 'string' && packed.itemsJson ? {
+        items: packed.itemsJson, history: snapshot.history, covered: snapshot.covered,
+        hasMore: snapshot.hasMore, loadedOnce: snapshot.loadedOnce
+      } : undefined;
+      return this.writeSnapshotPayload(payload, sequence, (): boolean => writer.live, tail, committed);
+    });
     let operation: Promise<void>;
     if (packer) {
-      operation = packer(snapshot).then(
+      operation = packer(snapshot, includeTail).then(
         publish,
         (): Promise<void> => writer.live ? publish(boundedTranscriptCache(snapshot)) : Promise.resolve()
       );
     } else {
-      const payload = boundedTranscriptCache(snapshot);
-      operation = publish(payload);
+      operation = publish(boundedTranscriptCache(snapshot));
     }
     this.pendingPersist = operation.finally((): void => cache.endWrite(this.key, writer));
     return this.pendingPersist;
@@ -1523,7 +1546,8 @@ export class TranscriptModel {
     if (!this.liveSubscription) return; // The visible chat owns its cache and WebSocket subscription.
     if (this.deferringCatchupPersist || this.pendingAuthoritativeReplace || ((!this._anchored || this._partial) && !allowUnanchoredPersist)) return; // Never persist unanchored, fallback, mismatched-mode, or mid-catch-up views.
     // Serialize the snapshot only when what it would hold changed, and write it at most every throttle period.
-    const stamp = JSON.stringify([this.publishedVersion, this.currentHistory(), this.currentCovered(), this.currentHasMore(), this.currentLoadedOnce(), this.currentFoldModeKey()]);
+    const stamp = JSON.stringify([this.publishedVersion, this.currentHistory(), this.currentCovered(), this.currentHasMore(),
+      this.currentLoadedOnce(), this.currentFoldModeKey(), this.cacheWatermark]);
     if (stamp === this.cachedStamp && !this.persistDirty) return;
     this.cachedStamp = stamp;
     this.persistDirty = true;
@@ -1558,7 +1582,7 @@ export class TranscriptModel {
     if (this.liveSubscription && this.pendingItems && this._anchored && !this._partial && !this.pendingAuthoritativeReplace) {
       this.persistDirty = true;
     }
-    const flushed = this.flush().catch(() => {});
+    const flushed = this.flush().catch((): void => { console.warn('transcript: cache flush failed'); });
     this.active = false;
     this.driver.close();
     this.settlePendingEffectWaiters();

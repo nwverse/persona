@@ -62,7 +62,7 @@ func (m *Machine) isConnected() bool {
 // held_start_full); false means the caller should continue the normal online/error path (e.g. machine just came online
 // or the manager/store could not hold it).
 func (h *Hub) tryHoldStart(ctx context.Context, w http.ResponseWriter, r *http.Request, m *Machine, orig sessionStartRequest, opID string, onlyIfOffline bool) bool {
-	owner := h.machineOwner(m.cfg.ID)
+	owner := h.reg().MachineOwner(m.cfg.ID)
 	if err := h.waitDevicesFor(ctx, owner); err != nil {
 		return false
 	}
@@ -145,7 +145,7 @@ func decodeReplayHeldStart(c *busConn, raw json.RawMessage) (devicewire.ReplayHe
 // once its computer reconnects, or completes post-start todo handoff linkage when the node already created the session
 // for Call.OpID (#10674).
 func (h *Hub) busReplayHeldStart(ctx context.Context, c *busConn, req devicewire.ReplayHeldStartRequest) (devicewire.ReplayHeldStartReply, error) {
-	if err := h.ownsMachine(c, req.Call.MachineID); err != nil {
+	if err := h.reg().OwnsMachine(c, req.Call.MachineID); err != nil {
 		return devicewire.ReplayHeldStartReply{}, err
 	}
 	var p sessionStartRequest
@@ -240,7 +240,7 @@ func heldStartErrorText(body []byte) string {
 }
 
 func (h *Hub) finalizeReconciledHeldStart(ctx context.Context, mid, sid string, p sessionStartRequest) {
-	m := h.localMachine(mid)
+	m := h.reg().MachineByID(mid)
 	if m == nil || p.TodoID == "" {
 		return
 	}

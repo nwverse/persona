@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// The pure part of Blocked Config Folders (web `lib/agent-settings.ts` does the same): what a row says, and the rules after a

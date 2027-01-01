@@ -183,7 +183,7 @@ func BootRecoveryForTest(dir string, build int64) (bool, error) {
 
 // NodeConnection is how computer id is connected now; false once it is gone from the configuration.
 func (a hubActivity) NodeConnection(id string) (updateprogram.NodeConnection, bool) {
-	m := a.h.localMachine(id)
+	m := a.h.reg().MachineByID(id)
 	if m == nil {
 		return updateprogram.NodeConnection{}, false
 	}

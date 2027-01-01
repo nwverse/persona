@@ -1,4 +1,7 @@
 import Foundation
+import PersonaModuleAPI
+import PersonaWire
+import SwiftUI
 import Testing
 @testable import Persona
 
@@ -317,5 +320,343 @@ struct CompactFloatingChromeTests {
         #expect(controller.pendingFocusRequest == nil)
         #expect(controller.pendingAttachRequest == nil)
         #expect(controller.pendingDictationRequest == nil)
+    }
+
+    @Test func foldedDuoCompactRailGateActivatesStrictlyOnFoldedCoverScreen() {
+        // Folded iPhone Duo cover screen (trailing and 180-degree rotated leading edges) with opt-in enabled.
+        #expect(CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: true,
+            railEdge: .trailing,
+            windowWidth: 466
+        ))
+        #expect(CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: true,
+            railEdge: .leading,
+            windowWidth: 466
+        ))
+
+        // Preference disabled never activates.
+        #expect(!CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: false,
+            isPhone: true,
+            isCompactWidth: true,
+            railEdge: .trailing,
+            windowWidth: 466
+        ))
+
+        // Ordinary compact iPhone keeps top-left floating capsule.
+        #expect(!CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: true,
+            railEdge: nil,
+            windowWidth: 393
+        ))
+
+        // Unfolded iPhone Duo (portrait 669 pt & landscape 951 pt) never triggers.
+        #expect(!CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: false,
+            railEdge: nil,
+            windowWidth: 669
+        ))
+        #expect(!CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: false,
+            railEdge: .trailing,
+            windowWidth: 951
+        ))
+
+        // iPad and boundary/invalid widths never trigger.
+        #expect(!CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: false,
+            isCompactWidth: true,
+            railEdge: .trailing,
+            windowWidth: 375
+        ))
+        #expect(!CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: true,
+            railEdge: .trailing,
+            windowWidth: Theme.Shell.outerDisplayWidest
+        ))
+    }
+
+    @MainActor @Test func foldedDuoCompactRailGeometryScrollRoomAndDrawerFadeAlignWithCodexRail() throws {
+        // Aligns global Y with TabSwitchLayout.systemBarTop (174 pt) regardless of AssistantDrawerLayout top padding.
+        let topClearance = DuoFoldedCodexDrawerLayout.railTopClearance(windowWidth: 466)
+        #expect(topClearance == Theme.Shell.systemBarTopOuter)
+        #expect(CompactFloatingFoldedRailLayout.topOffset(windowWidth: 466, containerTopPad: 0) == topClearance)
+        #expect(CompactFloatingFoldedRailLayout.topOffset(windowWidth: 466, containerTopPad: SplitTopPadState.minimum) == topClearance - SplitTopPadState.minimum)
+        #expect(CompactFloatingFoldedRailLayout.topOffset(windowWidth: 466, containerTopPad: -12) == topClearance)
+        #expect(CompactFloatingFoldedRailLayout.topOffset(windowWidth: 466, containerTopPad: .nan) == topClearance)
+        #expect(CompactFloatingFoldedRailLayout.topOffset(windowWidth: 466, containerTopPad: topClearance + 40) == 0)
+
+        // Folded Duo vertical rail removes top-left capsule obstruction so top scroll room drops to modest breathing room.
+        #expect(CompactFloatingChromeMetrics.topScrollRoom(hasVerticalRail: false) == Theme.Size.avatarXL)
+        #expect(CompactFloatingChromeMetrics.topScrollRoom(hasVerticalRail: true) == Theme.Space.s)
+
+        // Agent chats under vertical side bars stay ineligible unless folded Duo rail is active.
+        var sideBarAgent = baseInputs()
+        sideBarAgent.isSideBars = true
+        #expect(!sideBarAgent.isEligible)
+        sideBarAgent.hasFoldedDuoRail = true
+        #expect(sideBarAgent.isEligible)
+
+        // Vertical rail controls preserve >= 44 pt HIG tap targets and match 48 pt system bar geometry.
+        let railMetrics = ChromeCircleMetrics.compactFloatingRail()
+        #expect(railMetrics.diameter == Theme.Shell.systemBarItem)
+        #expect(railMetrics.geometry.effectiveTapTarget >= Theme.Size.tapTarget)
+
+        // Closed-state rail fades cleanly via ShellRailDrawerFade as DuoFoldedCodexRailOverlay opens.
+        #expect(DuoFoldedCodexDrawerLayout.closedRailOpacity(progress: 0) == 1)
+        #expect(DuoFoldedCodexDrawerLayout.closedRailOpacity(progress: 1) == 0)
+        #expect(DuoFoldedCodexDrawerLayout.closedRailScale(progress: 0.5, reduceMotion: false) < 1)
+        #expect(DuoFoldedCodexDrawerLayout.closedRailScale(progress: 0.5, reduceMotion: true) == 1)
+
+        // Both Persona and Agent compact floating top bars route through CompactFloatingTopChrome + ShellRailDrawerFade.
+        let appleRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let compactChromeSource = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Chat/CompactFloatingChrome.swift"),
+            encoding: .utf8
+        )
+        #expect(compactChromeSource.contains("struct CompactFloatingFoldedRail<"))
+        #expect(compactChromeSource.contains(".modifier(ShellRailDrawerFade())"))
+
+        let topBarSource = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Assistant/AssistantTopBar.swift"),
+            encoding: .utf8
+        )
+        #expect(topBarSource.contains("CompactFloatingTopChrome("))
+
+        let chatSource = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Chat/ChatView.swift"),
+            encoding: .utf8
+        )
+        #expect(chatSource.contains("CompactFloatingTopChrome("))
+    }
+
+    private func headerPlacements(
+        scope: AppleUIPlacementScope = .iPhone,
+        entries: [(ConversationHeaderPlacement, UIPlacementVisibility)]
+    ) -> AppleShellPlacements {
+        let region = ConversationHeaderPlacement.region
+        let hosts = scope == .mac ? ["macos"] : ["ios"]
+        let baseline = UIPlacementBucket(
+            scope: .init("global"),
+            regionId: region.id,
+            entries: entries.map { UIPlacementEntry(id: $0.0.id, binding: .init(hosts: hosts), visibility: .more) }
+        )
+        let override = UIPlacementBucket(
+            scope: .init(scope.rawValue),
+            regionId: region.id,
+            entries: entries.map { UIPlacementEntry(id: $0.0.id, visibility: $0.1) }
+        )
+        let projection = UIPlacementProjection(
+            layout: .init(baseline: [baseline], overrides: [override]),
+            recommendation: .init(baseline: [baseline]),
+            scope: scope,
+            region: region
+        )
+        return AppleShellPlacements(scope: scope, header: projection)
+    }
+
+    @MainActor @Test func attachRequestStaysAliveAcrossExpansionDelayAndRejectsStaleOrCancelledTasks() async throws {
+        let controller = CompactFloatingController()
+        controller.expandAndAttach()
+        let first = try #require(controller.pendingAttachRequest)
+        #expect(controller.manuallyExpanded)
+        #expect(controller.reservesFooterSpace)
+
+        // The pending ID must remain intact throughout the delay so SwiftUI's `.task(id:)` never self-cancels.
+        var aliveDuringWait = false
+        let openedFirst = await controller.attachAfterExpansion(first) {
+            aliveDuringWait = (controller.pendingAttachRequest == first)
+        }
+        #expect(aliveDuringWait)
+        #expect(openedFirst)
+        #expect(controller.pendingAttachRequest == nil)
+        #expect(await !controller.attachAfterExpansion(first) {})
+
+        // Default 60 ms delay path completes and consumes the request once.
+        controller.expandAndAttach()
+        let delayed = try #require(controller.pendingAttachRequest)
+        #expect(await controller.attachAfterExpansion(delayed))
+        #expect(controller.pendingAttachRequest == nil)
+
+        // A second tap supersedes the first request without losing the newer ID.
+        controller.expandAndAttach()
+        let superseded = try #require(controller.pendingAttachRequest)
+        var latestAfterSupersede: UUID?
+        let supersededResult = await controller.attachAfterExpansion(superseded) {
+            controller.expandAndAttach()
+            latestAfterSupersede = controller.pendingAttachRequest
+        }
+        #expect(!supersededResult)
+        let newest = try #require(latestAfterSupersede)
+        #expect(newest != superseded)
+        #expect(controller.pendingAttachRequest == newest)
+        #expect(await controller.attachAfterExpansion(newest) {})
+        #expect(controller.pendingAttachRequest == nil)
+
+        // Focus, dictation, and conversation switches invalidate in-flight attach requests.
+        controller.expandAndAttach()
+        let focusInterrupted = try #require(controller.pendingAttachRequest)
+        #expect(await !controller.attachAfterExpansion(focusInterrupted) {
+            controller.expandAndFocus()
+        })
+        #expect(controller.pendingFocusRequest != nil)
+
+        controller.expandAndAttach()
+        let dictationInterrupted = try #require(controller.pendingAttachRequest)
+        #expect(await !controller.attachAfterExpansion(dictationInterrupted) {
+            controller.expandAndDictate()
+        })
+        #expect(controller.pendingDictationRequest != nil)
+
+        controller.expandAndAttach()
+        let switchInterrupted = try #require(controller.pendingAttachRequest)
+        #expect(await !controller.attachAfterExpansion(switchInterrupted) {
+            controller.resetForConversationSwitch()
+        })
+        #expect(!controller.manuallyExpanded)
+
+        // Cancelling the task mid-wait never fires the picker.
+        controller.expandAndAttach()
+        let cancelledID = try #require(controller.pendingAttachRequest)
+        let task = Task { @MainActor in
+            await controller.attachAfterExpansion(cancelledID) {
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+        await Task.yield()
+        task.cancel()
+        #expect(await !task.value)
+
+        // ComposerPickersModifier routes attach through CompactFloatingAttach so it stays isolated from body rebuilds.
+        let appleRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let coordinatorSource = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Chat/ComposerModifiersCoordinator.swift"),
+            encoding: .utf8
+        )
+        #expect(coordinatorSource.contains(".modifier(CompactFloatingAttach("))
+    }
+
+    @MainActor @Test func inPlaceConversationSwitchResyncsDraftAndAttachmentProtection() {
+        let model = AppModel(readHubRegistry: { .registry(HubRegistry()) })
+        let chatA = SessionKey(machineID: "hub", sessionID: "chat-a")
+        let chatB = SessionKey(machineID: "hub", sessionID: "chat-b")
+        let chatC = SessionKey(machineID: "hub", sessionID: "chat-c")
+
+        model.setDraft("draft A", for: chatA)
+        model.setDraft("draft B", for: chatB)
+
+        let controller = CompactFloatingController()
+        let initialA = CompactFloatingDraftPresence.read(for: chatA, in: model)
+        #expect(initialA == CompactFloatingDraftPresence(hasDraft: true, hasAttachments: false))
+        controller.hasDraft = initialA.hasDraft
+        controller.hasAttachments = initialA.hasAttachments
+        controller.expandAndFocus()
+
+        // Switching from a conversation with a draft to another conversation that ALSO has a draft
+        // must keep `hasDraft == true` so the composer does not collapse into the floating pill.
+        let presenceB = CompactFloatingDraftPresence.read(for: chatB, in: model)
+        #expect(presenceB == CompactFloatingDraftPresence(hasDraft: true, hasAttachments: false))
+        controller.resetForConversationSwitch(hasDraft: presenceB.hasDraft, hasAttachments: presenceB.hasAttachments)
+        #expect(!controller.manuallyExpanded)
+        #expect(controller.hasDraft)
+        #expect(!controller.hasAttachments)
+        var inputsB = baseInputs()
+        inputsB.hasDraft = controller.hasDraft
+        inputsB.hasAttachments = controller.hasAttachments
+        #expect(!controller.state.isCollapsed(for: inputsB))
+
+        // Switching between two conversations that both carry attachments keeps `hasAttachments == true`.
+        let context = ContextRef(kind: "context", title: "Spec", url: "", text: "Pinned note")
+        model.setDraft("", for: chatA)
+        model.setDraft("", for: chatB)
+        model.setComposerContexts([context], for: chatA)
+        model.setComposerContexts([context], for: chatB)
+        let attachedA = CompactFloatingDraftPresence.read(for: chatA, in: model)
+        let attachedB = CompactFloatingDraftPresence.read(for: chatB, in: model)
+        #expect(attachedA == CompactFloatingDraftPresence(hasDraft: false, hasAttachments: true))
+        #expect(attachedB == CompactFloatingDraftPresence(hasDraft: false, hasAttachments: true))
+        controller.resetForConversationSwitch(hasDraft: attachedB.hasDraft, hasAttachments: attachedB.hasAttachments)
+        #expect(!controller.hasDraft)
+        #expect(controller.hasAttachments)
+        var attachedInputs = baseInputs()
+        attachedInputs.hasDraft = controller.hasDraft
+        attachedInputs.hasAttachments = controller.hasAttachments
+        #expect(!controller.state.isCollapsed(for: attachedInputs))
+
+        // Switching to an empty conversation clears both flags and allows collapse.
+        let emptyC = CompactFloatingDraftPresence.read(for: chatC, in: model)
+        #expect(emptyC == CompactFloatingDraftPresence(hasDraft: false, hasAttachments: false))
+        controller.resetForConversationSwitch(hasDraft: emptyC.hasDraft, hasAttachments: emptyC.hasAttachments)
+        #expect(!controller.hasDraft)
+        #expect(!controller.hasAttachments)
+        var emptyInputs = baseInputs()
+        emptyInputs.hasDraft = controller.hasDraft
+        emptyInputs.hasAttachments = controller.hasAttachments
+        #expect(controller.state.isCollapsed(for: emptyInputs))
+    }
+
+    @Test func compactFilesAndTerminalShortcutsHonorHeaderVisibility() throws {
+        let defaults = AppleShellPlacements(scope: .iPhone)
+        let pinned = headerPlacements(entries: [(.files, .pinned), (.terminal, .pinned)])
+        let more = headerPlacements(entries: [(.files, .more), (.terminal, .more)])
+        let hidden = headerPlacements(entries: [(.files, .hidden), (.terminal, .hidden)])
+
+        // Default iPhone placements keep Files and Terminal in More rather than promoting them to direct buttons.
+        #expect(!CompactFloatingChromeState.showsCompactFilesShortcut(hasFilesPane: true, placements: defaults))
+        #expect(!CompactFloatingChromeState.showsCompactTerminalShortcut(isAgentChat: true, canTerminal: true, placements: defaults))
+
+        // Explicit `.pinned` exposes the direct compact buttons only when the session has the capability.
+        #expect(CompactFloatingChromeState.showsCompactFilesShortcut(hasFilesPane: true, placements: pinned))
+        #expect(!CompactFloatingChromeState.showsCompactFilesShortcut(hasFilesPane: false, placements: pinned))
+        #expect(CompactFloatingChromeState.showsCompactTerminalShortcut(isAgentChat: true, canTerminal: true, placements: pinned))
+        #expect(!CompactFloatingChromeState.showsCompactTerminalShortcut(isAgentChat: false, canTerminal: true, placements: pinned))
+        #expect(!CompactFloatingChromeState.showsCompactTerminalShortcut(isAgentChat: true, canTerminal: false, placements: pinned))
+
+        // Explicit `.more` keeps both out of the direct compact capsules while preserving them in More (`AgentActionFacts`).
+        #expect(!CompactFloatingChromeState.showsCompactFilesShortcut(hasFilesPane: true, placements: more))
+        #expect(!CompactFloatingChromeState.showsCompactTerminalShortcut(isAgentChat: true, canTerminal: true, placements: more))
+
+        // Explicit `.hidden` suppresses both direct compact buttons and More menu items.
+        #expect(!CompactFloatingChromeState.showsCompactFilesShortcut(hasFilesPane: true, placements: hidden))
+        #expect(!CompactFloatingChromeState.showsCompactTerminalShortcut(isAgentChat: true, canTerminal: true, placements: hidden))
+
+        let session = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"box","session_id":"agent-1","status":"working","state":"working","cwd":"/repo","can_terminal":true}"#.utf8
+        ))
+        let moreFacts = AgentActionFacts(
+            session: session,
+            panes: [.chat, .files, .terminal],
+            terminalPlacement: more.effectiveHeaderVisibility(.terminal),
+            headerProjection: more.header
+        )
+        #expect(moreFacts.items.contains { $0.id == .files })
+        #expect(moreFacts.items.contains { $0.id == .terminal })
+
+        let hiddenFacts = AgentActionFacts(
+            session: session,
+            panes: [.chat, .files, .terminal],
+            terminalPlacement: hidden.effectiveHeaderVisibility(.terminal),
+            headerProjection: hidden.header
+        )
+        #expect(!hiddenFacts.items.contains { $0.id == .files })
+        #expect(!hiddenFacts.items.contains { $0.id == .terminal })
     }
 }

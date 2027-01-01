@@ -231,11 +231,12 @@ func (s *Service) autoRetryStart(ctx context.Context, t *PlanTask, retry bool, m
 			return s.reconcileKeyedOutcome(rctx, t, rerr, true)
 		},
 		func(rctx context.Context, rerr error) (string, string, bool, bool) {
-			return startfailure.RunLegacyAutoRetryCheck(
+			m, sid, found, wait := startfailure.RunLegacyAutoRetryCheck(
 				startfailure.LaunchCouldHaveStarted(t.StartOpID, t.HandoffID, t.startAttemptAt, t.preStartSessionIDs != nil, t.workspaceErrorStage()),
 				unconfirmedStartFailure(rerr), t.StartOpID != "",
 				func() (string, string, bool, bool, bool) { return s.startedMeanwhile(rctx, *t) },
 				func(m, session string) (string, string, error) { return s.adoptReconciled(rctx, t, m, session) })
+			return m, sid, found, wait || t.unansweredAdmission(rerr)
 		},
 		func() (context.Context, context.CancelFunc) {
 			return context.WithTimeout(managerhost.WithAgentStartTime(context.WithoutCancel(ctx), time.Now().UTC()), t.planStartTimeout())
@@ -278,7 +279,7 @@ func (s *Service) failStartAttempt(ctx context.Context, planID string, i int, t 
 	var storeFail func(time.Time) (*db.TodoRow, error)
 	if fs, ok := s.store().(taskapp.PlanTaskSettlementStore); ok && planID != "" {
 		storeFail = func(now time.Time) (*db.TodoRow, error) {
-			return fs.FailTodoForPlanTask(t.guardAdmission(ctx, false), t.TodoID, reason, now, planID, i, t.startAttempt.KeyString(), t.run)
+			return fs.FailTodoForPlanTask(t.guardAdmission(ctx, false, false), t.TodoID, reason, now, planID, i, t.startAttempt.KeyString(), t.run)
 		}
 	}
 	_, err := s.failTodoWithPlan(ctx, planID, t.TodoID, reason, func(Todo) bool {
@@ -325,15 +326,9 @@ func (s *Service) checkStartSettlement(ctx context.Context, planID string, i int
 	}
 	p, err := s.loadPlan(ctx, planID)
 	if err != nil {
-		if errors.Is(err, errPlanNotFound) && (t.ordinaryAdmissionClaim() || t.startAttempt != nil) {
-			return db.ErrStartAttemptSuperseded
-		}
-		if t.ordinaryAdmissionClaim() {
-			return err
-		}
-		return nil
+		return taskapp.SettlementReadError(err, errPlanNotFound, t.ordinaryAdmissionClaim(), t.startAttempt != nil)
 	}
-	if i < 0 || i >= len(p.Tasks) || !sameStartSettlement(p.Tasks[i], t) && !(linking && t.resolvesInterruption(p.Tasks[i])) {
+	if i < 0 || i >= len(p.Tasks) || !sameStartSettlement(p.Tasks[i], t) && !(linking && t.matchesClearedLaunch(p.Tasks[i])) {
 		return db.ErrStartAttemptSuperseded
 	}
 	return nil

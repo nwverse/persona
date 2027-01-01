@@ -73,10 +73,11 @@ ci_run_step() {
                 if expanded:
                     for module in ("screen-share", "phone-extra", "lark"):
                         (modules / module).mkdir()
-                    for extension in ("github", "imessage", "recording"):
+                    for extension in ("github", "imessage"):
                         (root / "server/extensions" / extension).mkdir()
                     (root / "server/internal/modules/all").mkdir(parents=True, exist_ok=True)
                     (root / "server/internal/modules/all/mail.go").write_text("package all\n")
+                    (root / "server/internal/modules/all/recording.go").write_text("package all\n")
                 with self.subTest(expanded=expanded):
                     together = actual_checks(trace("server.sh", "all"))
                     remote = [row for lane in checks for row in trace("server.sh", lane, tests="0")]
@@ -151,6 +152,8 @@ ci_run_step() {
                     for idx in range(1, 7):
                         self.assertEqual(where[f"Windows node vet ({idx}/6)"], f"build-windows-vet-{idx}")
                     self.assertEqual(where["Server programs with build-tags.txt"], "build-tags")
+                    self.assertEqual(where["Tunnel tests with build-tags.txt"], "build-tags")
+                    self.assertEqual(where["Server programs with build-tags.txt (darwin/arm64)"], "build-tags-darwin")
                     self.assertEqual(where["Core-only sample extension"], "build-core-sample")
                     self.assertEqual(where["Scheduled job sample"], "build-schedule-sample")
                     self.assertEqual(where["N-1 compatibility"], "build-n1")

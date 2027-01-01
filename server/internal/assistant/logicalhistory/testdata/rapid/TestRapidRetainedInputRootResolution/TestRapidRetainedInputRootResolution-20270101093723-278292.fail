@@ -1,0 +1,97 @@
+# 2027/01/01 09:37:23.777494 [TestRapidRetainedInputRootResolution] [rapid] draw rootCount: 2
+# 2027/01/01 09:37:23.777501 [TestRapidRetainedInputRootResolution] [rapid] draw machine: 0
+# 2027/01/01 09:37:23.777502 [TestRapidRetainedInputRootResolution] [rapid] draw session: 0
+# 2027/01/01 09:37:23.777502 [TestRapidRetainedInputRootResolution] [rapid] draw deleted: 1
+# 2027/01/01 09:37:23.777503 [TestRapidRetainedInputRootResolution] [rapid] draw segments: 0
+# 2027/01/01 09:37:23.777503 [TestRapidRetainedInputRootResolution] [rapid] draw machine: 0
+# 2027/01/01 09:37:23.777504 [TestRapidRetainedInputRootResolution] [rapid] draw session: 0
+# 2027/01/01 09:37:23.777504 [TestRapidRetainedInputRootResolution] [rapid] draw deleted: 1
+# 2027/01/01 09:37:23.777505 [TestRapidRetainedInputRootResolution] [rapid] draw segments: 1
+# 2027/01/01 09:37:23.777506 [TestRapidRetainedInputRootResolution] [rapid] draw segMachine: 0
+# 2027/01/01 09:37:23.777507 [TestRapidRetainedInputRootResolution] [rapid] draw segSession: 1
+# 2027/01/01 09:37:23.777507 [TestRapidRetainedInputRootResolution] [rapid] draw active: false
+# 2027/01/01 09:37:23.777509 [TestRapidRetainedInputRootResolution] [rapid] draw queryMachine: 0
+# 2027/01/01 09:37:23.777509 [TestRapidRetainedInputRootResolution] [rapid] draw querySession: 0
+# 2027/01/01 09:37:23.777510 [TestRapidRetainedInputRootResolution] [rapid] draw querySession: 0
+# 2027/01/01 09:37:23.777510 [TestRapidRetainedInputRootResolution] [rapid] draw queryMachine: 0
+# 2027/01/01 09:37:23.777510 [TestRapidRetainedInputRootResolution] [rapid] draw querySession: 0
+# 2027/01/01 09:37:23.777512 [TestRapidRetainedInputRootResolution] [rapid] draw querySession: 0
+# 2027/01/01 09:37:23.777512 [TestRapidRetainedInputRootResolution] [rapid] draw queryMachine: 0
+# 2027/01/01 09:37:23.777512 [TestRapidRetainedInputRootResolution] [rapid] draw querySession: 0
+# 2027/01/01 09:37:23.777513 [TestRapidRetainedInputRootResolution] [rapid] draw querySession: 0
+# 2027/01/01 09:37:23.777513 [TestRapidRetainedInputRootResolution] [rapid] draw queryMachine: 0
+# 2027/01/01 09:37:23.777514 [TestRapidRetainedInputRootResolution] [rapid] draw querySession: 0
+# 2027/01/01 09:37:23.777514 [TestRapidRetainedInputRootResolution] [rapid] draw querySession: 0
+# 2027/01/01 09:37:23.777519 [TestRapidRetainedInputRootResolution] resolve("server","side-chat") variant 0 returned &{MachineID:server SessionID:side-chat Epoch:0 History: ProjectionVersion:0 Revision:0 ClearFloorOrdinal:0 ClearFloorSeq:<nil> ClearFloorAt:<nil> UpdatedAt:0001-01-01 00:00:00 +0000 UTC Deleted:false Segments:[{Launcher: Model: Effort: PermissionMode: ID: Ordinal:0 MachineID:server SessionID:side-chat Engine: SourceHistory: SourceRevision:0 Offset:0 FrozenEnd:<nil> State:active ClosePending:false}] Routes:map[] Switch:<nil>} under ambiguity
+# 
+v0.4.8#595209729017260875
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0

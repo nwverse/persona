@@ -99,7 +99,7 @@ func TestShareAgyHubEndToEnd(t *testing.T) {
 		compactSID = "agy-d0000000-0000-4000-8000-000000000003"
 	)
 	h.cfg.Machines = []MachineConfig{{ID: machine, Kind: "local"}}
-	h.byID[machine] = &Machine{cfg: MachineConfig{ID: machine}, hub: h}
+	h.reg().PutMachine(machine, &Machine{cfg: MachineConfig{ID: machine}, hub: h})
 	route, err := store.ShareRouting(ctx, issuer, machine, devicesOwner)
 	if err != nil {
 		t.Fatal(err)

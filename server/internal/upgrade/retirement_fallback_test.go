@@ -17,8 +17,8 @@ func TestRetirementFallbackConsumersRealLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The scoped field is additive: the locked inventory count tracks the ledger entries.
-	if len(l.Items) != 111 {
-		t.Fatalf("items = %d, want 111", len(l.Items))
+	if len(l.Items) != 112 {
+		t.Fatalf("items = %d, want 112", len(l.Items))
 	}
 	// The seven model_led storage-migration targets are permanent: v0.12-v0.15 clients can jump to this release.
 	if len(l.Keep) != 48 {

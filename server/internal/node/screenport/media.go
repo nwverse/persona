@@ -135,9 +135,11 @@ func InputWrapFor(s moduleswitch.Set) InputWrap {
 	return w
 }
 
-// EndAll stops every Media session; a nil service (a tag-cut build) is a no-op.
+// EndAll fences preview signaling admission closed, then stops every Media session; a nil service (a tag-cut
+// build) is a no-op.
 func EndAll(m Media) {
 	if m != nil {
+		SetPreviewRTCActive(m, false)
 		m.EndAll()
 	}
 }

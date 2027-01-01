@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// A meeting's tape and its replay (#9417, docs/apple/recording.md "A meeting's tape and its replay"), and the audio file in
 /// place of the microphone (`RecordingFileInput`): the made-up tape (`MeetingTapeSample`) is the fixture

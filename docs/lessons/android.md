@@ -296,6 +296,19 @@ undeclared output is only safe where the task cannot be restored, so `--tests` r
 skip the build cache (`android/build-logic/convention/src/main/kotlin/persona/buildlogic/TestRuns.kt`), and a
 whole-suite capture adds `--rerun`.
 
+## A missing export does not guarantee an unchanged Release dependency graph (#51974)
+
+A host-only projection can add a parser to Android even when its JNI and C symbols are absent. Check the
+normal and build dependencies with `cargo tree` for the actual target and feature set. Give each variant's
+notice task the same features as the library and track the Cargo manifests as inputs: enabling an optional
+dependency already in the lockfile need not change `Cargo.lock`. Test the export guard against debug too.
+
+## Inbox substring search is not whole-string lowercasing (#52084)
+
+Kotlin's `contains(ignoreCase = true)` compares one character at a time. Lowercasing the whole field and
+query separately can miss a Greek sigma at a word boundary. Full case folding can instead match two letters
+against a single sharp s. Compare both matches and nonmatches with `InboxList.kt` when sharing this predicate.
+
 ## Native libraries on a Windows host (#32355)
 
 Building `:core:rustcore-android` and `:core:terminal-vt-android` on Windows (`docs/android/android.md`, "Windows host")
@@ -1291,6 +1304,12 @@ Warnings that arrive while another operation's sheet is up are not shown, but th
 warnings separate from the lines actually acknowledged with OK, and queue a notice per operation. Present the next one only
 after the current OK and while no newer operation is running. Test early success on first start and retry, historical
 success/failure/cancellation followed by old running packets, and two successful operations whose late warnings overlap.
+
+## Compare before resolving old-hub views (#52150)
+
+By the time the shell sees a session, `withAgentViews` has already filled missing views. Rejecting every viewed
+row there skips even old hubs. Stripping every view instead compares a different contract. Capture the original
+and resolved lists together at `agentViewedSessions`, and count skips separately from matches and mismatches.
 
 ## Shadow comparisons require equivalent contracts (#7448)
 

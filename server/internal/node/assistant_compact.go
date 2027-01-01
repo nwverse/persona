@@ -330,12 +330,12 @@ func (n *Node) handoffReference(id string) (string, string) {
 			}
 		}
 	} else {
-		if source, ok := n.codexSource(id); ok && source.thread != "" {
-			native = source.thread
+		if source, ok := n.codexPool.Source(id); ok && source.Thread() != "" {
+			native = source.Thread()
 		} else if alias := n.runtimes.TranscriptOf(id); alias != "" {
 			native = alias
 		} else if runtimeSessionID(id) {
-			if thread := n.runtimeCodexThreadOf(id); thread != "" {
+			if thread := n.RuntimeThread(id); thread != "" {
 				native, id = thread, thread
 			}
 		}

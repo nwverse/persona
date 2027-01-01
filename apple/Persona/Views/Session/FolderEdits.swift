@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // Renaming, moving and deleting in the file browser (docs/protocol/protocol.md "Changing files", #315): the same writes the

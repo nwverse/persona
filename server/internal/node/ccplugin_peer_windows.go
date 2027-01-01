@@ -9,6 +9,8 @@ import (
 	"unsafe"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"golang.org/x/sys/windows"
 )
@@ -53,7 +55,7 @@ func readonlyProcessLineage(pid int) []int {
 	if parent == nil {
 		return nil
 	}
-	return lineage(pid, parent)
+	return toolgate.Lineage(pid, parent)
 }
 
 // Use one fresh snapshot for both the peer walk and worker checks. On
@@ -72,13 +74,13 @@ func hookParentPID() func(int) (int, error) {
 	return func(child int) (int, error) {
 		parent, ok := parents[child]
 		if !ok || parent <= 1 {
-			return 0, errNoPeer
+			return 0, localrpc.ErrNoPeer
 		}
 		childStart, childKnown := procinfo.WindowsStartMarkTime(procStartMarkOf(child))
 		parentStart, parentKnown := procinfo.WindowsStartMarkTime(procStartMarkOf(parent))
 		// A parent PID reused after the child started is not that child's parent.
 		if !childKnown || !parentKnown || parentStart.After(childStart) {
-			return 0, errNoPeer
+			return 0, localrpc.ErrNoPeer
 		}
 		return parent, nil
 	}

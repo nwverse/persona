@@ -1,4 +1,5 @@
 import Foundation
+import PersonaModuleAPI
 import Testing
 import UIKit
 @testable import Persona
@@ -924,5 +925,89 @@ struct AssistantTopBarTests {
             sideHeaderHeight: 0, sideTopInset: 0, chromeHeight: 0, assistantRoom: AssistantTopBar.height, topExtra: 32
         )
         #expect(assistantRoom == AssistantTopBar.height + 32)
+    }
+
+    @Test func compactFloatingTopBarPreservesPinnedNewChatInMoreWhenPhoneChatsIsOff() {
+        func placements(newChat: UIPlacementVisibility?) -> AppleShellPlacements {
+            guard let newChat else { return AppleShellPlacements(scope: .iPhone) }
+            let region = ConversationHeaderPlacement.region
+            let baseline = UIPlacementBucket(
+                scope: .init("global"),
+                regionId: region.id,
+                entries: [UIPlacementEntry(id: ConversationHeaderPlacement.newChat.id, binding: .init(hosts: ["ios"]), visibility: .pinned)]
+            )
+            let override = UIPlacementBucket(
+                scope: .init(AppleUIPlacementScope.iPhone.rawValue),
+                regionId: region.id,
+                entries: [UIPlacementEntry(id: ConversationHeaderPlacement.newChat.id, visibility: newChat)]
+            )
+            return AppleShellPlacements(
+                scope: .iPhone,
+                header: UIPlacementProjection(
+                    layout: .init(baseline: [baseline], overrides: [override]),
+                    recommendation: .init(baseline: [baseline]),
+                    scope: .iPhone,
+                    region: region
+                )
+            )
+        }
+
+        // Phone Chats off + compact floating active: pinned (or default-pinned) New Chat moves into More.
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: .pinned),
+            usesPhoneChatHeader: false,
+            usesCompactFloatingTopBar: true
+        ) == .more)
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: nil),
+            usesPhoneChatHeader: false,
+            usesCompactFloatingTopBar: true
+        ) == .more)
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: .more),
+            usesPhoneChatHeader: false,
+            usesCompactFloatingTopBar: true
+        ) == .more)
+        // Explicit `.hidden` stays hidden and is never resurrected.
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: .hidden),
+            usesPhoneChatHeader: false,
+            usesCompactFloatingTopBar: true
+        ) == .hidden)
+
+        // When the sidebar owns New Chat, compact floating does not re-map it into More.
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: .pinned),
+            usesPhoneChatHeader: false,
+            usesCompactFloatingTopBar: true,
+            newChatInSidebar: true
+        ) == .pinned)
+
+        // Standard (non-floating, non-Phone-Chats) header keeps `.pinned` directly on the bar.
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: .pinned),
+            usesPhoneChatHeader: false,
+            usesCompactFloatingTopBar: false
+        ) == .pinned)
+
+        // Phone Chats header continues mapping `.pinned` to `.more` and preserving `.hidden`.
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: .pinned),
+            usesPhoneChatHeader: true,
+            usesCompactFloatingTopBar: false
+        ) == .more)
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: .hidden),
+            usesPhoneChatHeader: true,
+            usesCompactFloatingTopBar: false
+        ) == .hidden)
     }
 }

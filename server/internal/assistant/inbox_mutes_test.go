@@ -6,14 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -23,8 +21,8 @@ func muteHub(t *testing.T) *inboxHub {
 	if err := h.Service.inboxReady(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	waitNeedsYouIdle(t, h.Service)          // fixture writes start after the initial asynchronous read finishes
-	t.Cleanup(h.Service.inbox.titling.Wait) // a merge titles its row in the background (inbox_merge_title.go)
+	waitNeedsYouIdle(t, h.Service)            // fixture writes start after the initial asynchronous read finishes
+	t.Cleanup(h.Service.inbox.arranging.Wait) // a merge titles its row in the background (inbox/assist/filing.go)
 	return h
 }
 
@@ -70,7 +68,7 @@ func TestMuteFromAnItem(t *testing.T) {
 	if _, out := inboxCall(t, mux, "POST", "/api/v1/inbox/mutes", `{"item_id":"b","tag":"sender"}`); out["settled"] != float64(0) {
 		t.Fatalf("again: %v", out)
 	}
-	if len(h.Service.listedMutes()) != 1 {
+	if len(h.Service.inbox.organizer.ListedMutes()) != 1 {
 		t.Fatal("muted twice")
 	}
 
@@ -95,8 +93,8 @@ func TestMuteFromAnItem(t *testing.T) {
 	}
 
 	id := list[0].(map[string]any)["id"].(string)
-	if code, _ := inboxCall(t, mux, "DELETE", "/api/v1/inbox/mutes/"+id, ""); code != 200 || len(h.Service.listedMutes()) != 0 {
-		t.Fatalf("unmute: %d %v", code, h.Service.listedMutes())
+	if code, _ := inboxCall(t, mux, "DELETE", "/api/v1/inbox/mutes/"+id, ""); code != 200 || len(h.Service.inbox.organizer.ListedMutes()) != 0 {
+		t.Fatalf("unmute: %d %v", code, h.Service.inbox.organizer.ListedMutes())
 	}
 	// The emptied list must serialize as [], not null (the rule slice is a non-nil empty slice after deletion).
 	if code, out := inboxCall(t, mux, "GET", "/api/v1/inbox/mutes", ""); code != 200 {
@@ -286,64 +284,7 @@ func TestMuteChangesThatNeedNoWriteIgnoreStoreFailure(t *testing.T) {
 	if err := h.Service.inbox.RemoveVisibleMute(ctx, "nonexistent", nil, nil, false); err != nil {
 		t.Fatalf("removing nothing with the store down: %v", err)
 	}
-	if got := len(h.Service.listedMutes()); got != 1 {
+	if got := len(h.Service.inbox.organizer.ListedMutes()); got != 1 {
 		t.Fatalf("the no-op removal changed the mutes: %d left", got)
-	}
-}
-
-// Replacing a source's muted repositories while the settings store is down fails atomically: nothing is kept and
-// nothing enters memory; the same request after recovery works.
-func TestInboxRepoMutesPersistFailure(t *testing.T) {
-	h, st, putMutesFail := newMuteFailHub(t)
-	ctx := context.Background()
-	h.Service.inbox.sources.Read(assistantwire.InboxRound{Replay: true, Names: map[string]string{"github": "GitHub"}})
-	p := assistantwire.InboxRepoMutes{Source: "github", Set: true, Repos: []string{"example-org/repo-a"}}
-
-	*putMutesFail = true
-	if _, err := h.Service.InboxRepoMutes(ctx, p); !errors.Is(err, errMuteStoreDown) {
-		t.Fatalf("repo mutes with the store down: %v", err)
-	}
-	if got := len(h.Service.listedMutes()); got != 0 {
-		t.Fatalf("the failed request left %d mutes in memory", got)
-	}
-	if got := keptMutes(t, st); len(got) != 0 {
-		t.Fatalf("the failed request kept %+v", got)
-	}
-
-	*putMutesFail = false
-	repos, err := h.Service.InboxRepoMutes(ctx, p)
-	if err != nil || !slices.Equal(repos, []string{"example-org/repo-a"}) {
-		t.Fatalf("retry: %v %v", repos, err)
-	}
-	if got := keptMutes(t, st); len(got) != 1 {
-		t.Fatalf("the retry kept %+v", got)
-	}
-}
-
-// A source's muted repositories (GitHub's page lists and sets them as its muted_repos): set replaces them (the others
-// unmuted), add only adds (the ones its options kept before, moved over), a repository needs its owner.
-func TestInboxRepoMutes(t *testing.T) {
-	h := muteHub(t)
-	ctx := context.Background()
-	h.Service.inbox.sources.Read(assistantwire.InboxRound{Replay: true, Names: map[string]string{"github": "GitHub"}})
-	if repos, err := h.Service.InboxRepoMutes(ctx, assistantwire.InboxRepoMutes{Source: "github", Set: true, Add: true, Repos: []string{"Example-Org/Old-Site"}}); err != nil ||
-		!slices.Equal(repos, []string{"Example-Org/Old-Site"}) {
-		t.Fatalf("moved: %v %v", repos, err)
-	}
-	if got := h.Service.listedMutes(); len(got) != 1 || got[0].Value != "example-org/old-site" || got[0].SourceName != "GitHub" || got[0].Tag != connector.TagRepo {
-		t.Fatalf("mutes %+v", got)
-	}
-	if repos, _ := h.Service.InboxRepoMutes(ctx, assistantwire.InboxRepoMutes{Source: "github", Set: true, Add: true, Repos: []string{"example-org/old-site"}}); len(repos) != 1 {
-		t.Fatalf("moved again: %v", repos)
-	}
-	if repos, err := h.Service.InboxRepoMutes(ctx, assistantwire.InboxRepoMutes{Source: "github", Set: true, Repos: []string{"example-org/new"}}); err != nil ||
-		!slices.Equal(repos, []string{"example-org/new"}) {
-		t.Fatalf("set: %v %v", repos, err)
-	}
-	if _, err := h.Service.InboxRepoMutes(ctx, assistantwire.InboxRepoMutes{Source: "github", Set: true, Repos: []string{"nope"}}); err == nil {
-		t.Fatal("a repository without its owner was taken")
-	}
-	if repos, _ := h.Service.InboxRepoMutes(ctx, assistantwire.InboxRepoMutes{Source: "github"}); !slices.Equal(repos, []string{"example-org/new"}) {
-		t.Fatalf("listed: %v", repos)
 	}
 }

@@ -185,19 +185,11 @@ No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{
             "type": "array",
             "items": {
               "type": "object",
-              "required": [
-                "todo_id",
-                "reason"
-              ],
+              "required": ["todo_id", "reason"],
               "additionalProperties": false,
               "properties": {
-                "todo_id": {
-                  "type": "string"
-                },
-                "reason": {
-                  "type": "string",
-                  "minLength": 1
-                }
+                "todo_id": {"type": "string"},
+                "reason": {"type": "string", "minLength": 1}
               }
             }
           },

@@ -58,6 +58,99 @@ fn c_abi_entries_distinguishes_empty_lists_from_an_invalid_snapshot() {
     }
 }
 
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_sidebar_chats_returns_five_empty_arrays_only_on_success() {
+    use persona_core::persona_core_project_sidebar_chats as sidebar;
+    let input = serde_json::json!({"assistant":{"machine_id":"hub"},"conversations":[]});
+    assert_eq!(
+        project(sidebar, &input),
+        serde_json::json!({"directions": [], "pinned": [], "groups": [], "waiting": [], "recent": []})
+    );
+    for bad in [b"{}".as_slice(), b"[]", b"\xff", b""] {
+        assert!(call(sidebar, bad).is_none());
+    }
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_triage_distinguishes_an_empty_list_from_an_invalid_snapshot() {
+    use persona_core::persona_core_project_triage as triage;
+    let input = serde_json::json!({
+        "operation": "groups", "input": {
+            "now": "2026-11-10T12:00:00Z", "todos": [], "sessions": [], "include_quiet": false
+        }
+    });
+    assert_eq!(
+        project(triage, &input),
+        serde_json::json!({"sections": {}, "open": 0, "shelved": 0, "finished": 0, "cancelled": 0})
+    );
+    for invalid in [
+        b"{}".as_slice(),
+        b"null",
+        b"\xff",
+        b"",
+        br#"{"operation":"groups","input":{}}"#,
+    ] {
+        assert!(call(triage, invalid).is_none());
+    }
+    let empty = unsafe { triage(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
+}
+
+#[cfg(all(feature = "session-search", not(feature = "release-android")))]
+#[test]
+fn c_abi_session_search_distinguishes_an_empty_result_from_an_invalid_snapshot() {
+    use persona_core::persona_core_project_session_search as search;
+    let mut input = serde_json::json!({
+        "now": "2026-01-02T14:00:00+02:00", "query": "host:studio", "machines": [],
+        "sessions": [], "interactions": [], "pins": {"sessions": []}
+    });
+    assert_eq!(project(search, &input), serde_json::json!([]));
+    input["sessions"] = serde_json::json!([{"machine_id":"box", "session_id":"", "state":"idle"}]);
+    assert!(call(search, &serde_json::to_vec(&input).unwrap()).is_none());
+    for invalid in [b"{}".as_slice(), b"null", b"\xff", b""] {
+        assert!(call(search, invalid).is_none());
+    }
+}
+
+#[cfg(all(feature = "chat-search", not(feature = "release-android")))]
+#[test]
+fn c_abi_chat_search_distinguishes_no_fields_from_a_refusal() {
+    use persona_core::persona_core_project_chat_search as search;
+    let input = serde_json::json!({"id":"m", "seq":1, "kind":"image", "role":"user"});
+    assert_eq!(project(search, &input), serde_json::json!({"fields":[], "index":null}));
+    for invalid in [b"{}".as_slice(), b"null", b"\xff", b""] {
+        assert!(call(search, invalid).is_none());
+    }
+    let empty = unsafe { search(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_inbox_distinguishes_no_items_from_a_refusal() {
+    use persona_core::persona_core_project_inbox as inbox;
+    let request = serde_json::json!({"operation":"hub_inbox_order", "input":{"items":[]}});
+    assert_eq!(project(inbox, &request), serde_json::json!({"ids":[]}));
+    for bad in [
+        b"".as_slice(),
+        b"\xff",
+        b"{}",
+        br#"{"operation":"hub_inbox_order","input":{}}"#,
+    ] {
+        assert!(call(inbox, bad).is_none());
+    }
+    let empty = unsafe { inbox(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
+}
+
 #[test]
 fn c_abi_needs_you_distinguishes_zero_from_invalid_and_returns_owned_rows() {
     let doc: Value = serde_json::from_slice(&fs::read(fixtures().join("needs-you/cases.json")).unwrap()).unwrap();

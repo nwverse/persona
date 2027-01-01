@@ -231,6 +231,25 @@ it("opens the card for Allow on every outward card, complete or not, and keeps D
   });
 });
 
+it("keeps notification Allow fail-closed for connector and proxy writes without a canonical preview", async () => {
+  for (const tool_name of [
+    "personaphone_run_task", "personaphone_steer_task", "chatgpt_write", "cursorcloud_launch",
+    "monday_create_item", "monday_update_status",
+  ]) {
+    const ix: Interaction = {
+      ...perm, id: `p_${tool_name}`, tool_name, outward_write: true,
+      summary: "Create item in board 7\nTitle: Ship the release",
+    };
+    expect(planClick(note("allow", ix.id), [ix], Date.now())).toBeUndefined();
+    expect(planClick(note("deny", ix.id), [ix], Date.now())).toEqual({ ix, allow: false, body: denyBody() });
+    interactions = [ix];
+    answerCard.mockClear();
+    const port = deliver(note("allow", ix.id));
+    expect(port.postMessage).toHaveBeenCalledWith(false);
+    expect(answerCard).not.toHaveBeenCalled();
+  }
+});
+
 it("opens the card for Allow on every outward card even when outward confirmation is explicitly off", () => {
   withOutwardConfirmationOff(() => {
     const missing: Interaction = { ...perm, id: "p_missing", tool_name: "message_send" };

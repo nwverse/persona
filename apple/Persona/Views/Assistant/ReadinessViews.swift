@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Where a readiness button goes (docs/assistant/onboarding.md 5.1): a page of this app in a sheet, local help, or the hub's admin

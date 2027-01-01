@@ -34,7 +34,8 @@ impl Fence {
         if count < 3 {
             return None;
         }
-        let suffix = &line[line.char_indices().nth(count).map_or(line.len(), |(offset, _)| offset)..];
+        // Both possible markers are ASCII, so the run length is also a byte offset.
+        let suffix = &line[count..];
         if character == '`' && suffix.contains('`') {
             return None;
         }
@@ -47,19 +48,22 @@ impl Fence {
         if count < self.count {
             return false;
         }
-        line.chars()
-            .skip(count)
-            .all(|character| matches!(character, ' ' | '\t'))
+        line[count..].bytes().all(|b| matches!(b, b' ' | b'\t'))
     }
 }
 
 /// Cuts finished blocks exactly where the current Apple splitter does, without normalizing original text.
 pub fn split(input: &Input) -> Chunks {
-    let lines: Vec<&str> = input.text.split('\n').collect();
+    let text = input.text.as_str();
     let mut done = Vec::new();
     let mut start = 0;
+    let mut offset = 0;
     let mut fence: Option<Fence> = None;
-    for (index, line) in lines.iter().enumerate() {
+    // Only a line followed by LF can be a boundary. Keep CR and every other byte in the original slices.
+    for (end, _) in text.match_indices('\n') {
+        let line = &text[offset..end];
+        let line_start = offset;
+        offset = end + 1;
         let trimmed = trim_whitespaces(line);
         if let Some(open) = fence {
             if open.is_closed_by(trimmed) {
@@ -71,25 +75,62 @@ pub fn split(input: &Input) -> Chunks {
             fence = Some(open);
             continue;
         }
-        if !trimmed.is_empty() || index <= start || index + 1 >= lines.len() {
+        if !trimmed.is_empty() || line_start == start {
             continue;
         }
-        let next = lines[index + 1];
-        if next.is_empty() || next.starts_with([' ', '\t']) {
+        if matches!(text.as_bytes().get(offset), None | Some(b'\n' | b' ' | b'\t')) {
             continue;
         }
-        done.push(lines[start..index].join("\n"));
-        start = index + 1;
+        // Exclude the LF before the blank separator, just like joining the preceding lines.
+        done.push(text[start..line_start - 1].to_owned());
+        start = offset;
     }
     Chunks {
         done,
-        tail: lines[start..].join("\n"),
+        tail: text[start..].to_owned(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Fence;
+    use super::*;
+
+    #[test]
+    fn byte_cuts_match_line_boundaries_including_empty_and_unterminated_lines() {
+        let lines = ["", "\r", "\t", "\u{200b}", " á", "🍎", "```", "````x", "~~~", "``` `"];
+        // Independent line-based reference: no byte offsets and no slicing around delimiters.
+        for mut code in 0..lines.len().pow(5) {
+            let sample: [&str; 5] = std::array::from_fn(|_| {
+                let line = lines[code % lines.len()];
+                code /= lines.len();
+                line
+            });
+            let mut fence: Option<Fence> = None;
+            let mut start = 0;
+            let mut done = Vec::new();
+            for (i, pair) in sample.windows(2).enumerate() {
+                let line = trim_whitespaces(pair[0]);
+                if let Some(open) = fence {
+                    if open.is_closed_by(line) {
+                        fence = None;
+                    }
+                } else if let Some(open) = Fence::opening(line) {
+                    fence = Some(open);
+                } else if line.is_empty() && i > start && !pair[1].is_empty() && !pair[1].starts_with([' ', '\t']) {
+                    done.push(sample[start..i].join("\n"));
+                    start = i + 1;
+                }
+            }
+            let input = Input {
+                text: sample.join("\n"),
+            };
+            let expected = Chunks {
+                done,
+                tail: sample[start..].join("\n"),
+            };
+            assert_eq!(split(&input), expected, "{sample:?}");
+        }
+    }
 
     #[test]
     fn fence_tables_match_the_direct_apple_assertions() {

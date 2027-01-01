@@ -3,56 +3,12 @@
 package assistant
 
 import (
-	"strings"
 	"testing"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A nonempty per-candidate declaration survives into the plan; missing or empty coverage names the exact to-do.
-func TestFollowupDispatchSeparationCoverage(t *testing.T) {
-	s, f, _ := briefService(t, "Continue the original work")
-	todo, err := s.createTodo(t.Context(), "Fix the landscape crash on login", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.linkTodoAgent(t.Context(), todo.ID, "box", "original01", "login", "/code/app", "claude"); err != nil {
-		t.Fatal(err)
-	}
-	f.setSessions("box", proto.Session{SessionID: "original01", MachineID: "box", Status: proto.StatusIdle, State: proto.StateIdle, Agent: "claude"})
-	args := func(distinct []briefs.TaskDistinctFrom) map[string]any {
-		return briefTask(map[string]any{"title": "Fix the landscape crash on login", "prompt": "Reproduce the landscape login crash",
-			"owner_step": "outward", "distinct_from": distinct})
-	}
-	for _, tc := range []struct {
-		name     string
-		distinct []briefs.TaskDistinctFrom
-	}{
-		{"missing", nil},
-		{"empty", []briefs.TaskDistinctFrom{{TodoID: todo.ID, Reason: " \n "}}},
-		{"wrong candidate", []briefs.TaskDistinctFrom{{TodoID: "todo_other", Reason: "Independent validation"}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, refused := tool(t, s, "task_plan", args(tc.distinct))
-			if !refused || !strings.Contains(got, todo.ID) || !strings.Contains(got, "nonempty reason") {
-				t.Fatalf("uncovered dispatch was not named: refused=%v %s", refused, got)
-			}
-		})
-	}
-	reason := "Independent validation on a clean checkout"
-	got, refused := tool(t, s, "task_plan", args([]briefs.TaskDistinctFrom{{TodoID: todo.ID, Reason: "  " + reason + "  "}}))
-	planID := planIDRe.FindString(got)
-	if refused || planID == "" {
-		t.Fatalf("covered separate work was refused: %v %s", refused, got)
-	}
-	plan, err := s.loadPlan(t.Context(), planID)
-	if err != nil || len(plan.Tasks) != 1 || len(plan.Tasks[0].DistinctFrom) != 1 ||
-		plan.Tasks[0].DistinctFrom[0].Reason != reason {
-		t.Fatalf("trimmed separation reason was not kept on the plan: %+v %v", plan, err)
-	}
-}
 
 func TestUserCheckScopeExpansionRestartsOriginalTask(t *testing.T) {
 	s, _, todo := acceptedForUserCheck(t)

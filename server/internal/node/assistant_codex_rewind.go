@@ -61,8 +61,8 @@ func (n *Node) TrackRevertedRollout(id, newPath string) {
 
 func (n *Node) RefreshRevertedThread(id string) string {
 	if n.codexAppHistoryDir() != "" {
-		if source, ok := n.codexSource(id); ok {
-			invalidateCodexPaginated(source.home)
+		if source, ok := n.codexPool.Source(id); ok {
+			invalidateCodexPaginated(source.Home())
 			_ = n.refreshCodexAppHistory(id)
 		}
 	}

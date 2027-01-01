@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import PersonaWire
 
 /// The original hub and assistant own both the detail and its receipts, even during the Undo window.
 @MainActor final class InboxHandOffRoute {

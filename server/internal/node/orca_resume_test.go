@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/testkit"
 	"os"
@@ -41,11 +42,11 @@ func orcaCodexNode(t *testing.T, launcher string) (*Node, *orcarttest.Fake, *fak
 	if err := os.WriteFile(filepath.Join(dir, "rollout-2026-11-02T10-00-00-"+startThread+".jsonl"), append(meta, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	fixtureCodexIndex(n.codices)
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	fixtureCodexIndex(n)
+	n.codexPool.Configure(proto.CodexConfig{})
 	o.SetWorktrees(orcarttest.Worktree("wt-proj", cwd, "refs/heads/main"))
 	// The terminal the stopped Codex ran in, its shell in front again. It does not stop a resume, as it stops a message
 	// (notRunningRefusal); the node has no record of opening it, so the resume opens a new terminal (keptPane).
@@ -244,11 +245,11 @@ func TestOrcaCodexResumeRefusesWhileAWriterHoldsIt(t *testing.T) {
 	n, o, procs, _ := orcaCodexNode(t, "cx")
 	listSessions(t, n)
 	path := n.codexPath(startThread)
-	n.codices.mu.Lock()
-	n.codices.checked = func() ([]codexProcess, bool) {
-		return []codexProcess{{pid: os.Getpid(), orcaPane: "tabOld:leafOld"}}, true
-	}
-	n.codices.mu.Unlock()
+
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) {
+		return []codexdiscovery.Process{{PID: os.Getpid(), OrcaPane: "tabOld:leafOld"}}, true
+	})
+
 	// This test process holds the rollout open: "a Codex" suspended in the terminal the agent ran in.
 	h, err := os.Open(path)
 	if err != nil {

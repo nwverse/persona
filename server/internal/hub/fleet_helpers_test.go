@@ -61,16 +61,16 @@ func reportLive(t *testing.T, h *Hub, st FleetState, stats FleetStats) {
 func (h *Hub) applyDeviceStates(st devicewire.States) { h.applyDeviceStatesFrom(devicesOwner, st) }
 
 func (h *Hub) applyDeviceStatesFrom(owner string, st devicewire.States) {
-	h.applyDeviceReport(owner, h.deviceGeneration(owner), st)
+	h.reg().ApplyDeviceReport(owner, h.reg().DeviceGeneration(owner), st, h)
 }
 
 func (h *Hub) takeMachineEntries(owner string, st devicewire.States) {
-	h.takeMachineEntriesFor(owner, h.deviceGeneration(owner), st)
+	h.reg().TakeMachineEntriesFor(owner, h.reg().DeviceGeneration(owner), st)
 }
 
 func (h *Hub) devicesConnected(owner string) {
-	generation := h.deviceGeneration(owner) + 1
-	h.beginDeviceConnection(owner, generation)
+	generation := h.reg().DeviceGeneration(owner) + 1
+	h.reg().BeginDeviceConnection(owner, generation)
 	h.resetDeviceStreams(owner, generation)
 }
 

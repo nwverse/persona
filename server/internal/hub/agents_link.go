@@ -188,7 +188,7 @@ var poolSlotSettleWait = 4 * time.Minute
 // Pool reservations and legacy model notifications both wait for a terminal row.
 func (h *Hub) settledStart(machine, sid string, wait time.Duration) (proto.Session, bool) {
 	for end := time.Now().Add(wait); time.Now().Before(end); time.Sleep(startSettlePoll) {
-		if m := h.localMachine(machine); m != nil {
+		if m := h.reg().MachineByID(machine); m != nil {
 			if s, ok := m.session(sid); ok && !s.Starting {
 				return s, true
 			}
@@ -229,7 +229,7 @@ func (h *Hub) agentStartParams(ctx context.Context, owner string, m *Machine, p 
 		return "", nil, errManagerOffline
 	}
 	conn, caps := h.startPeer(owner)
-	if conn == nil || h.machineOwner(m.cfg.ID) != owner {
+	if conn == nil || h.reg().MachineOwner(m.cfg.ID) != owner {
 		return "", nil, errManagerOffline
 	}
 	req := assistantwire.AgentStartParams{MachineID: m.cfg.ID, Start: start, NameFrom: nameFrom, Lang: string(h.contextLang(ctx))}

@@ -33,6 +33,11 @@ class DebugEntryActivity : ComponentActivity() {
             DebugAgentSort.persist(this, it == "on")
             source.removeExtra("debug.sortShadow")
         }
+        source.getStringExtra("debug.syncShadow")?.let {
+            require(it == "on" || it == "off")
+            persona.android.di.ConnectionObservers.persist(this, it == "on")
+            source.removeExtra("debug.syncShadow")
+        }
         source.getStringExtra("debug.answerShadow")?.let {
             require(it == "on" || it == "off")
             DebugAnswer.persist(this, it == "on")

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Opt-in networking against the separately launched, pre-rename fixture hub. Never uses saved pairing or a live hub.
 @MainActor struct OldHubCompatibilityIntegrationTests {

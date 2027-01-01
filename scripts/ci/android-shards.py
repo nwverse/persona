@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Map literal Gradle project includes to twenty-five balanced CI lanes with disjoint, exhaustive lint and unit tests."""
+"""Map literal Gradle project includes to thirty balanced CI lanes with disjoint, exhaustive lint and unit tests."""
 import argparse
 from pathlib import Path
 import re
 import sys
 
 # Each lane is one Gradle invocation, so the upstream tasks its parts share run once per lane. The parts are
-# balanced by measured task time across twenty-five lanes to keep the critical path <=3m30s even on
+# balanced by measured task time across thirty lanes to keep the critical path <=3m30s even on
 # partial/cold PR cache misses: seven disjoint Android lint lanes (splitting heavy `:feature:chat`, `:feature:settings`,
 # `:app`, and `:spacepro` into dedicated pods while `:platform:*` and fallback modules run in `lint-platform`), split
-# APK assembly (`build-apk`) and Python/build-logic guard checks (`build-guards`), twelve disjoint unit-test lanes
-# splitting `:feature:chat` into complementary Shots/Core shards (`testDebugUnitTestShots` / `testDebugUnitTestCore`),
-# isolating `:feature:assistant`, `:feature:agents`, `:feature:settings`, `:core:hub`, the remaining `:core:*` modules,
-# `:module:*`, and `:app` Debug/Release unit tests, split empty-module-list test and lint lanes, and two parallel
-# disposable real-hub client lanes (core-only and full).
+# APK assembly (`build-apk`) and Python/build-logic guard checks (`build-guards`), sixteen disjoint unit-test lanes
+# splitting `:feature:chat`, `:feature:settings`, `:feature:assistant`, `:app` debug, and `:app` release into
+# complementary Shots/Core shards (`testDebugUnitTestShots` / `testDebugUnitTestCore` and `testReleaseUnitTestShots` /
+# `testReleaseUnitTestCore`), isolating `:feature:agents`, `:core:hub`, the remaining `:core:*` modules, and
+# `:module:*`, split empty-module-list test (Shots/Core) and lint lanes, and two parallel disposable real-hub client
+# lanes (core-only and full).
 PARTS = {
     "lint-core-module": ("lint-core", "lint-module"),
     "lint-feature-chat": ("lint-feature-chat",),
@@ -26,17 +27,22 @@ PARTS = {
     "build-guards": (),
     "test-feature-chat-shots": ("feature-chat-shots",),
     "test-feature-chat-core": ("feature-chat-core",),
-    "test-feature-settings": ("feature-settings",),
-    "test-feature-assistant": ("feature-assistant",),
+    "test-feature-settings-shots": ("feature-settings-shots",),
+    "test-feature-settings-core": ("feature-settings-core",),
+    "test-feature-assistant-shots": ("feature-assistant-shots",),
+    "test-feature-assistant-core": ("feature-assistant-core",),
     "test-feature-agents": ("feature-agents",),
     "test-feature-other": ("feature-other",),
     "test-core-hub": ("core-hub",),
     "test-core-other": ("core-other",),
     "test-modules": ("module",),
-    "test-app-debug": ("app-debug",),
-    "test-app-release": ("app-release",),
+    "test-app-debug-shots": ("app-debug-shots",),
+    "test-app-debug-core": ("app-debug-core",),
+    "test-app-release-shots": ("app-release-shots",),
+    "test-app-release-core": ("app-release-core",),
     "test-platform-spacepro": ("platform-other",),
-    "core-alone-test": (),
+    "core-alone-test-shots": (),
+    "core-alone-test-core": (),
     "core-alone-lint": (),
     "hub-edition-core-only": (),
     "hub-edition-full": (),
@@ -49,10 +55,12 @@ DEDICATED_LINT_FEATURES = {
 SHARDED_TEST_FEATURES = {
     "feature-chat-shots": (":feature:chat", ":feature:chat:testDebugUnitTestShots"),
     "feature-chat-core": (":feature:chat", ":feature:chat:testDebugUnitTestCore"),
+    "feature-settings-shots": (":feature:settings", ":feature:settings:testDebugUnitTestShots"),
+    "feature-settings-core": (":feature:settings", ":feature:settings:testDebugUnitTestCore"),
+    "feature-assistant-shots": (":feature:assistant", ":feature:assistant:testDebugUnitTestShots"),
+    "feature-assistant-core": (":feature:assistant", ":feature:assistant:testDebugUnitTestCore"),
 }
 DEDICATED_TEST_FEATURES = {
-    "feature-settings": (":feature:settings",),
-    "feature-assistant": (":feature:assistant",),
     "feature-agents": (":feature:agents",),
 }
 DEDICATED_TEST_CORES = {
@@ -225,10 +233,14 @@ def part_tasks(projects, part, *, lint_projects=None):
             for project in projects
             if test_part(project) == "core" and project not in dedicated
         ]
-    if part == "app-debug":
-        return [":app:testDebugUnitTest"] if ":app" in projects else []
-    if part == "app-release":
-        return [":app:testReleaseUnitTest"] if ":app" in projects else []
+    if part == "app-debug-shots":
+        return [":app:testDebugUnitTestShots"] if ":app" in projects else []
+    if part == "app-debug-core":
+        return [":app:testDebugUnitTestCore"] if ":app" in projects else []
+    if part == "app-release-shots":
+        return [":app:testReleaseUnitTestShots"] if ":app" in projects else []
+    if part == "app-release-core":
+        return [":app:testReleaseUnitTestCore"] if ":app" in projects else []
     if part == "platform-other":
         return [
             project + ":test"

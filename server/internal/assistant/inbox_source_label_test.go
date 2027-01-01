@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -44,7 +45,7 @@ func TestInboxPostSourceLabel(t *testing.T) {
 	} {
 		rec := httptest.NewRecorder()
 		h.Service.ServeHTTP(rec, httptest.NewRequest("GET", tc.path, nil))
-		var out inboxListResponse
+		var out listReference
 		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &out) != nil || len(out.Items) != tc.count {
 			t.Fatalf("%s: %d %s", tc.path, rec.Code, rec.Body)
 		}
@@ -62,7 +63,14 @@ func TestInboxSourceLabelIncludesStoredHistory(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	h.Service.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/inbox/done?source_label=Archive", nil))
-	var page inboxHistoryPage
+	var page struct {
+		Items []record.InboxItem `json:"items"`
+		Next  *struct {
+			Before   string `json:"before"`
+			BeforeID string `json:"before_id"`
+		} `json:"next,omitempty"`
+		Truncated bool `json:"truncated,omitempty"`
+	}
 	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &page) != nil || len(page.Items) != 1 || page.Items[0].ID != "older" {
 		t.Fatalf("filtered history: %d %s", rec.Code, rec.Body)
 	}

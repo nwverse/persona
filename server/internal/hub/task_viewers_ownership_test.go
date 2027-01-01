@@ -48,7 +48,7 @@ func TestTaskViewersFollowMachineOwnershipChanges(t *testing.T) {
 				connectClientsManager(t, h, srv, a, gotA)
 				connectClientsManager(t, h, srv, b, gotB)
 				move = func(to string) error {
-					_, err := h.moveMachine(ctx, "box", to)
+					_, err := h.reg().MoveMachine(ctx, "box", to)
 					return err
 				}
 			} else {
@@ -60,12 +60,10 @@ func TestTaskViewersFollowMachineOwnershipChanges(t *testing.T) {
 				keep(t, h, "box", a)
 				move = func(to string) error {
 					if kind == "kept move" {
-						_, err := h.moveMachine(ctx, "box", to)
+						_, err := h.reg().MoveMachine(ctx, "box", to)
 						return err
 					}
-					h.devices.moving.Lock()
-					defer h.devices.moving.Unlock()
-					return h.setKept(ctx, "box", to)
+					return h.reg().ChangeKept(ctx, "box", to)
 				}
 			}
 
@@ -142,7 +140,7 @@ func TestTaskViewerRefreshWaitsForMachineHandover(t *testing.T) {
 							return 0, err
 						}
 						if event.Event == assistantwire.EventClients {
-							got := report{manager: id, assigned: h.entryOwner("box"), viewing: event.Params.Viewing}
+							got := report{manager: id, assigned: h.reg().EntryOwner("box"), viewing: event.Params.Viewing}
 							m.mu.Lock()
 							got.cached, got.online, got.connected = m.owner, m.online, m.connected
 							m.mu.Unlock()
@@ -159,7 +157,7 @@ func TestTaskViewerRefreshWaitsForMachineHandover(t *testing.T) {
 					c.presence = busPresence{ID: id, Role: bus.RoleManager}
 					h.reported.clientsSent[id] = c
 				}
-				_ = h.devices.owners.Transfer(context.Background(), nil, "box", to, "") // moveMachineMoving commits the assignment before handing over the cached machine.
+				h.restoreOwner("box", to) // moveMachineMoving commits the assignment before handing over the cached machine.
 				done := make(chan struct{})
 				go func() {
 					h.machineHandedOver("box", to)

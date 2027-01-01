@@ -2,6 +2,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 
@@ -16,7 +17,7 @@ import (
 
 // The queue the Codex App keeps in queue_*.sqlite, and the messages of ours that left a Codex queue without running.
 
-var codexNativeQueueCache codexqueue.NativeCache
+var codexNativeQueueCache codexcache.NativeCache
 
 // codexNativeQueueItemsIn is what waits in the queue of home for each thread, its texts and our message ids, cached by the
 // DB and WAL stamps.
@@ -24,32 +25,14 @@ func codexNativeQueueItemsIn(home string, pass *listFS) (texts map[string][]stri
 	var db string
 	if pass != nil {
 		if names, err := pass.dirNames(home); err == nil {
-			db = codexqueue.PickLatestCodexQueueDB(home, names)
+			db = codexcache.PickLatestCodexQueueDB(home, names)
 		}
 	} else {
-		db = codexqueue.LatestDB(home)
+		db = codexcache.LatestDB(home)
 	}
 	return codexNativeQueueCache.ReadDB(home, db, appdb.Refresh, func(db string) string {
 		return db + ";" + fileStamp(db) + fileStamp(db+"-wal") + codexhistory.SQLiteStamp()
 	}, querySQLite)
-}
-
-// codexSessionIDFor is the session of thread in home, by its registered source first.
-func (n *Node) codexSessionIDFor(home, threadID string) string {
-	if threadID == "" || n.codices == nil {
-		return threadID
-	}
-	n.codices.mu.Lock()
-	defer n.codices.mu.Unlock()
-	for id, src := range n.codices.threads {
-		if src.thread == threadID && (home == "" || src.home == home) {
-			return id
-		}
-	}
-	if home != "" {
-		return codexSourceID(home, threadID, n.codices.config.LegacyHome)
-	}
-	return threadID
 }
 
 func (n *Node) noteCodexQueued(sessionID, home, threadID, clientID string, source int) {
@@ -106,7 +89,7 @@ func (n *Node) markCodexQueuedWithdrawn(sessionID, clientID string, commit func(
 // as withdrawn (#32509).
 var codexWithdrawLooks = []time.Duration{400 * time.Millisecond, 1200 * time.Millisecond}
 
-func (n *Node) observeCodexQueueSnapshot(sessionID, home, threadID string, clientIDs []string, source int, authoritative bool) {
+func (n *Node) Observe(sessionID, home, threadID string, clientIDs []string, source int, authoritative bool) {
 	if sessionID == "" {
 		return
 	}
@@ -143,8 +126,8 @@ func (n *Node) codexQueuedInTranscript(sessionID, clientID string) (inTranscript
 
 func (n *Node) codexStillQueued(gone codexqueue.Candidate) (inQueue, readable bool) {
 	if gone.Source() == codexqueue.SourceWire {
-		if c, t, err := n.codexOwner(gone.SessionID()); err == nil && c.wire != nil && t.id != "" {
-			_, clientIDs, _, err := codexqueue.NewThread(c.wire.Call, t.id).Snapshot(c.ctx)
+		if c, t, err := n.codexPool.Owner(gone.SessionID()); err == nil && c.Connected() && t.ID() != "" {
+			_, clientIDs, _, err := c.QueueSnapshot(t.ID())
 			return err == nil && codexqueue.ContainsClientID(clientIDs, gone.ClientMsgID()), err == nil
 		}
 	}

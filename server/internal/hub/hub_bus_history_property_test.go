@@ -328,15 +328,16 @@ func TestHubBusHistoryKeepers(t *testing.T) {
 	h := newTestHub(t)
 	h.store = &historyShareStore{memStore: newMemStore()}
 	h.cfg.Machines = nil
-	h.devices.kept = map[string]string{}
+	kept := map[string]string{}
 	r := rand.New(rand.NewPCG(5235, 10181))
 	for i := range 32 {
 		id := fmt.Sprint("machine-", i)
-		h.devices.kept[id] = []string{busAssistant, "second"}[r.IntN(2)]
+		kept[id] = []string{busAssistant, "second"}[r.IntN(2)]
 	}
+	h.restoreKeepers(kept)
 	for _, owner := range []string{busAssistant, "second"} {
-		cfg := h.devicesConfigFor(owner)
-		for id, actual := range h.devices.kept {
+		cfg := h.reg().ConfigForManager(owner)
+		for id, actual := range h.reg().KeptSnapshot() {
 			_, ok := cfg.ShareAuthorities[id]
 			if ok != (owner == actual) {
 				t.Fatalf("owner=%s machine=%s actual=%s", owner, id, actual)
@@ -396,7 +397,7 @@ func TestHubBusHistoryKeeperHandover(t *testing.T) {
 				stored[fmt.Sprintf("kept-%d", i)] = owners[rng.IntN(len(owners))]
 			}
 			h.cfg.Machines = []MachineConfig{{ID: "ordinary"}, {ID: "overlap"}}
-			_ = h.devices.owners.Transfer(context.Background(), nil, "overlap", owners[1], "")
+			h.restoreOwner("overlap", owners[1])
 			eligible := maps.Clone(configured)
 			handover := func() {
 				got := map[string]string{}
@@ -443,7 +444,7 @@ func TestHubBusHistoryKeeperHandover(t *testing.T) {
 					if err := identities.PutSetting(t.Context(), machinesKeptKey, stored); err != nil {
 						t.Fatal(err)
 					}
-					if err := h.loadMachinesKept(t.Context()); err != nil {
+					if err := h.reg().LoadKept(t.Context(), h); err != nil {
 						t.Fatal(err)
 					}
 					eligible = maps.Clone(stored)
@@ -471,12 +472,12 @@ func TestHubBusHistoryManagerReadiness(t *testing.T) {
 				lostManager, liveManager, down, up = b, a, "mb", "ma"
 			}
 			eventually(t, time.Second, "both machines online", func() bool {
-				m, n := h.machineByID(down), h.machineByID(up)
+				m, n := h.reg().MachineByID(down), h.reg().MachineByID(up)
 				return m != nil && n != nil && m.snapshot().Online && n.snapshot().Online
 			})
 			_ = lostManager.bus.ws.CloseNow()
 			eventually(t, time.Second, "own machines offline", func() bool {
-				m := h.machineByID(down)
+				m := h.reg().MachineByID(down)
 				return h.busConnOf(lost) == nil && m != nil && !m.snapshot().Online
 			})
 			if got := perManagerDevicesList(t, liveManager); len(got.Devices) != 1 || !got.Devices[0].Reachable || got.Devices[0].ID != up {

@@ -21,7 +21,7 @@ var taskWorkspaceTools = []string{
 	"workspace_directions", "workspace_profiles", "workspace_attention_prefs",
 	"workspace_hierarchy_get", "workspace_hierarchy_set", "workspace_split", "workspace_merge",
 	"workspace_write_conflicts", "workspace_merge_train",
-	"workspace_decision_groups", "workspace_decisions_batch", "workspace_reorganize", "workspace_retitle", "workspace_task_trace", "workspace_okr_get",
+	"workspace_decision_groups", "workspace_decisions_batch", "workspace_reorganize", "workspace_retitle", "workspace_task_trace", "workspace_okr_get", "workspace_okr_save", "workspace_okr_note", "workspace_metrics_save", "workspace_metrics_record",
 }
 
 func TestTaskWorkspaceToolsStayDeferred(t *testing.T) {

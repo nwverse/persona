@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 /// Settings › Claude Code › Live Replies (#1309, docs/integrations/claude-integration.md "Live replies (MessageDisplay)", the
 /// web's `LiveReplies.tsx`): whether the Claude Code sessions Persona starts on a computer send their replies while Claude

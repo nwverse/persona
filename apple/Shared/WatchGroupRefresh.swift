@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// One hub group's last successful watch fetch (docs/protocol/multi-hub.md「Watch, Siri, Mac, and demo mode」): the live sessions, pending cards and
 /// machines its own hub returned. A failed refresh keeps the group's last value, so a group's cards are never

@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Pairing uses the same picker as Settings, with an always-available way to continue without saving.

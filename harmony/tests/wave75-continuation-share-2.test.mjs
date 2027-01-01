@@ -259,6 +259,8 @@ test('3. Runtime EntryAbility.onContinue and IndexRouteHelpers enforce isolation
             export const parseLiveViewOpenRoute=()=>({kind:'none'});
             export const AgentViewCore={}; export const nativeAgentViews=(x)=>x; export const clearAgentListSortCaches=()=>{};
             export const clearNativeCoreCaches=()=>{}; export const registerNativeCoreContinuity=()=>{}; export const registerNativeCoreProjections=()=>{};
+            export const registerNativeCoreSync=()=>true;
+            export const registerNativeCoreStorage=()=>true;
             export const registerNativeScreenVideoDecoder=()=>{}; export const nativeMemoryOptimizer={};
             export const KnowledgeRecording={}; export const activeRecordingsStore={}; export const toastCenter={};
             export const NativeRecording={}; export const HttpFailure=Error; export const HubTransport={};

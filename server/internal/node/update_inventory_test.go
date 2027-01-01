@@ -50,7 +50,7 @@ func TestUpdateInventoryReadsThisNodesOwners(t *testing.T) {
 		"host fails": func(n *Node) {
 			n.hosts = host.NewRegistry(&inventoryHost{bareHost: bareHost{kind: host.Herdr}, snapshotErr: errors.New("unavailable")})
 		},
-		"no codex registry": func(n *Node) { n.codices = nil },
+		"no codex registry": func(n *Node) { n.codexPool = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			n, target := updateInventoryFixture(t)

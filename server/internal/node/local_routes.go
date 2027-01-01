@@ -18,7 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
@@ -48,8 +50,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			_, _ = r.ReadByte()
 			cancel()
 		}()
-		pid, pidErr := peerPID(c)
-		if pidErr != nil || !peerSameUser(c) {
+		pid, pidErr := localrpc.PeerPID(c)
+		if pidErr != nil || !localrpc.SameUser(c) {
 			_ = json.NewEncoder(c).Encode(readonlyreport.FailureResult(req.Kind, readonlyreport.PeerRefusalMessage))
 			return
 		}
@@ -112,7 +114,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if parent == nil {
 				return false
 			}
-			id, ok := n.assistantOf(hookPID, parent)
+			id, ok := n.assistantCallers().AssistantOf(hookPID, parent)
 			if !ok || id != session {
 				return false
 			}
@@ -122,17 +124,17 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			return p.ProvesHooks()
 		}
 		return n.handleHookWithResult(ctx, req, owns, func(id, tool string, out any) any {
-			out, postWrite = n.receipts.Attach(ctx, id, tool, out, owns, n.peer.Call)
+			out, postWrite = n.toolGate.Receipts().Attach(ctx, id, tool, out, owns, n.peer.Call)
 			return out
 		})
 	}
-	if result, handled := localrpc.RouteHook(ctx, req, live, &n.decided); handled {
+	if result, handled := localrpc.RouteHook(ctx, req, live, n.toolGate.Authorizer()); handled {
 		if result.Output != nil {
 			recoveryDelivered, _ = (*result.Output).(*compactRecoveryHookOutput)
 		}
 		resp = result
 	} else if !n.bindRequest(ctx, c, &req) {
-		resp = map[bool]any{true: map[string]any{"tools": []proto.Tool{}}, false: toolVisibilityDenied()}[req.Kind == "mcp.tools"]
+		resp = map[bool]any{true: map[string]any{"tools": []proto.Tool{}}, false: toolgate.Denied()}[req.Kind == "mcp.tools"]
 	} else {
 		switch req.Kind {
 		case nodeclient.AgyHookKind: // an Antigravity CLI hook's report of the pane's conversation (agyhooks.go)
@@ -275,13 +277,13 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = map[string]any{"tools": []proto.Tool{}, "error": "session state loading"}
 				break
 			}
-			if n.closedRuntimeWorkerCaller(c) {
+			if n.assistantCallers().ClosedRuntimeWorkerCaller(c) {
 				resp = map[string]any{"tools": []proto.Tool{}}
 				break
 			}
 			var peerLine []int
-			if pid, err := peerPID(c); err == nil {
-				peerLine = lineage(pid, parentPID)
+			if pid, err := localrpc.PeerPID(c); err == nil {
+				peerLine = toolgate.Lineage(pid, parentPID)
 			}
 			deskConn, _, isDesktop := n.detectAgyDesktopLineage(peerLine)
 			if req.MCPScope == nodeclient.MCPScopeDesktop && !isDesktop {
@@ -299,13 +301,13 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				}
 				session := ""
 				if len(peerLine) > 0 {
-					session = n.a2aAgentCallerCtx(ctx, peerLine[0], parentPID, req, "")
+					session = n.agentCallers().A2AAgentCaller(ctx, peerLine[0], parentPID, req, "")
 				}
 				callerCwd := n.mcpCallerCwd(c, session)
 				params := localext.Query(req.Input, session, false, false)
 				params.CallerCwd = callerCwd
 				params.ToolSet = assistantwire.ToolSetDesktop
-				res, err := n.discoverMCP(ctx, params)
+				res, err := n.catalog().Discover(ctx, params)
 				if err != nil {
 					resp = map[string]any{"tools": []proto.Tool{}, "error": err.Error()}
 				} else {
@@ -318,28 +320,28 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				break
 			}
 			// The assistant's only when the node says so too (clicall.go mcpSession).
-			session, assistant, rt := n.mcpSession(c, req)
+			session, assistant, rt := n.assistantCallers().MCPSession(c, req)
 			if assistant {
 				session = n.canonicalAssistantSession(session)
 			}
-			if rt != nil && assistant && (n.runtimeCallerImpersonates(c, rt, session) || (req.SessionID != "" && n.runtimeCallerImpersonates(c, rt, req.SessionID))) {
+			if rt != nil && assistant && (n.assistantCallers().RuntimeCallerImpersonates(c, rt, session) || (req.SessionID != "" && n.assistantCallers().RuntimeCallerImpersonates(c, rt, req.SessionID))) {
 				resp = map[string]any{"tools": []proto.Tool{}}
 				break
 			}
 			if session == "" && !assistant {
-				line := n.peerLineage(c)
+				line := toolgate.PeerLineage(c)
 				var inT3 bool
 				if len(line) > 0 {
-					session, inT3 = n.t3codeCodexCaller(line, parentPID, req)
+					session, inT3 = n.agentCallers().T3CodeCodexCaller(line, parentPID, req)
 				}
 				if !inT3 {
 					if req.CodexThreadID != "" {
-						session = n.taskCodexCaller(req.CodexThreadID)
+						session = n.agentCallers().TaskCodexCaller(req.CodexThreadID)
 					} else {
 						session = n.paneCaller(req.Pane) // an agent's: the hub tells a task leader's tools from any other's by it
 					}
 					if session == "" && len(line) > 0 {
-						session = n.a2aAgentCallerCtx(ctx, line[0], parentPID, req, "")
+						session = n.agentCallers().A2AAgentCaller(ctx, line[0], parentPID, req, "")
 					}
 				}
 			}
@@ -367,7 +369,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			// A supervision round's process asks for its narrower set (assistant_round.go); a manager that does not know
 			// it gives the whole list.
 			params.ToolSet = req.ToolSet
-			res, err := n.discoverMCP(ctx, params)
+			res, err := n.catalog().Discover(ctx, params)
 			if err != nil {
 				resp = map[string]any{"tools": []proto.Tool{}, "error": err.Error()}
 			} else {
@@ -403,7 +405,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		case nodeclient.ReportSubmit:
 			resp = n.submitWorkerReport(ctx, c, req)
 		case "cli.call": // personad tg: the node, not the caller, says whether it is the assistant (clicall.go)
-			resp = n.cliCall(ctx, c, req)
+			resp = n.toolCLI().Call(ctx, c, req)
 		case "mcp.call":
 			if webBundleSessionReserved(req.SessionID) {
 				resp = proto.TextResult(errWebBundleReviewSession.Error(), true)
@@ -419,18 +421,18 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				break
 			}
 			if err := n.awaitStateLoaded(ctx); err != nil {
-				resp = toolVisibilityDenied()
+				resp = toolgate.Denied()
 				break
 			}
-			if n.closedRuntimeWorkerCaller(c) {
-				resp = toolVisibilityDenied()
+			if n.assistantCallers().ClosedRuntimeWorkerCaller(c) {
+				resp = toolgate.Denied()
 				break
 			}
 			var res proto.ToolResult
 			var desktopAuth desktopCallAuth
 			var peerLine []int
-			if pid, err := peerPID(c); err == nil {
-				peerLine = lineage(pid, parentPID)
+			if pid, err := localrpc.PeerPID(c); err == nil {
+				peerLine = toolgate.Lineage(pid, parentPID)
 				desktopAuth = n.authorizeDesktopCaller(ctx, peerLine, req, req.SessionID, "mcp")
 			}
 			if req.MCPScope == nodeclient.MCPScopeAgyAgent {
@@ -462,20 +464,20 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				session = desktopAuth.sessionID
 				sid = desktopAuth.sessionID
 			} else {
-				session, assistant, rt = n.mcpSession(c, req)
+				session, assistant, rt = n.assistantCallers().MCPSession(c, req)
 				if assistant {
 					session = n.canonicalAssistantSession(session)
 				}
 				sid = n.mcpCaller(req.Name, session, req.Pane, assistant)
 				if session == "" && !assistant && req.CodexThreadID != "" && slices.Contains(callerTools, req.Name) {
-					sid = n.taskCodexCaller(req.CodexThreadID)
+					sid = n.agentCallers().TaskCodexCaller(req.CodexThreadID)
 				}
 				if !assistant && slices.Contains(callerTools, req.Name) {
-					if line := n.peerLineage(c); len(line) > 0 {
-						if t3, inT3 := n.t3codeCodexCaller(line, parentPID, req); inT3 {
+					if line := toolgate.PeerLineage(c); len(line) > 0 {
+						if t3, inT3 := n.agentCallers().T3CodeCodexCaller(line, parentPID, req); inT3 {
 							sid = t3
 						} else if sid == "" {
-							if rtSID, inRuntime := n.runtimeAgentCaller(line, req, session); inRuntime {
+							if rtSID, inRuntime := n.agentCallers().RuntimeAgentCaller(line, req, session); inRuntime {
 								sid = rtSID
 							}
 						}
@@ -485,9 +487,9 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				// A runtime's assistant conversation names its own session: a process of another conversation's worker does
 				// not get to act as this one (todo_create filed under the wrong chat). Check req.SessionID as well because
 				// mcpAssistantOf locks known runtime workers to their own attested session_id.
-				if rt != nil && assistant && !verifiedScope && (n.runtimeCallerImpersonates(c, rt, sid) || (req.SessionID != "" && n.runtimeCallerImpersonates(c, rt, req.SessionID))) {
+				if rt != nil && assistant && !verifiedScope && (n.assistantCallers().RuntimeCallerImpersonates(c, rt, sid) || (req.SessionID != "" && n.assistantCallers().RuntimeCallerImpersonates(c, rt, req.SessionID))) {
 					impersonated := sid
-					if req.SessionID != "" && n.runtimeCallerImpersonates(c, rt, req.SessionID) {
+					if req.SessionID != "" && n.assistantCallers().RuntimeCallerImpersonates(c, rt, req.SessionID) {
 						impersonated = req.SessionID
 					}
 					n.logf("mcp.call %s: the caller is another assistant conversation's process than %s: refused", req.Name, short(impersonated))
@@ -501,7 +503,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 					if claimed == "" && !assistant && req.CodexThreadID != "" {
 						claimed = sid
 					}
-					verifiedSID, verifiedAsst := n.a2aCaller(ctx, c, req, claimed)
+					verifiedSID, verifiedAsst := n.agentCallers().A2ACaller(ctx, c, req, claimed)
 					if req.Name == assistantwire.ArtifactToolName {
 						// Never escalate an assistant=false call (such as an origin:inbox worker) to assistant=true;
 						// keep assistant=false and lock sid to the verified canonical session.
@@ -514,14 +516,14 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 						sid, assistant = verifiedSID, verifiedAsst
 					}
 					if sid == "" {
-						resp = proto.TextResult(verifiedSessionRequiredMsg(req.Name), true)
+						resp = proto.TextResult(runtimeextras.VerifiedSessionRequiredMsg(req.Name), true)
 						break
 					}
 				}
 				if sid == "" && !assistant && !req.Guest && len(peerLine) > 0 {
 					// Dynamic tool names are outside callerTools. Attest the worker for read scopes
 					// without changing the session used by ordinary connector calls.
-					readScopeSession = n.a2aAgentCallerCtx(ctx, peerLine[0], parentPID, req, "")
+					readScopeSession = n.agentCallers().A2AAgentCaller(ctx, peerLine[0], parentPID, req, "")
 				}
 			}
 			viewSession := sid
@@ -533,11 +535,11 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			paneGuestAgent := !assistant && req.SessionID == "" && req.Pane != "" && sid != "" &&
 				sid == n.paneCaller(req.Pane) && slices.Contains(callerTools, req.Name)
 			if detectedGuest && ((!assistant && !paneGuestAgent) || !assistantguest.ToolAllowed(guestKind, guestTools, req.Name) || (rt != nil && (!runtimeSessionID(sid) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, sid)))) {
-				resp = toolVisibilityDenied()
+				resp = toolgate.Denied()
 				break
 			}
 			if !detectedGuest && n.guestCaller(c) || req.CodeWriteHash != "" && (!req.CodeWriteSessionAllowed(sid, assistant, guest) || req.Name == toolMailSaveAttachment || n.gateTool(req.Name) != nil) {
-				resp = toolVisibilityDenied()
+				resp = toolgate.Denied()
 				break
 			}
 			if req.Name == toolMailSaveAttachment { // writes on this machine (mailattachment.go)
@@ -546,10 +548,10 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 			// A command gate's tool runs here for one of the runtime's assistant conversations only, as on the runtime
 			// socket (runtimehost.go): through the gate (larkCheck), then the skill's script.
-			if rt != nil && !guest && req.ToolSet == "" && n.runtimeAssistantChat(rt, sid) && n.runtimeWorkerCaller(c, rt, sid) {
+			if rt != nil && !guest && req.ToolSet == "" && n.assistantCallers().RuntimeAssistantChat(rt, sid) && n.assistantCallers().RuntimeWorkerCaller(c, rt, sid) {
 				if g := n.gateTool(req.Name); g != nil {
-					if !n.localToolVisible(ctx, sid, req.Name) {
-						resp = toolVisibilityDenied()
+					if !n.catalog().Visible(ctx, sid, req.Name) {
+						resp = toolgate.Denied()
 						break
 					}
 					resp = n.assistantGateTool(ctx, g, sid, req.Args)
@@ -595,7 +597,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				res = proto.TextResult("Persona hub error: "+err.Error(), true)
 			}
 			if res.IsError && res.ErrorKind == toolschema.Outdated {
-				localext.EvictSession(&n.toolVisibility, mcpSID)
+				n.toolGate.Evict(mcpSID)
 			}
 			n.stripToolViewsForOwner(tvOwner, req.Name, &res)
 			resp = res
@@ -628,7 +630,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 }
 
 func (n *Node) localOwner(ctx context.Context, c net.Conn) bool {
-	if n.awaitStateLoaded(ctx) != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
+	if n.awaitStateLoaded(ctx) != nil || n.guestCaller(c) || n.assistantCallers().ClosedRuntimeWorkerCaller(c) {
 		return false
 	}
 	visitor, unsure := n.requestOf(c, 0)

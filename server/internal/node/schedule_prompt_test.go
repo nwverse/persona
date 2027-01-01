@@ -289,7 +289,7 @@ func TestScheduledPromptFirstUseOfDefaultDirectory(t *testing.T) {
 	}
 	var selected inputContext
 	decode(preview(custom), &selected)
-	if !selected.TaskInput || selected.Execution.Cwd != resolved(t, custom) || f.n.assistantDirectoryPrepared(custom) {
+	if !selected.TaskInput || selected.Execution.Cwd != resolved(t, custom) || f.n.preparations.Prepared(custom) {
 		t.Fatalf("custom directory lost its own environment or was prepared: %+v", selected)
 	}
 	assertMissing(cwd)
@@ -305,7 +305,7 @@ func TestScheduledPromptFirstUseOfDefaultDirectory(t *testing.T) {
 			skill = entry.ID
 		}
 	}
-	if skill == "" || !f.n.assistantDirectoryPrepared(cwd) {
+	if skill == "" || !f.n.preparations.Prepared(cwd) {
 		t.Fatalf("default preview did not prepare the directory and discover the fixture skill: %+v", first.Catalog)
 	}
 	// Reopen an existing selection after the managed directory has disappeared.

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/transcript"
+
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
@@ -231,7 +233,7 @@ func (g *localUsageGuard) headerCwd(path string) string {
 		return ""
 	}
 	defer f.Close()
-	r, closeReader, err := usagezst.OpenFile(f)
+	r, closeReader, err := transcript.OpenRollout(f)
 	if err != nil {
 		return ""
 	}
@@ -336,7 +338,7 @@ func readLocalUsageFile(ctx context.Context, g *localUsageGuard, ad UsageSource,
 		return nil, false
 	}
 	defer f.Close()
-	r, closeReader, err := usagezst.OpenFile(f)
+	r, closeReader, err := transcript.OpenRollout(f)
 	if err != nil {
 		return nil, false
 	}

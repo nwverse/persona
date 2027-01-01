@@ -45,26 +45,28 @@ func (h *Hub) hubMachinesPairLink(ctx context.Context, from, extID string, raw j
 		return wire.MachinesPairLinkResult{}, mapAddMachineRPCError(err)
 	}
 	actor := "extension:" + extID
-	h.machineAdd.Lock()
 	var add *machineAddRequest
 	var existingMachine string
-	if machineID != "" && h.knownEntry(machineID) != nil && name == "" && p.OS == "" && p.Icon == "" {
-		existingMachine = machineID
-	} else {
-		addName := name
-		if addName == "" && machineID != "" && adminMachineID.MatchString(machineID) {
-			addName = machineID
+	var id string
+	var err error
+	h.reg().WithAddOrReuse(func() {
+		if machineID != "" && h.knownEntry(machineID) != nil && name == "" && p.OS == "" && p.Icon == "" {
+			existingMachine = machineID
+		} else {
+			addName := name
+			if addName == "" && machineID != "" && adminMachineID.MatchString(machineID) {
+				addName = machineID
+			}
+			add = &machineAddRequest{
+				ID:      machineID,
+				Name:    addName,
+				OS:      p.OS,
+				Icon:    p.Icon,
+				Manager: from,
+			}
 		}
-		add = &machineAddRequest{
-			ID:      machineID,
-			Name:    addName,
-			OS:      p.OS,
-			Icon:    p.Icon,
-			Manager: from,
-		}
-	}
-	id, _, err := h.computerForScoped(ctx, existingMachine, add, true, actor, caller)
-	h.machineAdd.Unlock()
+		id, _, err = h.computerForScoped(ctx, existingMachine, add, true, actor, caller)
+	})
 	if err != nil {
 		return wire.MachinesPairLinkResult{}, mapAddMachineRPCError(err)
 	}
@@ -110,7 +112,7 @@ func (h *Hub) hubMachinesStatus(from string, raw json.RawMessage) (wire.Machines
 	if caller == "" {
 		caller = h.devicesOwner()
 	}
-	if h.knownEntry(id) != nil && h.entryOwner(id) != caller {
+	if h.knownEntry(id) != nil && h.reg().EntryOwner(id) != caller {
 		return wire.MachinesStatusResult{}, &rpc.Error{Code: codeOtherManager, Message: errOtherManager.Error()}
 	}
 	res := wire.MachinesStatusResult{
@@ -124,11 +126,11 @@ func (h *Hub) hubMachinesStatus(from string, raw json.RawMessage) (wire.Machines
 			res.Name = mc.ID
 		}
 	}
-	for _, m := range h.machineList() {
+	for _, m := range h.reg().MachineList() {
 		if m.ID != id {
 			continue
 		}
-		if h.entryOwner(m.ID) != caller {
+		if h.reg().EntryOwner(m.ID) != caller {
 			continue
 		}
 		res.Exists = true
@@ -148,8 +150,8 @@ func (h *Hub) hubMachinesStatus(from string, raw json.RawMessage) (wire.Machines
 
 // execMachines is what machines.exec (hub/extterminal) reads of this hub's computers.
 func (h *Hub) execMachines() extterminal.Machines {
-	return extterminal.NewMachines(h.entryOwnerKnown, h.machinePending, func(id string) (extterminal.Machine, bool) {
-		m := h.localMachine(id)
+	return extterminal.NewMachines(h.reg().EntryOwnerKnown, h.machinePending, func(id string) (extterminal.Machine, bool) {
+		m := h.reg().MachineByID(id)
 		if m == nil {
 			return extterminal.Machine{}, false
 		}

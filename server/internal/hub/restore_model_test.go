@@ -175,9 +175,9 @@ func (rn *sessionNode) calls() ([]string, []string) {
 
 func sessionTestHub(t *testing.T, request func(context.Context, string, json.RawMessage) (any, error)) *Hub {
 	t.Helper()
-	h := &Hub{byID: map[string]*Machine{}, logger: log.New(io.Discard, "", 0)}
+	h := withHubRoster(&Hub{logger: log.New(io.Discard, "", 0)}, map[string]*Machine{}, nil)
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "m1"})
 	m.peer = setuproutestest.SessionPeer(t, request)
-	h.byID["m1"] = m
+	h.reg().PutMachine("m1", m)
 	return h
 }
