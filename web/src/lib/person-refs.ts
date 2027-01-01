@@ -63,17 +63,8 @@ const MULTI_DOT_RE = /\..*\./;
 
 /** Hub `people_lookup` query upper bound in Unicode code points (matches `maxQueryRunes = 128`
  *  in `server/internal/extmgr/peoplelookup/service.go` and `people_lookup.schema.json`). */
-export const MAX_PEOPLE_LOOKUP_QUERY_CODE_POINTS = 128;
-
-/** Count Unicode code points (matching Go `utf8.RuneCountInString` and JSON Schema `maxLength`). */
-export function codePointLength(s: string): number {
-  let count = 0;
-  for (let i = 0; i < s.length; i++) {
-    const cp = s.codePointAt(i);
-    if (cp !== undefined && cp > 0xffff) i++;
-    count++;
-  }
-  return count;
+export function isValidPeopleLookupQuery(q: string): boolean {
+  return Boolean(q) && ![...q].slice(128).length && !/[\r\n\0]/.test(q);
 }
 
 /** Explicit persona://person/<source>/<id> or persona://person/<id> URL. */
@@ -139,10 +130,9 @@ export function parsePersonaPersonHref(href: string): { query: string; source?: 
   } catch {
     id = m[2].trim();
   }
-  if (!id || /[\r\n\0]/.test(id)) return null;
+  if (!id) return null;
   const query = source ? `persona://person/${source}/${id}` : `persona://person/${id}`;
-  if (codePointLength(query) > MAX_PEOPLE_LOOKUP_QUERY_CODE_POINTS) return null;
-  return { query, source };
+  return isValidPeopleLookupQuery(query) ? { query, source } : null;
 }
 
 /** Whether a bare inline `<code>` token is a plausible person handle candidate (strict filter to avoid code noise).

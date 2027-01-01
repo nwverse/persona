@@ -5,12 +5,7 @@
 //   - Debounces bursts across rendered messages into bounded batches (<= 30 queries) and remembers positive + short negative hits.
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { api, onCredentialChange } from "./api";
-import {
-  codePointLength,
-  MAX_PEOPLE_LOOKUP_QUERY_CODE_POINTS,
-  normalizePeopleLookupPrefixes,
-  sourcelessPersonaPersonID,
-} from "./person-refs";
+import { isValidPeopleLookupQuery, normalizePeopleLookupPrefixes, sourcelessPersonaPersonID } from "./person-refs";
 import { isResumed } from "./reconnect";
 import { getState, hubHas, onHubEvent } from "./store";
 
@@ -241,21 +236,16 @@ async function resolveBatch(queries: string[]) {
   const wireQueries: string[] = [];
   const wireSeen = new Set<string>();
   for (const q of queries) {
-    const bare = !supportsSourceless ? sourcelessPersonaPersonID(q) : null;
-    const wq = (bare ?? q).trim();
-    if (!wq || codePointLength(wq) > MAX_PEOPLE_LOOKUP_QUERY_CODE_POINTS || /[\r\n\0]/.test(wq)) {
-      continue;
-    }
+    const wq = ((!supportsSourceless && sourcelessPersonaPersonID(q)) || q).trim();
+    if (!isValidPeopleLookupQuery(wq)) continue;
     wireByOrig.set(q, wq);
     if (!wireSeen.has(wq)) {
       wireSeen.add(wq);
       wireQueries.push(wq);
     }
   }
-  let matched: Map<string, ResolvedPerson> | undefined;
-  if (wireQueries.length === 0) {
-    matched = new Map();
-  } else {
+  let matched: Map<string, ResolvedPerson> | undefined = wireQueries.length ? undefined : new Map();
+  if (wireQueries.length) {
     try {
       const res = await api<{ matches?: ResolvedPerson[] }>("/people-lookup/resolve", {
         method: "POST",
