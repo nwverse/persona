@@ -37,7 +37,61 @@ private nonisolated struct PermissionAnyKey: CodingKey {
     init?(intValue: Int) { nil }
 }
 
-private nonisolated func permissionEncodeUnknown(_ unknown: [String: JSONValue], known: Set<String>,
+/// A lossless JSON value for members retained from a newer server. Unlike `JSONValue`, numbers keep
+/// their exact representation: 64-bit integers above 2^53 are not rounded through `Double`.
+public nonisolated enum PermissionUnknownJSON: Codable, Hashable, Sendable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case uint(UInt64)
+    case decimal(Decimal)
+    case double(Double)
+    case string(String)
+    case array([PermissionUnknownJSON])
+    case object([String: PermissionUnknownJSON])
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() {
+            self = .null
+        } else if let value = try? c.decode(Bool.self) {
+            self = .bool(value)
+        } else if let value = try? c.decode(Int64.self) {
+            self = .int(value)
+        } else if let value = try? c.decode(UInt64.self) {
+            self = .uint(value)
+        } else if let value = try? c.decode(Decimal.self) {
+            self = .decimal(value)
+        } else if let value = try? c.decode(Double.self) {
+            self = .double(value)
+        } else if let value = try? c.decode(String.self) {
+            self = .string(value)
+        } else if let value = try? c.decode([PermissionUnknownJSON].self) {
+            self = .array(value)
+        } else if let value = try? c.decode([String: PermissionUnknownJSON].self) {
+            self = .object(value)
+        } else {
+            throw DecodingError.dataCorruptedError(in: c, debugDescription: "Unsupported JSON value")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .null: try c.encodeNil()
+        case .bool(let value): try c.encode(value)
+        case .int(let value): try c.encode(value)
+        case .uint(let value): try c.encode(value)
+        case .decimal(let value): try c.encode(value)
+        case .double(let value): try c.encode(value)
+        case .string(let value): try c.encode(value)
+        case .array(let value): try c.encode(value)
+        case .object(let value): try c.encode(value)
+        }
+    }
+}
+
+private nonisolated func permissionEncodeUnknown(_ unknown: [String: PermissionUnknownJSON], known: Set<String>,
                                                 into container: inout KeyedEncodingContainer<PermissionAnyKey>) throws {
     for key in unknown.keys.sorted() where !known.contains(key) {
         if let value = unknown[key] {
@@ -143,10 +197,10 @@ public nonisolated struct PermissionAutomationRule: Codable, Hashable, Sendable 
     public var allowedActions: [String]?
     public var targetAllowlist: [String]?
     /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
-    public var unknownFields: [String: JSONValue]
+    public var unknownFields: [String: PermissionUnknownJSON]
 
     public init(id: String, source: String, allowedActions: [String]? = nil, targetAllowlist: [String]? = nil,
-                unknownFields: [String: JSONValue] = [:]) {
+                unknownFields: [String: PermissionUnknownJSON] = [:]) {
         self.id = id
         self.source = source
         self.allowedActions = allowedActions
@@ -162,9 +216,9 @@ public nonisolated struct PermissionAutomationRule: Codable, Hashable, Sendable 
         source = try c.decode(String.self, forKey: PermissionAnyKey("source"))
         allowedActions = try c.decodeIfPresent([String].self, forKey: PermissionAnyKey("allowed_actions"))
         targetAllowlist = try c.decodeIfPresent([String].self, forKey: PermissionAnyKey("target_allowlist"))
-        var unknown: [String: JSONValue] = [:]
+        var unknown: [String: PermissionUnknownJSON] = [:]
         for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
-            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+            unknown[key.stringValue] = try c.decode(PermissionUnknownJSON.self, forKey: key)
         }
         unknownFields = unknown
     }
@@ -186,11 +240,11 @@ public nonisolated struct PermissionTriggerPolicy: Codable, Hashable, Sendable {
     public var automationRules: [PermissionAutomationRule]?
     public var externalAllowedActions: [String]?
     /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
-    public var unknownFields: [String: JSONValue]
+    public var unknownFields: [String: PermissionUnknownJSON]
 
     public init(automationTier: PermissionAutomationTier, externalTier: PermissionExternalTier,
                 automationRules: [PermissionAutomationRule]? = nil, externalAllowedActions: [String]? = nil,
-                unknownFields: [String: JSONValue] = [:]) {
+                unknownFields: [String: PermissionUnknownJSON] = [:]) {
         self.automationTier = automationTier
         self.externalTier = externalTier
         self.automationRules = automationRules
@@ -206,9 +260,9 @@ public nonisolated struct PermissionTriggerPolicy: Codable, Hashable, Sendable {
         externalTier = try c.decode(PermissionExternalTier.self, forKey: PermissionAnyKey("external_tier"))
         automationRules = try c.decodeIfPresent([PermissionAutomationRule].self, forKey: PermissionAnyKey("automation_rules"))
         externalAllowedActions = try c.decodeIfPresent([String].self, forKey: PermissionAnyKey("external_allowed_actions"))
-        var unknown: [String: JSONValue] = [:]
+        var unknown: [String: PermissionUnknownJSON] = [:]
         for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
-            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+            unknown[key.stringValue] = try c.decode(PermissionUnknownJSON.self, forKey: key)
         }
         unknownFields = unknown
     }
@@ -229,10 +283,10 @@ public nonisolated struct PermissionWorkspacePolicy: Codable, Hashable, Sendable
     public var tier: PermissionWorkspaceTier
     public var confirmHighRiskChanges: Bool
     /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
-    public var unknownFields: [String: JSONValue]
+    public var unknownFields: [String: PermissionUnknownJSON]
 
     public init(tier: PermissionWorkspaceTier, confirmHighRiskChanges: Bool,
-                unknownFields: [String: JSONValue] = [:]) {
+                unknownFields: [String: PermissionUnknownJSON] = [:]) {
         self.tier = tier
         self.confirmHighRiskChanges = confirmHighRiskChanges
         self.unknownFields = unknownFields
@@ -244,9 +298,9 @@ public nonisolated struct PermissionWorkspacePolicy: Codable, Hashable, Sendable
         let c = try decoder.container(keyedBy: PermissionAnyKey.self)
         tier = try c.decode(PermissionWorkspaceTier.self, forKey: PermissionAnyKey("tier"))
         confirmHighRiskChanges = try c.decode(Bool.self, forKey: PermissionAnyKey("confirm_high_risk_changes"))
-        var unknown: [String: JSONValue] = [:]
+        var unknown: [String: PermissionUnknownJSON] = [:]
         for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
-            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+            unknown[key.stringValue] = try c.decode(PermissionUnknownJSON.self, forKey: key)
         }
         unknownFields = unknown
     }
@@ -267,11 +321,11 @@ public nonisolated struct PermissionScopeLimits: Codable, Hashable, Sendable {
     public var allowedChannels: [String]?
     public var allowedRecipients: [String]?
     /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
-    public var unknownFields: [String: JSONValue]
+    public var unknownFields: [String: PermissionUnknownJSON]
 
     public init(perTransactionCapCents: Int64? = nil, dailyCapCents: Int64? = nil,
                 allowedMerchants: [String]? = nil, allowedChannels: [String]? = nil,
-                allowedRecipients: [String]? = nil, unknownFields: [String: JSONValue] = [:]) {
+                allowedRecipients: [String]? = nil, unknownFields: [String: PermissionUnknownJSON] = [:]) {
         self.perTransactionCapCents = perTransactionCapCents
         self.dailyCapCents = dailyCapCents
         self.allowedMerchants = allowedMerchants
@@ -291,9 +345,9 @@ public nonisolated struct PermissionScopeLimits: Codable, Hashable, Sendable {
         allowedMerchants = try c.decodeIfPresent([String].self, forKey: PermissionAnyKey("allowed_merchants"))
         allowedChannels = try c.decodeIfPresent([String].self, forKey: PermissionAnyKey("allowed_channels"))
         allowedRecipients = try c.decodeIfPresent([String].self, forKey: PermissionAnyKey("allowed_recipients"))
-        var unknown: [String: JSONValue] = [:]
+        var unknown: [String: PermissionUnknownJSON] = [:]
         for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
-            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+            unknown[key.stringValue] = try c.decode(PermissionUnknownJSON.self, forKey: key)
         }
         unknownFields = unknown
     }
@@ -319,10 +373,10 @@ public nonisolated struct PermissionPersonalDomainPolicy: Codable, Hashable, Sen
     public var tier: PermissionPersonalTier
     public var scope: PermissionScopeLimits
     /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
-    public var unknownFields: [String: JSONValue]
+    public var unknownFields: [String: PermissionUnknownJSON]
 
     public init(tier: PermissionPersonalTier, scope: PermissionScopeLimits = PermissionScopeLimits(),
-                unknownFields: [String: JSONValue] = [:]) {
+                unknownFields: [String: PermissionUnknownJSON] = [:]) {
         self.tier = tier
         self.scope = scope
         self.unknownFields = unknownFields
@@ -334,9 +388,9 @@ public nonisolated struct PermissionPersonalDomainPolicy: Codable, Hashable, Sen
         let c = try decoder.container(keyedBy: PermissionAnyKey.self)
         tier = try c.decode(PermissionPersonalTier.self, forKey: PermissionAnyKey("tier"))
         scope = try c.decodeIfPresent(PermissionScopeLimits.self, forKey: PermissionAnyKey("scope")) ?? PermissionScopeLimits()
-        var unknown: [String: JSONValue] = [:]
+        var unknown: [String: PermissionUnknownJSON] = [:]
         for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
-            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+            unknown[key.stringValue] = try c.decode(PermissionUnknownJSON.self, forKey: key)
         }
         unknownFields = unknown
     }
@@ -355,10 +409,10 @@ public nonisolated struct PermissionPersonalPolicies: Codable, Hashable, Sendabl
     public var healthPrivacy: PermissionPersonalDomainPolicy
     public var speakingAsOwner: PermissionPersonalDomainPolicy
     /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
-    public var unknownFields: [String: JSONValue]
+    public var unknownFields: [String: PermissionUnknownJSON]
 
     public init(moneySpending: PermissionPersonalDomainPolicy, healthPrivacy: PermissionPersonalDomainPolicy,
-                speakingAsOwner: PermissionPersonalDomainPolicy, unknownFields: [String: JSONValue] = [:]) {
+                speakingAsOwner: PermissionPersonalDomainPolicy, unknownFields: [String: PermissionUnknownJSON] = [:]) {
         self.moneySpending = moneySpending
         self.healthPrivacy = healthPrivacy
         self.speakingAsOwner = speakingAsOwner
@@ -372,9 +426,9 @@ public nonisolated struct PermissionPersonalPolicies: Codable, Hashable, Sendabl
         moneySpending = try c.decode(PermissionPersonalDomainPolicy.self, forKey: PermissionAnyKey("money_spending"))
         healthPrivacy = try c.decode(PermissionPersonalDomainPolicy.self, forKey: PermissionAnyKey("health_privacy"))
         speakingAsOwner = try c.decode(PermissionPersonalDomainPolicy.self, forKey: PermissionAnyKey("speaking_as_owner"))
-        var unknown: [String: JSONValue] = [:]
+        var unknown: [String: PermissionUnknownJSON] = [:]
         for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
-            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+            unknown[key.stringValue] = try c.decode(PermissionUnknownJSON.self, forKey: key)
         }
         unknownFields = unknown
     }
@@ -393,10 +447,10 @@ public nonisolated struct PermissionCredentialDomainPolicy: Codable, Hashable, S
     public var tier: PermissionCredentialTier
     public var allowedVaultTargets: [String]?
     /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
-    public var unknownFields: [String: JSONValue]
+    public var unknownFields: [String: PermissionUnknownJSON]
 
     public init(tier: PermissionCredentialTier, allowedVaultTargets: [String]? = nil,
-                unknownFields: [String: JSONValue] = [:]) {
+                unknownFields: [String: PermissionUnknownJSON] = [:]) {
         self.tier = tier
         self.allowedVaultTargets = allowedVaultTargets
         self.unknownFields = unknownFields
@@ -408,9 +462,9 @@ public nonisolated struct PermissionCredentialDomainPolicy: Codable, Hashable, S
         let c = try decoder.container(keyedBy: PermissionAnyKey.self)
         tier = try c.decode(PermissionCredentialTier.self, forKey: PermissionAnyKey("tier"))
         allowedVaultTargets = try c.decodeIfPresent([String].self, forKey: PermissionAnyKey("allowed_vault_targets"))
-        var unknown: [String: JSONValue] = [:]
+        var unknown: [String: PermissionUnknownJSON] = [:]
         for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
-            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+            unknown[key.stringValue] = try c.decode(PermissionUnknownJSON.self, forKey: key)
         }
         unknownFields = unknown
     }
@@ -430,11 +484,11 @@ public nonisolated struct PermissionCredentialPolicies: Codable, Hashable, Senda
     public var devicePhysicalLock: PermissionCredentialDomainPolicy
     public var policySettingsMutation: PermissionCredentialDomainPolicy
     /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
-    public var unknownFields: [String: JSONValue]
+    public var unknownFields: [String: PermissionUnknownJSON]
 
     public init(passwordsLogin: PermissionCredentialDomainPolicy, secondFactor: PermissionCredentialDomainPolicy,
                 devicePhysicalLock: PermissionCredentialDomainPolicy, policySettingsMutation: PermissionCredentialDomainPolicy,
-                unknownFields: [String: JSONValue] = [:]) {
+                unknownFields: [String: PermissionUnknownJSON] = [:]) {
         self.passwordsLogin = passwordsLogin
         self.secondFactor = secondFactor
         self.devicePhysicalLock = devicePhysicalLock
@@ -452,9 +506,9 @@ public nonisolated struct PermissionCredentialPolicies: Codable, Hashable, Senda
         secondFactor = try c.decode(PermissionCredentialDomainPolicy.self, forKey: PermissionAnyKey("second_factor"))
         devicePhysicalLock = try c.decode(PermissionCredentialDomainPolicy.self, forKey: PermissionAnyKey("device_physical_lock"))
         policySettingsMutation = try c.decode(PermissionCredentialDomainPolicy.self, forKey: PermissionAnyKey("policy_settings_mutation"))
-        var unknown: [String: JSONValue] = [:]
+        var unknown: [String: PermissionUnknownJSON] = [:]
         for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
-            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+            unknown[key.stringValue] = try c.decode(PermissionUnknownJSON.self, forKey: key)
         }
         unknownFields = unknown
     }
@@ -476,11 +530,11 @@ public nonisolated struct PermissionPolicy: Codable, Hashable, Sendable {
     public var personal: PermissionPersonalPolicies
     public var credentials: PermissionCredentialPolicies
     /// Members added by a newer server (for example a new block), kept verbatim and re-encoded on writes.
-    public var unknownFields: [String: JSONValue]
+    public var unknownFields: [String: PermissionUnknownJSON]
 
     public init(trigger: PermissionTriggerPolicy, workspace: PermissionWorkspacePolicy,
                 personal: PermissionPersonalPolicies, credentials: PermissionCredentialPolicies,
-                unknownFields: [String: JSONValue] = [:]) {
+                unknownFields: [String: PermissionUnknownJSON] = [:]) {
         self.trigger = trigger
         self.workspace = workspace
         self.personal = personal
@@ -496,9 +550,9 @@ public nonisolated struct PermissionPolicy: Codable, Hashable, Sendable {
         workspace = try c.decode(PermissionWorkspacePolicy.self, forKey: PermissionAnyKey("workspace"))
         personal = try c.decode(PermissionPersonalPolicies.self, forKey: PermissionAnyKey("personal"))
         credentials = try c.decode(PermissionCredentialPolicies.self, forKey: PermissionAnyKey("credentials"))
-        var unknown: [String: JSONValue] = [:]
+        var unknown: [String: PermissionUnknownJSON] = [:]
         for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
-            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+            unknown[key.stringValue] = try c.decode(PermissionUnknownJSON.self, forKey: key)
         }
         unknownFields = unknown
     }
@@ -576,9 +630,9 @@ public nonisolated struct PermissionPolicyProjection: Codable, Hashable, Sendabl
         let workspace = try c.decode(PermissionWorkspacePolicy.self, forKey: PermissionAnyKey("workspace"))
         let personal = try c.decode(PermissionPersonalPolicies.self, forKey: PermissionAnyKey("personal"))
         let credentials = try c.decode(PermissionCredentialPolicies.self, forKey: PermissionAnyKey("credentials"))
-        var unknown: [String: JSONValue] = [:]
+        var unknown: [String: PermissionUnknownJSON] = [:]
         for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
-            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+            unknown[key.stringValue] = try c.decode(PermissionUnknownJSON.self, forKey: key)
         }
         policy = PermissionPolicy(trigger: trigger, workspace: workspace, personal: personal,
                                   credentials: credentials, unknownFields: unknown)

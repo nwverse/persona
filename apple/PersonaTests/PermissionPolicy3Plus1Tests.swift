@@ -525,6 +525,51 @@ final class PermissionPolicy3Plus1Tests: XCTestCase {
         XCTAssertTrue(SettingsV2Registry.modifiedCategories(state: legacyAutonomous).contains(.automation))
     }
 
+    func testCleanLegacyMigrationOffersConfirmationWithoutMarkingModified() async throws {
+        let strict = PermissionPolicy.preset(.strictControl)!
+        let cleanLegacy = PermissionMigrationView(source: .legacyMigration, legacyMixed: false, reconciliationRequired: false)
+        let explicit = PermissionMigrationView(source: .explicitPolicy, legacyMixed: false, reconciliationRequired: false)
+        let legacyFields: [String: Any] = ["default_permission_mode": "default", "orchestration_policy": "guided"]
+        var storedMigration = cleanLegacy
+        var putBodies: [[String: Any]] = []
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant") { _ in
+            try self.assistantJSON(policy: strict, preset: .custom, migration: storedMigration, extra: legacyFields)
+        }
+        hub.on("GET", "/api/v1/model-config") { _ in
+            try JSONSerialization.data(withJSONObject: ["purposes": [], "providers": []])
+        }
+        hub.on("PUT", "/api/v1/assistant") { req in
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: req.body ?? Data()) as? [String: Any])
+            putBodies.append(body)
+            storedMigration = explicit
+            return try self.assistantJSON(policy: strict, preset: .custom, migration: explicit, extra: legacyFields)
+        }
+        let model = makeModel(hub, Recorder())
+        await model.load()
+
+        XCTAssertEqual(PermissionPolicyCopy.migrationNotice(cleanLegacy), .reconciliationRequired)
+        XCTAssertEqual(model.policyMigrationNotice, .reconciliationRequired)
+        XCTAssertTrue(model.policyReconciliationPending)
+        XCTAssertFalse(model.hasUnsavedPolicyChanges)
+        XCTAssertTrue(model.policySaveEnabled, "a clean legacy migration can be confirmed without an unrelated edit")
+
+        // The untouched legacy profile is still not marked Modified in Settings v2.
+        let state = try JSON.decoder.decode(APIClient.AssistantState.self,
+            from: try assistantJSON(policy: strict, preset: .custom, migration: cleanLegacy, extra: legacyFields))
+        XCTAssertFalse(SettingsV2Registry.modifiedCategories(state: state).contains(.automation))
+
+        let saved = await model.savePolicyDraft()
+        XCTAssertTrue(saved)
+        let body = try XCTUnwrap(putBodies.last)
+        let written = try XCTUnwrap(body["permission_policy"] as? [String: Any])
+        XCTAssertEqual(Set(written.keys), ["trigger", "workspace", "personal", "credentials"])
+        XCTAssertNil(written["preset"])
+        XCTAssertFalse(model.policyReconciliationPending)
+        XCTAssertEqual(model.policyMigrationNotice, .none)
+        XCTAssertFalse(model.policySaveEnabled)
+    }
+
     func testEditsMadeDuringInFlightRefreshArePreserved() async throws {
         let developer = PermissionPolicy.preset(.developerVelocity)!
         let data = try assistantJSON(policy: developer, preset: .developerVelocity)

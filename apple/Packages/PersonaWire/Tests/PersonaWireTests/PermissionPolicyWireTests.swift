@@ -228,6 +228,85 @@ final class PermissionPolicyWireTests: XCTestCase {
         XCTAssertEqual(projectionAgain, projection)
     }
 
+    func testUnknownPolicyNumbersRoundTripLosslesslyOnFullDocumentWrite() throws {
+        let json = #"""
+        {
+          "preset": "developer_velocity",
+          "future_numbers": {
+            "big": 9007199254740993,
+            "int64_max": 9223372036854775807,
+            "uint64_max": 18446744073709551615,
+            "flag_true": true,
+            "flag_false": false,
+            "count": 1,
+            "ratio": 1.5,
+            "pi": 3.141592653589793,
+            "nested": {
+              "big": 9007199254740993,
+              "list": [9007199254740993, 9223372036854775807, false, 0, 2.5, {"k": "v"}]
+            }
+          },
+          "trigger": {
+            "automation_tier": "rule_allowlist",
+            "external_tier": "read_only_draft",
+            "automation_rules": [{"id": "alerts", "source": "schedule", "future_number": 9007199254740993}]
+          },
+          "workspace": {"tier": "full_access", "confirm_high_risk_changes": true, "future_big": 9223372036854775807},
+          "personal": {
+            "money_spending": {"tier": "ask_every_time", "scope": {"future_big": 9007199254740993}},
+            "health_privacy": {"tier": "ask_every_time", "scope": {}},
+            "speaking_as_owner": {"tier": "ask_every_time", "scope": {}}
+          },
+          "credentials": {
+            "passwords_login": {"tier": "owner_isolated_only", "future_big": 9007199254740993},
+            "second_factor": {"tier": "owner_isolated_only"},
+            "device_physical_lock": {"tier": "owner_isolated_only"},
+            "policy_settings_mutation": {"tier": "owner_isolated_only"}
+          }
+        }
+        """#
+        let projection = try JSONDecoder().decode(PermissionPolicyProjection.self, from: Data(json.utf8))
+        var policy = projection.policy
+        let numbers = try XCTUnwrap(policy.unknownFields["future_numbers"])
+        guard case .object(let object) = numbers else { return XCTFail("expected future_numbers object") }
+        XCTAssertEqual(object["big"], .int(9_007_199_254_740_993))
+        XCTAssertEqual(object["int64_max"], .int(Int64.max))
+        XCTAssertEqual(object["uint64_max"], .uint(UInt64.max))
+        XCTAssertEqual(object["flag_true"], .bool(true))
+        XCTAssertEqual(object["flag_false"], .bool(false))
+        XCTAssertEqual(object["count"], .int(1))
+        XCTAssertEqual(object["ratio"], .decimal(Decimal(string: "1.5")!))
+        XCTAssertEqual(object["pi"], .decimal(Decimal(string: "3.141592653589793")!))
+        guard case .object(let nested) = object["nested"] else { return XCTFail("expected nested object") }
+        XCTAssertEqual(nested["big"], .int(9_007_199_254_740_993))
+        guard case .array(let list) = nested["list"] else { return XCTFail("expected nested array") }
+        XCTAssertEqual(list, [
+            .int(9_007_199_254_740_993), .int(Int64.max), .bool(false), .int(0),
+            .decimal(Decimal(string: "2.5")!), .object(["k": .string("v")]),
+        ])
+        XCTAssertEqual(policy.workspace.unknownFields["future_big"], .int(Int64.max))
+        XCTAssertEqual(policy.personal.moneySpending.scope.unknownFields["future_big"], .int(9_007_199_254_740_993))
+        XCTAssertEqual(policy.credentials.passwordsLogin.unknownFields["future_big"], .int(9_007_199_254_740_993))
+        XCTAssertEqual(policy.trigger.automationRules?.first?.unknownFields["future_number"], .int(9_007_199_254_740_993))
+
+        // Edit an unrelated tier and encode the full document: large integers and floats stay exact.
+        policy.workspace.tier = .autoEdit
+        let encoded = try JSONEncoder().encode(PermissionPolicyWrite.policy(policy))
+        let text = try XCTUnwrap(String(data: encoded, encoding: .utf8))
+        XCTAssertTrue(text.contains("9007199254740993"))
+        XCTAssertTrue(text.contains("9223372036854775807"))
+        XCTAssertTrue(text.contains("18446744073709551615"))
+        XCTAssertFalse(text.contains("9007199254740992"), "2^53 + 1 must not be rounded through Double")
+        XCTAssertTrue(text.contains("\"flag_true\":true"))
+        XCTAssertTrue(text.contains("\"flag_false\":false"))
+        XCTAssertTrue(text.contains("\"count\":1"))
+        XCTAssertTrue(text.contains("\"pi\":3.141592653589793"))
+
+        let decodedAgain = try JSONDecoder().decode(PermissionPolicy.self, from: encoded)
+        XCTAssertEqual(decodedAgain, policy)
+        XCTAssertEqual(decodedAgain.unknownFields, policy.unknownFields)
+    }
+
     func testUnknownTokensAndUnknownPresetSurviveDecoding() throws {
         let json = #"""
         {

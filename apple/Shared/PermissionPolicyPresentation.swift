@@ -367,6 +367,9 @@ nonisolated enum PermissionPolicyCopy {
         if migration.source == .invalidStoredPolicy { return .invalidStoredPolicy }
         if migration.legacyMixed || migration.source == .legacyMixed { return .legacyMixed }
         if migration.reconciliationRequired { return .reconciliationRequired }
+        // A clean legacy projection is still not an explicitly stored policy: ask the owner to review
+        // and save once so the migration completes without needing an unrelated edit.
+        if migration.source == .legacyMigration { return .reconciliationRequired }
         return .none
     }
 
