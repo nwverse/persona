@@ -277,6 +277,11 @@ fn page_keys_are_canonical_everywhere_and_opaque_values_survive() {
             assert_eq!(project(navigation::project_json, &input)["visible_keys"], json!([]));
         }
     }
+    // A group and an open field may contain literal marker keys and numbers that are not doubles.
+    let raw = r#"{"pages":{"groups":[{"id":"u:1","title":"Mine","opaque":{"$serde_json::private::RawValue":"not JSON"}}],"future":18446744073709551617}}"#;
+    let output = navigation::project_json(raw).unwrap();
+    assert!(output.contains(r#""opaque":{"$serde_json::private::RawValue":"not JSON"}"#));
+    assert!(output.contains(r#""future":18446744073709551617"#));
     assert_eq!(navigation::canonical_page_key("extension:bad"), None);
     assert_eq!(navigation::canonical_page_key(" \n"), None);
     for raw in [
@@ -529,6 +534,9 @@ fn rejects_positional_ambiguous_and_answer_bearing_requests() {
                 r#"{"pages":{},"pages":{}}"#,
                 r#"{"catalog":[],"record":{"sidebar_enabled":[false]}}"#,
                 r#"{"pages":{"assign":{"kb":1}}}"#,
+                r#"{"pages":{"groups":[["bad","title"]]}}"#,
+                r#"{"catalog":[{"k":"home","group":["bad"]}],"record":{}}"#,
+                r#"{"catalog":[],"record":{"pages":[]}}"#,
             ],
         ),
         (

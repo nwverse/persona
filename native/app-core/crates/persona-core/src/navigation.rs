@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::projection_input::{Record, web_whitespace};
 
@@ -91,13 +91,10 @@ fn assignments<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<PageKey, Grou
     d.deserialize_map(Assignments)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct Group {
     id: GroupId,
-    #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
-    #[serde(flatten)]
-    extra: BTreeMap<String, Value>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -108,19 +105,18 @@ struct Pages {
     hidden: Keys,
     #[serde(skip_serializing_if = "Option::is_none")]
     more: Option<bool>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    groups: Vec<Group>,
+    // Group IDs are not page IDs. Normalize only page references and pass whole groups through.
+    #[serde(skip_serializing)]
+    groups: Vec<Record<Group>>,
     #[serde(deserialize_with = "assignments", skip_serializing_if = "BTreeMap::is_empty")]
     assign: BTreeMap<PageKey, GroupId>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     removed: Vec<GroupId>,
-    #[serde(flatten)]
-    extra: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
 struct Preferences {
-    pages: Option<Pages>,
+    pages: Option<Record<Pages>>,
     #[serde(default)]
     sidebar_enabled: Keys,
     #[serde(default)]
@@ -130,7 +126,7 @@ struct Preferences {
 #[derive(Deserialize)]
 struct Page {
     k: PageKey,
-    group: Option<Group>,
+    group: Option<Record<Group>>,
     #[serde(default)]
     top: bool,
 }
@@ -231,7 +227,7 @@ fn sections<'a>(catalog: &[&Page], prefs: &Pages) -> (Vec<Section<'a>>, HashMap<
 pub fn arrange_sidebar(input: &Input) -> Projection<'_> {
     let record = &input.0.record;
     let empty = Pages::default();
-    let prefs = record.pages.as_ref().unwrap_or(&empty);
+    let prefs = record.pages.as_deref().unwrap_or(&empty);
     let mut seen = HashSet::new();
     let catalog: Vec<&Page> = input
         .0
@@ -285,19 +281,38 @@ pub fn arrange_sidebar(input: &Input) -> Projection<'_> {
     }
 }
 
+// Decode the object once for the typed arrangement. On normalization only, retain groups
+// and unknown fields as raw JSON: a Value round trip can round numbers and reinterpret keys.
 #[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum Request {
-    Arrange(Input),
-    Normalize { pages: Pages },
+#[serde(deny_unknown_fields)]
+struct Normalize<'a> {
+    #[serde(borrow)]
+    pages: &'a RawValue,
+}
+
+#[derive(Serialize)]
+struct Normalized<'a> {
+    #[serde(flatten)]
+    pages: &'a Pages,
+    #[serde(flatten)]
+    extra: BTreeMap<String, &'a RawValue>,
 }
 
 /// Normalize pages separately: preferences of a hidden or unavailable page survive a read.
 pub fn project_json(json: &str) -> Result<String, &'static str> {
-    let request: Record<Request> = serde_json::from_str(json).map_err(|_| "navigation: invalid input")?;
-    match &*request {
-        Request::Arrange(input) => serde_json::to_string(&arrange_sidebar(input)),
-        Request::Normalize { pages } => serde_json::to_string(pages),
+    const INVALID: &str = "navigation: invalid input";
+    if let Ok(input) = serde_json::from_str::<Input>(json) {
+        return serde_json::to_string(&arrange_sidebar(&input)).map_err(|_| "navigation: invalid result");
     }
-    .map_err(|_| "navigation: invalid result")
+    let input: Record<Normalize> = serde_json::from_str(json).map_err(|_| INVALID)?;
+    let raw = input.pages.get();
+    let pages: Record<Pages> = serde_json::from_str(raw).map_err(|_| INVALID)?;
+    let mut extra: BTreeMap<String, &RawValue> = serde_json::from_str(raw).map_err(|_| INVALID)?;
+    for field in ["order", "shown", "hidden", "more", "assign", "removed"] {
+        extra.remove(field);
+    }
+    if pages.groups.is_empty() {
+        extra.remove("groups");
+    }
+    serde_json::to_string(&Normalized { pages: &pages, extra }).map_err(|_| "navigation: invalid result")
 }

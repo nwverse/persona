@@ -2655,8 +2655,14 @@ static void check_navigation(const char *fixtures, const JValue *manifest) {
         !legacy || legacy->kind != J_OBJECT || jcount(legacy) != 4) {
         fail(domain, "aliases", "expected both saved spellings and all alias fields");
     } else {
-        JValue *request = jnew(J_OBJECT), *pages = jclone(web);
-        jset(request, "pages", pages);
+        JValue *request = jnew(J_OBJECT);
+        if (!jset(request, "pages", jclone(web))) {
+            fail(domain, "aliases", "cannot build request");
+            jfree(request);
+            jfree(doc);
+            return;
+        }
+        JValue *pages = jget(request, "pages");
         expect_projection(persona_core_project_navigation, domain, "web", request, web);
         for (size_t i = 0; i < jcount(legacy); ++i) {
             JMember field = legacy->u.object.members[i];
@@ -2686,6 +2692,15 @@ static void check_usage_windows(const char *fixtures, const JValue *manifest) {
         jset(expected, "visible", jclone(jget(doc, "visible")));
         jset(expected, "rows", jclone(rows));
         expect_projection(persona_core_project_usage_windows, domain, "filter", request, expected);
+        JValue *wrong = jclone(expected);
+        if (!wrong || !jset(wrong, "visible", jnew(J_ARRAY))) {
+            fail(domain, "filter", "cannot build negative control");
+        } else {
+            JValue *actual = project_case(persona_core_project_usage_windows, request);
+            if (!actual || jequal(actual, wrong)) fail(domain, "filter", "wrong visibility not detected");
+            jfree(actual);
+        }
+        jfree(wrong);
         jfree(request);
         jfree(expected);
         for (size_t i = 0; i < 4; ++i) {
