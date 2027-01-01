@@ -1,6 +1,4 @@
-//go:build !node_shard || node_host
-
-package node
+package herdr
 
 import (
 	"bytes"
@@ -18,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 )
 
 // fakeRelease serves body as this machine's herdr binary and pins sum for it (body's own sha256 when sum is "");
@@ -33,7 +33,7 @@ type fakeRelease struct {
 
 func withFakeRelease(t *testing.T, body []byte, sum string, gate chan struct{}) *fakeRelease {
 	t.Helper()
-	target, ok := herdrTarget(runtime.GOOS, runtime.GOARCH)
+	target, ok := termhost.HerdrTarget(runtime.GOOS, runtime.GOARCH)
 	if !ok {
 		t.Skipf("herdr has no release for %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
@@ -59,30 +59,31 @@ func withFakeRelease(t *testing.T, body []byte, sum string, gate chan struct{}) 
 	}))
 	t.Cleanup(fr.srv.Close)
 	fr.url = fr.srv.URL
-	prevRel, prevDir, prevFind, prevWait := herdrRelease, herdrInstallDir, findHerdr, herdrInstallWait
+	prevRel, prevDir, prevFind, prevWait := herdrRelease, herdrInstallDir, Find, herdrInstallWait
 	herdrRelease.URL = func(version, target string) string { return fr.url + "/v" + version + "/herdr-" + target }
 	herdrRelease.SHA256 = map[string]string{target: sum}
 	herdrInstallDir = func() (string, error) { return fr.dir, nil }
-	findHerdr = func(context.Context, string) string {
-		if p := filepath.Join(fr.dir, "herdr"); fileExists(p) {
+	Find = func(context.Context, string) string {
+		p := filepath.Join(fr.dir, "herdr")
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
 			return p
 		}
 		return ""
 	}
 	t.Cleanup(func() {
-		herdrRelease, herdrInstallDir, findHerdr, herdrInstallWait = prevRel, prevDir, prevFind, prevWait
+		herdrRelease, herdrInstallDir, Find, herdrInstallWait = prevRel, prevDir, prevFind, prevWait
 	})
 	return fr
 }
 
 // installNode is a node on herdr with herdr down and not installed, whose starts are faked (fakeLaunch).
-func installNode(t *testing.T, body []byte, sum string, gate chan struct{}) (*Node, string, *fakeLaunch, *fakeRelease) {
+func installNode(t *testing.T, body []byte, sum string, gate chan struct{}) (*serverFixture, string, *fakeLaunch, *fakeRelease) {
 	t.Helper()
 	n, sock := downHerdrNode(t)
 	fl := &fakeLaunch{}
 	withLaunchHerdr(t, fl)
-	fr := withFakeRelease(t, body, sum, gate) // after withLaunchHerdr: its findHerdr wins
-	t.Cleanup(n.hinstall.WaitBackground)      // runs first: the fakes stay until the install is done
+	fr := withFakeRelease(t, body, sum, gate) // after withLaunchHerdr: its Find wins
+	t.Cleanup(n.installer.WaitBackground)     // runs first: the fakes stay until the install is done
 	return n, sock, fl, fr
 }
 
@@ -91,11 +92,11 @@ func installNode(t *testing.T, body []byte, sum string, gate chan struct{}) (*No
 func TestStartHerdrInstallsItFirst(t *testing.T) {
 	body := []byte("#!/bin/sh\necho herdr\n")
 	n, _, fl, fr := installNode(t, body, "", nil)
-	out, err := request(t, n, "herdr.server.start", map[string]any{})
+	out, err := n.StartServer(t.Context(), n.hosts, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out["running"] != true {
+	if !out.Running {
 		t.Fatalf("answer %v", out)
 	}
 	path := filepath.Join(fr.dir, "herdr")
@@ -105,7 +106,7 @@ func TestStartHerdrInstallsItFirst(t *testing.T) {
 	if st, _ := os.Stat(path); st.Mode().Perm() != 0o755 {
 		t.Fatalf("mode %v", st.Mode())
 	}
-	n.hinstall.WaitBackground() // The post-install start may have launched the server.
+	n.installer.WaitBackground() // The post-install start may have launched the server.
 	if fl.starts.Load() != 1 || fl.bins[0] != path {
 		t.Fatalf("%d starts of %v", fl.starts.Load(), fl.bins)
 	}
@@ -113,7 +114,7 @@ func TestStartHerdrInstallsItFirst(t *testing.T) {
 		t.Fatalf("left behind %v", left)
 	}
 	// Installed now: another "Start" downloads nothing.
-	if _, err := request(t, n, "herdr.server.start", map[string]any{}); err != nil || fr.hits.Load() != 1 {
+	if _, err := n.StartServer(t.Context(), n.hosts, true); err != nil || fr.hits.Load() != 1 {
 		t.Fatalf("again: %v, %d downloads", err, fr.hits.Load())
 	}
 }
@@ -121,18 +122,18 @@ func TestStartHerdrInstallsItFirst(t *testing.T) {
 // A download whose sha256 is not the pinned one is not installed and nothing is started; the user is told why.
 func TestStartHerdrInstallChecksum(t *testing.T) {
 	n, _, fl, fr := installNode(t, []byte("not herdr"), strings.Repeat("0", 64), nil)
-	_, err := request(t, n, "herdr.server.start", map[string]any{})
+	_, err := n.StartServer(t.Context(), n.hosts, true)
 	if err == nil || !strings.Contains(err.Error(), "校验不对") {
 		t.Fatalf("err %v", err)
 	}
-	if fileExists(filepath.Join(fr.dir, "herdr")) || fl.starts.Load() != 0 {
+	if info, err := os.Stat(filepath.Join(fr.dir, "herdr")); err == nil && !info.IsDir() || fl.starts.Load() != 0 {
 		t.Fatalf("installed or started (%d)", fl.starts.Load())
 	}
 	if left, _ := filepath.Glob(filepath.Join(fr.dir, ".herdr-install-*")); len(left) != 0 {
 		t.Fatalf("left behind %v", left)
 	}
-	out, _ := request(t, n, "herdr.server.status", map[string]any{})
-	if out["installing"] != false || !strings.Contains(out["install_error"].(string), "校验不对") {
+	out := n.Status(t.Context(), n.hosts, nil)
+	if out.Installing || !strings.Contains(out.InstallError, "校验不对") {
 		t.Fatalf("status %v", out)
 	}
 }
@@ -146,7 +147,7 @@ func TestStartHerdrInstallUnreachable(t *testing.T) {
 	}
 	fr.url = "http://" + ln.Addr().String() // nothing answers there once closed
 	ln.Close()
-	_, err = request(t, n, "herdr.server.start", map[string]any{})
+	_, err = n.StartServer(t.Context(), n.hosts, true)
 	if err == nil || !strings.Contains(err.Error(), "没能下载 herdr") || !strings.Contains(err.Error(), "HTTPS_PROXY") {
 		t.Fatalf("err %v", err)
 	}
@@ -161,22 +162,22 @@ func TestStartHerdrInstallGoesOn(t *testing.T) {
 	gate := make(chan struct{})
 	n, sock, fl, _ := installNode(t, []byte("herdr"), "", gate)
 	herdrInstallWait = 100 * time.Millisecond
-	_, err := request(t, n, "herdr.server.start", map[string]any{})
+	_, err := n.StartServer(t.Context(), n.hosts, true)
 	if err == nil || !strings.Contains(err.Error(), "正在安装 herdr") {
 		t.Fatalf("err %v", err)
 	}
-	if out, _ := request(t, n, "herdr.server.status", map[string]any{}); out["installing"] != true {
+	if out := n.Status(t.Context(), n.hosts, nil); !out.Installing {
 		t.Fatalf("status %v", out)
 	}
 	close(gate)
 	deadline := time.Now().Add(5 * time.Second)
-	for !herdrAlive(context.Background(), sock) {
+	for !Alive(context.Background(), sock) {
 		if time.Now().After(deadline) {
 			t.Fatalf("not started after the install (%d starts)", fl.starts.Load())
 		}
-		time.Sleep(20 * time.Millisecond)
+		<-time.After(20 * time.Millisecond)
 	}
-	if out, _ := request(t, n, "herdr.server.status", map[string]any{}); out["installing"] != false || out["install_error"] != "" {
+	if out := n.Status(t.Context(), n.hosts, nil); out.Installing || out.InstallError != "" {
 		t.Fatalf("status %v", out)
 	}
 }
@@ -184,13 +185,12 @@ func TestStartHerdrInstallGoesOn(t *testing.T) {
 // The node's own starts install only when hub.json says herdr_autoinstall; otherwise not installed stays as before.
 func TestEnsureHerdrAutoinstall(t *testing.T) {
 	n, _, fl, fr := installNode(t, []byte("herdr"), "", nil)
-	if err := n.ensureHerdr(context.Background(), "test"); !errors.Is(err, errHerdrNotInstalled) || fr.hits.Load() != 0 {
+	if err := n.Ensure(context.Background(), n.hosts, "test"); !errors.Is(err, ErrNotInstalled) || fr.hits.Load() != 0 {
 		t.Fatalf("off: %v, %d downloads", err, fr.hits.Load())
 	}
-	if _, err := request(t, n, "node.configure", map[string]any{"herdr_autoinstall": true}); err != nil {
-		t.Fatal(err)
-	}
-	if err := n.ensureHerdr(context.Background(), "test"); err != nil || fr.hits.Load() != 1 || fl.starts.Load() != 1 {
+	on := true
+	n.Configure(nil, &on)
+	if err := n.Ensure(context.Background(), n.hosts, "test"); err != nil || fr.hits.Load() != 1 || fl.starts.Load() != 1 {
 		t.Fatalf("on: %v, %d downloads, %d starts", err, fr.hits.Load(), fl.starts.Load())
 	}
 }
@@ -201,7 +201,7 @@ func TestHerdrTarget(t *testing.T) {
 		{"darwin", "amd64", "macos-x86_64"}, {"darwin", "arm64", "macos-aarch64"},
 		{"windows", "amd64", ""}, {"linux", "386", ""},
 	} {
-		got, ok := herdrTarget(c.goos, c.goarch)
+		got, ok := termhost.HerdrTarget(c.goos, c.goarch)
 		if got != c.want || ok != (c.want != "") {
 			t.Errorf("%s/%s: %q %v", c.goos, c.goarch, got, ok)
 		}

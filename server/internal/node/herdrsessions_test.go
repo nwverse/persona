@@ -85,7 +85,7 @@ func TestBlockedHerdrSessionsPersistAndConfigure(t *testing.T) {
 
 	// Reload on a fresh node preserves both blocked session names and remembered session IDs.
 	again := testHerdrNode(dir)
-	again.loadBlockedHerdrSessions()
+	again.blockedSessions().Load()
 	if !again.herdrSessionBlocked("agent") || !again.herdrSessionIDBlocked(sid) {
 		t.Fatal("reloaded node lost blocked herdr sessions or session IDs")
 	}

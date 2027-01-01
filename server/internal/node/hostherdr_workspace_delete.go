@@ -29,7 +29,7 @@ type herdrWorkspaceDeletion struct {
 
 func (n *Node) inspectHerdrDeletion(ctx context.Context, id string, closeOnly bool) (*herdrWorkspaceDeletion, localws.WorktreeDeleteSnapshot, error) {
 	var zero localws.WorktreeDeleteSnapshot
-	h, err := n.hostOfKind(host.Herdr)
+	h, err := n.browser().HostOfKind(host.Herdr, n.defaultKind)
 	if err != nil {
 		return nil, zero, err
 	}

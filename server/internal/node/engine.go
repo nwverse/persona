@@ -4,17 +4,17 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"maps"
 	"os/exec"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/engineport"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -27,14 +27,13 @@ import (
 // continuing one, renaming a space) go. The user picks them per machine in the app; the hub stores them and tells
 // the node with engine.use when it connects and when they change (docs/protocol/protocol.md "Engines"). Only the hosts in the
 // set are registered, and each runs isolated from the others: refreshes in parallel, each watcher refreshing only its
-// own host (placement.go, herdrevents.go), so one host that is slow or down does not hold up another.
+// own host (termhost/scan, termhost/herdr), so one host that is slow or down does not hold up another.
 
 type engineLog = func(string, ...any)
 
 type engineDriver struct {
 	newHost func(engineLog) host.Host
 	probe   func(*Node, context.Context) proto.Engine
-	watch   func(*Node, context.Context)
 }
 
 type engineRegistry map[string]engineDriver
@@ -83,27 +82,16 @@ func (drivers engineRegistry) checkAvailable(kinds ...string) error {
 
 // engineState is the engine in use and the change stream watching it.
 type engineState struct {
-	mu   sync.Mutex
-	name string              // the single engine closest to set ("" until engine.use: herdr)
-	set  *proto.EngineChoice // the hosts and the default host; nil: the set name stands for (tests set only name)
-	base context.Context     // Serve's context, nil before it
-	stop context.CancelFunc  // ends the current engine's watcher
-	// watch is the current watchers' context (a child of base, ended by stop), nil while not serving; hostStop ends
-	// one host's watcher alone, so a module switch can take a host out or bring it back without restarting the
-	// others' streams (syncExtraEngineHosts).
-	watch    context.Context
-	hostStop map[string]context.CancelFunc
+	mu       sync.Mutex
+	name     string              // the single engine closest to set ("" until engine.use: herdr)
+	set      *proto.EngineChoice // the hosts and the default host; nil: the set name stands for (tests set only name)
+	watchers termherdr.Watchers
 
 	use   sync.Mutex    // one engine.use at a time, applied whole (the last one to arrive wins)
 	ready chan struct{} // closed once the hub said which engine (configured)
 	once  sync.Once
 
-	// botmux: whether botmux's sessions are listed next to the engine's (useBotmux); nil until the hub said, or
-	// listed sessions without saying. botmuxSaid is the same "not nil", read without the lock (botmuxPending).
-	botmux     *bool
-	botmuxSaid atomic.Bool
-	// botmuxOwner is the BotMux Owner Union ID the hub handed (setBotmuxOwner), "" for none.
-	botmuxOwner proto.BotmuxOwnerUnionID
+	botmux scan.BotmuxChoice
 }
 
 // configWait is how long a new connection waits for the hub to say which engine before it starts on herdr: a hub
@@ -134,7 +122,7 @@ func (n *Node) startWhenConfigured(ctx context.Context) {
 	case <-ctx.Done():
 		return
 	}
-	go n.herdrAtStart(ctx)
+	go n.Server.AtStart(ctx, n.ensureHerdr)
 	go n.pollAgents(ctx)
 	go n.watchCodexCards(ctx)
 	go n.termManager().SweepFits(ctx) // a terminal an earlier run left at a phone's size gets its size back (termhost/fitmgr.go)
@@ -192,46 +180,11 @@ func (n *Node) defaultKind() string { return n.engineChoice().Default }
 func (n *Node) watchEngine(ctx context.Context) {
 	n.eng.mu.Lock()
 	defer n.eng.mu.Unlock()
-	n.eng.base = ctx
-	n.startWatchLocked()
+	n.eng.watchers.Serve(ctx, n.hosts, n.events, &n.panes, n.logger, n.watchFocus)
 }
 
-// startWatchLocked ends the current engine's change stream and starts the one of the engine in use: herdr's own
-// (watchHerdr, as before engines), or the stream of a host that pushes changes (watchHost). n.eng.mu is held.
-func (n *Node) startWatchLocked() {
-	if n.eng.stop != nil {
-		n.eng.stop()
-		n.eng.stop = nil
-	}
-	n.eng.watch, n.eng.hostStop = nil, nil
-	if n.eng.base == nil {
-		return // not serving (tests drive the node without Serve)
-	}
-	ctx, cancel := context.WithCancel(n.eng.base)
-	n.eng.stop = cancel
-	n.eng.watch, n.eng.hostStop = ctx, map[string]context.CancelFunc{}
-	// Each registered watcher gets its own stream: herdr's pane-aware subscription, every other host's whole-host
-	// stream (watchHost). The combined engine starts both; one host's events never refresh the other host.
-	for _, h := range n.hosts.All() {
-		n.startHostWatchLocked(h)
-	}
-}
-
-// startHostWatchLocked starts h's change stream, when it has one, on a context of its own under the current
-// watchers' (hostStop ends it alone). Nothing while not serving. n.eng.mu is held.
-func (n *Node) startHostWatchLocked(h host.Host) {
-	w, ok := h.(host.Watcher)
-	if !ok || n.eng.watch == nil {
-		return
-	}
-	ctx, cancel := context.WithCancel(n.eng.watch)
-	n.eng.hostStop[h.Kind()] = cancel
-	if watch := engineDrivers[h.Kind()].watch; watch != nil {
-		watch(n, ctx)
-	} else {
-		go n.watchHost(ctx, w, n.hostSig[h.Kind()]) // resetSignals built one for every Watcher host
-	}
-}
+// watchFocus starts the full-client observer alongside the Herdr subscription.
+func (n *Node) watchFocus(ctx context.Context) { go n.fullViews().WatchFocus(ctx) }
 
 func (drivers engineRegistry) reconcile(choice proto.EngineChoice, all []host.Host, on bool, logf engineLog) (hosts, added []host.Host, removed []string) {
 	have := map[string]host.Host{}
@@ -279,26 +232,7 @@ func (n *Node) syncExtraEngineHostsLocked(on bool) (changed bool, terms map[stri
 	if len(removed) > 0 {
 		terms = n.detachHostViews(removed)
 	}
-	sigs := maps.Clone(n.hostSig)
-	if sigs == nil {
-		sigs = make(map[string]*watcherSignals)
-	}
-	for _, kind := range removed {
-		if stop := n.eng.hostStop[kind]; stop != nil {
-			stop()
-			delete(n.eng.hostStop, kind)
-		}
-		delete(sigs, kind)
-	}
-	for _, h := range added {
-		if _, ok := h.(host.Watcher); ok {
-			sigs[h.Kind()] = newWatcherSignals()
-		}
-	}
-	n.hostSig = sigs
-	for _, h := range added {
-		n.startHostWatchLocked(h)
-	}
+	n.eng.watchers.Reconcile(added, removed)
 	n.inventory.BumpGeneration(&n.outsideListGen)
 	return true, terms
 }
@@ -313,7 +247,7 @@ func (n *Node) detachHostViews(kinds []string) map[string]*termStream {
 	n.inventory.ResetProbe()
 	v := n.panes.View()
 	terms := n.terms.Take(func(id string) bool {
-		pane, isPane := strings.CutPrefix(id, panePrefix)
+		pane, isPane := strings.CutPrefix(id, scan.PanePrefix)
 		if a, ok := v.AgentOK(id); !isPane && ok {
 			pane = a.PaneID
 		}
@@ -369,9 +303,9 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	}
 	engine := proto.LegacyEngine(c)
 	n.eng.mu.Lock()
-	n.hosts.Set(nodeHostsFor(c, n.eng.botmux != nil && *n.eng.botmux, n.logf)...)
-	n.syncHerdrHostBlocked()
-	n.syncBotmuxOwner()
+	n.hosts.Set(nodeHostsFor(c, n.eng.botmux.Enabled(), n.logf)...)
+	n.blockedSessions().Sync(n.hosts)
+	n.eng.botmux.SyncOwner(n.hosts)
 	n.resetSignals()
 	n.eng.name, n.eng.set = engine, &c
 	n.mu.Lock()
@@ -379,14 +313,14 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	gen := n.inventory.SwitchGeneration(&n.outsideListGen)                // a list begun before the switch is not published after it
 	n.panePIDs = map[string]panePID{}
 	n.codexPanePIDs = nil
-	n.processSessions = nil
+	n.observations.ResetLocked()
 	terms := n.terms.Take(func(string) bool { return true })
 	n.mu.Unlock()
 	n.sent.Forget() // the new engine's list goes once even when the old one's was the same (sessions_sent.go)
 	traexCache.Lock()
 	traexCache.panes, traexCache.status = map[int]string{}, map[string]traexState{}
 	traexCache.Unlock()
-	n.startWatchLocked()
+	n.eng.watchers.Restart(n.hosts, n.events, &n.panes, n.logger, n.watchFocus)
 	n.eng.mu.Unlock()
 	n.eng.use.Unlock()
 	n.terms.End(n.peer, terms, "the machine's terminal engine changed")
@@ -408,10 +342,7 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 }
 
 var engineDrivers = engineRegistry{
-	proto.EngineHerdr: {newHost: openHerdrHost, watch: func(node *Node, ctx context.Context) {
-		go node.watchHerdr(ctx)
-		go node.fullViews().WatchFocus(ctx)
-	}},
+	proto.EngineHerdr: {newHost: openHerdrHost},
 	proto.EngineHerdrCore: {newHost: func(logf engineLog) host.Host {
 		client := herdrcore.New()
 		client.Log = logf
@@ -506,3 +437,79 @@ func probeExtraEngine(ctx context.Context, kind string) proto.Engine {
 
 func ternEngine(ctx context.Context) proto.Engine { return probeExtraEngine(ctx, proto.EngineTern) }
 func rexEngine(ctx context.Context) proto.Engine  { return probeExtraEngine(ctx, proto.EngineRex) }
+
+// resetSignals runs at construction or while the engine mutex is held.
+func (n *Node) resetSignals() {
+	if n.events == nil {
+		n.events = termherdr.NewEvents()
+	}
+	n.eng.watchers.Reset(n.hosts, n.events)
+}
+
+func (n *Node) watcherSignal(kind string) (*termherdr.WatcherSignals, bool) {
+	n.eng.mu.Lock()
+	defer n.eng.mu.Unlock()
+	return n.eng.watchers.Signal(kind)
+}
+
+func (n *Node) signalSnapshot() map[string]*termherdr.WatcherSignals {
+	n.eng.mu.Lock()
+	defer n.eng.mu.Unlock()
+	return n.eng.watchers.Snapshot()
+}
+
+func (n *Node) ensureHerdr(ctx context.Context, why string) error {
+	if !n.hostEnabled(proto.EngineHerdr) {
+		return nil
+	}
+	return n.Server.Ensure(ctx, n.hosts, why)
+}
+
+// herdrClassicStartHost resolves the classic default herdr host a start would use (not herdr-core/Orca/runtime).
+func (n *Node) herdrClassicStartHost(ctx context.Context) (*herdrHost, bool) {
+	launch, err := n.launcherFor(n.StartKind(ctx))
+	if err != nil {
+		return nil, false
+	}
+	h, ok := launch.(*herdrHost)
+	if !ok || h.Client() == nil {
+		return nil, false
+	}
+	return h, true
+}
+
+// start wraps startOnce with the #19711 one-shot pane_not_found recovery; every session.start/async/switch entry funnels through n.start, so all agents are covered.
+func (n *Node) start(ctx context.Context, cwd, launcher, prompt, resume, workspaceID, mode, effort, tabName, newID, agentType string, options ...modelExecution) (*proto.Session, error) {
+	s, err := n.startOnce(ctx, cwd, launcher, prompt, resume, workspaceID, mode, effort, tabName, newID, agentType, options...)
+	if !termherdr.RecoverableStart(err, workspaceID, executionOption(options).SecretTicket != "") {
+		return s, err
+	}
+	h, ok := n.herdrClassicStartHost(ctx)
+	if !ok {
+		// pane_not_found from a non-classic host (herdr-core/Orca/...): no classic recycle applies.
+		return s, err
+	}
+	if refusal := n.Server.RecoverStart(ctx, err, newID, h, n.refreshHostForPaneStrict, n.logger); refusal != nil {
+		return nil, refusal
+	}
+	return n.startOnce(ctx, cwd, launcher, prompt, resume, workspaceID, mode, effort, tabName, newID, agentType, options...)
+}
+
+// Cross-engine engine_missing reasons (the hub's rpc-errors.engine_<reason>, #17057): Orca-specific reasons live in
+// agentexec/termhost/orca.
+const (
+	engineUnavailable       = "unavailable"
+	engineStartFailed       = "start_failed"
+	engineResumeUnavailable = "resume_unavailable"
+	engineNotEnabled        = "not_enabled"
+	engineNone              = "none"
+)
+
+// extraProbes reads the current switch again for each probe.
+func extraProbes() (func(context.Context, string) proto.Engine, bool) {
+	drivers, on := extraEngines()
+	if !probeExtraEngines {
+		drivers = engineport.Drivers{}
+	}
+	return drivers.Probe, on
+}

@@ -1,6 +1,4 @@
-//go:build !node_shard || node_host
-
-package node
+package herdr
 
 import (
 	"context"
@@ -11,8 +9,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // When herdr's probe times out (busy host), herdrRunning must report known=false instead of falsely
@@ -21,7 +17,7 @@ func TestHerdrProbeDistinguishesTimeoutFromMissing(t *testing.T) {
 	n, sock := downHerdrNode(t)
 
 	// 1. Genuinely missing socket -> running=false, known=true.
-	if running, known := n.herdrRunning(context.Background()); running || !known {
+	if running, known := Running(context.Background(), n.hosts); running || !known {
 		t.Fatalf("missing socket: running=%v known=%v, want false, true", running, known)
 	}
 
@@ -30,14 +26,14 @@ func TestHerdrProbeDistinguishesTimeoutFromMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	serveSocket(t, sock)
-	if running, known := n.herdrRunning(context.Background()); !running || !known {
+	if running, known := Running(context.Background(), n.hosts); !running || !known {
 		t.Fatalf("live socket: running=%v known=%v, want true, true", running, known)
 	}
 
 	// 3. Timed-out / deadline-exceeded probe -> running=false, known=false (inconclusive, not missing).
 	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	if running, known := n.herdrRunning(expired); running || known {
+	if running, known := Running(expired, n.hosts); running || known {
 		t.Fatalf("timed-out probe: running=%v known=%v, want false, false", running, known)
 	}
 }
@@ -56,18 +52,18 @@ func TestEnsureHerdrDoesNotSpawnDuplicateOnTimeout(t *testing.T) {
 			n, _ := downHerdrNode(t)
 			fl := &fakeLaunch{}
 			withLaunchHerdr(t, fl)
-			prevDial := herdr.DialFn
-			herdr.DialFn = func(context.Context, string) (net.Conn, error) {
+			prevDial := DialFn
+			DialFn = func(context.Context, string) (net.Conn, error) {
 				return nil, tc.err
 			}
-			t.Cleanup(func() { herdr.DialFn = prevDial })
+			t.Cleanup(func() { DialFn = prevDial })
 
-			if running, known := n.herdrRunning(context.Background()); running || known {
+			if running, known := Running(context.Background(), n.hosts); running || known {
 				t.Fatalf("herdrRunning under %s: running=%v known=%v, want false, false", tc.name, running, known)
 			}
-			err := n.ensureHerdr(context.Background(), "busy probe test")
-			if !errors.Is(err, herdr.ErrBusy) {
-				t.Fatalf("ensureHerdr error = %v, want herdr.ErrBusy", err)
+			err := n.Ensure(context.Background(), n.hosts, "busy probe test")
+			if !errors.Is(err, ErrBusy) {
+				t.Fatalf("ensureHerdr error = %v, want ErrBusy", err)
 			}
 			if got := fl.starts.Load(); got != 0 {
 				t.Fatalf("ensureHerdr spawned %d duplicate server(s) during busy probe", got)

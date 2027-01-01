@@ -5,21 +5,18 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func (n *Node) RefreshPaneAfterExit(pane string, herdrOnly bool) {
-	h, _ := n.hosts.Pane(pane)
-	if h, ok := h.(*herdrHost); ok {
-		h.NamedSessions().EvictPane(pane)
-		n.codexWaitEnded(n.panes.EvictPane(n.paneGrants(), pane))
-	} else if herdrOnly {
+	ended, changed := scan.New(n.hosts, &n.panes).Evict(pane, herdrOnly, n.paneGrants())
+	if !changed {
 		return
-	} else {
-		n.codexWaitEnded(n.panes.EvictAgent(n.paneGrants(), pane))
 	}
-	n.panesChanged()
+	n.codexWaitEnded(ended)
+	n.events.PanesChanged(&n.panes)
 	n.notifySessionsSoon()
 	if n.events != nil {
 		n.events.Poke(false)

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 )
 
 // The panes of sessions Persona started are kept in the hub's database and come back when node restarts. After a
@@ -73,9 +74,9 @@ func TestAPidFileNotFoundIsLookedForAgainSoon(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "4444.json"), []byte(`{"sessionId":"`+id+`"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	n.panePIDs["w:p1"] = panePID{checked: time.Now().Add(-panePIDRetry - time.Second)}
+	n.panePIDs["w:p1"] = panePID{checked: time.Now().Add(-scan.PanePIDRetry - time.Second)}
 	if got := n.sessionFromProcess("w:p1"); got != id {
-		t.Fatalf("looked again after %v: %q, want %q", panePIDRetry, got, id)
+		t.Fatalf("looked again after %v: %q, want %q", scan.PanePIDRetry, got, id)
 	}
 }
 
