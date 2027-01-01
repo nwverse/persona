@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
@@ -156,7 +157,7 @@ func (n *Node) RefreshSegmentTasks(ctx context.Context, p *nodeassistant.Process
 	refreshCodexTasks(ctx, p, true, false)
 }
 func (n *Node) SegmentRetired(ctx context.Context, id string) {
-	n.cancelAssistantRecovery(id)
+	n.seat().CancelRecovery(id)
 	go n.SendHeld(context.WithoutCancel(ctx), id)
 }
 

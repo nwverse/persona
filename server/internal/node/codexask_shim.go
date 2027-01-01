@@ -694,7 +694,7 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 			if waiting || c.Process().CompactionInProgress() || n.steerBlocked(session) && c.Turn() != "" {
 				return codexask.AnswerWaiting("The conversation is busy.", "native_unavailable")
 			}
-			target, _, err := n.resolveAssistant(ctx, session, n.assistantInput(time.Time{}))
+			target, err := n.processes.Bind(session, n.assistantInput(time.Time{}))
 			if err != nil {
 				return err
 			}

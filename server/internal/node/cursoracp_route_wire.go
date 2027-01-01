@@ -331,7 +331,7 @@ func (n *Node) sendCursorInput(ctx context.Context, t nodeassistant.Target, h *r
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		return "", err
 	}
-	n.assistantRuntimeSkillsForSend(cwd)
+	nodeassistant.AssistantRuntimeSkillsForSend(runtimeSkillDeps{n}, cwd)
 	eff, model := cmp.Or(effort, execution.Effort), strings.TrimSpace(execution.Model)
 	if strings.EqualFold(model, "default") {
 		model = ""

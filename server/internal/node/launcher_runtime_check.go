@@ -235,7 +235,7 @@ func (n *Node) assistantCheckFor(ctx context.Context, launcher string, o launche
 	// Its personad mcp names the check's directory, no conversation of the assistant's: the node answers its tool
 	// list as an Agent's, which loads every Persona tool, while Claude Code still defers its own built-ins.
 	id := filepath.Base(dir)
-	flags, _ := n.claudeAssistantMCPFlags(id, dir, "", n.assistantOrigin(id) == originInbox, n.assistantState.mcpMounts.Get(dir), false)
+	flags, _ := n.claudeAssistantMCPFlags(id, dir, "", n.assistantOrigin(id) == originInbox, n.processes.MCPMounts(dir), false)
 	check, err := launchers.NewAssistantCheck(o.effort, configDir, configPath, flags)
 	if err != nil {
 		return launchers.AssistantCheck{}, err

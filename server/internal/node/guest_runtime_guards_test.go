@@ -893,7 +893,7 @@ func TestGuestRuntimeGuardsRound5Regressions(t *testing.T) {
 	if _, err := rh.a2aMCPToken(h, mustHistoryJSON(t, map[string]any{"session_id": corruptGuestID})); err == nil {
 		t.Fatal("a2aMCPToken minted A2A token for guest session")
 	}
-	if _, ok := n.sessionAllowsMemoryTools(corruptGuestID); ok {
+	if _, ok := nodeassistant.SessionAllowsMemoryTools(memoryToolsDeps{n}, corruptGuestID); ok {
 		t.Fatal("sessionAllowsMemoryTools returned true for corrupted guest")
 	}
 	if got := n.memoryOwner().ConversationDir(corruptGuestID, ownerDir); got != "" {

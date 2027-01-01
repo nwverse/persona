@@ -45,7 +45,7 @@ func TestWorkspaceNewExistingSwitchedAndUninstalled(t *testing.T) {
 		if base != fallback || other != "" {
 			t.Fatal("fallback mismatch")
 		}
-		doc, err := PrepareSpaceDir(dir, SpacePrepare{Slug: slug, InitialSpaceMD: initial})
+		doc, err := PrepareSpaceDir(dir, slug, initial)
 		if err != nil || doc != want {
 			t.Fatalf("document %q, error %v", doc, err)
 		}

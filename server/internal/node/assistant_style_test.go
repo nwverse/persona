@@ -134,7 +134,7 @@ func TestAssistantStyleInstructionsStartupResumeAndClear(t *testing.T) {
 	}
 	// After compaction, "" clears it: an idle conversation resumes in a new process on the policy alone.
 	resumable(id)
-	f.n.contextCompacted(id)
+	f.n.processes.ContextCompacted(f.n.recoveryRecords(), newUUID, id)
 	_ = os.Remove(filepath.Join(f.dir, "cli-argv"))
 	send(id, "Card removed", map[string]any{"supervision_instructions": policy, "style_instructions": ""})
 	cleared := f.proc(id)
@@ -191,7 +191,7 @@ func TestStyleOnlyChangeWhileBusyDeliversAndRecycles(t *testing.T) {
 	}
 	f.idle(t, id)
 	p1 := f.proc(id)
-	f.n.contextCompacted(id) // the card a conversation opened with stays until then
+	f.n.processes.ContextCompacted(f.n.recoveryRecords(), newUUID, id) // the card a conversation opened with stays until then
 	// An ordinary chat (no role) at work in the background: a role change here would be refused.
 	feedAssistant(f.n, p1, tasksLine("watch deployment"))
 	if _, err := f.n.admitAssistant(ctx, assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "new card while busy"}, cliExec().withStyle(&cardV2)); err != nil {
@@ -240,7 +240,7 @@ func TestStyleInstructionsSurviveCompaction(t *testing.T) {
 			controlTranscript(t, f, id)
 			f.n.stopAssistant(id)
 			if tc.compacted {
-				f.n.contextCompacted(id)
+				f.n.processes.ContextCompacted(f.n.recoveryRecords(), newUUID, id)
 			}
 			f.fh.mu.Lock()
 			f.fh.model = map[string]any{"launcher": "claude"}
@@ -281,7 +281,7 @@ func TestStyleInstructionsWarmSpareIsolation(t *testing.T) {
 		t.Fatal("the warm RPC lost the card")
 	}
 	t.Cleanup(spare.Stop)
-	if n.adoptSpareFor(cwd, "claude", "", modelExecution{}) != nil {
+	if n.adoptSpareFor(cwd, "claude", "", new(string), modelExecution{}) != nil {
 		t.Fatal("a spare with a card was adopted by a conversation without one")
 	}
 }
@@ -393,7 +393,7 @@ func TestRuntimeStyleInstructionsJoinPolicyAndNeverRefuse(t *testing.T) {
 		t.Fatalf("state mixed the policy and the card: %+v", st)
 	}
 	// The card can change only at an opening refresh.
-	n.contextCompacted(sid)
+	n.processes.ContextCompacted(n.recoveryRecords(), newUUID, sid)
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": sid, "cwd": dir, "status": "working"}}})
 	waitFor(t, "session working", func() bool { return listed(t, n)[sid].Status == "working" })
 	if err := send("New card while working", ""); err != nil {

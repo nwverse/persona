@@ -782,7 +782,7 @@ func (c claudeCLI) contextSources(s *proto.Session, detail bool) (profile, trans
 	if transcriptPath != "" {
 		deferred = n.transcriptMetaCache.Metas().Value(transcriptPath).contextStats.DeferredMCPTools()
 	}
-	return profile, transcriptPath, n.assistantState.ctxTools[s.SessionID], deferred
+	return profile, transcriptPath, n.processes.ContextTools(s.SessionID), deferred
 }
 
 // claudePaneRow is the row of a live Claude Code pane.

@@ -344,3 +344,7 @@ func TestALateEndKeepsTheLaterWritePolicy(t *testing.T) {
 		t.Fatalf("the replacement starts with %+v, the earlier process's", got)
 	}
 }
+
+func standaloneSeat(o *Owner) Seat {
+	return NewSeat(nil, nil, o, &execpolicy.PolicyStore{})
+}

@@ -314,9 +314,7 @@ type assistantCodexSend struct{ n *Node }
 var _ nodeassistant.CodexEffects = assistantCodexSend{}
 
 func (e assistantCodexSend) TurnBegins(p *nodeassistant.Process) {
-	e.n.mu.Lock()
 	e.n.processes.ClearExitErrorByProcess(p)
-	e.n.mu.Unlock()
 }
 
 func (e assistantCodexSend) StageImages(p *nodeassistant.Process, text string, images []proto.Image) (string, []string, error) {
@@ -383,7 +381,7 @@ func (e assistantCodexSend) Started(p *nodeassistant.Process, at time.Time, turn
 
 // codexCompacted: Codex compacted the thread; the user's compaction, if one was running, is done.
 func (n *Node) codexCompacted(c *nodeassistant.CodexConn) {
-	n.contextCompacted(c.Process().ID()) // the snapshots it had seen were summarized away (assistant_context.go)
+	n.processes.ContextCompacted(n.recoveryRecords(), newUUID, c.Process().ID()) // the snapshots it had seen were summarized away (assistant_context.go)
 	manual := c.Process().CodexCompactionEnded()
 	c.CompactedInTurn(manual) // whether it made room, the next request says (assistant_codex_compaction_loop.go)
 	if manual {

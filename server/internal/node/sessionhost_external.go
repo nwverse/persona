@@ -562,7 +562,7 @@ func (rh *RuntimeHost) attachAgyCompanion(e sessionhost.Hosted, s *runnerHostStr
 
 // externalAdapterState is a runner-hosted external adapter conversation's adapter state: the adapter protocol it
 // speaks, the target it runs and that target's revision when it started, and the conversation's handover record
-// (runnerRecord, as for Claude: the adapter speaks Claude's stream-json).
+// (nodeassistant.RunnerRecord, as for Claude: the adapter speaks Claude's stream-json).
 type externalAdapterState struct {
 	Schema   string          `json:"schema"`
 	Protocol int             `json:"protocol"`
@@ -603,7 +603,7 @@ func decodeExternalAdapterState(blob []byte) (externalAdapterTarget, []byte, err
 	if s.Adapter == "" || s.Target == "" {
 		return externalAdapterTarget{}, nil, errors.New("external adapter state names no target")
 	}
-	var rec runnerRecord
+	var rec nodeassistant.RunnerRecord
 	if err := json.Unmarshal(s.Record, &rec); err != nil {
 		return externalAdapterTarget{}, nil, fmt.Errorf("external adapter record: %w", err)
 	}

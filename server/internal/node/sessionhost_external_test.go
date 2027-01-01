@@ -41,7 +41,7 @@ func TestRunnerRuntimeOfCoversExternalAdapters(t *testing.T) {
 }
 
 func TestExternalAdapterStateRoundTripsAndRefusesOthers(t *testing.T) {
-	record, err := json.Marshal(runnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "fast")})
+	record, err := json.Marshal(nodeassistant.RunnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "fast")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestExternalAdapterStateRoundTripsAndRefusesOthers(t *testing.T) {
 		t.Fatalf("wire %v", wire)
 	}
 
-	other, _ := json.Marshal(runnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "slow")})
+	other, _ := json.Marshal(nodeassistant.RunnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "slow")})
 	edit := func(f func(*externalAdapterState)) []byte {
 		s := externalAdapterState{Schema: externalAdapterStateSchema, Protocol: proto.ExternalAdapterProtocol,
 			Adapter: "acme", Target: "fast", Revision: "r7", Record: record}
@@ -98,7 +98,7 @@ func TestExternalRunnerRefusesWithoutItsTarget(t *testing.T) {
 	if _, err := (externalRunner{}).handOff(t.TempDir(), testProc(agentexec.ProcessStart{ID: "external-no-target"}), 0); err == nil {
 		t.Fatal("handed over without a recorded target")
 	}
-	record, _ := json.Marshal(runnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "fast")})
+	record, _ := json.Marshal(nodeassistant.RunnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "fast")})
 	blob, err := encodeExternalAdapterState(externalAdapterTarget{protocol: proto.ExternalAdapterProtocol, adapter: "acme",
 		target: "fast"}, record)
 	if err != nil {
