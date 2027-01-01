@@ -1,6 +1,9 @@
 import MarkdownUI
 import PersonaKit
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - A file's icon before its name, in the words of a message
 
@@ -38,11 +41,13 @@ nonisolated struct InlineFileIcon: Equatable, Sendable {
     }
 }
 
-/// Draws lines of text with the icons of the files they name, and their inline formulas on the baseline when they have any
-/// (`InlineFormulaBaselines`). Only where words hold a linked file (`fileIconFolders`).
+/// Draws lines of text with the icons of the files they name, inline person pills (avatar + rounded capsule),
+/// and their inline formulas on the baseline when they have any (`InlineFormulaBaselines`).
 nonisolated struct InlineFileIconRenderer: TextRenderer {
     /// By where their places start in `words`.
     var icons: [Int: InlineFileIcon]
+    /// Matched inline person pill runs in `words` (avatar + rounded capsule).
+    var personPills: [InlinePersonPillRun] = []
     var words: DrawnWords
     var formulas: Bool
     var formulaPoints: CGFloat = 0
@@ -50,12 +55,96 @@ nonisolated struct InlineFileIconRenderer: TextRenderer {
     #if DEBUG
     /// Tests: told of each icon drawn, by where its place starts.
     nonisolated(unsafe) static var drew: ((Int) -> Void)?
+    /// Tests: told of each person pill drawn, by where its place starts.
+    nonisolated(unsafe) static var drewPersonPill: ((Int) -> Void)?
     #endif
 
-    var displayPadding: EdgeInsets { formulas ? InlineFormulaBaselines(points: formulaPoints).displayPadding : EdgeInsets() }
+    var displayPadding: EdgeInsets {
+        var insets = formulas ? InlineFormulaBaselines(points: formulaPoints).displayPadding : EdgeInsets()
+        if !personPills.isEmpty {
+            let pad = Theme.PeopleLookup.pillVerticalPad + Theme.PeopleLookup.pillBorderWidth
+            insets.top = max(insets.top, pad)
+            insets.bottom = max(insets.bottom, pad)
+            insets.leading = max(insets.leading, Theme.PeopleLookup.pillHorizontalPad)
+            insets.trailing = max(insets.trailing, Theme.PeopleLookup.pillHorizontalPad)
+        }
+        return insets
+    }
 
     func draw(layout: Text.Layout, in context: inout GraphicsContext) {
+        // 1. Paint subtle light-gray rounded capsule backgrounds behind inline person pills before text runs.
+        var pillAvatars: [(rect: CGRect, pill: InlinePersonPill, start: Int)] = []
+        if !personPills.isEmpty {
+            var pillPlaces = DrawnPlaces(words)
+            for line in layout {
+                pillPlaces.next(line)
+                for pillRun in personPills {
+                    var segRect = CGRect.null
+                    var avatarRect = CGRect.null
+                    let markEnd = pillRun.range.location + PersonRefs.pillMark.utf16.count
+                    for run in line {
+                        for glyph in run {
+                            guard let idx = pillPlaces.place(of: glyph),
+                                  NSLocationInRange(idx, pillRun.range) else { continue }
+                            let rect = glyph.typographicBounds.rect
+                            segRect = segRect.union(rect)
+                            if idx < markEnd {
+                                avatarRect = avatarRect.union(rect)
+                            }
+                        }
+                    }
+                    if !segRect.isNull {
+                        let bg = segRect.insetBy(
+                            dx: -Theme.PeopleLookup.pillHorizontalPad,
+                            dy: -Theme.PeopleLookup.pillVerticalPad
+                        )
+                        let radius = bg.height * Theme.PeopleLookup.pillCornerRatio
+                        let capsule = Path(roundedRect: bg, cornerRadius: radius, style: .continuous)
+                        context.fill(capsule, with: .color(pillRun.pill.pillFill))
+                        context.stroke(capsule, with: .color(pillRun.pill.pillStroke), lineWidth: Theme.PeopleLookup.pillBorderWidth)
+                        if !avatarRect.isNull {
+                            pillAvatars.append((avatarRect, pillRun.pill, pillRun.range.location))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Draw text runs (with formula baselines when enabled).
         if formulas { InlineFormulaBaselines(points: formulaPoints).draw(layout: layout, in: &context) } else { for line in layout { context.draw(line) } }
+
+        // 3. Draw circular avatars (loaded Hub /api/v1/avatars photo or monogram disc fallback) inside pill leading slots.
+        for item in pillAvatars {
+            #if DEBUG
+            Self.drewPersonPill?(item.start)
+            #endif
+            let maxSide = max(0, item.rect.width - Theme.PeopleLookup.pillAvatarGap)
+            let side = min(max(maxSide, item.rect.height * 0.85), max(item.rect.height, Theme.PeopleLookup.pillAvatarSize))
+            let circleRect = CGRect(
+                x: item.rect.minX,
+                y: item.rect.midY - side / 2,
+                width: side,
+                height: side
+            )
+            let circle = Path(ellipseIn: circleRect)
+            if let uiImage = item.pill.avatarImage {
+                context.drawLayer { layer in
+                    layer.clip(to: circle)
+                    let resolved = layer.resolve(Image(uiImage: uiImage))
+                    layer.draw(resolved, in: circleRect)
+                }
+                context.stroke(circle, with: .color(Color.primary.opacity(0.08)), lineWidth: Theme.PeopleLookup.pillBorderWidth)
+            } else {
+                context.fill(circle, with: .color(item.pill.avatarFill))
+                let glyph = Text(verbatim: item.pill.initial)
+                    .font(.system(size: side * Theme.PeopleLookup.pillMonogramScale, weight: .semibold)) // type-scale: glyph sized to inline avatar disc
+                    .foregroundStyle(item.pill.avatarInk ?? .primary)
+                let resolved = context.resolve(glyph)
+                context.draw(resolved, at: CGPoint(x: circleRect.midX, y: circleRect.midY), anchor: .center)
+            }
+        }
+
+        // 4. Draw inline file icons.
         guard !icons.isEmpty else { return }
         var places = DrawnPlaces(words)
         for line in layout {
