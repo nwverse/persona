@@ -925,7 +925,7 @@ func TestRulebookGracefulDegradationWaitingHubAndNoScope(t *testing.T) {
 	readDeniedHub := &uiRulebookHub{rulebooksErr: &hubapi.LedgerDenied{Scope: hubapi.LedgerScope}}
 	aDenied := rulebookUIApp(t, readDeniedHub)
 	_, deniedView := renderStrict(t, aDenied, page{Tab: tabStart, Open: "rulebooks"}, "en")
-	if !strings.Contains(deniedView, "Ledger permission not granted yet") {
+	if !strings.Contains(deniedView, "Ledger scope not granted yet") {
 		t.Fatalf("expected ErrNoScope read card: %s", deniedView)
 	}
 }
