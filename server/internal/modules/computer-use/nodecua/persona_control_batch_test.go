@@ -17,15 +17,16 @@ import (
 // tree or act calls by stable code. blockActRemaining counts act calls that hang until the client closes the
 // connection (the node's step deadline), modeling an unresponsive helper.
 type batchFakeHelper struct {
-	mu                sync.Mutex
-	seen              []proto.PersonaControlRequest
-	tree              *proto.PersonaControlTree
-	treeCode          string
-	screen            *proto.PersonaControlScreen
-	screenSeq         []*proto.PersonaControlScreen
-	actCodes          []string
-	actCalls          int
-	blockActRemaining int
+	mu                   sync.Mutex
+	seen                 []proto.PersonaControlRequest
+	tree                 *proto.PersonaControlTree
+	treeCode             string
+	screen               *proto.PersonaControlScreen
+	screenSeq            []*proto.PersonaControlScreen
+	actCodes             []string
+	actCalls             int
+	blockActRemaining    int
+	blockScreenRemaining int
 }
 
 func (h *batchFakeHelper) serve(conn net.Conn) {
@@ -48,6 +49,21 @@ func (h *batchFakeHelper) serve(conn net.Conn) {
 				result.LeaseEpoch = 1
 			}
 		case "screen":
+			if h.blockScreenRemaining > 0 {
+				h.blockScreenRemaining--
+				h.mu.Unlock()
+				closed := make(chan struct{})
+				go func() {
+					buf := make([]byte, 1)
+					_, _ = conn.Read(buf)
+					close(closed)
+				}()
+				select {
+				case <-closed:
+				case <-time.After(30 * time.Second):
+				}
+				return
+			}
 			switch {
 			case len(h.screenSeq) > 0:
 				result.Screen = h.screenSeq[0]
@@ -1213,4 +1229,266 @@ func TestControlBatchProtectedScreenBlocksFrontmostAndMidBatch(t *testing.T) {
 			t.Fatalf("mid-batch protected screen ran %d acts, want 1", acts)
 		}
 	})
+}
+
+func TestControlBatchLegacyTicketedFillCompatibility(t *testing.T) {
+	oldTaker := fillTaker
+	ticket := "batch-fill-ticket-legacy"
+	used := 0
+	fillTaker = func(got string) [][]byte {
+		if got != ticket || used > 0 {
+			return nil
+		}
+		used++
+		return [][]byte{[]byte("s3cret")}
+	}
+	t.Cleanup(func() { fillTaker = oldTaker })
+
+	h := &batchFakeHelper{tree: batchTestTree()}
+	svc := newBatchTestService(t, h)
+	openBatchLease(t, svc, "TextEdit", 1)
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{
+			{Kind: proto.ControlBatchKindFind, ID: "pw", Query: "Name", Role: "AXTextField", TimeoutMS: 1000},
+			// N-1 hub/client shape: omitted fill_mode and empty text select the ticketed secret value.
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw"}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "e:1", Text: "plain", FillMode: proto.ControlFillModeTypeText}},
+		},
+	}
+	res, err := svc.ControlWithSecrets(context.Background(), proto.PersonaControlRequest{
+		Op: "batch", Session: "s", App: "TextEdit", Batch: &batch,
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7,
+	}, &proto.ComputerSecretFill{
+		Ticket: ticket, App: "com.apple.TextEdit",
+		Items: []proto.BrowserSecretItem{{Ref: "$pw", Kind: proto.SecretKindConcealed}},
+	})
+	if err != nil || !res.OK || res.Batch == nil || !res.Batch.OK || res.Batch.Executed != 3 {
+		t.Fatalf("legacy ticketed fill batch = %+v err=%v", res, err)
+	}
+	h.mu.Lock()
+	var fills []proto.PersonaControlAction
+	for _, seen := range h.seen {
+		if seen.Op == "act" && seen.Action != nil && seen.Action.Op == "fill" {
+			fills = append(fills, *seen.Action)
+		}
+	}
+	h.mu.Unlock()
+	if len(fills) != 2 {
+		t.Fatalf("fill actions = %+v", fills)
+	}
+	if fills[0].Ref != "e:2" || fills[0].Text != "s3cret" || fills[0].FillMode != proto.ControlFillModeTypeText {
+		t.Fatalf("legacy ticketed fill action = %+v", fills[0])
+	}
+	if fills[1].Ref != "e:1" || fills[1].Text != "plain" || fills[1].FillMode != proto.ControlFillModeTypeText {
+		t.Fatalf("explicit type_text action = %+v", fills[1])
+	}
+	if used != 1 {
+		t.Fatalf("ticket uses = %d, want 1", used)
+	}
+}
+
+func TestControlBatchExplicitNonSecretFillsIsolatedFromTicket(t *testing.T) {
+	oldTaker := fillTaker
+	ticket := "batch-fill-ticket-isolation"
+	used := 0
+	fillTaker = func(got string) [][]byte {
+		if got != ticket {
+			return nil
+		}
+		used++
+		return [][]byte{[]byte("s3cret")}
+	}
+	t.Cleanup(func() { fillTaker = oldTaker })
+
+	cases := []struct {
+		name   string
+		action proto.PersonaControlAction
+	}{
+		{"explicit type_text empty", proto.PersonaControlAction{Op: "fill", Ref: "e:2", FillMode: proto.ControlFillModeTypeText}},
+		{"explicit set_value empty", proto.PersonaControlAction{Op: "fill", Ref: "e:2", FillMode: proto.ControlFillModeSetValue}},
+		{"explicit type_text with text", proto.PersonaControlAction{Op: "fill", Ref: "e:2", Text: "plain", FillMode: proto.ControlFillModeTypeText}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			used = 0
+			h := &batchFakeHelper{tree: batchTestTree()}
+			svc := newBatchTestService(t, h)
+			openBatchLease(t, svc, "TextEdit", 1)
+			action := tc.action
+			batch := proto.ControlBatch{
+				ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+				Steps: []proto.ControlBatchStep{{Kind: proto.ControlBatchKindAct, Action: &action}},
+			}
+			res, err := svc.ControlWithSecrets(context.Background(), proto.PersonaControlRequest{
+				Op: "batch", Session: "s", App: "TextEdit", Batch: &batch,
+				ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7,
+			}, &proto.ComputerSecretFill{
+				Ticket: ticket, App: "com.apple.TextEdit",
+				Items: []proto.BrowserSecretItem{{Ref: "e:2", Kind: proto.SecretKindConcealed}},
+			})
+			if err != nil {
+				t.Fatalf("transport error: %v", err)
+			}
+			if res.OK || res.Code != "secret_unavailable" || res.Batch == nil || !res.Batch.Halted || res.Batch.Executed != 0 {
+				t.Fatalf("explicit non-secret fill with ticket = %+v batch=%+v", res, res.Batch)
+			}
+			h.mu.Lock()
+			acts := h.actCalls
+			h.mu.Unlock()
+			if acts != 0 || used != 0 {
+				t.Fatalf("explicit non-secret fill reached act/ticket: acts=%d ticketUses=%d", acts, used)
+			}
+		})
+	}
+
+	// A legacy ticketed fill alongside an explicit empty set_value resolves only the legacy action.
+	used = 0
+	h := &batchFakeHelper{tree: batchTestTree()}
+	svc := newBatchTestService(t, h)
+	openBatchLease(t, svc, "TextEdit", 1)
+	legacy := proto.PersonaControlAction{Op: "fill", Ref: "$pw"}
+	setEmpty := proto.PersonaControlAction{Op: "fill", Ref: "e:1", FillMode: proto.ControlFillModeSetValue}
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{
+			{Kind: proto.ControlBatchKindFind, ID: "pw", Query: "Name", Role: "AXTextField", TimeoutMS: 1000},
+			{Kind: proto.ControlBatchKindAct, Action: &legacy},
+			{Kind: proto.ControlBatchKindAct, Action: &setEmpty},
+		},
+	}
+	res, err := svc.ControlWithSecrets(context.Background(), proto.PersonaControlRequest{
+		Op: "batch", Session: "s", App: "TextEdit", Batch: &batch,
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7,
+	}, &proto.ComputerSecretFill{
+		Ticket: ticket, App: "com.apple.TextEdit",
+		Items: []proto.BrowserSecretItem{{Ref: "$pw", Kind: proto.SecretKindConcealed}},
+	})
+	if err != nil || !res.OK || res.Batch == nil || !res.Batch.OK || res.Batch.Executed != 3 {
+		t.Fatalf("mixed legacy/set_value batch = %+v err=%v", res, err)
+	}
+	h.mu.Lock()
+	var fills []proto.PersonaControlAction
+	for _, seen := range h.seen {
+		if seen.Op == "act" && seen.Action != nil && seen.Action.Op == "fill" {
+			fills = append(fills, *seen.Action)
+		}
+	}
+	h.mu.Unlock()
+	if len(fills) != 2 {
+		t.Fatalf("mixed fill actions = %+v", fills)
+	}
+	if fills[0].Ref != "e:2" || fills[0].Text != "s3cret" {
+		t.Fatalf("legacy fill in mixed batch = %+v", fills[0])
+	}
+	if fills[1].Ref != "e:1" || fills[1].Text != "" || fills[1].FillMode != proto.ControlFillModeSetValue {
+		t.Fatalf("empty set_value in mixed batch = %+v", fills[1])
+	}
+	if used != 1 {
+		t.Fatalf("ticket uses = %d, want 1", used)
+	}
+}
+
+func TestControlBatchProtectedScreenBoundedByTimeout(t *testing.T) {
+	cases := []struct {
+		name           string
+		totalTimeoutMS int
+		stepTimeoutMS  int
+	}{
+		{"batch budget bounds screen read", 300, 0},
+		{"step timeout bounds screen read", 5000, 250},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &batchFakeHelper{tree: batchTestTree(), blockScreenRemaining: 1}
+			svc := newBatchTestService(t, h)
+			openBatchLease(t, svc, "TextEdit", 1)
+			batch := proto.ControlBatch{
+				ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: tc.totalTimeoutMS,
+				Steps: []proto.ControlBatchStep{
+					{Kind: proto.ControlBatchKindAct, TimeoutMS: tc.stepTimeoutMS,
+						Action: &proto.PersonaControlAction{Op: "click", Ref: "e:1"}},
+				},
+			}
+			start := time.Now()
+			res, err := svc.Control(context.Background(), proto.PersonaControlRequest{
+				Op: "batch", Session: "s", App: "TextEdit", Batch: &batch,
+			})
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("transport error: %v", err)
+			}
+			if res == nil || res.OK || res.Batch == nil || !res.Batch.Halted {
+				t.Fatalf("stalled screen batch = %+v", res)
+			}
+			if res.Code != controlCodeProtected || len(res.Batch.Steps) != 1 ||
+				res.Batch.Steps[0].Status != proto.ControlBatchStatusFailed ||
+				res.Batch.Steps[0].Code != controlCodeProtected ||
+				!strings.Contains(res.Batch.Steps[0].Reason, "protected screen could not be verified") {
+				t.Fatalf("stalled screen receipt = %+v", res.Batch.Steps)
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("stalled screen read was not bounded by the batch/step timeout: elapsed %s", elapsed)
+			}
+			h.mu.Lock()
+			acts := h.actCalls
+			sawScreen := false
+			for _, seen := range h.seen {
+				if seen.Op == "screen" {
+					sawScreen = true
+				}
+			}
+			h.mu.Unlock()
+			if acts != 0 || !sawScreen {
+				t.Fatalf("stalled screen read acts=%d sawScreen=%v", acts, sawScreen)
+			}
+		})
+	}
+}
+
+func TestControlBatchRecoverBlockedWhenScreenTurnsProtected(t *testing.T) {
+	settings := &proto.PersonaControlScreen{
+		Apps: []proto.PersonaControlScreenApp{
+			{Name: "TextEdit", Bundle: "com.apple.TextEdit", PID: 42, Running: true},
+			{Name: "System Settings", Bundle: "com.apple.systempreferences", PID: 7, Running: true, Active: true},
+		},
+		Windows: []proto.PersonaControlScreenWindow{},
+	}
+	benign := &proto.PersonaControlScreen{Apps: []proto.PersonaControlScreenApp{}, Windows: []proto.PersonaControlScreenWindow{}}
+	h := &batchFakeHelper{tree: batchTestTree(), actCodes: []string{"element_unavailable"},
+		screenSeq: []*proto.PersonaControlScreen{benign, settings}}
+	svc := newBatchTestService(t, h)
+	openBatchLease(t, svc, "TextEdit", 1)
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "click", Ref: "e:1"}},
+			{Kind: proto.ControlBatchKindRecover, TimeoutMS: 500, Fallback: &proto.ControlBatchStep{
+				Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "press", Key: "escape"},
+			}},
+		},
+	}
+	res, err := svc.Control(context.Background(), proto.PersonaControlRequest{
+		Op: "batch", Session: "s", App: "TextEdit", Batch: &batch,
+	})
+	if err != nil || res.OK || res.Code != controlCodeProtected || res.Batch == nil || !res.Batch.Halted {
+		t.Fatalf("recover with protected screen = %+v err=%v", res, err)
+	}
+	if len(res.Batch.Steps) != 2 ||
+		res.Batch.Steps[0].Status != proto.ControlBatchStatusFailed || res.Batch.Steps[0].Code != "element_unavailable" ||
+		res.Batch.Steps[1].Status != proto.ControlBatchStatusFailed || res.Batch.Steps[1].Code != controlCodeProtected {
+		t.Fatalf("recover receipts = %+v", res.Batch.Steps)
+	}
+	h.mu.Lock()
+	acts := h.actCalls
+	sawRecoverAct := false
+	for _, seen := range h.seen {
+		if seen.Op == "act" && seen.Action != nil && seen.Action.Op == "press" {
+			sawRecoverAct = true
+		}
+	}
+	h.mu.Unlock()
+	if acts != 1 || sawRecoverAct {
+		t.Fatalf("recover fallback executed under protected screen: acts=%d sawRecover=%v", acts, sawRecoverAct)
+	}
 }
