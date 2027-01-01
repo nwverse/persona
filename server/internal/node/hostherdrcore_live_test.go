@@ -30,6 +30,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -91,7 +92,7 @@ func buildFakeClaude(t *testing.T, dir string) string {
 
 // isolatedHC starts a herdr-core of its own (HC_SOCKET, HC_SESSION and XDG dirs under a /tmp dir, so the user's
 // instance and Herdr app are never touched) and stops it when the test ends; it returns the dir, a client and a host.
-func isolatedHC(t *testing.T) (string, *herdrcore.Client, *herdrCoreHost) {
+func isolatedHC(t *testing.T) (string, *herdrcore.Client, *termherdr.CoreHost) {
 	t.Helper()
 	bin := hcBin(t)
 	dir, err := os.MkdirTemp("/tmp", "hcl")

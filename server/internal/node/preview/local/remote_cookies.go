@@ -20,7 +20,13 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const remoteCookieBatchMax = 200
+const (
+	remoteCookieBatchMax = 200
+	// remoteSessionCookieTTL bounds how long an imported session cookie (Expires 0) stays in the durable remote
+	// browser profile. Chromium drops non-persistent session cookies when a transient headless invocation closes, so
+	// an idle profile would otherwise lose the sign-in immediately after import returned success.
+	remoteSessionCookieTTL = 30 * 24 * time.Hour
+)
 
 // RemoteCookiesForCall routes a built-in browser.cookies.* call with a non-empty profile to the remote adapter and
 // reports handled=false for every other method and for the empty assistant-browser profile.
@@ -32,7 +38,7 @@ func (h *Hosts) RemoteCookiesForCall(ctx context.Context, id, method string, par
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, true, err
 	}
-	if p.Profile == "" {
+	if p.Profile == proto.BrowserCookieProfileAssistant {
 		return nil, false, nil
 	}
 	out, err := h.RemoteCookies(ctx, "browser."+method, params, logf)
@@ -59,16 +65,20 @@ func (h *Hosts) RemoteCookies(ctx context.Context, method string, params json.Ra
 			return nil, err
 		}
 	}
-	profile, err := browsercookies.ValidateCookieProfile(p.Profile)
+	profile, err := browsercookies.ValidateCookieProfile(string(p.Profile))
 	if err != nil {
 		return nil, err
 	}
-	if !browsercookies.IsRemoteCookieProfile(profile) {
-		return nil, fmt.Errorf("browser.cookies: profile %q is not a remote browser profile", p.Profile)
-	}
-	host := &h.remote
-	if profile == proto.BrowserCookieProfileRemotePrivateAllowed {
+	var host *Host
+	switch profile {
+	case proto.BrowserCookieProfileRemoteStrict:
+		host = &h.remote
+	case proto.BrowserCookieProfileRemotePrivateAllowed:
 		host = &h.remotePrivate
+	case proto.BrowserCookieProfileAssistant:
+		return nil, fmt.Errorf("browser.cookies: profile %q is not a remote browser profile", p.Profile)
+	default:
+		return nil, fmt.Errorf("browser.cookies: unknown profile %q", p.Profile)
 	}
 	if host.remote == nil || host.remote.allowPrivate != (profile == proto.BrowserCookieProfileRemotePrivateAllowed) {
 		return nil, errors.New("browser.cookies: remote browser host is unavailable")
@@ -90,7 +100,7 @@ func (h *Hosts) RemoteCookies(ctx context.Context, method string, params json.Ra
 	}
 }
 
-func (host *Host) remoteCookiesList(ctx context.Context, profile string, logf func(string, ...any)) (*proto.BrowserCookies, error) {
+func (host *Host) remoteCookiesList(ctx context.Context, profile proto.BrowserCookieProfile, logf func(string, ...any)) (*proto.BrowserCookies, error) {
 	var out *proto.BrowserCookies
 	err := host.withRemoteCDP(ctx, logf, func(conn *cdpConn) error {
 		all, err := remoteGetAllCookies(ctx, conn)
@@ -103,7 +113,7 @@ func (host *Host) remoteCookiesList(ctx context.Context, profile string, logf fu
 	return out, err
 }
 
-func (host *Host) remoteCookiesExport(ctx context.Context, profile string, sites []string, logf func(string, ...any)) (*proto.BrowserCookieExport, error) {
+func (host *Host) remoteCookiesExport(ctx context.Context, profile proto.BrowserCookieProfile, sites []string, logf func(string, ...any)) (*proto.BrowserCookieExport, error) {
 	validated, err := browsercookies.ValidateExportSites(sites)
 	if err != nil {
 		return nil, err
@@ -123,17 +133,19 @@ func (host *Host) remoteCookiesExport(ctx context.Context, profile string, sites
 	return out, err
 }
 
-func (host *Host) remoteCookiesImport(ctx context.Context, profile string, cookies []proto.BrowserCookie, logf func(string, ...any)) (*proto.BrowserCookies, error) {
+func (host *Host) remoteCookiesImport(ctx context.Context, profile proto.BrowserCookieProfile, cookies []proto.BrowserCookie, logf func(string, ...any)) (*proto.BrowserCookies, error) {
 	if len(cookies) == 0 {
 		return nil, errors.New("no cookies to import")
 	}
 	if len(cookies) > browsercookies.MaxImport {
 		return nil, fmt.Errorf("at most %d cookies may be imported at once", browsercookies.MaxImport)
 	}
-	cdpList, skipped := browsercookies.ToCDP(cookies, time.Now())
+	now := time.Now()
+	cdpList, skipped := browsercookies.ToCDP(cookies, now)
 	if len(cdpList) == 0 {
 		return nil, errors.New("no valid cookies to import: all were expired or malformed")
 	}
+	persistRemoteSessionCookies(cdpList, now)
 	var out *proto.BrowserCookies
 	err := host.withRemoteCDP(ctx, logf, func(conn *cdpConn) error {
 		for attempt := 0; attempt < 3; attempt++ {
@@ -159,7 +171,7 @@ func (host *Host) remoteCookiesImport(ctx context.Context, profile string, cooki
 	return out, err
 }
 
-func (host *Host) remoteCookiesClear(ctx context.Context, profile string, sites []string, all bool, logf func(string, ...any)) (*proto.BrowserCookies, error) {
+func (host *Host) remoteCookiesClear(ctx context.Context, profile proto.BrowserCookieProfile, sites []string, all bool, logf func(string, ...any)) (*proto.BrowserCookies, error) {
 	normalized := browsercookies.NormalizeClearSites(sites)
 	if !all && len(normalized) == 0 {
 		return nil, errors.New("specify sites to clear or set all=true")
@@ -182,6 +194,17 @@ func (host *Host) remoteCookiesClear(ctx context.Context, profile string, sites 
 		return nil
 	})
 	return out, err
+}
+
+// persistRemoteSessionCookies gives imported session cookies (Expires 0) a bounded persistent expiry so Chromium
+// writes them to the profile cookie store before the transient headless invocation closes.
+func persistRemoteSessionCookies(cookies []browsercookieswire.CDPCookie, now time.Time) {
+	expires := float64(now.Add(remoteSessionCookieTTL).Unix())
+	for i := range cookies {
+		if cookies[i].Expires == 0 {
+			cookies[i].Expires = expires
+		}
+	}
 }
 
 // withRemoteCDP runs fn on the Host's running browser connection, or on a transient headless pipe-mode browser

@@ -182,8 +182,28 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     if (typeof native.coreProjectSessionSearch === 'function') {
       hooks.coreProjectSessionSearch = projectSessionSearch;
     }
+    if (typeof native.coreProjectChatSearch === 'function') {
+      hooks.coreProjectChatSearch = (input: string): string => {
+        try {
+          return native.coreProjectChatSearch(input);
+        } catch (_) {
+          // No projection available. A successful item with no searchable fields still returns JSON.
+          return '';
+        }
+      };
+    }
     if (typeof native.coreProjectInbox === 'function') {
       hooks.coreProjectInbox = projectInbox;
+    }
+    if (typeof native.coreProjectDeepLinks === 'function') {
+      hooks.coreProjectDeepLinks = (input: string): string => {
+        try {
+          return native.coreProjectDeepLinks(input);
+        } catch (_) {
+          // Unavailable is distinct from a JSON refusal. This replay never navigates.
+          return '';
+        }
+      };
     }
   } catch (_) {
     return hooks;
@@ -226,7 +246,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectTriage) names.push('coreProjectTriage');
   if (hooks.coreProjectSidebarChats) names.push('coreProjectSidebarChats');
   if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
+  if (hooks.coreProjectChatSearch) names.push('coreProjectChatSearch');
   if (hooks.coreProjectInbox) names.push('coreProjectInbox');
+  if (hooks.coreProjectDeepLinks) names.push('coreProjectDeepLinks');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

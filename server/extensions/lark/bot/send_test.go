@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -305,5 +306,32 @@ func TestEditTextAndCard(t *testing.T) {
 	_, _, updates2, _, _ := feishu2.counts()
 	if updates2 != 1 {
 		t.Fatalf("card updates = %d", updates2)
+	}
+}
+
+func TestAnswerImagesAndProgressUseCards(t *testing.T) {
+	for _, progress := range []bool{false, true} {
+		f := newFeishuFake(t)
+		s := buildService(t, f, newFakeRecords(), &fakeHost{})
+		p := sendParams("ref", "caption", "")
+		if progress {
+			p.Kind = "note"
+			p.Ref += ":progress"
+		} else {
+			p.Images = []wire.ChannelBlob{{Mime: "image/png", Data: b64([]byte("PNGDATA"))}}
+		}
+		for range 2 {
+			if _, err := s.send(t.Context(), p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sent, _, _, uploads, _ := f.counts()
+		if sent != 1 || (!progress && uploads != 1) {
+			t.Fatalf("sent %d uploads %d", sent, uploads)
+		}
+		call := f.sendCalls[0].body
+		if call["msg_type"] != "interactive" || (!progress && !strings.Contains(call["content"].(string), "img_key")) {
+			t.Fatalf("wrong card: %v", call)
+		}
 	}
 }

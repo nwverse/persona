@@ -6,7 +6,7 @@ import (
 	"errors"
 	"testing"
 
-	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/rpc"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -19,7 +19,7 @@ func TestCodexGoalErrorCodeClassifiesTerminalFailures(t *testing.T) {
 		err  error
 		want assistantwire.GoalSyncErrorCode
 	}{
-		{"sentinel", termherdr.ErrTerminalFinished, assistantwire.GoalSyncErrorTerminalFinished},
+		{"sentinel", host.ErrTerminalFinished, assistantwire.GoalSyncErrorTerminalFinished},
 		{"rpc refusal data", terminalRefusal, assistantwire.GoalSyncErrorTerminalFinished},
 		{"codex thread missing", &testRPCError{Code: -32600, Message: "thread 01a24183 not found"}, assistantwire.GoalSyncErrorThreadMissing},
 		{"codex no goal", &testRPCError{Code: -32600, Message: "cannot update goal: no goal exists"}, assistantwire.GoalSyncErrorNoGoal},

@@ -118,8 +118,14 @@ internal object NativeBridge {
     /** Ranked local session search replay. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectSessionSearch(input: String): String
 
+    /** One chat item, returning ordered fields and nullable index. Host/debug JNI only. */
+    @JvmStatic external fun projectChatSearch(input: String): String
+
     /** Off-thread Inbox replay; rejected inputs return an empty string. No Android Release export. */
     @JvmStatic external fun projectInbox(input: String): String
+
+    /** Host/debug replay only. Rejected links return JSON; malformed requests return an empty string. */
+    @JvmStatic external fun projectDeepLinks(input: String): String
 
     /** Projects a session_state or hub_state fixture through the pure host adapter. No runtime handle needed. */
     @JvmStatic external fun projectState(input: String): String

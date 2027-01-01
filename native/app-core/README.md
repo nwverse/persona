@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `inbox` / `recents`, `turns` / `task_index` / `viewed_images`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `recents`, `turns` / `task_index` / `viewed_images`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -121,7 +121,9 @@ emulator results never fill the physical-device column.
 | `triage` | [75 decisions, 14 lists and 3 key sets](../../spec/fixtures/triage/README.md), precedence and grouping properties | All 92, debug/test only | All 92, independent C11 client | | All 92 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52131) | No device run |
 | `sidebar_chats` | [39 shared sidebar snapshots](../../spec/fixtures/sidebar-chats/README.md), malformed inputs and 4,704 bounded states | Full 39, debug/test only | Full 39, independent C11 client | | Full 39 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52106) | No device run |
 | `session_search` | [32 shared queries and 2 Web regressions](../../spec/fixtures/session-search/README.md), malformed inputs, activity, title and ordering properties | All 34, debug/test only | All 34, independent C11 client | | All 34 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug comparison; HarmonyOS local recency order (#52150) | No device run |
+| `chat_search` | [20 chat items](../../spec/fixtures/chat-search/README.md), malformed input and bounded invariants | Full 20, debug/test only | Full 20, independent C11 client | | Full 20 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52095) | No device run |
 | `inbox` | [65 list and section bar cases](../../spec/fixtures/inbox/README.md), malformed inputs and four bounded state matrices | Full 65, debug/test only | Full 65, independent C11 client | | Full 65 through both the helper and registered hook | Export and declaration checked, module not loaded | Android Debug comparison; HarmonyOS filtered section bar (#52150) | No device run |
+| `deep_links` | [28 paths, 4 link pairs and 78 parses](../../spec/fixtures/deep-links/README.md), encoding, hub ownership and refusal matrices | All 110, debug/test only | All 110, independent C11 client | | All 110 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52246) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `stream_chunks` / `stream_repair` | Split 21; repair covers fence, table, final-marker, inline, math-end and plain-open-fence source-derived assertions | Split 21; repair 21 fence + 6 end, 22 table + 15 end, 14 final-marker, 51 explicit inline + 13 boundary, 6 explicit math end + 57 boundary expectations and 342 mixed-reply prefixes; plain fence 5 explicit + 31 boundary | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split 21 on macOS; repair not implemented | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split NAPI unexecuted; repair and plain-fence NAPI exports committed, real NAPI not executed | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -325,6 +327,39 @@ Android `release-android` excludes both C and JNI search exports. The Android re
 also disable default features, so the new `session-search` feature and its parser stay out of that variant.
 Host and debug builds enable the feature by default. Use a background thread for these synchronous calls.
 
+## Chat search (#52095)
+
+`persona_core::chat_search::project` takes one authorized hub item, not a query or a fixture case. The result is
+`{fields: [[group, text], ...], index: string | null}`. A valid item with no searchable text returns an empty
+array and a null index. Only user words and assistant replies enter the index. The fields also include quoted
+contexts, file names, thinking, tool names, string values in tool input order, tool output and events. As in
+[the shared contract](../../spec/fixtures/chat-search/README.md), the hub supplies `injected.line` and any detail;
+this projection does not translate legacy prompts, cut snippets, search history or persist an index.
+Without a display line, a recognized legacy model prompt (including a nonempty answer-again request) adds
+neither fields nor an index. Delivered notices remain searchable in the chat, but not as the owner's words.
+The index checks explicit sources, leading source records, complete relays, wait-wake IDs and legacy automated
+notice prefixes. An ordinary app ID protects a pasted notice; a manager-derived ID alone proves nothing. A
+leading owner mark or malformed source metadata prevents guessing a sender from an inner quote or ID.
+Withdrawn items have no in-chat fields on Android, but still participate in the hub's history index. Escaped
+literal context tags are restored for the bubble only. On older messages without a source, the Web client's
+hidden side-conversation marker is removed before either output so it cannot enter a snippet.
+
+The assistant field keeps its Markdown. The index follows the hub's line-based `searchPlain`, including clipped
+bold, expressions and literal code. Restored code spans share a byte budget of 16 MiB or the input size,
+whichever is greater, so repeated reserved characters cannot expand a small item without limit.
+It shares delimiter matching with `markdown` and card label recovery with
+`session_search`, not the rendering tree or session search's case folding. For cards without fallback text,
+the field omits the payload as on Web; the index keeps the hub placeholder. Tool inputs must be decoded from
+wire JSON, not a key-sorted map.
+
+Rust, C11, `ChatSearchBindingFixtureTest` and `harmony/tests/core-host/chat-search.test.mjs` compare all
+[20 original results](../../spec/fixtures/chat-search/cases.json) against one [ordered name list](tests/chat_search_manifest.json).
+Use a background thread for these synchronous calls. A refusal returns an empty owned buffer from
+`persona_core_project_chat_search`, an empty string from `NativeBridge.projectChatSearch` and an error from
+`coreProjectChatSearch`. The optional ArkTS hook returns an empty string on failure. `host_replay` substitutes
+for the device module; no production search consumer changes. Android Release excludes both exports and
+builds without the `chat-search` feature or its `regex-lite` dependency.
+
 ## Inbox list and section bar (#52084)
 
 `persona_core::inbox::project_json` takes one `{operation, input}` document. For `inbox_list` add
@@ -359,6 +394,57 @@ Run these synchronous projections off the UI thread. Failure returns an empty ow
 Android `release-android` excludes both the C and JNI symbols. The optional HarmonyOS hook returns an empty
 string on rejection, never a fabricated empty list. Host replay uses real Rust in place of the device NAPI module.
 Localized follow-up text, showcase and handoff memory are separate contracts.
+
+## Deep links (#52246)
+
+`persona_core::deep_links::project_json` is an offline replay for native client developers, not a navigation
+handler. Each call takes one JSON object with an `operation` and the fields below. The input contains no
+fixture names, profile aliases or expected fields. It cannot pair a hub or dispatch an action.
+
+| Operation | Other input fields | Result |
+| --- | --- | --- |
+| `build` | `page` with decoded values | `{path}` as written by [the hub](../../server/internal/deeplink/deeplink.go) |
+| `links` | `page`, `base` (a public HTTP(S) address or an empty string) | `{web, app}`; no base means `web` is empty |
+| `parse` | `url`, ordered `hubs` of `{id, addresses}`, optional `desktop` (default false) | `{page}` or `{page: null, reason}`; `desktop: true` also requests the filtered `route` when available |
+
+The 15 shared page kinds come from the [fixture contract](../../spec/fixtures/deep-links/README.md). The writer
+uses Go's `PathEscape` for each segment and `QueryEscape` for nonempty values in table order. For Settings it
+writes `purpose`, `channel`, `connector` or `extension`; the reader also understands `state` and `integration`.
+Client-only screens and Settings actions are not part of the projection.
+
+For web links, match the host without case or IPv6 brackets and compare effective ports, not schemes. Match
+whole raw path prefixes before unescaping, preferring the longest, then the first profile. A web host that is
+not a native pairing identity (for example an internationalized name not in ASCII form) stays external. An app
+link without `hub` targets the current hub implicitly. A page naming an unpaired hub is `external`, never a
+fallback to the current hub. Unknown pages and action hosts are `not-a-page` even with their own `hub` key.
+Malformed app authorities, credentials, controls and traversal
+are `unsafe`. The reader decodes each field once for identity. Up to eight path decoding passes check safety
+only, never rewriting the ID or moving an escaped slash into the route structure. Desktop keeps the escaped
+path and filters the query in input order with its own form encoding. A safe path such as `/admin` can have a
+Desktop route even when it is not a native page. Neither `unsafe` nor `external` carries a route.
+
+Run these synchronous calls off the UI thread. Invalid requests return an empty owned buffer from
+`persona_core_project_deep_links`, an empty string from `NativeBridge.projectDeepLinks` or an error from
+`coreProjectDeepLinks`. The optional ArkTS hook returns an empty string on failure, distinct from all three
+JSON refusals. No production page calls it. Android `release-android` excludes the C and JNI symbols.
+
+Rust, C11, host JNI and the ArkTS host compare all 110 [original cases](../../spec/fixtures/deep-links/cases.json)
+with the [ordered names](tests/deep_links_manifest.json) pinned separately per section. The 14 explicit routes
+are additional assertions, not extra fixture cases. Host replay substitutes the Rust helper for a device NAPI
+module. The default Rust tests also check encoding, paired profile order, prefill limits and refusal matrices.
+
+For the optional differential, install the locked Web dependencies and use Node.js 24, Python 3 and the server's
+Go toolchain. Run from `native/app-core`:
+
+```sh
+cargo test --locked -p persona-core --test deep_links_projection differential_against_go_web_and_desktop -- --ignored --nocapture
+```
+
+The runner adds a test with `go test -overlay` to call the existing fixture adapter, `Web` and `App` (600 writes).
+It loads Web's `appPage`, `linkRoute` and `pageOfPath` and Desktop's `parseDeepLink` (948 page and route checks,
+plus 114 Desktop refusals). It also checks both app schemes against Web's `APP_SCHEMES` and Desktop.
+The JS readers do not classify native rejection reasons. Those and overlapping paired hub addresses are
+checked independently against the native contract.
 
 ## Android comparisons and HarmonyOS consumers (#52150)
 
@@ -505,6 +591,8 @@ unchanged fixtures through every pure C projection: sort's `empty_list` and the 
 `persona_core_project_needs_you` for all 18 Agents cases, `persona_core_project_entries` for the 64 Assistant
 snapshots and 13 grouped trays, `persona_core_project_triage` for 75 decisions, 14 lists and 3 related-key sets,
 `persona_core_project_session_search` for 32 shared and two Web-specific result arrays,
+`persona_core_project_chat_search` for all 20 field and index pairs,
+`persona_core_project_deep_links` for 28 paths, 4 link pairs and 78 parses,
 `persona_core_project_inbox` for 65 item, list and bar results, `persona_core_project_sidebar_chats` for the 39 sidebar
 snapshots, `persona_core_project_answer` and
 `persona_core_display_answer` for all 15 question + 9 recommendation cases (complete conditional expected objects,
@@ -531,7 +619,7 @@ inputs and the executable stay under the ignored `native/app-core/target/` direc
 
 Android's `:core:rustcore` tests build a host copy of
 the library and replay the same continuity, transport, sort, Needs You, entries, triage, sidebar chats, session search,
-Inbox, state and static-turn fixtures through the real JNI
+chat search, Inbox, state and static-turn fixtures through the real JNI
 binding. `StateBindingFixtureTest` (#9691) compares the exact two `session_state` and eleven `hub_state` complete
 expected objects through `NativeBridge.projectState`. The pure fixture adapter in `persona_core::state` is shared with
 the ArkTS host helper; no second state machine, persisted client state or production adapter is introduced. The JNI
@@ -806,8 +894,8 @@ The separate `plain_open_fence` host projection (#9563) replays #9515's five exp
 source-derived controls through complete `{text}` objects and wrong-expectation checks, including malformed input and
 non-drawn preservation.
 The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAgentViews`, `coreProjectNeedsYou`,
-`coreProjectEntries`, `coreProjectTriage`, `coreProjectSidebarChats`, `coreProjectSessionSearch`, `coreProjectInbox`,
-`coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
+`coreProjectEntries`, `coreProjectTriage`, `coreProjectSidebarChats`, `coreProjectSessionSearch`, `coreProjectChatSearch`,
+`coreProjectInbox`, `coreProjectDeepLinks`, `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),
 `coreProjectViewedImages` (#9577), `coreProjectRecents` (#9584), `coreProjectTaskIndex` and `coreProjectTurns`; their
 generated declarations are checked for drift. `coreDisplayAnswer` takes a bare option label, while the others take
@@ -832,7 +920,7 @@ mistake, so it is not a substitute. These host projections do not execute the NA
 a loaded NAPI module, NAPI argument conversion or callbacks, a HAP/HDC run or a physical device. In particular,
 turn helper evidence does not replace #8808's real Linux NAPI addon loader. The production HarmonyOS `coreProjectSort`
 consumer is a separate merged adapter (#9066), exercised on the host by `agent-sort-adapter.test.mjs`.
-The entries, triage and sidebar chats hooks have no production consumers. For local search and the Inbox bar,
+The entries, triage, sidebar chats and chat search hooks have no production consumers. For local search and the Inbox bar,
 see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmonyos-consumers-52150).
 
 ## Release hot paths on a Linux host

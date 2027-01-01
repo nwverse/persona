@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,19 +40,19 @@ func TestReadsOfAnUnknownSessionAreNotFound(t *testing.T) {
 	const words = "transcript for session " + unknown + " not found"
 	for _, method := range []string{"session.items", "session.item", "session.image", "session.visualization"} {
 		_, err := n.handle(context.Background(), method, json.RawMessage(`{"session_id":"`+unknown+`","item_id":"x","turns":2}`))
-		if rpcCode(err) != codeNotFound || err.Error() != words || notFoundReason(err) != proto.NotFoundUnknownSession {
-			t.Errorf("%s: want not_found %q (unknown_session), got code %q reason %q: %v", method, words, rpcCode(err), notFoundReason(err), err)
+		if runtimeextras.RPCCode(err) != codeNotFound || err.Error() != words || notFoundReason(err) != proto.NotFoundUnknownSession {
+			t.Errorf("%s: want not_found %q (unknown_session), got code %q reason %q: %v", method, words, runtimeextras.RPCCode(err), notFoundReason(err), err)
 		}
 	}
-	if _, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+unknown+`","user_inputs":true}`)); rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
-		t.Errorf("user_inputs: want not_found (unknown_session), got code %q: %v", rpcCode(err), err)
+	if _, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+unknown+`","user_inputs":true}`)); runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
+		t.Errorf("user_inputs: want not_found (unknown_session), got code %q: %v", runtimeextras.RPCCode(err), err)
 	}
 	// A subagent of a session with no transcript is not there either, for its session's reason.
-	if _, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+unknown+subagentSep+`a1"}`)); rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
-		t.Errorf("subagent: want not_found (unknown_session), got code %q: %v", rpcCode(err), err)
+	if _, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+unknown+subagentSep+`a1"}`)); runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
+		t.Errorf("subagent: want not_found (unknown_session), got code %q: %v", runtimeextras.RPCCode(err), err)
 	}
-	if _, err := n.file(unknown); err == nil || rpcCode(err) != "" || err.Error() != words {
-		t.Errorf("file: want the plain error %q, got code %q: %v", words, rpcCode(err), err)
+	if _, err := n.file(unknown); err == nil || runtimeextras.RPCCode(err) != "" || err.Error() != words {
+		t.Errorf("file: want the plain error %q, got code %q: %v", words, runtimeextras.RPCCode(err), err)
 	}
 
 	// While the node is still loading its records from the hub, an id missing from them may still be Persona's: no
@@ -108,8 +109,8 @@ func TestReadsOfANodeOwnedRuntimeShapedIDAreNotFound(t *testing.T) {
 	const id = "omp-w1-p2"
 	recordtest.Put(n.state, id, recordtest.Row{Launcher: "omp", Cwd: home, StartedAt: time.Now().Add(-time.Hour).UTC()})
 	_, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+id+`","turns":2}`))
-	if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
-		t.Fatalf("a recorded node-owned fallback id: want not_found no_transcript, got code %q reason %q: %v", rpcCode(err), notFoundReason(err), err)
+	if runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
+		t.Fatalf("a recorded node-owned fallback id: want not_found no_transcript, got code %q reason %q: %v", runtimeextras.RPCCode(err), notFoundReason(err), err)
 	}
 }
 
@@ -126,16 +127,16 @@ func TestReadsGiveNoReasonTheyCannotKnow(t *testing.T) {
 	}
 	const runtime = "session-11111111-2222-3333-4444-555555555555" // a runtime's own id (DSH)
 	recordtest.Put(n.state, runtime, recordtest.Row{Launcher: "dsh", Cwd: home + "/.persona/assistant", StartedAt: time.Now().Add(-time.Hour).UTC()})
-	if err := read(runtime); rpcCode(err) != codeNotFound || err.Error() != fmt.Sprintf(words, runtime) || notFoundReason(err) != "" {
+	if err := read(runtime); runtimeextras.RPCCode(err) != codeNotFound || err.Error() != fmt.Sprintf(words, runtime) || notFoundReason(err) != "" {
 		t.Errorf("a runtime's conversation while it is away: want not_found without a reason, got %q %v", notFoundReason(err), err)
 	}
-	if err := read(runtime + subagentSep + "a1"); rpcCode(err) != codeNotFound || notFoundReason(err) != "" {
+	if err := read(runtime + subagentSep + "a1"); runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != "" {
 		t.Errorf("a runtime's subagent: want not_found without a reason, got %q %v", notFoundReason(err), err)
 	}
 
 	const unknown = "99999999-2222-3333-4444-555555555555"
 	n.stateReady = make(chan struct{}) // the first load failed (loading is over) and is tried again
-	if err := read(unknown); rpcCode(err) != codeNotFound || notFoundReason(err) != "" {
+	if err := read(unknown); runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != "" {
 		t.Errorf("while the records are tried again: want not_found without a reason, got %q %v", notFoundReason(err), err)
 	}
 	close(n.stateReady)

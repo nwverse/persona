@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -156,7 +157,7 @@ func (d assistantRuntimeDriver) Close(ctx context.Context, b agentexec.Binding, 
 		}
 	}
 	if s, _, listed := n.runtimes.rowOf(id); listed && s.Status == proto.StatusWorking {
-		if err := n.assistantInterruptRuntime(ctx, id, "session_close", "assistant_session_close"); err != nil && rpcCode(err) != proto.CodeTurnOverBackground {
+		if err := n.assistantInterruptRuntime(ctx, id, "session_close", "assistant_session_close"); err != nil && runtimeextras.RPCCode(err) != proto.CodeTurnOverBackground {
 			return agentexec.CloseAnswer{}, err
 		}
 	}

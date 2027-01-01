@@ -44,7 +44,7 @@ func (n *Node) scriptSession(pane, cwd string) (id, title string) {
 		id = n.panes.View().Session(pane)
 	}
 	if id != "" {
-		if p := n.transcriptPath(id); p != "" {
+		if p := n.TranscriptPath(id); p != "" {
 			if st, err := os.Stat(p); err == nil {
 				title = n.meta(p, st).title
 			}

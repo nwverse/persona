@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 )
 
 func TestFakeHerdrStartFileCommand(t *testing.T) {
@@ -17,15 +18,15 @@ func TestFakeHerdrStartFileCommand(t *testing.T) {
 	codexFile := filepath.Join(dir, "launch arguments.json")
 	command := "& " + powerShellQuote(filepath.Join(dir, "personad.exe")) + " codex-start " + powerShellQuote(codexFile)
 	const prelude = "$env:PERSONA_AGENT = '1'\n"
-	path, _, err := writeStartScriptContent(dir, command, prelude, windowsPowerShellPane)
+	path, _, err := startfile.WriteStartScriptContent(dir, command, prelude, agentUnsetNames(), windowsPowerShellPane)
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, _, err := writeStartScriptContent(dir, "& 'claude.exe' --model sonnet", "", windowsPowerShellPane)
+	other, _, err := startfile.WriteStartScriptContent(dir, "& 'claude.exe' --model sonnet", "", agentUnsetNames(), windowsPowerShellPane)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ordinary := filepath.Join(dir, startScriptPrefix+"ordinary.ps1")
+	ordinary := filepath.Join(dir, startfile.StartScriptPrefix+"ordinary.ps1")
 	if err := os.WriteFile(ordinary, []byte("Write-Output 'hello'\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +36,7 @@ func TestFakeHerdrStartFileCommand(t *testing.T) {
 	noAnchor := powerShellStartLine("", path, "")
 	otherLine := powerShellStartLine("", other, startID)
 	ordinaryLine := powerShellStartLine("", ordinary, startID)
-	missingLine := powerShellStartLine("", filepath.Join(dir, startScriptPrefix+"missing.ps1"), startID)
+	missingLine := powerShellStartLine("", filepath.Join(dir, startfile.StartScriptPrefix+"missing.ps1"), startID)
 	withArgs := noAnchor + " 'argument'"
 	for _, tc := range []struct {
 		name, input, command, typed, codexPath string

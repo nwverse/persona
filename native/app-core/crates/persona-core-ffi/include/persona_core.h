@@ -89,9 +89,15 @@ PersonaCoreBytes persona_core_project_sidebar_chats(const uint8_t *input, size_t
 // Searches a session_search::Input off the UI thread. Returns an ordered JSON array of
 // {machine_id, session_id, score}, including [] for no hits. Not exported by Android Release.
 PersonaCoreBytes persona_core_project_session_search(const uint8_t *input, size_t length);
+// One hub item in, {fields: [[group, text], ...], index: string | null} out. Run off the UI thread.
+// An empty fields array is valid. Not exported by Android Release.
+PersonaCoreBytes persona_core_project_chat_search(const uint8_t *input, size_t length);
 // Projects {operation, input} for one Inbox snapshot or bar trace off the UI thread. inbox_list also takes
 // section_titles (caller-supplied headings keyed by section). Not exported by Android Release.
 PersonaCoreBytes persona_core_project_inbox(const uint8_t *input, size_t length);
+// One deep_links::Input: build {page}, links {base,page} or parse {url,hubs,desktop?} with an operation tag.
+// Rejected URLs return {page:null,reason,...}, not an empty buffer. Not exported by Android Release.
+PersonaCoreBytes persona_core_project_deep_links(const uint8_t *input, size_t length);
 // Applies one question-answer operation (answer::Input) and returns the complete Transition JSON. An operation that
 // cannot produce a transition (invalid page, out-of-range option) returns an empty buffer.
 PersonaCoreBytes persona_core_project_answer(const uint8_t *input, size_t length);

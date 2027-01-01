@@ -1426,7 +1426,7 @@ struct WatchInboxItemView: View {
                             .accessibilityIdentifier("watch.inbox.draft.preview")
                     }
                     Button {
-                        guard let draft, WatchInboxText.canSend(draft, phase: sendPhase) else { return }
+                        guard WatchInboxText.canSend(draft, phase: sendPhase) else { return }
                         if sendPhase == .confirming {
                             sendPhase = WatchInboxText.sendTapped(from: sendPhase)
                             guard sendPhase == .sending else { return }

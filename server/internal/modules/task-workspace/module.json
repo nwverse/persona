@@ -24,6 +24,7 @@
     "PUT /api/v1/modules/task-workspace/directions/{id}/notes",
     "POST /api/v1/modules/task-workspace/directions/{id}/end",
     "GET /api/v1/modules/task-workspace/okr/directions/{id}",
+    "GET /api/v1/modules/task-workspace/okr/overview",
     "GET /api/v1/modules/task-workspace/workspace-profiles",
     "PUT /api/v1/modules/task-workspace/workspace-profiles",
     "GET /api/v1/modules/task-workspace/attention-prefs",

@@ -9,6 +9,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { t } from "../../../i18n";
 import { useCanPickMessages } from "./message-action-model";
 import { errorText, imageURL } from "../../../lib/api";
+import { hasPendingPeopleLookup } from "../../../lib/people-lookup";
 import { hasPendingSigns } from "../../../lib/url-sign";
 import { SignedImg } from "../../../ui/SignedImg";
 import { useCloseOnBack } from "../../../lib/back-close";
@@ -43,6 +44,7 @@ import {
   applyCanvasDeletions,
   buildSharePlainText,
   canApplyCanvasDeletion,
+  extractCleanRangeText,
   extractMaskOnceFragments,
   extractTextRemovalOpsFromRange,
   processShareCardDom,
@@ -893,14 +895,15 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
         return;
       }
 
-      if (txt.length < 2) return;
+      const cleanTxt = extractCleanRangeText(range) || txt;
+      if (cleanTxt.length < 2) return;
 
       if (brushMode === "highlight") {
-        applyHighlight(txt, prefs.hlColor, prefs.hlStyle);
+        applyHighlight(cleanTxt, prefs.hlColor, prefs.hlStyle);
         sel?.removeAllRanges();
         toast(t("chat-exportimage.highlighted"), "info");
       } else if (brushMode === "mask-once") {
-        const pieces = extractMaskOnceFragments(range, txt);
+        const pieces = extractMaskOnceFragments(range, cleanTxt);
         const existingLower = new Set(manualTerms.map((m) => m.toLowerCase()));
         const fresh = pieces.filter((p) => !existingLower.has(p.toLowerCase()));
         if (fresh.length > 0) {
@@ -912,7 +915,7 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
         toast(t("chat-exportimage.masked_once"), "info");
       } else if (brushMode === "mask-term") {
         sel?.removeAllRanges();
-        addCustomTerms(txt);
+        addCustomTerms(cleanTxt);
       }
     };
     document.addEventListener("selectionchange", onSelectionChange);
@@ -1055,8 +1058,9 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
     if (!liveSheet || !liveBody) throw new Error(t("chat-exportimage.failed"));
 
     const { toBlob, getFontEmbedCSS } = await captureStep(import("html-to-image"), signal);
-    if (liveBody.querySelector("img")) {
+    if (liveBody.querySelector("img") || hasPendingSigns() || hasPendingPeopleLookup()) {
       await captureStep(settle(liveBody), signal);
+      syncPreview();
       recomputePagination();
     }
     const captureHost = document.createElement("div");
@@ -1132,7 +1136,7 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
     } finally {
       captureHost.remove();
     }
-  }, [schemeAttr, prefs.themeMode, prefs.paging, metrics.canvasWidth, scale, recomputePagination]);
+  }, [schemeAttr, prefs.themeMode, prefs.paging, metrics.canvasWidth, scale, syncPreview, recomputePagination]);
 
   const handleCopyImage = async () => {
     if (exporting || !messages || failed) return;
@@ -1198,6 +1202,7 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
   const handleCopyRedactedText = async () => {
     if (!messages) return;
     let deletedRoot: HTMLElement | undefined;
+    let resolvedRoot: HTMLElement | undefined;
     if ((removedBlockIds.length > 0 || removedTextOps.length > 0) && sourceRef.current) {
       const working = document.createElement("div");
       for (const child of Array.from(sourceRef.current.children)) {
@@ -1206,6 +1211,8 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
       annotateShareBlocks(working);
       applyCanvasDeletions(working, removedBlockIds, removedTextOps);
       deletedRoot = working;
+    } else if (sourceRef.current?.querySelector("[data-person-pill]")) {
+      resolvedRoot = sourceRef.current;
     }
     const text = buildSharePlainText({
       heading: prefs.heading,
@@ -1235,6 +1242,7 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
       },
       appliedMatches: stats.appliedMatches,
       deletedRoot,
+      resolvedRoot,
     });
     if (!text) return;
     await copyText(text, { done: t("chat-exportimage.copied_redacted_text") });
@@ -2406,15 +2414,16 @@ async function captureStep<T>(work: Promise<T>, signal?: AbortSignal): Promise<T
   }
 }
 
-/** Until what loads later has: fonts, pictures, diagrams (at most 6 s), then two frames. */
+/** Until what loads later has: fonts, people lookup, pictures, diagrams (at most 6 s), then two frames. */
 async function settle(box: HTMLElement): Promise<void> {
   const until = Date.now() + 6000;
   await document.fonts?.ready;
   for (;;) {
+    const pendingPeople = hasPendingPeopleLookup();
     const pendingSigns = hasPendingSigns();
     const images = [...box.querySelectorAll("img")].filter((i) => !i.complete);
     const diagrams = [...box.querySelectorAll("[data-mermaid]")].filter((d) => !d.querySelector("[data-mermaid-diagram], svg"));
-    if ((!pendingSigns && !images.length && !diagrams.length) || Date.now() > until) break;
+    if ((!pendingPeople && !pendingSigns && !images.length && !diagrams.length) || Date.now() > until) break;
     await new Promise((r) => setTimeout(r, 100));
   }
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));

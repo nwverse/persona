@@ -93,7 +93,7 @@ func TestStaleSessionFileDoesNotHijackAnotherSessionsPane(t *testing.T) {
 		return nil
 	})
 
-	if gotPane, err := n.paneFor(context.Background(), sidA); err == nil {
+	if gotPane, err := n.terminalRoutes().PaneFor(context.Background(), sidA); err == nil {
 		t.Fatalf("paneFor(stopped sidA) = %q, want error (must not return B's pane w1:p1)", gotPane)
 	}
 	if got := n.findLiveClaudeBySessionID(sidA, "", ""); got.Known() {

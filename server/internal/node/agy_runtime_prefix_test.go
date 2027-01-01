@@ -8,6 +8,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -47,8 +48,8 @@ func TestAgyDesktopAndRemoteRuntimeForConfirmedMissing(t *testing.T) {
 			}
 
 			if tc.name == agyDesktopRuntimeID {
-				if _, err := n.handle(context.Background(), "session.info", json.RawMessage(`{"session_id":"`+tc.sid+`"}`)); rpcCode(err) != "runtime_away" {
-					t.Fatalf("pre-list desktop session.info(%s) = %q (%v), want runtime_away", tc.sid, rpcCode(err), err)
+				if _, err := n.handle(context.Background(), "session.info", json.RawMessage(`{"session_id":"`+tc.sid+`"}`)); runtimeextras.RPCCode(err) != "runtime_away" {
+					t.Fatalf("pre-list desktop session.info(%s) = %q (%v), want runtime_away", tc.sid, runtimeextras.RPCCode(err), err)
 				}
 				if err := rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []any{}}); err != nil {
 					t.Fatal(err)
@@ -56,11 +57,11 @@ func TestAgyDesktopAndRemoteRuntimeForConfirmedMissing(t *testing.T) {
 				waitFor(t, "desktop initial list", func() bool { return n.runtimes.hasListedRuntimePrefix(tc.sid) })
 			}
 			_, err := n.handle(context.Background(), "session.info", json.RawMessage(`{"session_id":"`+tc.sid+`"}`))
-			if rpcCode(err) != codeNotFound || !confirmedMissingFlag(err) {
+			if runtimeextras.RPCCode(err) != codeNotFound || !confirmedMissingFlag(err) {
 				t.Fatalf("session.info(%s) = code %q confirmed=%v (%v), want not_found with confirmed_missing=true",
-					tc.sid, rpcCode(err), confirmedMissingFlag(err), err)
+					tc.sid, runtimeextras.RPCCode(err), confirmedMissingFlag(err), err)
 			}
-			if gone := n.runtimes.goneOf(tc.sid); rpcCode(gone) != codeNotFound {
+			if gone := n.runtimes.goneOf(tc.sid); runtimeextras.RPCCode(gone) != codeNotFound {
 				t.Fatalf("goneOf(%s) = %v, want cached not_found", tc.sid, gone)
 			}
 		})

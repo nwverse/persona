@@ -158,7 +158,7 @@ func (n *Node) decorateCursorPane(s *proto.Session, id string, a host.Agent) str
 
 func (c cursorCLI) status(id string, a host.Agent, now time.Time, _ *listRound) string {
 	n := c.n
-	return n.cursorPanes.Status(a, n.workAgentStatus(a, now), now, n.cursorTranscriptOf, func() string {
+	return n.cursorPanes.Status(a, n.workSent.Status(a, now), now, n.cursorTranscriptOf, func() string {
 		if _, path, ok := n.cursorPaneLink(id, a); ok {
 			return path
 		}

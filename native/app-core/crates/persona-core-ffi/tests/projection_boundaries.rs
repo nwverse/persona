@@ -116,6 +116,21 @@ fn c_abi_session_search_distinguishes_an_empty_result_from_an_invalid_snapshot()
     }
 }
 
+#[cfg(all(feature = "chat-search", not(feature = "release-android")))]
+#[test]
+fn c_abi_chat_search_distinguishes_no_fields_from_a_refusal() {
+    use persona_core::persona_core_project_chat_search as search;
+    let input = serde_json::json!({"id":"m", "seq":1, "kind":"image", "role":"user"});
+    assert_eq!(project(search, &input), serde_json::json!({"fields":[], "index":null}));
+    for invalid in [b"{}".as_slice(), b"null", b"\xff", b""] {
+        assert!(call(search, invalid).is_none());
+    }
+    let empty = unsafe { search(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
+}
+
 #[cfg(not(feature = "release-android"))]
 #[test]
 fn c_abi_inbox_distinguishes_no_items_from_a_refusal() {
@@ -131,6 +146,25 @@ fn c_abi_inbox_distinguishes_no_items_from_a_refusal() {
         assert!(call(inbox, bad).is_none());
     }
     let empty = unsafe { inbox(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_deep_links_keeps_an_unsafe_url_distinct_from_invalid_input() {
+    use persona_core::persona_core_project_deep_links as links;
+    let request =
+        serde_json::json!({"operation":"parse", "url":"persona://open/%252e%252e/todos", "hubs":[], "desktop":true});
+    assert_eq!(
+        project(links, &request),
+        serde_json::json!({"page":null,"reason":"unsafe"})
+    );
+    for bad in [b"".as_slice(), b"\xff", b"{}", br#"{"operation":"parse","hubs":[]}"#] {
+        assert!(call(links, bad).is_none());
+    }
+    let empty = unsafe { links(std::ptr::null(), 0) };
     assert!(empty.data.is_null());
     assert_eq!((empty.length, empty.capacity), (0, 0));
     unsafe { persona_core_bytes_free(empty) };

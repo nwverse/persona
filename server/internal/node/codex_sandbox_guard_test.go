@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 )
 
 func TestCodexWorkspaceWriteRefusesProtectedSymlinks(t *testing.T) {
@@ -19,7 +21,7 @@ func TestCodexWorkspaceWriteRefusesProtectedSymlinks(t *testing.T) {
 				t.Fatal(err)
 			}
 			err := guardCodexWritableSymlinks(context.Background(), []string{"codex", "--sandbox", "workspace-write"}, nil, home, home)
-			if rpcCode(err) != "codex_writable_symlink" {
+			if runtimeextras.RPCCode(err) != "codex_writable_symlink" {
 				t.Fatalf("expected workspace-write symlink refusal, got %v", err)
 			}
 			if target, err := os.Readlink(link); err != nil || target == "" {
@@ -64,7 +66,7 @@ func TestCodexWorkspaceWriteGuardUsesResolvedModeAndRoots(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			err := guardCodexWritableSymlinks(context.Background(), c.args, env, c.cwd, home)
-			if (rpcCode(err) == "codex_writable_symlink") != c.refused {
+			if (runtimeextras.RPCCode(err) == "codex_writable_symlink") != c.refused {
 				t.Fatalf("refused=%v, error=%v", c.refused, err)
 			}
 		})
@@ -79,7 +81,7 @@ func TestCodexSymlinkRefusalPrecedesOpeningTheAgent(t *testing.T) {
 	n := &Node{home: home, dir: t.TempDir()}
 	// A nil host would panic if startup reached a terminal operation.
 	_, err := n.startCodex(context.Background(), nil, home, "codex", []string{"codex", "--sandbox", "workspace-write"}, modelExecution{}, "Inspect the source", "", "", "default")
-	if rpcCode(err) != "codex_writable_symlink" {
+	if runtimeextras.RPCCode(err) != "codex_writable_symlink" {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -92,7 +94,7 @@ func TestCodexGuardChecksConfiguredWritableRoots(t *testing.T) {
 	body := "sandbox_mode = \"workspace-write\"\n[sandbox_workspace_write]\nwritable_roots = [\n# additional working tree\n'" + home + "',\n]\n"
 	writeFile(t, filepath.Join(configHome, "config.toml"), body)
 	env := []string{"CODEX_HOME=" + configHome}
-	if err := guardCodexWritableSymlinks(context.Background(), []string{"codex"}, env, project, home); rpcCode(err) != "codex_writable_symlink" {
+	if err := guardCodexWritableSymlinks(context.Background(), []string{"codex"}, env, project, home); runtimeextras.RPCCode(err) != "codex_writable_symlink" {
 		t.Fatalf("configured root: %v", err)
 	}
 	if err := guardCodexWritableSymlinks(context.Background(), []string{"codex", "-c", "sandbox_workspace_write.writable_roots=[]"}, env, project, home); err != nil {
@@ -100,7 +102,7 @@ func TestCodexGuardChecksConfiguredWritableRoots(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(configHome, "config.toml"), `sandbox_mode = "workspace-write"`)
 	args := []string{"codex", "-c", "sandbox_workspace_write.writable_roots=['" + home + "']"}
-	if err := guardCodexWritableSymlinks(context.Background(), args, env, project, home); rpcCode(err) != "codex_writable_symlink" {
+	if err := guardCodexWritableSymlinks(context.Background(), args, env, project, home); runtimeextras.RPCCode(err) != "codex_writable_symlink" {
 		t.Fatalf("config override root: %v", err)
 	}
 	writeFile(t, filepath.Join(project, ".codex", "config.toml"), `sandbox_mode = "read-only"`)

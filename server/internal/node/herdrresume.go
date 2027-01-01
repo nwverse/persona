@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	herdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
@@ -97,7 +98,7 @@ func (n *Node) claudeResumeArgv(spec claudeLaunch, id string) (argv []string, ok
 	}
 	args := "--resume " + id + modelpool.ModeFlags(spec.Mode, spec.Effort) + secgate.PlanThenFlags(spec.Mode, spec.PlanThen, proto.PermissionModes)
 	return n.resumeArgv(spec.ResumeCwd, func(q func(string) string) string {
-		return withHerdrAgent(resumeHerdrAgent("claude"),
+		return classic.WithHerdrAgent(resumeHerdrAgent("claude"),
 			herdr.WithVisitorEnv(herdr.WithDispatchReadonlyEnv(n.claudeCommandLine(spec, args, q), spec.DispatchReadonly), spec.Visitor))
 	})
 }
@@ -169,7 +170,7 @@ func herdrCodexRestore(args []string) (codexStartFile, error) {
 	if err != nil {
 		return codexStartFile{}, err
 	}
-	return codexStartFile{Argv: argv, Agent: herdrAgentName("codex"), ReadonlyReportToken: token}, nil
+	return codexStartFile{Argv: argv, Agent: classic.HerdrAgentName("codex"), ReadonlyReportToken: token}, nil
 }
 
 // agentResumeArgv builds the resume_argv for any Persona-started agent, as herdr's restore starts its kind again.
@@ -201,7 +202,7 @@ func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok b
 		} else {
 			command = n.launcherConfig().LauncherCommandQ(spec.Launcher, q) + codexTaskFlags(spec.TaskInstructions, q) + " resume " + id
 		}
-		return withHerdrAgent(resumeHerdrAgent(spec.Agent), command)
+		return classic.WithHerdrAgent(resumeHerdrAgent(spec.Agent), command)
 	})
 }
 
@@ -224,10 +225,10 @@ func (n *Node) workAgentRestore(spec agentLaunch, restore herdr.Restore, program
 
 // resumeHerdrAgent returns HERDR_AGENT for a shell that takes VAR=val cmd; Windows and PowerShell panes emit none.
 func resumeHerdrAgent(kind string) string {
-	if !takesAssign(herdrPaneShell()) {
+	if !classic.TakesAssign(herdrPaneShell()) {
 		return ""
 	}
-	return herdrAgentName(kind)
+	return classic.HerdrAgentName(kind)
 }
 
 // classicHerdr is the classic herdr host resume commands are reported to; ok is false without one.
