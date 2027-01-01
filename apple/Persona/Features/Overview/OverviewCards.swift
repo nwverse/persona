@@ -153,7 +153,7 @@ struct OverviewCardsDriver: View {
     @Environment(\.scenePhase) private var phase
     var cards: OverviewCards
 
-    private struct Key: Hashable, Sendable {
+    private nonisolated struct Key: Hashable, Sendable {
         var source: ExtensionSlots.Source
         var revision: Int
         var hellos: Int

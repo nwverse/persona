@@ -1,5 +1,6 @@
 import Foundation
 import PersonaExtensionWire
+import PersonaWire
 
 /// The built-in tiles, in the order the app draws them by itself. The raw values are the Overview sections they stand for
 /// (`SECTIONS` in `web/src/lib/overview-cards.ts`); the arrangement has none for the calendar.
