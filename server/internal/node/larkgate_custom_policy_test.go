@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -519,7 +520,7 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 
 		callHook := func(target *Node, cwd, cmd string) (map[string]any, error) {
 			rawInput, _ := json.Marshal(map[string]string{"command": cmd})
-			raw, _ := json.Marshal(hookInput{
+			raw, _ := json.Marshal(hookwire.Input{
 				HookEventName: "PreToolUse",
 				SessionID:     testThread,
 				Cwd:           cwd,
@@ -529,7 +530,7 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			out, err := target.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
+			out, err := target.hookRequest(ctx, sockRequest{Input: raw, Attempt: "a1"}, nil, nil)
 			if out == nil {
 				return nil, err
 			}

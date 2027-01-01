@@ -62,11 +62,11 @@ func (n *Node) outsideAskCard(c claudeProc) (proto.Interaction, bool) {
 		return proto.Interaction{}, false
 	}
 	call := n.pendingOutsideAsk(c)
-	if call == nil || n.activeAskTable().CoversAsk(id, call.ToolUseID) || n.approvalLedger().CoversAsk(id, call.ToolUseID) {
+	if call == nil || n.flow.Asks().CoversAsk(id, call.ToolUseID) || n.approvalLedger().CoversAsk(id, call.ToolUseID) {
 		return proto.Interaction{}, false
 	}
 	var ix proto.Interaction
-	if !hooks.QuestionInteraction(hookInput{ToolInput: hookwire.Payload(call.ToolInput)}, &ix) || proto.HasDuplicateQuestionText(ix.Questions) {
+	if !hooks.QuestionInteraction(hookwire.Input{ToolInput: hookwire.Payload(call.ToolInput)}, &ix) || proto.HasDuplicateQuestionText(ix.Questions) {
 		return proto.Interaction{}, false // alike-worded questions are answered with a reply
 	}
 	var metaTitle, metaCwd string

@@ -14,6 +14,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/infotag"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -120,7 +122,7 @@ func (c *Component) timelineImportanceModel() timelineImportanceChatModel {
 	if c.timelineImportanceChat != nil {
 		return c.timelineImportanceChat
 	}
-	return c.host.TimelineImportancePurposeModel()
+	return c.host.TimelineModels().PurposeModel(models.PurposeTimelineImportance)
 }
 
 func timelineImportanceWorkerKey(machine wireids.MachineID, session wireids.SessionID) string {
@@ -372,7 +374,7 @@ func (c *Component) runTimelineImportanceJob(job timelineImportanceJob) {
 
 // TimelineImportanceTurnSettled runs after an assistant turn finishes and settles.
 func (c *Component) TimelineImportanceTurnSettled(ctx context.Context, machine, sid string) {
-	if !c.host.TimelineHighlightsEnabled(ctx) {
+	if !c.host.ViewSettings(ctx).timelineHighlightsOn() {
 		return
 	}
 	if _, durable := c.host.Store().(timelineTurnJudgmentStore); !durable {
@@ -397,7 +399,7 @@ func (c *Component) TimelineImportanceTurnSettled(ctx context.Context, machine, 
 // first is the conversation's first visible turn. Returns true if backfill is currently active (already running or just
 // enqueued).
 func (c *Component) maybeEnqueueTimelineBackfill(ctx context.Context, machine, sid, history string, first proto.UserInputItemID, missing []proto.UserInputItemID, recover []db.TimelineTurnJudgmentWindow) bool {
-	if len(missing) == 0 && len(recover) == 0 || history == "" || !c.host.TimelineHighlightsEnabled(ctx) {
+	if len(missing) == 0 && len(recover) == 0 || history == "" || !c.host.ViewSettings(ctx).timelineHighlightsOn() {
 		return false
 	}
 	if _, durable := c.host.Store().(timelineTurnJudgmentStore); !durable {
@@ -441,7 +443,7 @@ func (c *Component) maybeEnqueueTimelineBackfill(ctx context.Context, machine, s
 
 func (c *Component) executeTimelineImportanceJob(ctx context.Context, job timelineImportanceJob) {
 	jst, ok := c.host.Store().(timelineTurnJudgmentStore)
-	if !ok || ctx.Err() != nil || !c.host.TimelineHighlightsEnabled(ctx) {
+	if !ok || ctx.Err() != nil || !c.host.ViewSettings(ctx).timelineHighlightsOn() {
 		return
 	}
 	c.maybePruneTimelineJudgments(ctx, jst)
@@ -624,10 +626,10 @@ func (c *Component) handleTimelineImportanceErr(machine wireids.MachineID, sessi
 		return
 	}
 	c.timelineImportanceWorkers.noteFailure(machine, session, time.Now())
-	if paused, _ := c.host.ModelPaused(err); paused {
+	if paused, _ := models.ModelPaused(err); paused {
 		return
 	}
-	c.host.Logf("timeline importance %s: %s", textfmt.Short(string(session)), c.host.InfoTagFailure(err))
+	c.host.Logf("timeline importance %s: %s", textfmt.Short(string(session)), infotag.Failure(err))
 }
 
 func (c *Component) maybePruneTimelineJudgments(ctx context.Context, jst timelineTurnJudgmentStore) {
@@ -1007,7 +1009,7 @@ func (c *Component) callTimelineImportanceJSON(ctx context.Context, system, user
 			if ai.IsNotConfigured(err) || errors.Is(err, ai.ErrRefused) || ctx.Err() != nil {
 				return err
 			}
-			if paused, _ := c.host.ModelPaused(err); paused {
+			if paused, _ := models.ModelPaused(err); paused {
 				return err
 			}
 			if !ai.Transient(err) {

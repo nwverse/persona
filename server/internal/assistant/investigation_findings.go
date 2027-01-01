@@ -563,7 +563,7 @@ func (s *Service) findingsTakeoverSupervisor(ctx context.Context, self string, t
 			return origSup, false
 		}
 	}
-	if arch, ok, err := s.archivedRow(ctx, machine, sup); err == nil && ok && arch.Archived {
+	if arch, ok, err := s.archives().Lookup(ctx, machine, sup); err == nil && ok && arch.Archived {
 		return origSup, true
 	}
 	var online, readOK, listed, rowLive, ready bool

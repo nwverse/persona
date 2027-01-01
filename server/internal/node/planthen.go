@@ -130,7 +130,7 @@ func (n *Node) PrepareExitPlan(id string, raw []byte, ix *proto.Interaction) {
 	}
 	secgate.PrepareExitPlan(raw, ix, n.exitPlanThen(id), self)
 }
-func (n *Node) resolvePlanApproval(id, from string, ix proto.Interaction, res proto.Resolution, desktop bool) string {
+func (n *Node) ResolvePlanApproval(id, from string, ix proto.Interaction, res proto.Resolution, desktop bool) string {
 	n.state.ClearPlanSelfEntered(id)
 	mode := secgate.ResolvedPlanAfterMode(ix.PlanThen, res.Mode, proto.ModeBypass, n.isDispatchReadonly(id))
 	if desktop {

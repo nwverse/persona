@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
@@ -92,7 +93,7 @@ func inboxOriginDeleted(s *Service, rows map[string]deletedConversation, ids map
 		return ids[sid]
 	}
 	return slices.ContainsFunc(s.PhysicalAliases(machine), func(alias string) bool {
-		_, ok := lookupRuntimeListID(rows, alias, sid)
+		_, ok := archiveread.LookupRuntimeListID(rows, alias, sid)
 		return ok
 	})
 }

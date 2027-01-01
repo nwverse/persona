@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
@@ -288,14 +289,14 @@ func fleetTodosForBench(b *testing.B, n, records int) *Service {
 	d.add("box", "Computer")
 	st := newFleetMem()
 	s := manyTodosOn(n, Options{Hub: newFakeHub(), Devices: d, Store: func() Store { return st }})
-	archive := map[string]agentArchive{}
+	archive := map[string]archiveread.Record{}
 	for i := range records {
 		at := time.Unix(1600000000+int64(i), 0)
 		sess := archiveread.Snapshot(proto.Session{MachineID: "box", SessionID: fmt.Sprintf("a%05d", i), Title: "An archived task",
 			Cwd: "/code/example", Agent: "claude", UpdatedAt: at, LastText: strings.Repeat("x", 180)})
-		archive[runtimeListID("box", sess.SessionID)] = agentArchive{Session: archiveread.KeepSession(sess), Archived: true, ChangedAt: at}
+		archive[archiveread.RuntimeListID("box", sess.SessionID)] = archiveread.Record{Session: archiveread.KeepSession(sess), Archived: true, ChangedAt: at}
 	}
-	if err := st.PutSetting(context.Background(), agentArchivesKey, archive); err != nil {
+	if err := st.PutSetting(context.Background(), agentarchive.SettingKey, archive); err != nil {
 		b.Fatal(err)
 	}
 	list := reopenForBench(s)

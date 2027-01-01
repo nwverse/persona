@@ -13,6 +13,7 @@ import (
 
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/eventstore"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
@@ -65,6 +66,11 @@ func (c *Component) memoryRetainLane() *Lane {
 			return
 		}
 		store, ok := c.host.Store().(retainCheckpointStore)
+		if !ok {
+			if es := eventstore.StoreOf(c.host.Store()); es != nil {
+				store, ok = es, true
+			}
+		}
 		if !ok {
 			return
 		}
