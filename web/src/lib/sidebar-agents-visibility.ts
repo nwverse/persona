@@ -27,5 +27,5 @@ export function useEffectiveSidebarAgentsPlacement<T extends SidebarAgentsPlacem
   const shown = p.showSection && (
     always || Boolean(p.explicitPinned) || agentsOnly || drag?.from === "chats"
   );
-  return useMemo(() => (shown === p.showSection ? p : { ...p, showSection: shown, ...(gateAdd ? { showAdd: false } : {}) }), [p, shown, gateAdd]);
+  return useMemo(() => (shown === p.showSection ? p : { ...p, defaultHidden: true, showSection: shown, ...(gateAdd ? { showAdd: false } : {}) }), [p, shown, gateAdd]);
 }

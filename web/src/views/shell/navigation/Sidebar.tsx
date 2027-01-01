@@ -96,12 +96,14 @@ import type { MenuAt } from "../../../ui/menu-model";
 import { useSidebarTerminals } from "../../../lib/sidebar-terminals";
 import { useShellEntry } from "../../../lib/shell-entry";
 import { useEffectiveSidebarAgentsPlacement } from "../../../lib/sidebar-agents-visibility";
+import { SidebarPinnedAgentsSlot } from "../../SidebarPinnedAgentsSlot";
 import { homeSession, noteHomeRows, spaceGroupLabel, spaceLabel } from "../../../lib/space-name";
 import { usePanes } from "../../../lib/terminal-panes";
 import { buildTerminalTree, filterTerminalTree, shellsOnly, type TermSpace } from "../../../lib/terminals";
 import type { LinkTargetSpace } from "../../LinkTodoDialog";
 import { lazyDialog } from "../../LazyOverlay";
-import { lazyPage, type LazyPageComponent } from "../../../lib/lazy-page";
+import { lazyPage } from "../../../lib/lazy-page";
+import { drawnWhenIn } from "../../drawn-when-in";
 import { onSegmentKey, SegmentedTrack } from "../../../ui/Segmented";
 import { useSidewaysRow } from "../../../ui/use-sideways-row";
 import { FoldScope, LocateGeneration, useFolded } from "../../../lib/use-folded";
@@ -189,28 +191,8 @@ export { AgentRow, PersonaRow, SessionRow, ShellRow } from "./SidebarRows";
 export { SidebarRail } from "./SidebarRail";
 
 // The "herdr isn't running" rows (#1916) draw nothing until a computer's herdr is read as stopped, so their code, its
-// polling and their words are off the first screen and load with the sidebar's first render (#14339). Drawn only once
-// the chunk is in, never suspending: a Suspense here would hold the sidebar's other updates (a navigation) while it
-// loads. A chunk that will not load is reported, and the next mount asks again.
+// polling and their words are off the first screen and load with the sidebar's first render (#14339).
 const HerdrNoticesContent = lazyPage(() => import("../../agents/HerdrNotices").then((m) => m.HerdrNotices));
-/** A lazy part of the sidebar drawn only once its chunk is in, never suspending (see HerdrNotices above). */
-function drawnWhenIn<P extends object>(Content: LazyPageComponent<P>, report: string) {
-  return memo(function DrawnWhenIn(props: P) {
-    const [ready, setReady] = useState(Content.ready);
-    useEffect(() => {
-      if (ready) return;
-      let live = true;
-      Content.preload().then(
-        () => live && setReady(true),
-        (error: unknown) => reportBoundary(error, report, isChunkError(error)),
-      );
-      return () => {
-        live = false;
-      };
-    }, [ready]);
-    return ready ? <Content {...props} /> : null;
-  });
-}
 export const HerdrNotices = drawnWhenIn(HerdrNoticesContent, "herdr_notices");
 export const SidebarSpacesSlot = drawnWhenIn(lazyPage(() => import("../../SidebarSpaces").then((m) => m.SidebarSpaces)), "sidebar_spaces");
 
@@ -773,7 +755,9 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   const mainChat = { active: activeKey === "persona", go, main: assistant?.main ? (conversationOf(assistant.main) ?? mainConversation) : mainConversation, chord: bindings.persona, waiting: rawMainScope.tray, badge: rawMainScope.total, background: conversationTreeEnabled ? mainCounts : undefined, onMenu: onMainMenu, reg };
   // If an explicit locate targets a BotMux-hidden Agent while showPending is active, report filter-hidden without leaving Pending;
   // when no Agents block is mounted to host the chat's own row, report missing so Locate can fall back to Bots (#41581).
+  // Hidden only by default, the section leaves its pinned Agents, which answer for it (SidebarPinnedAgentsSlot).
   const agentsBlockMounted = active && agentsSectionShown && !showPending && !agentsPageInDrawer;
+  const pinnedOnly = active && Boolean(agentsPlacement.defaultHidden) && !agentsPageInDrawer;
   useEffect(() => {
     const req = locate.request;
     if (!req?.session || agentsBlockMounted) return;
@@ -782,10 +766,10 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
       locate.contextValue.report(req.id, "hidden-by-filter");
       return;
     }
-    if (!agentsSectionShown || agentsPageInDrawer || (showPending && !codeProjectsLabs)) {
+    if (!pinnedOnly && (!agentsSectionShown || agentsPageInDrawer || (showPending && !codeProjectsLabs))) {
       locate.contextValue.report(req.id, "missing");
     }
-  }, [agentsBlockMounted, showPending, codeProjectsLabs, agentsPageInDrawer, agentsSectionShown, locate.request, locate.contextValue, botmuxHiddenForLocate]);
+  }, [agentsBlockMounted, pinnedOnly, showPending, codeProjectsLabs, agentsPageInDrawer, agentsSectionShown, locate.request, locate.contextValue, botmuxHiddenForLocate]);
   const headerLabeled = headerPlacement.barOrder.some((id) => headerPlacement.variants[id] === "icon-label");
   return (
     <LocateGeneration.Provider value={locate.locateGen}>
@@ -1080,6 +1064,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
 
         {active && agentsPlacement.showSection && (showPending ? <PlacementDropZone target="agents"><PendingAgents route={route} reg={reg} hover={hover} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} agentsPlacement={agentsPlacement} onShowAgents={workBrowserReady && codeProjectsLabs && !agentsPageInDrawer ? showAgentBrowser : undefined} onCodeProjects={codeProjectsLabs && chats && !agentsPageInDrawer ? () => { setChatList(false); setWorkspaceTree(false); setCodeProjectsView(true); setAgentBrowser(true); } : undefined} /></PlacementDropZone>
           : !agentsPageInDrawer && <PlacementDropZone target="agents" className="mt-4 border-t border-line pt-2"><AgentsBlock reg={reg} hover={hover} activeKey={revealKey} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} workspaceActions={workspaceActions} foldable catalogNow={agentBrowser} showPendingChoice={workBrowserReady && codeProjectsLabs} onShowPending={showPendingBrowser} agentsPlacement={agentsPlacement} conversations={chats ? (codeProjects ? ungroupedChats : NO_CONVERSATIONS) : undefined} renderConversation={(c) => conversationRow(c, false)} arrangeConversationDown={canArrangeRecent ? arrangeProjectDown : undefined} preloadConversationArrange={canArrangeRecent ? preloadHoldArrange : undefined} /></PlacementDropZone>)}
+        <SidebarPinnedAgentsSlot shown={pinnedOnly} reg={reg} hover={hover} activeKey={revealKey} go={go} />
         {active && !agentsPlacement.showSection && showPending && !agentsPageInDrawer && (
           <>
             {agentsPlacement.showHistory && <NavRow k="work:all" placementId={NAV_SIDEBAR_HISTORY} reg={reg} hover={hover} active={false} to={{ name: "terminal" }} go={go} label={t("work-entry.all")} icon={HISTORY_ICON} />}

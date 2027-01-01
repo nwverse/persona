@@ -2,6 +2,9 @@ export interface ProjectedSidebarAgents {
   showSection: boolean;
   /** True when `core/navigation.sidebar-agents-section` was explicitly pinned via user override. */
   explicitPinned?: boolean;
+  /** True when only the default keeps the section out (no switch, layout or look asks for it): the pinned Agents still
+   *  show on their own (#52237). Never set for a section the layout hides. */
+  defaultHidden?: boolean;
   showCounts: boolean;
   showPinnedChip: boolean;
   showDisplay: boolean;

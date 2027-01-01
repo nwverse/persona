@@ -326,6 +326,8 @@ function createPlacementStore(config: PlacementStoreConfig) {
     get snapshot() { return snapshot; },
     get readOnly() { return readOnly; },
     get live() { return live; },
+    /** The sign-in whose hub had no layouts when the page lost it: none to wait for while it is away either. */
+    bare: "",
     listeners,
     cached: (owner: UIPlacementOwnerRef) => cache.get(ownerKey(owner)),
     activate,
@@ -476,6 +478,7 @@ const resetHub = () => {
 function retireOnShownDrop() {
   if (!hubConnected || getState().conn === "online") return;
   resetHub();
+  publicStore.bare = publicStore.readOnly === "unsupported" ? credentialOwner() : "";
   publicStore.retire();
   privateStore.retire();
 }
