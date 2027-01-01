@@ -588,7 +588,7 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 			case c.Type == "text" && strings.TrimSpace(c.Text) != "":
 				parts = append(parts, c.Text)
 			case c.Type == "local_image" && c.Path != "":
-				images = append(images, strings.TrimPrefix(c.Path, "file://"))
+				images = append(images, codexImagePath(c.Path))
 			}
 		}
 		// Match the envelope before removing other kinds of input metadata or clipping long prompts.
@@ -826,8 +826,15 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 	return []proto.Item{n}
 }
 
+func codexImagePath(path string) string {
+	if escaped, ok := strings.CutPrefix(path, "file://"); ok {
+		path, _ = url.PathUnescape(escaped)
+	}
+	return path
+}
+
 func codexImageRead(meta *Meta, mk func(int, string, string, string) proto.Item, id, path string) []proto.Item {
-	input, _ := json.Marshal(map[string]string{"file_path": strings.TrimPrefix(path, "file://")})
+	input, _ := json.Marshal(map[string]string{"file_path": codexImagePath(path)})
 	return codexTool(meta, mk, id, "Read", input, "", false)
 }
 
