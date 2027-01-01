@@ -55,7 +55,7 @@ func TestScheduledMergedTurnPureRun(t *testing.T) {
 				node := newFakeHub().withMachine()
 				s := New(Options{Hub: node, Logf: testLogf(t)})
 				s.schedule().SetTurnPoll(time.Second)
-				s.runRetry = time.Minute
+				s.schedule().SchedState().RunRetry = time.Minute
 				setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 				if tc.sourceSID != "" {
 					node.known[tc.sourceSID] = true
@@ -188,7 +188,7 @@ func TestScheduledMergedTurnWithAutomatedMessages(t *testing.T) {
 				node := newFakeHub().withMachine()
 				s := New(Options{Hub: node, Logf: testLogf(t)})
 				s.schedule().SetTurnPoll(time.Second)
-				s.runRetry = time.Minute
+				s.schedule().SchedState().RunRetry = time.Minute
 				setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 				task := schedule.Task{
 					ID: "patrol", Title: "Daily review", Prompt: "Review items; report only changes.",
@@ -334,7 +334,7 @@ func TestScheduledMergedTurnFinishedAndExpiredRefused(t *testing.T) {
 			node := newFakeHub().withMachine()
 			s := New(Options{Hub: node, Logf: testLogf(t)})
 			s.schedule().SetTurnPoll(time.Second)
-			s.runRetry = time.Minute
+			s.schedule().SchedState().RunRetry = time.Minute
 			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 			task := schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Check", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true, FreshEachRun: true}
 			setTasks(s, task)
@@ -369,7 +369,7 @@ func TestScheduledMergedTurnFinishedAndExpiredRefused(t *testing.T) {
 			node := newFakeHub().withMachine()
 			s := New(Options{Hub: node, Logf: testLogf(t)})
 			s.schedule().SetTurnPoll(time.Second)
-			s.runRetry = time.Minute
+			s.schedule().SchedState().RunRetry = time.Minute
 			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 			task := schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Check", Repeat: schedule.RepeatInterval, EveryMinutes: 60, Enabled: true, FreshEachRun: true}
 			setTasks(s, task)
@@ -437,7 +437,7 @@ func TestScheduledMergedTurnBackgroundAndSettleKeepsQuietAndState(t *testing.T) 
 		node := newFakeHub().withMachine()
 		s := New(Options{Hub: node, Logf: testLogf(t)})
 		s.schedule().SetTurnPoll(time.Second)
-		s.runRetry = time.Minute
+		s.schedule().SchedState().RunRetry = time.Minute
 		setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 		task := schedule.Task{
 			ID: "patrol", Title: "Patrol", Prompt: "Check status; report only on failures.",
@@ -530,10 +530,10 @@ func TestScheduledMergedTurnRetryKeepsLiveRound(t *testing.T) {
 				node := newFakeHub().withMachine()
 				s := New(Options{Hub: node, Logf: testLogf(t)})
 				s.schedule().SetTurnPoll(time.Second)
-				s.runRetry = 5 * time.Second
-				wait := 10 * s.runRetry
+				s.schedule().SchedState().RunRetry = 5 * time.Second
+				wait := 10 * s.schedule().SchedState().RunRetry
 				if tc.limit {
-					s.runRetry, wait = time.Hour, 20*time.Second
+					s.schedule().SchedState().RunRetry, wait = time.Hour, 20*time.Second
 					s.schedule().SchedState().LimitWait = func(time.Time, time.Time) time.Duration { return 5 * time.Second }
 				}
 				setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })

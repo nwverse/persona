@@ -1,4 +1,8 @@
-package db
+// Package jobstore persists supervised background jobs in PostgreSQL over the
+// domain-neutral db.Executor seam.
+//
+//persona:layer application
+package jobstore
 
 import (
 	"context"
@@ -7,8 +11,11 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/bgjobwire"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
+// ErrJobChanged reports an optimistic revision conflict on SaveSupervisedJob:
+// callers must re-read the current job state before retrying.
 var ErrJobChanged = errors.New("background job changed, read current status and retry")
 
 const jobColumns = `id, supervisor_id, todo_id, title, probe_kind,
@@ -22,13 +29,40 @@ const jobColumns = `id, supervisor_id, todo_id, title, probe_kind,
     created_at, updated_at, stopped_at, management_mode, config_revision,
     reconcile_suspended, owner_binding, latest_reason_code`
 
+// Store owns PostgreSQL persistence for supervised_jobs without expanding *db.DB.
+type Store struct {
+	exec db.Executor
+}
+
+// New wraps database through db.NewExecutor so every statement and transaction
+// uses the guarded pool, role bulkheads, and manager writer-lease fence.
+func New(database *db.DB) *Store {
+	return NewWithExecutor(db.NewExecutor(database))
+}
+
+// NewWithExecutor builds a Store over any db.Executor implementation.
+func NewWithExecutor(exec db.Executor) *Store {
+	return &Store{exec: exec}
+}
+
+func (s *Store) executor() (db.Executor, error) {
+	if s == nil || s.exec == nil {
+		return nil, db.ErrNilExecutor
+	}
+	return s.exec, nil
+}
+
 // SupervisedJobsByProbe returns every registration for one trusted probe
 // identity, including disabled and completed rows, so reconciliation can adopt
 // the exact identity instead of relying on the partial unique index to hide
 // older candidates. The identity is supplied by the registering source; the
-// database layer has no knowledge of any particular source.
-func (d *DB) SupervisedJobsByProbe(ctx context.Context, kind, target string) ([]bgjobwire.Job, error) {
-	rows, err := d.pool.Query(ctx, `SELECT `+jobColumns+` FROM supervised_jobs
+// store has no knowledge of any particular source.
+func (s *Store) SupervisedJobsByProbe(ctx context.Context, kind, target string) ([]bgjobwire.Job, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := exec.Query(ctx, `SELECT `+jobColumns+` FROM supervised_jobs
  WHERE probe_kind=$1 AND probe_target=$2
  ORDER BY created_at,id`, kind, target)
 	if err != nil {
@@ -39,16 +73,25 @@ func (d *DB) SupervisedJobsByProbe(ctx context.Context, kind, target string) ([]
 
 // SupervisorJobs scopes the inventory at the query, including closed jobs
 // so a supervisor can recover an ID after a restart.
-func (d *DB) SupervisorJobs(ctx context.Context, owner bgjobwire.SupervisorID) ([]bgjobwire.Job, error) {
-	rows, err := d.pool.Query(ctx, `SELECT `+jobColumns+` FROM supervised_jobs WHERE supervisor_id=$1 ORDER BY created_at DESC,id`, owner)
+func (s *Store) SupervisorJobs(ctx context.Context, owner bgjobwire.SupervisorID) ([]bgjobwire.Job, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := exec.Query(ctx, `SELECT `+jobColumns+` FROM supervised_jobs WHERE supervisor_id=$1 ORDER BY created_at DESC,id`, owner)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[bgjobwire.Job])
 }
 
-func (d *DB) SupervisedJob(ctx context.Context, id bgjobwire.JobID) (bgjobwire.Job, error) {
-	rows, err := d.pool.Query(ctx, `SELECT `+jobColumns+` FROM supervised_jobs WHERE id=$1`, id)
+// SupervisedJob loads one supervised job by ID.
+func (s *Store) SupervisedJob(ctx context.Context, id bgjobwire.JobID) (bgjobwire.Job, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return bgjobwire.Job{}, err
+	}
+	rows, err := exec.Query(ctx, `SELECT `+jobColumns+` FROM supervised_jobs WHERE id=$1`, id)
 	if err != nil {
 		return bgjobwire.Job{}, err
 	}
@@ -58,8 +101,12 @@ func (d *DB) SupervisedJob(ctx context.Context, id bgjobwire.JobID) (bgjobwire.J
 // SupervisedJobByDedupKey finds the newest registration for a probe identity.
 // Discovery treats any historical row as evidence that the operator already
 // owns or removed that line; it never recreates a disabled or completed row.
-func (d *DB) SupervisedJobByDedupKey(ctx context.Context, key string) (bgjobwire.Job, error) {
-	rows, err := d.pool.Query(ctx, `SELECT `+jobColumns+` FROM supervised_jobs
+func (s *Store) SupervisedJobByDedupKey(ctx context.Context, key string) (bgjobwire.Job, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return bgjobwire.Job{}, err
+	}
+	rows, err := exec.Query(ctx, `SELECT `+jobColumns+` FROM supervised_jobs
  WHERE dedup_key=$1 ORDER BY created_at DESC, id DESC LIMIT 1`, key)
 	if err != nil {
 		return bgjobwire.Job{}, err
@@ -72,7 +119,11 @@ func (d *DB) SupervisedJobByDedupKey(ctx context.Context, key string) (bgjobwire
 // did not finish before a handover. It never reopens a completed job. A
 // non-empty source key scopes the query to that registered source identity and
 // key, matching a wake; the scan otherwise uses next_poll_at.
-func (d *DB) DueSupervisedJobs(ctx context.Context, now time.Time, kind, target, sourceKey string) ([]bgjobwire.Job, error) {
+func (s *Store) DueSupervisedJobs(ctx context.Context, now time.Time, kind, target, sourceKey string) ([]bgjobwire.Job, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	query := `SELECT ` + jobColumns + ` FROM supervised_jobs WHERE enabled AND
  (observed_state <> 'completed' OR (NOT shadow AND completed_notified_at IS NULL)) AND `
 	var args []any
@@ -83,7 +134,7 @@ func (d *DB) DueSupervisedJobs(ctx context.Context, now time.Time, kind, target,
 		query += `next_poll_at <= $1`
 		args = []any{now}
 	}
-	rows, err := d.pool.Query(ctx, query+` ORDER BY next_poll_at,id LIMIT 64`, args...)
+	rows, err := exec.Query(ctx, query+` ORDER BY next_poll_at,id LIMIT 64`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -91,23 +142,23 @@ func (d *DB) DueSupervisedJobs(ctx context.Context, now time.Time, kind, target,
 }
 
 // SupervisedJobsWritable checks the live epoch before doing any probe work.
-func (d *DB) SupervisedJobsWritable(ctx context.Context) error {
-	lease := d.WriterLease()
-	if lease == nil {
-		return ErrWriterLeaseLost
+func (s *Store) SupervisedJobsWritable(ctx context.Context) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
 	}
-	return d.Transaction(ctx, func(tx pgx.Tx) error { return d.checkWriterLeaseTx(ctx, tx, lease) })
+	return exec.Transaction(ctx, func(tx pgx.Tx) error { return db.RequireWriterLeaseTx(ctx, tx) })
 }
 
 // SaveSupervisedJob inserts at revision zero and otherwise compares and
 // advances the exact version read before the probe. Never resurrect a stale row.
-func (d *DB) SaveSupervisedJob(ctx context.Context, j bgjobwire.Job) error {
-	lease := d.WriterLease()
-	if lease == nil {
-		return ErrWriterLeaseLost
+func (s *Store) SaveSupervisedJob(ctx context.Context, j bgjobwire.Job) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
 	}
-	return d.Transaction(ctx, func(tx pgx.Tx) error {
-		if err := d.checkWriterLeaseTx(ctx, tx, lease); err != nil {
+	return exec.Transaction(ctx, func(tx pgx.Tx) error {
+		if err := db.RequireWriterLeaseTx(ctx, tx); err != nil {
 			return err
 		}
 		args := []any{j.ID, j.SupervisorID, j.TodoID, j.Title, j.ProbeKind,
@@ -165,13 +216,13 @@ func managementMode(mode string) string {
 
 // WakeSupervisedJobs changes scheduling only. Fence stale observations with
 // the same revision and writer lease used by normal job edits.
-func (d *DB) WakeSupervisedJobs(ctx context.Context, h bgjobwire.JobHint) error {
-	lease := d.WriterLease()
-	if lease == nil {
-		return ErrWriterLeaseLost
+func (s *Store) WakeSupervisedJobs(ctx context.Context, h bgjobwire.JobHint) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
 	}
-	return d.Transaction(ctx, func(tx pgx.Tx) error {
-		if err := d.checkWriterLeaseTx(ctx, tx, lease); err != nil {
+	return exec.Transaction(ctx, func(tx pgx.Tx) error {
+		if err := db.RequireWriterLeaseTx(ctx, tx); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, `UPDATE supervised_jobs SET next_poll_at=now(),revision=revision+1

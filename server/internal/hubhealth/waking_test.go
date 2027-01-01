@@ -16,7 +16,8 @@ func TestWriteWakingResponseDefaultsAndHeaders(t *testing.T) {
 		stage         string
 		retryIn       int
 		reason        string
-		wantStage     string
+		wantStage     hubhealth.WakeStage
+		wantError     string
 		wantRetry     int
 		wantRetryHdr  string
 		wantReason    string
@@ -27,7 +28,8 @@ func TestWriteWakingResponseDefaultsAndHeaders(t *testing.T) {
 			stage:         "",
 			retryIn:       0,
 			reason:        "",
-			wantStage:     string(proto.WakeStageWaking),
+			wantStage:     proto.WakeStageWaking,
+			wantError:     "Persona server is waking up; please try again shortly",
 			wantRetry:     hubhealth.DefaultWakeRetryAfterSeconds,
 			wantRetryHdr:  "2",
 			wantHasReason: false,
@@ -37,7 +39,8 @@ func TestWriteWakingResponseDefaultsAndHeaders(t *testing.T) {
 			stage:         "starting",
 			retryIn:       -10,
 			reason:        "  cold_start  ",
-			wantStage:     string(proto.WakeStageStarting),
+			wantStage:     proto.WakeStageStarting,
+			wantError:     "Persona server is starting up; please try again shortly",
 			wantRetry:     hubhealth.DefaultWakeRetryAfterSeconds,
 			wantRetryHdr:  "2",
 			wantReason:    "cold_start",
@@ -48,7 +51,8 @@ func TestWriteWakingResponseDefaultsAndHeaders(t *testing.T) {
 			stage:         "  PROVISIONING ",
 			retryIn:       5,
 			reason:        "allocating_runtime",
-			wantStage:     string(proto.WakeStageProvisioning),
+			wantStage:     proto.WakeStageProvisioning,
+			wantError:     "Persona server is being prepared; please try again shortly",
 			wantRetry:     5,
 			wantRetryHdr:  "5",
 			wantReason:    "allocating_runtime",
@@ -59,7 +63,8 @@ func TestWriteWakingResponseDefaultsAndHeaders(t *testing.T) {
 			stage:         "custom_vendor_stage",
 			retryIn:       999,
 			reason:        "   ",
-			wantStage:     string(proto.WakeStageWaking),
+			wantStage:     proto.WakeStageWaking,
+			wantError:     "Persona server is waking up; please try again shortly",
 			wantRetry:     hubhealth.MaxWakeRetryAfterSeconds,
 			wantRetryHdr:  "60",
 			wantHasReason: false,
@@ -69,7 +74,8 @@ func TestWriteWakingResponseDefaultsAndHeaders(t *testing.T) {
 			stage:         "waking",
 			retryIn:       1,
 			reason:        "",
-			wantStage:     string(proto.WakeStageWaking),
+			wantStage:     proto.WakeStageWaking,
+			wantError:     "Persona server is waking up; please try again shortly",
 			wantRetry:     1,
 			wantRetryHdr:  "1",
 			wantHasReason: false,
@@ -78,6 +84,10 @@ func TestWriteWakingResponseDefaultsAndHeaders(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if got := hubhealth.NormalizeWakeStage(tc.stage); got != tc.wantStage {
+				t.Errorf("NormalizeWakeStage(%q) = %q, want %q", tc.stage, got, tc.wantStage)
+			}
+
 			rec := httptest.NewRecorder()
 			hubhealth.WriteWakingResponse(rec, tc.stage, tc.retryIn, tc.reason)
 
@@ -98,6 +108,9 @@ func TestWriteWakingResponseDefaultsAndHeaders(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
 				t.Fatalf("decode raw JSON: %v", err)
 			}
+			if raw["error"] != tc.wantError {
+				t.Errorf("raw error = %#v, want %q", raw["error"], tc.wantError)
+			}
 			_, hasReason := raw["reason"]
 			if hasReason != tc.wantHasReason {
 				t.Errorf("reason key presence = %v, want %v (body=%s)", hasReason, tc.wantHasReason, rec.Body.String())
@@ -109,6 +122,9 @@ func TestWriteWakingResponseDefaultsAndHeaders(t *testing.T) {
 			}
 			if resp.Ready {
 				t.Errorf("Ready = true, want false")
+			}
+			if resp.Message != tc.wantError {
+				t.Errorf("Message = %q, want %q", resp.Message, tc.wantError)
 			}
 			if resp.Code != proto.CodeHubWaking {
 				t.Errorf("Code = %q, want %q", resp.Code, proto.CodeHubWaking)

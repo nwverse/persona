@@ -69,15 +69,9 @@ func (f *sendFanout) stopAllTimers() {
 	}
 }
 
-// nextFanoutSlot is keptwatch.NextSlot over sender's deferred wakes among waits; deadline waits carry NotBefore.
+// nextFanoutSlot delegates to schedule.NextFanoutSlot.
 func nextFanoutSlot(actual map[string]time.Time, waits []schedule.DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time {
-	var queued []keptwatch.Queued
-	for _, w := range waits {
-		if w.Kind == schedule.DelayedFanoutWake && w.Fanout != nil && w.Fanout.Sender == sender {
-			queued = append(queued, keptwatch.NewDeadlineQueued(w.ID, w.Fanout.Target, w.At, w.Fanout.NotBefore, w.Claim != ""))
-		}
-	}
-	return keptwatch.NextSlot(actual, queued, excludeID, beforeAt, now)
+	return schedule.NextFanoutSlot(actual, waits, sender, excludeID, beforeAt, now)
 }
 
 // admitFanout checks the per-sender wake cap after ensuring durable fanout state is loaded.

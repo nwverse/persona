@@ -36,6 +36,8 @@ import { bindSessionSearchCore, clearSessionSearchCore } from '../core/Assistant
 import { bindInboxCore, clearInboxCore } from '../core/InboxSectionProjection';
 import { bindSidebarChatsCore, clearSidebarChatsCore } from '../core/SidebarChatProjection';
 import { bindFoldChangesCore, clearFoldChangesCore } from '../core/FoldChangesProjection';
+import { bindSideFoldCore, clearSideFoldCore } from '../core/SideFoldProjection';
+import { bindModelNamesCore, clearModelNamesCore } from '../core/ModelNamesProjection';
 import type { ProjectionWorker } from '../core/BackgroundProjection';
 
 // Keep the registered functions themselves transferable. Never send the registry, model or a closure to another isolate.
@@ -72,6 +74,32 @@ function projectFoldChanges(input: string): string {
     return native.coreProjectFoldChanges(input);
   } catch (_) {
     return '';
+  }
+}
+
+@Concurrent
+function projectSideFold(input: string): string {
+  try {
+    return native.coreProjectSideFold(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectModelNames(input: string): string {
+  try {
+    return native.coreProjectModelNames(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+function optionalWorker(available: () => boolean, project: (input: string) => string): ((input: string) => string) | undefined {
+  try {
+    return available() ? project : undefined;
+  } catch (_) {
+    return undefined;
   }
 }
 
@@ -118,6 +146,8 @@ function ensureProjectionTargetsAttached(): void {
     bindInboxCore(projectionWorker(hooks.coreProjectInbox));
     bindSidebarChatsCore(projectionWorker(hooks.coreProjectSidebarChats));
     bindFoldChangesCore(projectionWorker(hooks.coreProjectFoldChanges));
+    bindSideFoldCore(projectionWorker(hooks.coreProjectSideFold));
+    bindModelNamesCore(projectionWorker(hooks.coreProjectModelNames));
     if (hooks.coreProjectAgentViews) {
       AgentViewCore.fallback = hooks.coreProjectAgentViews;
     }
@@ -128,6 +158,8 @@ function ensureProjectionTargetsAttached(): void {
     clearInboxCore();
     clearSidebarChatsCore();
     clearFoldChangesCore();
+    clearSideFoldCore();
+    clearModelNamesCore();
   });
 }
 
@@ -152,8 +184,9 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   // Probe each replay separately. Neither older symbols nor these new ones may hide a sibling.
   bindLinkRouting(hooks);
   bindPermissionTitle(hooks);
-  hooks.coreProjectModelNames = displayReplay(() => typeof native.coreProjectModelNames === 'function',
-    (input: string): string => native.coreProjectModelNames(input));
+  // Register the transferable functions themselves, not the replay wrapper's capturing closure.
+  hooks.coreProjectSideFold = optionalWorker(() => typeof native.coreProjectSideFold === 'function', projectSideFold);
+  hooks.coreProjectModelNames = optionalWorker(() => typeof native.coreProjectModelNames === 'function', projectModelNames);
   hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
     (input: string): string => native.coreProjectFileKinds(input));
   hooks.coreProjectCountsViews = displayReplay(() => typeof native.coreProjectCountsViews === 'function',
@@ -270,16 +303,6 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
           return native.coreProjectDeepLinks(input);
         } catch (_) {
           // Unavailable is distinct from a JSON refusal. This replay never navigates.
-          return '';
-        }
-      };
-    }
-    if (typeof native.coreProjectSideFold === 'function') {
-      hooks.coreProjectSideFold = (input: string): string => {
-        try {
-          return native.coreProjectSideFold(input);
-        } catch (_) {
-          // Signal the pure-TS fallback. A successful empty inventory is still JSON.
           return '';
         }
       };

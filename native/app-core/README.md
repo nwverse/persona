@@ -134,10 +134,10 @@ emulator results never fill the physical-device column.
 | `inbox` | [65 list and section bar cases](../../spec/fixtures/inbox/README.md), malformed inputs and four bounded state matrices | Full 65, debug/test only | Full 65, independent C11 client | | Full 65 through both the helper and registered hook | Export and declaration checked, module not loaded | Android Debug comparison; HarmonyOS filtered section bar (#52150) | No device run |
 | `fold_changes` / `fold_sources` | [13 changed-file](../../spec/fixtures/fold-changes/README.md) and [11 source](../../spec/fixtures/fold-sources/README.md) cases, malformed inputs and bounded matrices | All 24, debug/test only | All 24, independent C11 client | | All 24 through the helper and optional hooks | Export and declaration checks only | HarmonyOS validated change aggregation only; sources remain replay-only (#52259, #52366) | No device run |
 | `deep_links` | [28 paths, 4 link pairs and 78 parses](../../spec/fixtures/deep-links/README.md), 12 Settings owner paths, encoding, paired hub and refusal matrices | 110 + 12, debug/test only | 110 + 12, independent C11 client | | 110 + 12 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug comparison of shared parses and refusals; HarmonyOS replay only (#52246, #52322, #52366) | No device run |
-| `side_fold` | [15 inventories and pages](../../spec/fixtures/side-fold/README.md), bounded graph and state models | Full 15, debug/test only | Full 15, independent C11 client | | Full 15 through both the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52194) | No device run |
-| `card_actions` | [33 pending cards and 4 direction and review cases](../../spec/fixtures/card-actions/README.md), bounded decisions and interaction states | 33 + 4, debug/test only | 33 + 4, independent C11 client | | 33 + 4 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52322) | No device run |
+| `side_fold` | [15 inventories and pages](../../spec/fixtures/side-fold/README.md), bounded graph and state models | Full 15, debug/test only | Full 15, independent C11 client | | Full 15 through both the helper and registered hook | Export and declaration checked, module not loaded | Android Debug compares rows, panel membership and card targets; HarmonyOS reuses validated page and route plans (#52194, #52492) | No device run |
+| `card_actions` | [33 pending cards and 4 direction and review cases](../../spec/fixtures/card-actions/README.md), bounded decisions and interaction states | 33 + 4, debug/test only | 33 + 4, independent C11 client | | 33 + 4 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug compares interaction offers and declared task cards; HarmonyOS replay only (#52322, #52492) | No device run |
 | `link_routing` / `permission_title` | [50 hosts](../../spec/fixtures/link-routing/url-classification.json) and [16 titles](../../spec/fixtures/permission-title/cases.json), malformed inputs and bounded matrices | All 66, debug/test only | All 66, independent C11 client | | All 66 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production consumer (#52421) | No device run |
-| `model_names` / `file_kinds` | [164 model operations](../../spec/fixtures/model-names/README.md), [208 extensions in two spellings and 10 plain files](../../spec/fixtures/file-kinds/README.md), rejection and bounded matrices | All 590, debug/test only | All 590, independent C11 client | | All 590 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52423) | No device run |
+| `model_names` / `file_kinds` | [164 model operations](../../spec/fixtures/model-names/README.md), [208 extensions in two spellings and 10 plain files](../../spec/fixtures/file-kinds/README.md), rejection and bounded matrices | All 590, debug/test only | All 590, independent C11 client | | All 590 through both the helper and registered hooks | Export and declaration checked, module not loaded | Android Debug compares model operations; HarmonyOS reuses validated model results only. File kinds remain replay-only (#52423, #52492) | No device run |
 | `counts_views` / `token_count` | [14 kept-view events](../../spec/fixtures/counts/README.md#kept-views), [26 labels](../../spec/fixtures/token-count/README.md), malformed requests and bounded matrices | All 40, debug/test only | All 40, independent C11 client | | All 40 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52479) | No device run |
 | `tool_names` | [81 shared tool call cases](../../spec/fixtures/tool-names/README.md), malformed requests and bounded matrices | All 81 and a Kotlin differential, debug/test only | All 81, independent C11 client | | All 81 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52404) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -836,6 +836,32 @@ operations, 67 and 90 respectively match. The remaining 10 and 2 are explicitly 
 injects changed fields and failures and checks the log sink. The Release JVM tests check both absence
 of the observer classes and absence of call-site references before R8. No new C, JNI or NAPI export is needed.
 
+### Side sessions, pending cards and model labels (#52492)
+
+For developers checking the Assistant and Agents clients, this follows #51991, #52059, #52228 and #52443:
+**zero UI, visual, layout or interaction changes on either client**. No new C, JNI or NAPI exports, Release
+allowlist entries, settings or user actions. The manager still owns placements, counts, permissions and offers.
+
+- `scopedAgentList` supplies the actual Kotlin `foldRows` result before the task forest. Compare the ordered
+  roots and states against the stamped page. Separately, compare the side panel's membership, count and
+  attention flag using its flat parent relationship, not a new ancestry guess or the local recency order.
+  `chatPageCards` supplies stamped interactions before the side's own page drops its parent. Compare `homeKey`
+  and `sideHome ?: homeKey`, not the set of pages that may display a card. Cross-machine placements, legacy
+  delegation, local Seen overrides and incompatible through-child attention stay outside the corresponding checks.
+- `isLocalDiscard` supplies the existing unblocked decision. The worker compares supported secondary offers
+  using the conversation policy and the generated `PendingCard` vocabulary. It also checks ordinary declared
+  task cards against current leader IDs and review facts. Never send a draft, question, option text, review
+  text or terminal command. A missing declaration, expired form or unsupported client action is not a match.
+- At reply attribution and pill construction, sample the answering ID, raw picked/answered pair and full label.
+  Only the worker invokes the Kotlin name, window, comparison and compact readers for replay. The final mismatch
+  warning is not the raw comparison: it also accounts for reported aliases and orchestration. Bound references
+  to 512 UTF-16 units and coalesce repeats before queue admission. No comparison changes a label or model ID.
+
+[Android JNI tests](../../android/core/data/src/testDebug/kotlin/persona/core/data/SideCardModelProjectionTest.kt)
+cover all 15 decorated inventories, stamped cards, supported and incompatible panel rollups, the interaction
+and task inputs of both card tables, all 164 model operations, injected drift and saturation. Draft and write-back
+feed records are not Android interaction inputs. The two Release tests also check the new classes and callers.
+
 ### HarmonyOS: equivalent computations, unchanged UI
 
 As with `CoreSyncDriver` (#51991), `CoreStorageDriver` (#52059) and `AssistantSearch` / `InboxWorkspace` (#52228),
@@ -868,6 +894,17 @@ Above 128 rows the reader keeps the entire TypeScript result, never a truncated 
   The first read also computes the expected counts in TypeScript: only a byte-identical native response enters
   the cache. For example, the shared diff can retain an unchanged middle line that the local estimate replaces.
   A missing receipt, existing fold, incompatible tool or over-budget run keeps the whole original calculation.
+- `SideFold` reuses a validated root order and member-to-parent and chat mappings on held pages. With only
+  paged side counts it reuses the folded parent states. `RequestSource` uses the stamped home when side folding
+  is enabled and the answering chat otherwise. A different computer, ambiguous parent or mixed manager keeps
+  the original TypeScript lookup. All row objects, pending counts, timestamps, ordering within the panel and
+  unread titles still come from the current input, never the previous page.
+- `ModelDisplay` has independent single-entry caches for display plus context, compact labels and comparisons.
+  Both the new side and model readers require the exact JSON shape and result of the cold TypeScript plan
+  before reuse. A raw empty response is failure; JSON `false` and `""` can match. A route ending in a slash
+  can produce a different native label or identity. Keep the original result in that case.
+  [Host tests](../../harmony/tests/core-host/side-model-consumers.test.mjs) check actual cache consumption,
+  including changed inputs, unbound hooks, malformed results, real disagreements and late completions.
 
 [Sidebar and change tests](../../harmony/tests/core-host/sidebar-fold-consumers.test.mjs) use the real Rust helper
 with both readers per domain. They check all 39 sidebar and 13 change inputs, 2,016 sidebar combinations and
@@ -1319,14 +1356,14 @@ mistake, so it is not a substitute. These host projections do not execute the NA
 a loaded NAPI module, NAPI argument conversion or callbacks, a HAP/HDC run or a physical device. In particular,
 turn helper evidence does not replace #8808's real Linux NAPI addon loader. The production HarmonyOS `coreProjectSort`
 consumer is a separate merged adapter (#9066), exercised on the host by `agent-sort-adapter.test.mjs`.
-The HarmonyOS entries, triage, fold sources, deep links, card actions, side and background folding,
-chat search, link classification, permission title, model-name, file-kind and tool-name hooks remain replay-only.
+The HarmonyOS entries, triage, fold sources, deep links, card actions, background folding,
+chat search, link classification, permission title, file-kind and tool-name hooks remain replay-only.
 For the equivalent client computations,
 see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmonyos-consumers-52150).
 
 ## Release hot paths on a Linux host
 
-From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs five ignored tests serially with
+From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs six ignored tests serially with
 `cargo test --locked --offline --release`. Populate the pinned toolchain and Cargo cache first (on a fresh connected
 host, run `cargo fetch --locked` in `native/app-core`). No new crate, runtime instrumentation or CI time limit is
 required. Set `PERSONA_BENCH_RAW=1` for the per-iteration nanoseconds as well as the summary. Compare builds on the
@@ -1373,6 +1410,106 @@ are outside the clock. Corpus rows time the entire loop, including dropping each
   backlog is available and its allocations are counted. Time through worker exit, including real syncs; exclude
   setup, dispatch and the final CRC, generation and last-turn checks. A separate live-reader stress test covers
   interleaving with disk IO. Do not compare backlog timing to a single launch save or to a dispatch-only span.
+
+### Twelve shared projection workloads (#52526)
+
+For native client maintainers. These exercise the existing pure Rust APIs on the host, not necessarily production
+readers on a phone. No new client switch. Prepare each input once. Single-snapshot results live past the stop
+time; a corpus iteration includes dropping each result. The outer JSON codecs are not timed. JSON **inside** a
+projection, such as a count view or search receipt, is part of its work.
+
+| Case | One timed iteration |
+| --- | --- |
+| `side_fold.512+128` | 128 groups, each with a root, a side, its child, a tab worker and a card on the child. Check the separate home and chat targets. |
+| `background_fold.514` | One settled patrol with 256 call/result pairs, including 64 dispatch envelopes, 16 failed tools and a final reply. |
+| `fold_changes.96` | 32 patches and 64 single-line replacements in 25-line edits, grouped into 32 files. |
+| `fold_sources.68` | Four opened pages and 64 six-hit searches alternating JSON and text, with overlapping URLs and late titles. |
+| `deep_links.parse78` | All 78 parse cases, requesting Desktop filtering for the 29 cases with a route or refusal. |
+| `link_routing.urls50` | Classify the 50 original hosts and malformed URLs without resolving or opening them. |
+| `model_names.corpus164` | 56 display labels, 31 attribution comparisons and 77 compact labels. |
+| `file_kinds.paths426` | 208 extensions as lowercase filenames and uppercase paths, plus 10 plain names. |
+| `card_actions.corpus37` | 33 pending card inputs and four direction and review cases. |
+| `permission_title.corpus16` | All 16 tool, command and fallback choices, without translation. |
+| `counts_views.8x8` | A newer revision in a reverse-ordered snapshot of eight hubs with eight managers each, six metrics per view. |
+| `token_count.labels52` | Both rounding policies on the 26 shared signed token counts. |
+
+Use two clean trees with the same lockfile and features. The optional `--no-run` flag emits Cargo JSON so an
+experiment can pin the exact executables rather than globbing stale files. In each tree, from its root:
+
+```sh
+native/app-core/scripts/bench-hotpaths.sh --no-run > "$out/build.jsonl"
+jq -sr '[.[] | select(.reason == "compiler-artifact" and .profile.test and .executable != null)
+    | select(.target.name == "hotpaths" or .target.name == "persona_core_runtime")]
+    | sort_by(.manifest_path | split("/")[-2])[] | .executable' "$out/build.jsonl" > "$out/binaries"
+```
+
+Use separate, empty output directories outside the checkout. For each run use the same logical CPU and fixed
+crate order on both builds. Each run uses the four selected executables:
+
+```sh
+while IFS= read -r binary; do
+    PERSONA_BENCH_RAW=1 taskset -c "$cpu" "$binary" hotpaths --ignored --nocapture --test-threads=1 || exit 1
+done < "$out/binaries"
+```
+
+Collect all six tests and 46 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
+nanoseconds across six runs per build and take rank `ceil(n * p / 100)` for p50 and p99, without trimming.
+Average the corresponding six allocation passes separately. Neither a CI timing gate nor a device latency estimate.
+
+For a byte comparison, build `cargo build --locked --offline --release -p persona-core-ffi` in `native/app-core`
+on both revisions. From the candidate root, pass **trusted local builds** to the optional host check:
+
+```sh
+python3 -I native/app-core/tests/hotpath_differential.py "$before/libpersona_core.so" "$after/libpersona_core.so"
+```
+
+The check compares returned C buffers before decoding them, including empty error buffers, JSON refusal reasons
+and the original bytes of kept views. It also checks the original expectations and exercises session search,
+which shares the model reference parser. It requires different binaries and counts successful generated requests
+per projection so that two broken adapters cannot pass by rejecting every input.
+
+### Paired results for the twelve new projections (#52526)
+
+The initial profile on `a158e6458247` ranked eight cases above 20 µs at p50; the other four were below 9 µs.
+For the paired experiment both trees include the later tool-name implementation and its default features. A is
+`d0955a90b4b4` plus just that benchmark commit. B is `6c174d07b607`. The same 95 Cargo artifacts matched on
+profiles, features and targets. Both builds used Rust 1.98.0 on Linux x86_64 (Xeon Platinum 8457C, ext4), fat LTO,
+one codegen unit, the same directory and the same lockfile. The experiment ran the saved executables on logical
+CPU 55, in the order above, without a concurrent build or profiler. All 739,584 raw timings are included. Values
+are **A → B** per iteration; positive reductions mean faster. The last column counts pairs with a lower B median.
+
+| Case | p50 (µs) | p50 reduction | p99 (µs) | Alloc calls | Requested bytes | Lower p50 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `side_fold.512+128` | 226.299 → 161.370 | +28.7% | 394.831 → 258.829 | 2,552 → 1,005 | 376,410 → 290,370 | 6/6 |
+| `fold_changes.96` | 176.155 → 116.826 | +33.7% | 272.341 → 175.962 | 825 → 60 | 192,712 → 9,726 | 6/6 |
+| `background_fold.514` | 99.491 → 63.182 | +36.5% | 184.281 → 94.501 | 118 → 10 | 27,632 → 18,720 | 6/6 |
+| `counts_views.8x8` | 81.424 → 56.847 | +30.2% | 114.869 → 97.822 | 1,241 → 207 | 74,689 → 66,872 | 6/6 |
+| `deep_links.parse78` | 80.768 → 70.030 | +13.3% | 126.462 → 135.514 | 874 → 350 | 34,461 → 17,531 | 6/6 |
+| `model_names.corpus164` | 75.289 → 44.441 | +41.0% | 123.991 → 85.552 | 1,583 → 660 | 34,385 → 10,274 | 6/6 |
+| `fold_sources.68` | 62.636 → 7.733 | +87.7% | 129.877 → 12.809 | 422 → 50 | 11,664 → 4,890 | 6/6 |
+| `file_kinds.paths426` | 19.708 → 18.771 | +4.8% | 28.990 → 28.488 | 423 → 0 | 1,510 → 0 | 6/6 |
+| `link_routing.urls50` | 8.927 → 8.530 | +4.4% | 17.228 → 14.696 | 0 → 0 | 0 → 0 | 6/6 |
+| `token_count.labels52` | 3.419 → 3.366 | +1.6% | 5.877 → 6.065 | 52 → 52 | 504 → 504 | 5/6 |
+| `card_actions.corpus37` | 1.404 → 1.367 | +2.6% | 1.540 → 1.949 | 36 → 36 | 6,614 → 6,614 | 6/6 |
+| `permission_title.corpus16` | 0.518 → 0.522 | -0.8% | 0.554 → 0.558 | 0 → 0 | 0 → 0 | 3/6 |
+
+All eight edited workloads had lower medians in every pair (48/48) and fewer requests and bytes. The other
+38 rows were unchanged in both allocation columns. Side placements borrow IDs and reuse edge slots; background
+rounds keep seen IDs but drop settled call details. Changes reuse line tables and the Myers frontier, preserving
+the original limits before removing equal ends. Sources stop only after every retained page has a title and the
+list is full. That happens early in this workload; a late title can still require every search. Deep links and
+count views borrow unescaped fields. Model labels append words directly. Short ASCII suffixes use the stack;
+Unicode and long suffixes retain the original lowercase path.
+
+**Limits.** Seven optimized p99s fell. The deep-link p99 rose 7.2% despite six lower medians and 524 fewer
+requests per batch. Of the four unmodified new workloads, permission titles rose at p50 and p99, and card actions
+and token count rose at p99. Of the 34 earlier controls, 19 rose at p50 (range: 6.7% faster to 4.3% slower) and
+20 at p99 (largest rise: 41.4% for `triage.retries256`). `triage.groups256`, both Inbox rows, `chat_search.context`
+and `turns.append` were slower at p50 in every pair. These shared-host results do not isolate the reason for
+control drift or predict device latency. The PR linked to #52526 lists every control.
+
+The C differential (seed 52526) matched all 16,652 outputs, including 948 original inputs, 222 empty buffers and
+1,569 nonempty URL refusals. The twelve domains account for 15,586 comparisons; the rest cover session search.
 
 ### Before and after (#51759)
 

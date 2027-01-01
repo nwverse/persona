@@ -346,12 +346,37 @@ func skipPOSIXOnWindows(t testing.TB, what string) {
 	}
 }
 
+// fixtureLoginShell picks a POSIX shell installed on this host for the shell launcher, mirroring the production
+// selection in node.loginShellProgram: zsh when present, bash next, and sh as a last resort. It returns the
+// startup file an interactive (-ic) shell reads and the environment variable that names it for sh (dash reads only
+// $ENV). Linux CI images may not install /bin/zsh, so the fixture must not hard-code it.
+func fixtureLoginShell(t *testing.T) (program, rcName, rcEnvVar string) {
+	t.Helper()
+	for _, choice := range []struct {
+		name     string
+		rcName   string
+		rcEnvVar string
+	}{
+		{name: "zsh", rcName: ".zshrc"},
+		{name: "bash", rcName: ".bashrc"},
+		{name: "sh", rcName: ".shrc", rcEnvVar: "ENV"},
+	} {
+		path, err := exec.LookPath(choice.name)
+		if err == nil {
+			return path, choice.rcName, choice.rcEnvVar
+		}
+	}
+	t.Skip("no supported POSIX login shell")
+	return "", "", ""
+}
+
 // fakeModelRunCLIHome installs a POSIX agy script on PATH and points HOME at it, as the root fixture did.
 func fakeModelRunCLIHome(t *testing.T, bin, agent, script string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell fixture")
 	}
+	shell, rcName, rcEnvVar := fixtureLoginShell(t)
 	home := t.TempDir()
 	binDir := filepath.Join(home, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -360,12 +385,16 @@ func fakeModelRunCLIHome(t *testing.T, bin, agent, script string) string {
 	if err := os.WriteFile(filepath.Join(binDir, bin), []byte("#!/bin/sh\n"+script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("export PATH="+shellQuote(binDir)+":$PATH\n"), 0o600); err != nil {
+	rcPath := filepath.Join(home, rcName)
+	if err := os.WriteFile(rcPath, []byte("export PATH="+shellQuote(binDir)+":$PATH\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
-	t.Setenv("SHELL", "/bin/zsh")
+	t.Setenv("SHELL", shell)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if rcEnvVar != "" {
+		t.Setenv(rcEnvVar, rcPath)
+	}
 	agygeminidir.ForgetAll()
 	t.Cleanup(agygeminidir.ForgetAll)
 	return home

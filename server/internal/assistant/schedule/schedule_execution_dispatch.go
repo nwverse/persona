@@ -131,7 +131,7 @@ func (c *Component) startScheduledConversation(ctx context.Context, task, snapsh
 	startedAt := time.Now()
 	var newID string
 	if registerFirst {
-		newID = c.host.NewGuestSessionID()
+		newID = newSessionUUID()
 		c.noteStartRound(ex.MachineID, newID, task, startedAt, snapshot, proof)
 	}
 	sess, err := c.host.StartTaskConversation(ctx, task, text, ex, newID)

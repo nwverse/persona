@@ -385,8 +385,6 @@ type Service struct {
 	logf     func(format string, args ...any)
 	// runWorkerOutcome overrides asynchronous outcome startup in tests; nil uses a goroutine.
 	runWorkerOutcome func(func())
-	// runRetry is how long after a failed run the retry goes (0: runRetryDelay; tests shorten it).
-	runRetry time.Duration
 	// taskRetry is how long a task waits before its one retry after a dropped link (0: taskStartRetryDelay; tests
 	// shorten it).
 	taskRetry time.Duration
