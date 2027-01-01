@@ -1,0 +1,107 @@
+package persona.feature.chat
+
+import java.lang.ref.WeakReference
+import java.net.URI
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReferenceArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import persona.core.contracts.Interaction
+import persona.core.contracts.Item
+import persona.core.contracts.api.SharingSiteOrigin
+import persona.core.contracts.toolDisplayName
+import persona.core.data.ObservedLink
+import persona.core.data.ObservedTitle
+import persona.core.data.ObservedTitle.Choice
+import persona.core.data.ProjectionAdapters
+import persona.core.domain.answer.ApprovalActionSummary
+import persona.core.domain.answer.ApprovalCommandValue
+import persona.core.domain.answer.approvalCommand
+import persona.core.domain.toolBaseName
+
+// The same published item can supply the running summary and the row on successive recompositions.
+// Do not hash arguments on the caller or hold the transcript alive for sampling.
+private class Recent<T : Any>(private val same: (T, T) -> Boolean) {
+    private class Sample<T : Any>(value: T, val at: Long) : WeakReference<T>(value)
+    private val slots = AtomicReferenceArray<Sample<T>>(16)
+    private val next = AtomicInteger()
+
+    fun admit(value: T): Boolean {
+        val now = System.nanoTime()
+        for (i in 0 until slots.length()) {
+            val old = slots.get(i) ?: continue
+            if (now - old.at < 1_000_000_000L && same(old.get() ?: continue, value)) return false
+        }
+        slots.set(next.getAndIncrement() and 15, Sample(value, now))
+        return true
+    }
+}
+
+private val recentTools = Recent<Item> { a, b -> a === b }
+private val recentLinks = Recent<String> { a, b -> a == b }
+private val recentTitles = Recent<Interaction> { a, b -> a === b }
+private val sensitiveTools = setOf("secret_run", "secret_handoff", "command_input")
+
+internal fun observeToolPresentation(item: Item, submit: (String, JsonElement?) -> Unit = ProjectionAdapters::toolNames) {
+    val name = item.toolName ?: return
+    if (name.length > 512 || toolBaseName(name.trim()) in sensitiveTools || !recentTools.admit(item)) return
+    submit(name, item.toolInput)
+}
+
+internal fun observeChatWebLink(value: String, web: String?,
+    submit: (String, () -> ObservedLink) -> Unit = ProjectionAdapters::linkRouting) {
+    if (value.length <= 8192 && recentLinks.admit(value)) submit(value) { linkDecision(web) }
+}
+
+// Chat's syntax and numeric-host checks precede the existing public-origin test. This is not
+// a download permission: Android can load LAN pages and has no distinct metadata-host category.
+internal fun linkDecision(web: String?): ObservedLink {
+    if (web == null) return ObservedLink.Invalid
+    val port = URI(web).port
+    if (port != -1 && port !in 1..65535) return ObservedLink.Invalid
+    return when (classifyWebDownloadHost(web)) {
+        WebDownloadHostSafety.DisallowedNumeric -> ObservedLink.Invalid
+        WebDownloadHostSafety.Loopback -> ObservedLink.Private
+        WebDownloadHostSafety.Allowed -> if (SharingSiteOrigin.publicOrigin(web) != null) ObservedLink.Public else ObservedLink.Private
+    }
+}
+
+internal fun observePermissionTitle(card: Interaction, action: ApprovalActionSummary,
+    submit: (() -> ObservedTitle?) -> Unit = ProjectionAdapters::permissionTitle) {
+    if (recentTitles.admit(card)) submit { titleDecision(card, action) }
+}
+
+// Compare the semantic choice before localization. Custom summaries, gated actions and compound
+// sentences have no shared title spec. Never map an opaque command to an invented empty command.
+internal fun titleDecision(card: Interaction, action: ApprovalActionSummary): ObservedTitle? {
+    if (card.kind != "permission" || card.secret == true || card.isSecretRun || card.isSecretHandoff ||
+        card.isCommandInputPermission || card.gatedCommand != null || card.isDisplayMirror) return null
+    val tool = card.toolName ?: return null
+    if (tool.length > 512 || tool.isBlank() || toolBaseName(tool.trim()) in sensitiveTools ||
+        card.editableText != null || !card.senderOptions.isNullOrEmpty() || card.messagePreview != null) return null
+    val command = when (val raw = approvalCommand(card)) {
+        is ApprovalCommandValue.Text -> raw.value
+        is ApprovalCommandValue.Argv -> return null
+        null -> {
+            val input = card.toolInput as? JsonObject
+            if (tool in setOf("Bash", "shell", "exec_command", "PowerShell") ||
+                card.toolInput != null && input == null || input?.containsKey("command") == true || input?.containsKey("cmd") == true) return null
+            ""
+        }
+    }
+    val choice = when (action.verbs.singleOrNull()) {
+        "create_todo" -> Choice.Create
+        "edit_todo" -> Choice.Edit
+        "send" -> when (tool.trim()) {
+            "mail_send" -> Choice.Mail
+            "message_send", "conversation_send" -> Choice.Message
+            else -> return null
+        }
+        "unknown" -> {
+            if (!card.summary.isNullOrBlank() || !card.toolTitle.isNullOrBlank() || card.agentDisplayName != null) return null
+            return ObservedTitle(tool, command, Choice.Fallback, toolDisplayName(tool) ?: return null)
+        }
+        else -> return null
+    }
+    return ObservedTitle(tool, command, choice)
+}

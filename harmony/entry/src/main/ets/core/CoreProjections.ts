@@ -34,16 +34,18 @@ export interface CoreProjectionHooks {
   coreProjectSideFold?: (input: string) => string;
   /** Optional replay only. An absent card is {}, not the empty-string failure sentinel. */
   coreProjectCardActions?: (input: string) => string;
-  /** Optional replays only. Failure is '', distinct from JSON "invalid" and {key: ""}. */
+  /** Replay only. Failure is '', distinct from JSON "invalid". */
   coreProjectLinkRouting?: (input: string) => string;
+  /** Background reuse of an equivalent local title spec, never a replacement for a hub summary. */
   coreProjectPermissionTitle?: (input: string) => string;
   /** Display only. A successful empty label or false comparison is still JSON. */
   coreProjectModelNames?: (input: string) => string;
   coreProjectFileKinds?: (input: string) => string;
-  /** Optional replays only. Keep the existing view store and token reader in production. */
+  /** Optional replay only. Keep the existing view store in production. */
   coreProjectCountsViews?: (input: string) => string;
+  /** Validated binary64 labels for repeat reads. */
   coreProjectTokenCount?: (input: string) => string;
-  /** Optional tool display replay only. An empty string signals unavailability. */
+  /** Optional background tool naming. An empty string signals unavailability. */
   coreProjectToolNames?: (input: string) => string;
   /** Off-thread replay only. A null language or a gray seed is a success, not a failed call. */
   coreProjectReplyLanguage?: (input: string) => string;
