@@ -14,7 +14,7 @@ import (
 // workspace picker and the checkout after dissolving a group with one project.
 func TestOrcaIsolatedProjectGroupLifecycle(t *testing.T) {
 	o := orcaisotest.Start(t)
-	h := New(o.Client, nil)
+	h := New(o.Client, nil, nil)
 	ctx := orcaisotest.Context(t)
 	var result proto.ProjectGroupsResult
 	run := func(req proto.ProjectGroupsRequest) proto.ProjectGroupID {

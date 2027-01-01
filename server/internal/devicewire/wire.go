@@ -303,10 +303,11 @@ type Config struct {
 	// NodePackagesURL is where the manager fetches the node builds the hub has none of (docs/operations/node-update.md "Node
 	// packages"): a release's dl/ (hub.json's node_packages.url, else the hub build's update URL; "" none), through
 	// NodePackagesProxy (an http:// proxy, internal/netproxy; "" direct).
-	NodePackagesURL   string             `json:"node_packages_url,omitempty"`
-	NodePackagesProxy string             `json:"node_packages_proxy,omitempty"`
-	DevelopmentTarget *DevelopmentTarget `json:"development_target,omitempty"`
-	PublishedTarget   *DevelopmentTarget `json:"published_target,omitempty"`
+	NodePackagesURL     string             `json:"node_packages_url,omitempty"`
+	NodePackagesProxy   string             `json:"node_packages_proxy,omitempty"`
+	NodePackagesPullURL *string            `json:"node_packages_pull_url,omitempty"`
+	DevelopmentTarget   *DevelopmentTarget `json:"development_target,omitempty"`
+	PublishedTarget     *DevelopmentTarget `json:"published_target,omitempty"`
 	// ManagerFromGeneration asks independent Managers to follow a verified package for this Hub build.
 	ManagerFromGeneration int64 `json:"manager_from_generation,omitempty"`
 	DevelopmentHold       bool  `json:"development_hold,omitempty"`
