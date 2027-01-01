@@ -112,7 +112,7 @@ func (h *Host) updateSession(procs []Process) *host.AgentSession {
 		if p.agent != "codex" {
 			continue
 		}
-		id, err := h.local.ResumeThread(p.pid)
+		id, err := h.probes.ResumeThread(p.pid)
 		if err != nil {
 			return nil
 		}

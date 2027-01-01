@@ -119,9 +119,6 @@ func IsVerifiedOwnerEvidenceResolved(ev Evidence, hint SessionQuoteHint, quote s
 	if ev.Who != WhoSelf || !strings.EqualFold(strings.TrimSpace(ev.Role), evidenceRoleUser) {
 		return false
 	}
-	if IsNonOwnerOrUnverifiedSpeaker(ev.Speaker) {
-		return false
-	}
 	if ev.Reported || strings.EqualFold(strings.TrimSpace(ev.Era), EraHistory) {
 		return false
 	}
@@ -140,9 +137,6 @@ func IsVerifiedOwnerEvidenceResolved(ev Evidence, hint SessionQuoteHint, quote s
 		strings.HasPrefix(refLower, "cron/") ||
 		strings.HasPrefix(refLower, "scheduled/") ||
 		strings.HasPrefix(refLower, "seed") {
-		return false
-	}
-	if ev.SessionClass.IsUntrusted() || hint.SessionClass.IsUntrusted() {
 		return false
 	}
 	if ClassifyOwnerQuote(ev, hint, ProfileStrict) != OwnerQuoteDirect {
