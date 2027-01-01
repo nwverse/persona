@@ -642,14 +642,16 @@ func TestReadMessagesBackfilledItemIDAcrossSegmentProjection(t *testing.T) {
 // each other: the projected segment prefix selects the receipt row scope.
 func TestReadMessagesSegmentStemScoping(t *testing.T) {
 	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
-	mk := func(client, text, itemID string) db.AssistantShareReceipt {
+	mk := func(sid, client, text, itemID string) db.AssistantShareReceipt {
 		r := fallbackReceipt(t, client, text, created)
+		r.MachineID = "mac"
+		r.SessionID = sid
 		r.ItemID = itemID
 		return r
 	}
 	store := &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
-		{"mac", "seg1"}: {mk("app-seg1", "Segment one note.", "line-shared")},
-		{"mac", "seg2"}: {mk("app-seg2", "Segment two note.", "line-shared")},
+		{"mac", "seg1"}: {mk("seg1", "app-seg1", "Segment one note.", "line-shared")},
+		{"mac", "seg2"}: {mk("seg2", "app-seg2", "Segment two note.", "line-shared")},
 	}}
 	lc := &db.LogicalConversation{
 		MachineID: "mac", SessionID: "root",
@@ -691,6 +693,8 @@ func TestReadMessagesSegmentStemScoping(t *testing.T) {
 func TestBotmuxSegmentItemCannotClaimAppReceiptByStem(t *testing.T) {
 	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
 	app := fallbackReceipt(t, "app-seg2", "Group phrase.", created)
+	app.MachineID = "mac"
+	app.SessionID = "seg2"
 	app.ItemID = "line-group"
 	store := &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
 		{"mac", "seg2"}: {app},
@@ -764,5 +768,50 @@ func TestReadMessagesLimitReachedBeforeUntilKeepsCursor(t *testing.T) {
 	}
 	if res.NextSeq == nil || *res.NextSeq != 1 {
 		t.Fatalf("NextSeq = %v, want 1 so seq 2 is fetched after the until boundary scan", res.NextSeq)
+	}
+}
+
+// TestReadMessagesLogicalRootReceiptMatchesLaterSegment covers the production case: an app send to the logical root
+// is recorded at (root machine, root session) with an unrestricted scope, and its echo-backfilled stem must match the
+// "segment:<later>:..." projection. A same-stem physical-segment receipt with a different digest must not shadow it.
+func TestReadMessagesLogicalRootReceiptMatchesLaterSegment(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	root := fallbackReceipt(t, "app-root", "Root owner note.", created)
+	root.MachineID, root.SessionID = "mac", "root"
+	root.ItemID = "line-root"
+	seg2 := fallbackReceipt(t, "app-seg2", "A different segment note.", created)
+	seg2.MachineID, seg2.SessionID = "mac", "seg2"
+	seg2.ItemID = "line-root" // same stem, different digest
+	store := &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "root"}: {root},
+		{"mac", "seg2"}: {seg2},
+	}}
+	lc := &db.LogicalConversation{
+		MachineID: "mac", SessionID: "root",
+		Segments: []logwire.Segment{
+			{ID: "seg1", Ordinal: 1, MachineID: "mac", SessionID: "seg1"},
+			{ID: "seg2", Ordinal: 2, MachineID: "mac", SessionID: "seg2"},
+		},
+	}
+	it := proto.Item{
+		Seq: 1, TS: created.Add(time.Hour), Role: "user", Kind: proto.KindText,
+		ID: "segment:seg2:line-root#0", Text: "Root owner note.",
+	}
+	call := func(_ context.Context, _, _ string, _ any, out any) error {
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		res.Items = []proto.Item{it}
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now).
+		Logical(func(_, _ string) (*db.LogicalConversation, error) { return lc, nil }, nil)
+	res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "root"}, 0, time.Time{}, time.Time{}, 20, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 1 || res.Messages[0].Origin != assistantwire.AssistantMessageOriginHumanDirect {
+		t.Fatalf("root receipt did not match later-segment projection: %+v", res.Messages)
 	}
 }

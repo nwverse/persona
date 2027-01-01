@@ -47,12 +47,20 @@ type OwnerReceipts struct {
 	firstTurnRows []int
 }
 
-// ownerReceiptRow is one durable receipt as the fallback matcher needs it. segmentID is the logical segment the
-// receipt's (machine, session) pair belongs to; "" for the first segment, a direct session and machine aliases.
+// Logical segment scope for a receipt row. The logical root pair is unrestricted: app sends recorded there are
+// projected with a later segment prefix, so its receipt must match every segment's item ids. The first/independent
+// physical segment is root-only (unprefixed ids); ordinal>1 physical segments are strictly scoped to their id.
+const (
+	scopeAny      = "*"
+	scopeRootOnly = "__root_only__"
+)
+
+// ownerReceiptRow is one durable receipt as the fallback matcher needs it. scope is one of the scope* values or a
+// strict logical segment id.
 type ownerReceiptRow struct {
 	clientMsgID string
 	itemID      string
-	segmentID   string
+	scope       string
 	digest      string
 	createdAt   time.Time
 }
@@ -63,8 +71,8 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 	return newOwnerReceipts(rows, nil)
 }
 
-// newOwnerReceipts tags each row with the logical segment its (machine, session) pair belongs to. pairSeg is nil for
-// direct callers and tests, where every row is the first segment/direct scope ("").
+// newOwnerReceipts tags each row with the logical segment scope of its (machine, session) pair. A nil pairSeg
+// (the exported constructor's direct/test callers) gives every row the unrestricted scope.
 func newOwnerReceipts(rows []db.AssistantShareReceipt, pairSeg map[[2]string]string) OwnerReceipts {
 	if len(rows) == 0 {
 		return OwnerReceipts{}
@@ -72,14 +80,18 @@ func newOwnerReceipts(rows []db.AssistantShareReceipt, pairSeg map[[2]string]str
 	var out OwnerReceipts
 	for _, r := range rows {
 		idx := len(out.rows)
-		segID := ""
+		scope := scopeAny
 		if pairSeg != nil {
-			segID = pairSeg[[2]string{r.MachineID, r.SessionID}]
+			if s, ok := pairSeg[[2]string{r.MachineID, r.SessionID}]; ok {
+				scope = s
+			} else {
+				scope = scopeRootOnly
+			}
 		}
 		out.rows = append(out.rows, ownerReceiptRow{
 			clientMsgID: r.ClientMsgID,
 			itemID:      r.ItemID,
-			segmentID:   segID,
+			scope:       scope,
 			digest:      r.ContentDigest,
 			createdAt:   r.CreatedAt,
 		})
@@ -118,18 +130,26 @@ func newOwnerReceipts(rows []db.AssistantShareReceipt, pairSeg map[[2]string]str
 	return out
 }
 
-// itemRows returns receipt row indexes whose stored stem matches it.ID and whose logical segment scope matches the
-// segment prefix on the projected id ("" for the first segment/direct session). A flat single-value map would let
-// the first segment's same-named stem shadow a later segment's receipt; row plus scope keeps them separate.
+// itemRows returns receipt row indexes whose stored stem matches it.ID and whose scope accepts the projected id's
+// segment prefix. The logical root scope (scopeAny) matches every segment; the first/independent segment scope matches
+// only unprefixed ids; ordinal>1 physical segments match their own prefix.
 func (r OwnerReceipts) itemRows(it proto.Item) []int {
 	segID := ""
+	prefixed := false
 	if seg, _, ok := proto.ParseSegmentItemID(it.ID); ok {
-		segID = seg
+		segID, prefixed = seg, true
 	}
 	stem := canonicalItemID(it.ID)
 	var out []int
 	for _, ri := range r.itemRowIdx[stem] {
-		if r.rows[ri].segmentID == segID {
+		switch scope := r.rows[ri].scope; {
+		case scope == scopeAny:
+			out = append(out, ri)
+		case scope == scopeRootOnly:
+			if !prefixed {
+				out = append(out, ri)
+			}
+		case scope == segID:
 			out = append(out, ri)
 		}
 	}
@@ -194,17 +214,43 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 	seen := map[key]bool{}
 	pairSeg := map[[2]string]string{}
 	var rows []db.AssistantShareReceipt
-	add := func(m, sid, segID string) {
+
+	var lc *db.LogicalConversation
+	if o.logical != nil {
+		if got, err := o.logical(machine, session); err == nil && got != nil {
+			lc = got
+		} else if got, err := o.resolveLogicalRoot(session); err == nil && got != nil {
+			lc = got
+		}
+	}
+	// scopeFor classifies a loaded (machine, session) pair: logical root receipts are unrestricted; ordinal>1
+	// physical segments are strict; ordinal1/direct/alias pairs are root-only. Machine aliases share the session id.
+	scopeFor := func(m, sid string) string {
+		if lc != nil {
+			if sid == lc.SessionID && (m == lc.MachineID || o.sameMachine != nil && o.sameMachine(m, lc.MachineID)) {
+				return scopeAny
+			}
+			for _, seg := range lc.Segments {
+				if sid != seg.SessionID {
+					continue
+				}
+				if m == seg.MachineID || (o.sameMachine != nil && o.sameMachine(m, seg.MachineID)) {
+					if seg.Ordinal > 1 {
+						return seg.ID
+					}
+					return scopeRootOnly
+				}
+			}
+		}
+		return scopeRootOnly
+	}
+	add := func(m, sid string) {
 		if m == "" || sid == "" {
 			return
 		}
 		k := [2]string{m, sid}
-		// The first segment and the logical root carry no "segment:" prefix; keep their scope "". A later segment
-		// contributes its id only when no first-segment/root scope was recorded for the same pair.
-		if segID != "" {
-			if cur, ok := pairSeg[k]; !ok || cur == "" {
-				pairSeg[k] = segID
-			}
+		if _, ok := pairSeg[k]; !ok {
+			pairSeg[k] = scopeFor(m, sid)
 		}
 		sk := key{m, sid}
 		if seen[sk] {
@@ -217,29 +263,18 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 		}
 		rows = append(rows, got...)
 	}
-	add(machine, session, "")
+	add(machine, session)
 	if o.sameMachine != nil {
 		for _, m := range o.machines {
 			if m != "" && o.sameMachine(m, machine) {
-				add(m, session, "")
+				add(m, session)
 			}
 		}
 	}
-	addLogical := func(lc *db.LogicalConversation) {
-		add(lc.MachineID, lc.SessionID, "")
+	if lc != nil {
+		add(lc.MachineID, lc.SessionID)
 		for _, seg := range lc.Segments {
-			segID := ""
-			if seg.Ordinal > 1 {
-				segID = seg.ID
-			}
-			add(seg.MachineID, seg.SessionID, segID)
-		}
-	}
-	if o.logical != nil {
-		if lc, err := o.logical(machine, session); err == nil && lc != nil {
-			addLogical(lc)
-		} else if lc, err := o.resolveLogicalRoot(session); err == nil && lc != nil {
-			addLogical(lc)
+			add(seg.MachineID, seg.SessionID)
 		}
 	}
 	return newOwnerReceipts(rows, pairSeg)
