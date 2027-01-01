@@ -310,8 +310,10 @@ func TestOwnerReceiptsBatchConcurrentReaders(t *testing.T) {
 				if batch.FallbackDigest(idx) == "" {
 					t.Errorf("expected unique fallback claim")
 				}
-				msg, ok := conversationhistory.MessageWithReceipts(fallbackItem(1, created.Add(time.Minute), fallbackText), receipts, false)
-				if !ok || msg.Origin == "" {
+				exact := fallbackItem(1, created.Add(time.Minute), fallbackText)
+				exact.ClientMsgID = "app-uuid-1"
+				msg, ok := conversationhistory.MessageWithReceipts(exact, receipts, false)
+				if !ok || msg.Origin != assistantwire.AssistantMessageOriginHumanDirect {
 					t.Errorf("single-item exact path lost: %+v", msg)
 				}
 			}
