@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isOutwardCard, outboundApprovalAllowed, outboundBodyReview } from "./outbound-body";
+import { isOutwardCard, outboundApprovalAllowed, outboundBodyReview, parseOutboundReviewState } from "./outbound-body";
 import type { Interaction } from "./types";
 
 const base: Interaction = {
@@ -368,5 +368,123 @@ describe("outboundBodyReview", () => {
     expect(isOutwardCard({ ...ordinary, editable_text: "  " })).toBe(false);
     expect(isOutwardCard({ ...ordinary, tool_name: " LARKCLI " })).toBe(true);
     for (const tool_name of OUTWARD_CHANNELS) expect(isOutwardCard({ ...ordinary, tool_name })).toBe(true);
+  });
+});
+
+const CLOSED_REVIEW_STATES = ["message", "external_operation_complete", "external_operation_incomplete", "opaque_agent_proxy", "unknown"] as const;
+
+describe("parseOutboundReviewState", () => {
+  it("returns null for an absent declaration so the old Hub U1-V7 fallback stays", () => {
+    expect(parseOutboundReviewState(undefined)).toBeNull();
+    expect(parseOutboundReviewState("")).toBeNull();
+  });
+
+  it("returns each of the five closed values unchanged, with no case or whitespace normalization", () => {
+    for (const state of CLOSED_REVIEW_STATES) expect(parseOutboundReviewState(state)).toBe(state);
+    for (const raw of [" message", "message ", "MESSAGE", "External_Operation_Complete", " external_operation_complete", "UNKNOWN"]) {
+      expect(parseOutboundReviewState(raw)).toBe("unknown");
+    }
+  });
+
+  it("fails closed to unknown for explicit null, unrecognized strings and non-string values", () => {
+    expect(parseOutboundReviewState(null)).toBe("unknown");
+    for (const raw of ["message_send", "external_operation", "vendor_future", " ", "\tmessage", 0, 1, false, true, {}, ["message"]]) {
+      expect(parseOutboundReviewState(raw)).toBe("unknown");
+    }
+  });
+});
+
+describe("outbound_review_state consumption", () => {
+  const connector: Interaction = {
+    ...base, tool_name: "monday_create_item", outward_write: true, decision_class: "outward",
+    summary: "Create the item in the workspace\nTitle: Ship the release",
+  };
+  const blockedMissing = (ix: Interaction) => {
+    const r = outboundBodyReview(ix);
+    expect(r?.blocked).toBe(true);
+    expect(r?.reasonKey).toBe("approval-action.message_preview_missing");
+    expect(outboundApprovalAllowed(ix)).toBe(false);
+  };
+
+  it("allows a declared complete external operation with a non-blank summary and no message indicators", () => {
+    for (const tool_name of ["monday_create_item", "jira_create_issue", "Bash", "computer_run", "remote_vcs"]) {
+      const ix: Interaction = { ...connector, tool_name, outbound_review_state: "external_operation_complete" };
+      expect(outboundBodyReview(ix)).toBeNull();
+      expect(outboundApprovalAllowed(ix)).toBe(true);
+    }
+  });
+
+  it("downgrades a declared complete external operation with a blank summary to incomplete and fails closed", () => {
+    for (const summary of [undefined, "", "   \n\t"]) {
+      blockedMissing({ ...connector, summary, outbound_review_state: "external_operation_complete" });
+    }
+  });
+
+  it("never lets external_operation_complete exempt gated commands, outward channels or message metadata", () => {
+    const complete = "external_operation_complete" as const;
+    const cases: Interaction[] = [
+      { ...base, tool_name: "Bash", outward_write: true, summary: "Run the command", outbound_review_state: complete, gated_command: { risk: "write", line_count: 1 } },
+      { ...base, tool_name: "飞书", outward_write: true, summary: "Send the update", outbound_review_state: complete, gated_command: { risk: "unknown", line_count: 3 } }, // i18n-ignore: server-supplied gated command title
+      ...OUTWARD_CHANNELS.map((tool_name): Interaction => ({ ...base, tool_name, outward_write: true, summary: "Send the update", outbound_review_state: complete })),
+      { ...connector, outbound_review_state: complete, editable_text: "" },
+      { ...connector, outbound_review_state: complete, editable_text: "   \n\t" },
+      { ...connector, outbound_review_state: complete, sender_options: [{ key: "larkcli:bot", label: "Bot", connector: "larkcli", identity: "bot" }] },
+      { ...connector, outbound_review_state: complete, default_sender: "larkcli:bot" },
+      { ...connector, outbound_review_state: complete, draft_sha256: "abc123" },
+      { ...connector, outbound_review_state: complete, lint_report: { lang: "en", soft_hints: [{ code: "EN_MSG_FILLER", msg: "Filler phrase" }] } },
+    ];
+    for (const ix of cases) blockedMissing(ix);
+  });
+
+  it("routes a declared complete external operation with a canonical preview through message review", () => {
+    const complete = "external_operation_complete" as const;
+    const withPreview: Interaction = { ...connector, outbound_review_state: complete, message_preview: { body: "Full body" } };
+    expect(outboundBodyReview(withPreview)?.blocked).toBe(false);
+    expect(outboundApprovalAllowed(withPreview)).toBe(true);
+    for (const preview of [{ body: "   " }, { body: "cut", truncated: true }]) {
+      const ix: Interaction = { ...connector, outbound_review_state: complete, message_preview: preview };
+      expect(outboundBodyReview(ix)?.blocked).toBe(true);
+      expect(outboundApprovalAllowed(ix)).toBe(false);
+    }
+    // A non-blank editable draft is message metadata and satisfies message review.
+    const withDraft: Interaction = { ...connector, outbound_review_state: complete, editable_text: "Complete draft" };
+    expect(outboundBodyReview(withDraft)?.blocked).toBe(false);
+  });
+
+  it("fails closed for incomplete, opaque, unknown, explicit null and unrecognized declarations, even on built-in non-message tools", () => {
+    for (const state of ["external_operation_incomplete", "opaque_agent_proxy", "unknown", "vendor_future", "External_Operation_Complete", " message", null, 7, false] as unknown[]) {
+      for (const tool_name of ["monday_create_item", "Bash", "exec_command", "computer_run", "iphone_do"]) {
+        blockedMissing({ ...connector, tool_name, outbound_review_state: state as Interaction["outbound_review_state"] });
+      }
+    }
+  });
+
+  it("holds a declared message state to the message preview floor with no legacy exemption", () => {
+    for (const tool_name of ["monday_create_item", "Bash", "message_send", "larkx_send"]) {
+      for (const extra of [{}, { editable_text: "" }, { editable_text: "   \n\t" }]) {
+        blockedMissing({ ...base, tool_name, outward_write: true, summary: "Send the update", outbound_review_state: "message", ...extra });
+      }
+    }
+    blockedMissing({
+      ...base, tool_name: "message_send", outward_write: true, owner_proposal: true, approval_batch_id: "batch_1",
+      summary: "Exact owner proposal", outbound_review_state: "message",
+    });
+    const withDraft: Interaction = { ...connector, outbound_review_state: "message", editable_text: "Complete draft" };
+    expect(outboundBodyReview(withDraft)?.blocked).toBe(false);
+    const withPreview: Interaction = { ...base, tool_name: "message_send", outward_write: true, outbound_review_state: "message", message_preview: { body: "Full body" } };
+    expect(outboundBodyReview(withPreview)?.blocked).toBe(false);
+    const truncated: Interaction = { ...base, tool_name: "message_send", outward_write: true, outbound_review_state: "message", message_preview: { body: "cut", truncated: true } };
+    expect(outboundBodyReview(truncated)?.reasonKey).toBe("approval-action.message_preview_truncated");
+  });
+
+  it("keeps the legacy U1-V7 heuristics when outbound_review_state is absent or empty", () => {
+    for (const outbound_review_state of [undefined, ""]) {
+      const builtin: Interaction = { ...base, tool_name: "Bash", outward_write: true, outbound_review_state };
+      expect(outboundBodyReview(builtin)).toBeNull();
+      expect(outboundApprovalAllowed(builtin)).toBe(true);
+      blockedMissing({ ...connector, outbound_review_state });
+      const proposal: Interaction = { ...base, tool_name: "message_send", outward_write: true, owner_proposal: true, approval_batch_id: "batch_1", outbound_review_state };
+      expect(outboundBodyReview(proposal)).toBeNull();
+    }
   });
 });

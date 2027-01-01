@@ -110,6 +110,30 @@ describe("quickAnswers (#4090, as iOS's 需要你 cards)", () => {
     }
   });
 
+  it("keeps only Deny for any card that declares an outbound review state, even a complete external operation without requires_review", () => {
+    const completeExternal = ix({
+      tool_name: "monday_create_item", summary: "Create item in board 7", outbound_review_state: "external_operation_complete",
+    });
+    expect(requiresReview(completeExternal)).toBe(false);
+    const cases = [
+      completeExternal,
+      ix({ tool_name: "monday_create_item", outward_write: true, summary: "Create item in board 7", outbound_review_state: "external_operation_complete" }),
+      ix({ tool_name: "monday_create_item", summary: "Create item in board 7", outbound_review_state: "external_operation_complete", sender_options: [{ key: "larkcli:bot", label: "Bot", connector: "larkcli", identity: "bot" }] }),
+      ix({ tool_name: "message_send", outward_write: true, message_preview: { body: "Ship it" }, outbound_review_state: "message" }),
+      ix({ tool_name: "monday_create_item", summary: "Create item in board 7", outbound_review_state: "external_operation_incomplete" }),
+      ix({ tool_name: "monday_create_item", summary: "Create item in board 7", outbound_review_state: "opaque_agent_proxy" }),
+      ix({ tool_name: "monday_create_item", summary: "Create item in board 7", outbound_review_state: "unknown" }),
+      ix({ tool_name: "monday_create_item", summary: "Create item in board 7", outbound_review_state: "vendor_future" }),
+      ix({ tool_name: "monday_create_item", summary: "Create item in board 7", outbound_review_state: null }),
+    ];
+    for (const card of cases) {
+      const choices = quickAnswers(card)!;
+      expect(choices.map((c) => c.key)).toEqual(["deny"]);
+      expect(choices.some((c) => c.body.allow === true)).toBe(false);
+      expect(choices[0]?.body.allow).toBe(false);
+    }
+  });
+
   it("keeps only Deny for outward cards when outward confirmation is explicitly off", () => {
     withOutwardConfirmationOff(() => {
       for (const card of [

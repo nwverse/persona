@@ -1427,6 +1427,11 @@ export interface GatedCommandSummary {
   local_files?: boolean;
 }
 
+/** Closed set of server-authenticated outward review states (proto.OutboundReviewState). Every non-message state
+ *  stays fail-closed: `message` needs a canonical preview or editable draft, `external_operation_complete` needs a
+ *  non-blank summary, and the remaining states never allow. */
+export type OutboundReviewState = "message" | "external_operation_complete" | "external_operation_incomplete" | "opaque_agent_proxy" | "unknown";
+
 export interface Interaction {
   bot?: SessionBot;
   native_question_indices?: number[];
@@ -1479,6 +1484,9 @@ export interface Interaction {
   outward_write?: boolean;
   /** The decision class from a trusted server-produced card. Older servers can omit it. */
   decision_class?: string;
+  /** Server-authenticated outward review state (proto.OutboundReviewState); absent on older hubs. Explicit null and
+   *  unrecognized values decode to `unknown` and fail closed. */
+  outbound_review_state?: OutboundReviewState | string | null;
   /** The outgoing text the server lets the user edit before Allow, only for an eligible outbound send/reply card. */
   editable_text?: string;
   /** Manager-prepared sender choices for an outbound approval card, and the initial default matching the owner's configured channel identity (never auto-promoted from bot to user or to another connector's personal option). */
