@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/memtrim"
@@ -157,6 +158,7 @@ type busState struct {
 	epochs         bus.EpochTracker
 	handover       bus.HandoverHold
 	childProbation hubedge.ChildProbationTracker
+	initialHello   httpauth.ManagerHello[busPresence]
 	moduleHold     taskcaps.ModuleHold
 	features       taskcaps.FeatureNotifier // tells the apps of features other than their hello's (hello.go)
 }
@@ -775,7 +777,7 @@ func (h *Hub) busAccept(ctx context.Context, c *busConn, p busPresence) error {
 	}
 	old, prevPresence, closeReason := h.swapActiveBusConnLocked(c, p, epoch)
 	h.bus.mu.Unlock()
-	h.initialHello.Changed() // capabilities are visible; never wait on the bus reader
+	h.bus.initialHello.Changed() // capabilities are visible; never wait on the bus reader
 	c.once.Do(func() { close(c.helloed) })
 	if staleProb != nil {
 		staleProb.close(bus.CloseReplaced, "superseded probation")

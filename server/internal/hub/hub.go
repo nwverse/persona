@@ -156,12 +156,10 @@ type Hub struct {
 
 	// linkDesktops: the computers whose Persona Link says the user is at them (desktops.go); guarded by mu.
 	linkDesktops linkDesktops
-
 	// stopping: suppress stop-induced offline events while apps reconnect (beginStop, docs/operations/hub-restart.md).
 	stopping atomic.Bool
 	// slot: edge-owned sockets and handover (hub_edge.go); nil means the hub listens itself.
-	slot         *hubedge.Slot
-	initialHello httpauth.ManagerHello[busPresence]
+	slot *hubedge.Slot
 	// deltas: the live text of each session's message being generated, as last relayed (machine, session -> text): a
 	// client subscribing in the middle of it gets it after the backlog instead of waiting for the next token.
 	deltas       map[[2]string]string
@@ -455,7 +453,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.sayMovedSections()
 	h.sayRetiredKeys()
 	h.slot.ExpectManager(h.cfg.Assistant.StartsBuiltin()) // ordinary HTTP startup admission
-	h.initialHello.Configure(h.cfg.Assistant.StartsBuiltin() || h.cfg.Assistant.ServiceBound(), h.defaultOwnerOrErr, h.managerStore(), h.liveManagerHello)
+	h.bus.initialHello.Configure(h.cfg.Assistant.StartsBuiltin() || h.cfg.Assistant.ServiceBound(), h.defaultOwnerOrErr, h.managerStore(), h.liveManagerHello)
 	// The stop waits for the assistant process and its machines (assistant_process.go).
 	h.nodeWorkers.Add(1)
 	go func() {

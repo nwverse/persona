@@ -61,7 +61,7 @@ func wantFeatures(t *testing.T, step string, got []string, has, hasNot []string)
 func TestRealtimeHelloAwaitsManager(t *testing.T) {
 	h := newTestHub(t)
 	h.bus.idents = newMemManagerStore()
-	h.initialHello.Configure(true, h.defaultOwnerOrErr, h.managerStore(), h.liveManagerHello)
+	h.bus.initialHello.Configure(true, h.defaultOwnerOrErr, h.managerStore(), h.liveManagerHello)
 	srv := httptest.NewServer(h.routes())
 	t.Cleanup(func() { srv.Close(); waitHubWorkers(t, h) })
 	moduleholdtest.CheckStartupHello(t, moduleholdtest.HubHarness{BaseURL: srv.URL, Client: srv.Client(), Token: h.cfg.Token,
