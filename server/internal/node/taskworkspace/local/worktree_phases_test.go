@@ -25,7 +25,7 @@ func TestAgentWorktreeReceiptRejectsDisplacedCreator(t *testing.T) {
 			home, source := workspaceTemp(t), workspaceRemote(t, "main")
 			in := WorktreeCreateParams{Cwd: source, Branch: "stage", Path: filepath.Join(home, "tree"), ForAgent: true, WorkspaceKey: "first"}
 			call := func(req WorktreeCreateParams, create checkoutStep) (proto.WorktreeCreateResult, error) {
-				return New(&State{}, home, home, nil, false, testHost{}).CreateWorktreeOnce(t.Context(), req, reserve, create)
+				return newTestService(&State{}, home, home, nil, false, testHost{}).CreateWorktreeOnce(t.Context(), req, reserve, create)
 			}
 			lost := errors.New("interrupted before creation")
 			_, err := call(in, func() (proto.WorktreeCreateResult, error) {
@@ -71,7 +71,7 @@ func TestAgentWorktreeReceiptWaitsForMaterialization(t *testing.T) {
 	home, source := workspaceTemp(t), workspaceRemote(t, "main")
 	in := WorktreeCreateParams{Cwd: source, Branch: "stage", Path: filepath.Join(home, "checkout"), ForAgent: true, WorkspaceKey: "cow"}
 	call := func(create checkoutStep) (proto.WorktreeCreateResult, error) {
-		return New(&State{}, home, home, nil, false, testHost{}).CreateWorktreeOnce(t.Context(), in, true, create)
+		return newTestService(&State{}, home, home, nil, false, testHost{}).CreateWorktreeOnce(t.Context(), in, true, create)
 	}
 	stop := errors.New("interrupted copy-on-write checkout")
 	_, err := call(func() (proto.WorktreeCreateResult, error) {
@@ -130,7 +130,7 @@ func TestAgentWorktreeReceiptRetriesTerminalAlone(t *testing.T) {
 	t.Setenv("GIT_TRACE2_EVENT", trace)
 	terminal := &retryWorkspaceHost{}
 	call := func() (proto.WorktreeCreateResult, error) {
-		n := New(&State{}, home, home, nil, false, linkedHomeHost{})
+		n := newTestService(&State{}, home, home, nil, false, linkedHomeHost{})
 		return n.CreateFixedWorktree(ctx, terminal, "source", repo, in)
 	}
 	result, err := call()
@@ -174,7 +174,7 @@ func TestAgentWorktreeReceiptRejectsUnkeyedReplacement(t *testing.T) {
 	for _, reserve := range []bool{false, true} {
 		ctx, home, source := t.Context(), workspaceTemp(t), workspaceRemote(t, "main")
 		in := WorktreeCreateParams{Cwd: source, Branch: "stage", Path: filepath.Join(home, "checkout"), ForAgent: true, WorkspaceKey: "first"}
-		node := func() *Service { return New(&State{}, home, home, nil, false, linkedHomeHost{}) }
+		node := func() *Service { return newTestService(&State{}, home, home, nil, false, linkedHomeHost{}) }
 		stop := errors.New("interrupted before creation")
 		_, err := node().CreateWorktreeOnce(ctx, in, reserve, func() (proto.WorktreeCreateResult, error) {
 			return proto.WorktreeCreateResult{}, stop
@@ -218,7 +218,7 @@ func testCheckoutAliasReplacement(t *testing.T, spelling, alternate string) {
 			home, source := workspaceTemp(t), workspaceRemote(t, "main")
 			in := WorktreeCreateParams{Cwd: source, Branch: "stage", Path: filepath.Join(home, spelling), ForAgent: true, WorkspaceKey: "first"}
 			call := func(req WorktreeCreateParams, create checkoutStep) (proto.WorktreeCreateResult, error) {
-				n := New(&State{}, home, home, nil, false, testHost{})
+				n := newTestService(&State{}, home, home, nil, false, testHost{})
 				return n.CreateWorktreeOnce(t.Context(), req, true, create)
 			}
 			stop := errors.New("interrupted after reservation")

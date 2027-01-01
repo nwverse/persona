@@ -552,6 +552,7 @@ dependencies = [
 name = "persona-core-ffi"
 version = "0.1.0"
 dependencies = [
+ "cesu8",
  "jni",
  "persona-core",
  "persona-core-ffi",
