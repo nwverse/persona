@@ -52,16 +52,29 @@ func ReviewReadonlyMode(r *assistantwire.ResolvedLaunchWire) string {
 	return r.ReadonlyMode
 }
 
-// NameReviewMode names the mode a review on instructions alone starts in. Without one the start would plan and wait.
-func NameReviewMode(r assistantwire.ResolvedLaunchWire, fit dispatchcap.TaskLauncher, params map[string]any) {
-	if r.PipelineReview && r.PromptOnlyReadonly() {
-		params["permission_mode"] = dispatchcap.ReviewMode(fit, r.ReviewModeLimit)
+// StartLauncher is a launcher that also says which mode it takes at a start: "" for one it does not take, whatever its
+// computer lists.
+type StartLauncher interface {
+	dispatchcap.TaskLauncher
+	StartMode(string) string
+}
+
+// NameReviewMode names the mode a review on instructions alone starts in. Without one the start would plan and wait. An
+// Agent that does not take that mode gets none: its computer refuses a start that names one.
+func NameReviewMode(r assistantwire.ResolvedLaunchWire, fit StartLauncher, params map[string]any) {
+	if !r.PipelineReview || !r.PromptOnlyReadonly() {
+		return
+	}
+	if mode := fit.StartMode(dispatchcap.ReviewMode(fit, r.ReviewModeLimit)); mode != "" {
+		params["permission_mode"] = mode
+	} else {
+		delete(params, "permission_mode")
 	}
 }
 
 // ReviewOnInstructions turns a review's start, which its computer refused before anything ran because it cannot hold the
 // Agent to read-only, into one of the same Agent on its instructions.
-func ReviewOnInstructions(err error, r *assistantwire.ResolvedLaunchWire, fit dispatchcap.TaskLauncher, params map[string]any) bool {
+func ReviewOnInstructions(err error, r *assistantwire.ResolvedLaunchWire, fit StartLauncher, params map[string]any) bool {
 	next, again := relyOnInstructions(*r, err)
 	if !again {
 		return false
