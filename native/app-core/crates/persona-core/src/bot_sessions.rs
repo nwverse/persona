@@ -120,19 +120,13 @@ struct LoopMarker {}
 #[derive(Deserialize)]
 struct TurnId(String);
 
-// Ignore unrelated and future node fields, including stale output fields. Only the
-// interrupted status consults the prior state. No row-level receipt replaces seen_at.
-fn prior_state<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AgentState, D::Error> {
-    let raw = Option::<String>::deserialize(d)?;
-    Ok(AgentState::from_client(raw.as_deref(), None))
-}
-
 #[derive(Deserialize)]
 struct Row {
     #[serde(deserialize_with = "word")]
     status: HostStatus,
-    #[serde(default, deserialize_with = "prior_state")]
-    state: AgentState,
+    // Only interrupted rows consult the prior state. Ignore stale output flags.
+    #[serde(default, deserialize_with = "optional_word")]
+    state: Option<AgentState>,
     bot: Option<Record<BotMark>>,
     #[serde(default, deserialize_with = "optional_word")]
     source_kind: Option<Source>,
@@ -248,7 +242,7 @@ impl Row {
                     Unread
                 }
             }
-            HostStatus::Interrupted => match self.state {
+            HostStatus::Interrupted => match self.state.unwrap_or_default() {
                 NeedsYou => NeedsYou,
                 Working => Working,
                 _ if self.starting || background != Background::None => Working,

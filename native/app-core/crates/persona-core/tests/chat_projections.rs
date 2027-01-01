@@ -253,6 +253,30 @@ fn work_pairs_images_and_results_clips_code_points_and_never_guesses_missing_byt
 }
 
 #[test]
+fn former_and_unknown_deliveries_cannot_resurface_and_sessionless_cards_need_an_owner() {
+    let doc: Value = serde_json::from_str(CARDS).unwrap();
+    let mut input = doc["cases"][0]["input"].clone();
+    for delivery in ["unconfirmed", "queued", "future"] {
+        input["interactions"][0]["answer_delivery"] = json!(delivery);
+        assert_eq!(
+            project(passed_up_cards::project_json, &input),
+            json!({"main":[], "lead":[]})
+        );
+    }
+    input["interactions"] = json!([
+        {"id":"owner", "machine_id":"m", "session_id":"", "kind":"permission"},
+        {"id":"held", "machine_id":"m", "session_id":"", "kind":"question", "delegating":true},
+        {"id":"other", "machine_id":"m", "session_id":"", "kind":"question", "manager":"other"},
+        {"id":"foreign", "machine_id":"hub~g0123abcd", "session_id":"garden", "kind":"question", "delegate":{"reason":"up"}},
+        {"id":"worker", "machine_id":"m", "session_id":"garden", "kind":"question", "delegate":{"reason":"up"}}
+    ]);
+    assert_eq!(
+        project(passed_up_cards::project_json, &input),
+        json!({"main":["owner", "worker"], "lead":[]})
+    );
+}
+
+#[test]
 fn reject_malformed_inputs_and_never_accept_an_answer_as_input() {
     for reader in [
         bot_sessions::project_json as Reader,
@@ -279,6 +303,7 @@ fn reject_malformed_inputs_and_never_accept_an_answer_as_input() {
     let input = &doc["cases"][0]["input"];
     for (path, bad) in [
         ("/interactions/0/kind", json!({"question":null})),
+        ("/interactions/0/kind", json!(" ")),
         ("/sessions/0", json!([])),
         ("/interactions/0/delegate", json!([])),
         ("/interactions/0/id", json!("")),

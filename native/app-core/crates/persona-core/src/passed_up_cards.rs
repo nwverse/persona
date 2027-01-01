@@ -6,7 +6,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ids_wire::{InteractionID, MachineID, SessionID};
-use crate::projection_input::{Record, SessionKey, optional_word, word};
+use crate::projection_input::{CardDelivery, CardKind, Record, SessionKey};
+use crate::state::CardOwner;
 use serde::{Deserialize, Serialize};
 
 const INVALID: &str = "passed_up_cards: invalid input";
@@ -87,44 +88,19 @@ impl Words {
     }
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum Kind {
-    Question,
-    Permission,
-    Plan,
-    Elicitation,
-    Screen,
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Delivery {
-    Queued,
-    Unconfirmed,
-    #[serde(other)]
-    Unknown,
-}
-
 #[derive(Deserialize)]
 struct Card {
     id: InteractionID,
     #[serde(flatten)]
     key: SessionKey,
     manager: Option<ManagerId>,
-    #[serde(deserialize_with = "word")]
-    kind: Kind,
+    kind: CardKind,
     folded_under: Option<SessionID>,
-    mirror_of: Option<InteractionID>,
     #[serde(default)]
     delegating: bool,
     delegate: Option<Record<Words>>,
-    #[serde(default)]
-    question_source_unavailable: bool,
-    #[serde(default, deserialize_with = "optional_word")]
-    answer_delivery: Option<Delivery>,
+    #[serde(flatten)]
+    delivery: CardDelivery,
 }
 
 impl Card {
@@ -138,10 +114,8 @@ impl Card {
     fn listed(&self) -> bool {
         // A reviewer-held question remains answerable where asked. A held approval
         // belongs to the supervisor. Mirrors never stand for an extra request.
-        (self.kind == Kind::Question || !self.delegating)
-            && self.mirror_of.as_ref().is_none_or(|id| id.as_str().is_empty())
-            && !self.question_source_unavailable
-            && !matches!(self.answer_delivery, Some(Delivery::Queued | Delivery::Unconfirmed))
+        CardOwner::from_delegation(self.kind == CardKind::Question, self.delegating) != CardOwner::Supervisor
+            && !self.delivery.display_copy()
     }
 }
 
@@ -190,6 +164,7 @@ impl Input {
             let key = &card.key;
             let owner = card.manager.as_ref().unwrap_or(&self.manager);
             if card.id.as_str().trim().is_empty()
+                || matches!(&card.kind, CardKind::Unknown(raw) if raw.trim().is_empty())
                 || !seen.insert((owner, &card.id))
                 || (!key.session_id.as_str().is_empty() && !key.valid())
             {
