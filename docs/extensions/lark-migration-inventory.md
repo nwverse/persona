@@ -481,7 +481,7 @@ the node's confirmation path for suspected outbound writes.
 | B-L07 | chat_state.go | chatBook.Card, chatBook.KeepCard, chatBook.Cards, chatBook.CardRef, chatBook.ProposalFor, chatBook.NoteEnded, chatBook.Bound | Keep interaction, proposal and end references. |
 | B-L11 | chat_state.go | chatBook.Board, chatBook.SetBoard, chatBook.Companions, chatBook.SetCompanions | Read or replace the standing board and companion list. |
 | B-L12a | chat_state.go | chatBook.Pairing | Track the active pairing. |
-| B-L10 | chat_state.go | Layer.TopicBindingForSession | Reverse-look up the exact persona machine/session bound to a group topic; the lookup authorizes that topic destination only and never falls back to a DM. |
+| B-L10 | chat_state.go | Layer.AuthorizedTopicDestination | Reverse-look up the exact persona machine/session bound to a group topic and verify the live group/space authorization; the lookup authorizes that topic destination only and never falls back to a DM. |
 
 ### Assistant layer, supervision and output
 

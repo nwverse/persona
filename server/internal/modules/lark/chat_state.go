@@ -767,12 +767,38 @@ func (s core) topicSession(ctx context.Context, chatID, threadID string, anchors
 	return botTarget{}, false
 }
 
-func (l *Layer) TopicBindingForSession(ctx context.Context, machine, session string) (string, string, bool) {
+// AuthorizedTopicDestination loads the persisted topic bindings under the chat lock, then reads the live Feishu
+// status outside that lock (feishuStatusKept takes the same mutex) and verifies the exact route and space.
+func (l *Layer) AuthorizedTopicDestination(ctx context.Context, machine, session, space string) (string, string, bool) {
+	if strings.TrimSpace(space) == "" {
+		return "", "", false
+	}
 	c, b := l.chat(), l.chat().fbot()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	c.loadBotLocked(ctx)
-	return assistantwire.TopicBindingForSession(b.st.TopicSessions, machine, session, b.clock().UTC(), botThreadsKeepFor)
+	var chatID, threadID string
+	bound := false
+	func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		c.loadBotLocked(ctx)
+		chatID, threadID, bound = assistantwire.TopicBindingForSession(
+			b.st.TopicSessions, machine, session, b.clock().UTC(), botThreadsKeepFor)
+	}()
+	if !bound {
+		return "", "", false
+	}
+	st, err := c.feishuStatusKept(ctx)
+	if err != nil {
+		return "", "", false
+	}
+	to := assistantwire.LarkMirror{
+		ThreadChatID: assistantwire.FeishuChatID(chatID),
+		ThreadID:     assistantwire.FeishuThreadID(threadID),
+		TopicSpace:   space,
+	}
+	if !assistantwire.MirrorGroupAllowed(st, to) {
+		return "", "", false
+	}
+	return chatID, threadID, true
 }
 
 // chatBook is the chat's records as the core reads and writes them (assistantwire.ChatBook), under b.mu.

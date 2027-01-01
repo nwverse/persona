@@ -978,203 +978,23 @@ func TestMirrorCheckedOmitsAskedElsewhereForInternalRelays(t *testing.T) {
 	}
 }
 
-// spaceMirrorPort adds the reverse topic lookup to the shared mirror fake.
-type spaceMirrorPort struct {
-	*mirrorPort
-	main, featuresOff                bool
-	quiet, redact, transient, pushed bool
-	bound                            bool
-	task, chat, thread, anchor       string
-	topicSpaces                      map[string]string
-	pluginFeishu                     bool
-	session                          proto.Session
+// retryGuardPort drives only the methods NewLarkMirror's StillDue closure calls.
+type retryGuardPort struct {
+	channelpace.NotifyPort
+	quiet, pushed bool
+	items         []proto.Item
 }
 
-func newSpaceMirrorPort() *spaceMirrorPort {
-	base := &mirrorPort{
-		items:    []proto.Item{answerItem("a1", "Background result")},
-		channels: []string{channel.Feishu},
-		replied:  map[string]bool{},
-	}
-	return &spaceMirrorPort{
-		mirrorPort: base, featuresOff: true, bound: true,
-		chat: "oc_group", thread: "om_root", anchor: "om_root",
-		topicSpaces: map[string]string{"oc_group": "research"},
-		session:     proto.Session{Space: "research", WokeByTask: true},
-	}
+func (p *retryGuardPort) QuietTaskTurn(context.Context, string, string) bool { return p.quiet }
+func (p *retryGuardPort) PushedLately(string, string, string) bool           { return p.pushed }
+func (p *retryGuardPort) Items(context.Context, string, string) ([]proto.Item, error) {
+	return p.items, nil
 }
-
-func (p *spaceMirrorPort) IsMainOn(context.Context, string, string) bool { return p.main }
-func (p *spaceMirrorPort) TaskOfConversation(context.Context, string, string) (string, string) {
-	return p.task, p.group
+func (*retryGuardPort) WatchedMirror(context.Context, []proto.Item, string, string) bool {
+	return false
 }
-func (p *spaceMirrorPort) QuietTaskTurn(context.Context, string, string) bool { return p.quiet }
-func (p *spaceMirrorPort) Session(context.Context, string, string) (proto.Session, bool) {
-	return p.session, true
-}
-func (p *spaceMirrorPort) MirrorRedact(context.Context, proto.Session) bool { return p.redact }
-func (p *spaceMirrorPort) TransientRetryTurn(context.Context, string, proto.Session) bool {
-	return p.transient
-}
-func (p *spaceMirrorPort) PushedLately(string, string, string) bool { return p.pushed }
-func (p *spaceMirrorPort) RepliedLately(ch, _, _ string) bool       { return p.replied[ch] }
-func (p *spaceMirrorPort) TopicBindingForSession(context.Context, string, string) (string, string, bool) {
-	return p.chat, p.thread, p.bound
-}
-func (p *spaceMirrorPort) TopicAnchor(context.Context, string, string) string { return p.anchor }
-func (p *spaceMirrorPort) StatusKept(context.Context) (assistantwire.FeishuStatus, error) {
-	return assistantwire.FeishuStatus{TopicSpaces: p.topicSpaces}, nil
-}
-func (p *spaceMirrorPort) TextChannels(context.Context) []channel.View {
-	v := channel.View{ID: channel.Feishu, Name: channel.Feishu, Capabilities: channel.Capabilities{Push: true}}
-	if p.pluginFeishu {
-		v.Source = channel.SourcePlugin
-	}
-	if !p.featuresOff {
-		v.Features = []channel.Feature{{ID: channel.FeatureSync, On: true}, {ID: channel.FeaturePushes, On: true}}
-	}
-	return []channel.View{v}
-}
-
-func TestMirrorCheckedSpaceTopicBackgroundGate(t *testing.T) {
-	tests := []struct {
-		name   string
-		change func(*spaceMirrorPort)
-		want   int
-	}{
-		{name: "bound space result bypasses global switches and WokeByTask", want: 1},
-		{name: "no binding", change: func(p *spaceMirrorPort) { p.bound = false }},
-		{name: "empty chat identity fails closed", change: func(p *spaceMirrorPort) { p.chat = "" }},
-		{name: "non-space session", change: func(p *spaceMirrorPort) { p.session.Space = "" }},
-		{name: "redacted space", change: func(p *spaceMirrorPort) { p.redact = true }},
-		{name: "quiet turn", change: func(p *spaceMirrorPort) { p.quiet = true }},
-		{name: "transient retry", change: func(p *spaceMirrorPort) { p.transient = true }},
-		{name: "recent push", change: func(p *spaceMirrorPort) { p.pushed = true }},
-		{name: "already replied in channel", change: func(p *spaceMirrorPort) { p.replied[channel.Feishu] = true }},
-		{name: "missing topic anchor never falls back to DM", change: func(p *spaceMirrorPort) {
-			p.thread, p.anchor = "omt_topic", ""
-		}},
-		{name: "group rebound to another space fails closed", change: func(p *spaceMirrorPort) {
-			p.topicSpaces = map[string]string{"oc_group": "other"}
-		}},
-		{name: "group no longer bound to any space fails closed", change: func(p *spaceMirrorPort) {
-			p.topicSpaces = nil
-		}},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			p := newSpaceMirrorPort()
-			if tc.change != nil {
-				tc.change(p)
-			}
-			channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
-			if got := len(p.deliveries); got != tc.want {
-				t.Fatalf("deliveries = %d, want %d: %+v", got, tc.want, p.attempts)
-			}
-			if tc.want == 0 {
-				return
-			}
-			got := p.deliveries[0]
-			if got.id != channel.Feishu || got.replyTo != "om_root" || !strings.Contains(got.text, "Background result") {
-				t.Fatalf("topic delivery = %+v", got)
-			}
-		})
-	}
-}
-
-func TestMirrorCheckedMainNeverUsesATopicBinding(t *testing.T) {
-	p := newSpaceMirrorPort()
-	p.main, p.featuresOff, p.session = true, false, proto.Session{}
-	channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
-	if len(p.deliveries) != 1 || p.deliveries[0].replyTo != "" {
-		t.Fatalf("main conversation was redirected: %+v", p.deliveries)
-	}
-
-	p = newSpaceMirrorPort()
-	p.main, p.session = true, proto.Session{}
-	channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
-	if len(p.deliveries) != 0 {
-		t.Fatalf("main mirror bypassed disabled sync: %+v", p.deliveries)
-	}
-}
-
-func TestMirrorCheckedSpaceTopicRetryKeepsItsDestinationKey(t *testing.T) {
-	p := newSpaceMirrorPort()
-	for range 2 {
-		channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
-	}
-	if len(p.attempts) != 2 || p.attempts[0].ref == "" || p.attempts[0].ref != p.attempts[1].ref {
-		t.Fatalf("retry identities differ: %+v", p.attempts)
-	}
-	if len(p.deliveries) != 1 {
-		t.Fatalf("idempotent replay delivered %d copies", len(p.deliveries))
-	}
-}
-
-// WokeByTask suppresses background-held turns unless the exact bound-space-topic route (which has no scheduled-task
-// label) authorizes them, even with global switches on.
-func TestMirrorCheckedWokeByTaskHeldWithoutBoundTopic(t *testing.T) {
-	p := newSpaceMirrorPort()
-	p.featuresOff = false
-	p.bound = false
-	p.task = "scheduled-task"
-	p.session.WokeByTask = true
-	channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
-	if len(p.deliveries) != 0 || len(p.attempts) != 0 {
-		t.Fatalf("WokeByTask turn leaked with a scheduled-task label: %+v", p.attempts)
-	}
-
-	// A non-scheduled background turn with the exact binding is the one route that releases WokeByTask.
-	p = newSpaceMirrorPort()
-	p.featuresOff = false
-	p.task = ""
-	p.session.WokeByTask = true
-	channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
-	if len(p.deliveries) != 1 {
-		t.Fatalf("bound space topic should release WokeByTask, attempts=%+v", p.attempts)
-	}
-}
-
-// A plugin-owned Feishu channel owns its routes; the built-in bots.feishu.state it reverse-looks-up is dormant, so
-// the space-topic route must fail closed even when that state still contains an exact binding and a matching space.
-func TestMirrorCheckedPluginFeishuNeverUsesBuiltinTopicBinding(t *testing.T) {
-	p := newSpaceMirrorPort()
-	p.pluginFeishu = true
-	channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
-	if len(p.deliveries) != 0 || len(p.attempts) != 0 {
-		t.Fatalf("plugin Feishu path must not consume built-in topic state: %+v", p.attempts)
-	}
-}
-
-// The destination (group/topic/anchor) is part of the send identity, so two topics and the owner DM never share a
-// dedup key even for the same turn and answer.
-func TestMirrorCheckedDestinationKeysDifferByTopicAndDM(t *testing.T) {
-	topicRef := func(chat, thread, anchor string) string {
-		p := newSpaceMirrorPort()
-		p.chat, p.thread, p.anchor = chat, thread, anchor
-		p.topicSpaces = map[string]string{chat: "research"}
-		channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
-		if len(p.attempts) != 1 || p.attempts[0].ref == "" {
-			t.Fatalf("topic %s/%s produced no send: %+v", chat, thread, p.attempts)
-		}
-		return p.attempts[0].ref
-	}
-	topicA := topicRef("oc_a", "omt_a", "om_a1")
-	topicB := topicRef("oc_b", "omt_b", "om_b1")
-	if topicA == topicB {
-		t.Fatalf("different topics share dedup key %q", topicA)
-	}
-
-	p := newSpaceMirrorPort()
-	p.main, p.featuresOff, p.session = true, false, proto.Session{}
-	p.topicSpaces = nil
-	channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
-	if len(p.attempts) != 1 {
-		t.Fatalf("main DM produced no send: %+v", p.attempts)
-	}
-	if p.attempts[0].ref == topicA || p.attempts[0].ref == topicB {
-		t.Fatalf("DM key %q collides with a topic key", p.attempts[0].ref)
-	}
+func (p *retryGuardPort) LastTurn(ctx context.Context, machine, session string) (string, string, string, bool) {
+	return channelpace.LastTurnOf(ctx, p, machine, session)
 }
 
 // NewLarkMirror carries the shared quiet, recent-push and current-turn guards into native retries.
@@ -1197,10 +1017,12 @@ func TestNewLarkMirrorStillDueGuards(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			p := newSpaceMirrorPort()
-			p.quiet, p.pushed = tc.quiet, tc.pushed
-			spaceTopic := !tc.group
-			m := channelpace.NewLarkMirror(p, "machine", "session", "", false, tc.group, spaceTopic, answer, turn,
+			p := &retryGuardPort{
+				items:  []proto.Item{answerItem("a1", answer)},
+				quiet:  tc.quiet,
+				pushed: tc.pushed,
+			}
+			m := channelpace.NewLarkMirror(p, "machine", "session", "", false, tc.group, !tc.group, answer, turn,
 				func(context.Context) bool { return tc.mayMain })
 			if got := m.StillDue(t.Context(), tc.push); got != tc.want {
 				t.Fatalf("StillDue = %v, want %v", got, tc.want)
@@ -1208,10 +1030,58 @@ func TestNewLarkMirrorStillDueGuards(t *testing.T) {
 		})
 	}
 
-	// A different answer or turn identity is not due.
-	p := newSpaceMirrorPort()
+	p := &retryGuardPort{items: []proto.Item{answerItem("a1", answer)}}
 	m := channelpace.NewLarkMirror(p, "machine", "session", "", false, false, true, "Other answer", turn, nil)
 	if m.StillDue(t.Context(), false) {
 		t.Fatal("a changed answer must not be retried under the old key")
+	}
+}
+
+// SpaceTopicForSession is the neutral Core gate; the channel module owns the authorized destination.
+type topicDestinationPort struct {
+	channelpace.NotifyPort
+	called       bool
+	chat, thread string
+	ok           bool
+}
+
+func (p *topicDestinationPort) AuthorizedTopicDestination(_ context.Context, machine, session, space string) (string, string, bool) {
+	p.called = true
+	if machine != "server" || session != "s1" || space != "research" {
+		return "", "", false
+	}
+	return p.chat, p.thread, p.ok
+}
+
+func TestSpaceTopicForSessionGate(t *testing.T) {
+	sess := proto.Session{Space: "research"}
+	for _, tc := range []struct {
+		name                string
+		main, task, noSpace bool
+		want                bool
+	}{
+		{name: "eligible", want: true},
+		{name: "main", main: true},
+		{name: "scheduled task", task: true},
+		{name: "no space", noSpace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &topicDestinationPort{chat: "oc_g", thread: "omt_g", ok: true}
+			s := sess
+			if tc.noSpace {
+				s.Space = ""
+			}
+			task := ""
+			if tc.task {
+				task = "t1"
+			}
+			chat, thread, ok := channelpace.SpaceTopicForSession(t.Context(), p, "server", "s1", task, tc.main, s)
+			if ok != tc.want || (tc.want && (chat != "oc_g" || thread != "omt_g")) {
+				t.Fatalf("destination = %q/%q ok=%v want %v", chat, thread, ok, tc.want)
+			}
+			if !tc.want && p.called {
+				t.Fatal("module seam must not be called for an ineligible turn")
+			}
+		})
 	}
 }

@@ -161,6 +161,7 @@ func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session stri
 	if spaceTopic {
 		to.ThreadChatID = assistantwire.FeishuChatID(topicChat)
 		to.ThreadID = assistantwire.FeishuThreadID(topicThread)
+		to.TopicSpace = spaceOf(sess) // retries revalidate this against the live group binding
 	}
 	mt := assistantwire.LarkMirrorTurn{Asked: asked, Question: channelpace.MirrorQuestion(asked), Answer: answer, Turn: turn}
 	// Feishu-PR1: routine task results coalesce; decisions/errors and the kill switch stay on Mirror. An explicit

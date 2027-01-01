@@ -11,7 +11,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -103,25 +102,16 @@ func PushTold(parent context.Context, p NotifyPort, machine, session, title, bod
 	return out, nil
 }
 
-// TopicBindingSource reverse-looks-up the Lark topic bound to an exact conversation.
-type TopicBindingSource interface {
-	TopicBindingForSession(ctx context.Context, machine, session string) (chatID, threadID string, ok bool)
+// TopicDestinationSource is the owning channel module's authorized destination for an exact conversation.
+type TopicDestinationSource interface {
+	AuthorizedTopicDestination(ctx context.Context, machine, session, space string) (chatID, threadID string, ok bool)
 }
 
-// topicStatusSource reports the live group authorization snapshot (the module's cached Feishu status).
-type topicStatusSource interface {
-	StatusKept(ctx context.Context) (assistantwire.FeishuStatus, error)
-}
-
-type topicAnchorPort interface {
-	TopicAnchor(ctx context.Context, chatID, threadID string) string
-}
-
-// SpaceTopicForSession is the only gate that turns a background turn into an explicit topic destination: a non-main
-// conversation without a scheduled task, with space provenance, an exact persona-conversation route, and a target
-// group that is currently bound to that same space. Scheduled deliveries keep their separate existing path, and a
-// missing/empty route or a group rebound to another space never authorizes a DM fallback.
-func SpaceTopicForSession(ctx context.Context, source TopicBindingSource, machine, session, task string, main bool, sess proto.Session) (chatID, threadID string, ok bool) {
+// SpaceTopicForSession is the neutral gate that turns a background turn into an explicit topic destination: a
+// non-main conversation without a scheduled task and with space provenance. The channel module owns binding lookup,
+// vendor key parsing and live group/space authorization; Core only consumes the authorized destination. Scheduled
+// deliveries keep their existing path, and a missing destination never authorizes a DM fallback.
+func SpaceTopicForSession(ctx context.Context, source TopicDestinationSource, machine, session, task string, main bool, sess proto.Session) (chatID, threadID string, ok bool) {
 	space := spacework.SpaceOf(sess)
 	if main || task != "" || space == "" || source == nil {
 		return "", "", false
@@ -129,45 +119,24 @@ func SpaceTopicForSession(ctx context.Context, source TopicBindingSource, machin
 	if sess.MachineID != "" {
 		machine = sess.MachineID
 	}
-	chatID, threadID, bound := source.TopicBindingForSession(ctx, machine, session)
-	if !bound || chatID == "" || threadID == "" {
-		return "", "", false
-	}
-	statusSource, hasStatus := source.(topicStatusSource)
-	if !hasStatus {
-		return "", "", false
-	}
-	st, err := statusSource.StatusKept(ctx)
-	if err != nil {
-		return "", "", false
-	}
-	// The group must still be opted in to this conversation's space; a group unbound or rebound to another space
-	// keeps its old TopicSessions entry but must not receive this space's background result.
-	if strings.TrimSpace(st.TopicSpaces[chatID]) != space {
-		return "", "", false
-	}
-	return chatID, threadID, true
+	return source.AuthorizedTopicDestination(ctx, machine, session, space)
 }
 
 // MirrorChecked sends a finished turn to the plugin channels whose sync/push feature is on, unless a push already
-// reached them or the turn is the channel's own message. A space conversation with an existing Lark topic binding is
-// different: the explicit topic destination itself is the opt-in, so its copy does not depend on the global switches.
-// It still passes every privacy, quiet-turn, retry, reply and recent-push guard, and an unusable topic fails closed
-// instead of degrading to the owner's DM. It is the moved body of extensionMirrorChecked.
+// reached them or the turn is the channel's own message. It is the moved body of extensionMirrorChecked. Explicit
+// space-topic mirrors use the native Lark path and the module-authorized destination; the generic plugin mirror never
+// reads the built-in bot state.
 func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, quietCleared bool) {
 	parent := ctx // each channel's send gets its own time from the fan-out parent
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	// No plugin push channel: skip every session, privacy and topic lookup on the hot path.
+	// No plugin push channel: skip every session and privacy lookup on the hot path.
 	channels := p.TextChannels(ctx)
 	hasPushChannel := false
-	feishuPlugin := false
 	for _, v := range channels {
 		if v.Capabilities.Push {
 			hasPushChannel = true
-		}
-		if v.ID == channel.Feishu && v.Source == channel.SourcePlugin {
-			feishuPlugin = true
+			break
 		}
 	}
 	if !hasPushChannel {
@@ -185,34 +154,16 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 	if p.TransientRetryTurn(ctx, machine, sess) {
 		return
 	}
-
-	// A plugin-owned Feishu channel owns its own routes and authorization; the built-in bots.feishu.state it
-	// reverse-looks-up is dormant. Never let that stale state bypass the global switches or WokeByTask.
-	binder, _ := p.(TopicBindingSource)
-	if feishuPlugin {
-		binder = nil
-	}
-	topicChat, topicThread, spaceTopic := SpaceTopicForSession(ctx, binder, machine, session, task, main, sess)
-	topicReply := ""
-	if spaceTopic {
-		if anchors, ok := p.(topicAnchorPort); ok {
-			topicReply = anchors.TopicAnchor(ctx, topicChat, topicThread)
-		}
-		if topicReply == "" && strings.HasPrefix(topicThread, "om_") {
-			topicReply = topicThread // a root message is itself a valid reply anchor
-		}
-		spaceTopic = topicReply != ""
-	}
-	if !main && task == "" && !spaceTopic {
+	if !main && task == "" {
 		return
 	}
-	if sess.WokeByTask && !main && !spaceTopic {
-		return // only an exact space-topic binding releases a background-held turn
+	if sess.WokeByTask && !main {
+		return
 	}
 
 	eligible := false
 	for _, v := range channels {
-		if v.Capabilities.Push && (spaceTopic && v.ID == channel.Feishu || FeatureOn(v, channel.FeatureSync) || FeatureOn(v, channel.FeaturePushes)) {
+		if v.Capabilities.Push && (FeatureOn(v, channel.FeatureSync) || FeatureOn(v, channel.FeaturePushes)) {
 			eligible = true
 			break
 		}
@@ -230,8 +181,7 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 		if !v.Capabilities.Push {
 			continue
 		}
-		topicCopy := spaceTopic && v.ID == channel.Feishu
-		if !topicCopy && !(FeatureOn(v, channel.FeatureSync) || FeatureOn(v, channel.FeaturePushes)) {
+		if !(FeatureOn(v, channel.FeatureSync) || FeatureOn(v, channel.FeaturePushes)) {
 			continue
 		}
 		switch {
@@ -239,12 +189,10 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 			continue // an explicit group target never becomes a private copy
 		case p.RepliedLately(v.ID, machine, session):
 			continue // channel_reply already answered this channel
-		case (topicCopy || FeatureOn(v, channel.FeaturePushes)) && p.PushedLately(v.ID, machine, session):
+		case FeatureOn(v, channel.FeaturePushes) && p.PushedLately(v.ID, machine, session):
 			continue // its notify_user copy already reached this channel
 		case strings.Contains(asked, `title="`+v.Name+`机器人"`): // i18n-ignore: matches the title prompts/channel/message.md writes
 			continue // its own message: answered by the run
-		case topicCopy:
-			// The bound topic is an explicit destination even with both global switches off.
 		case main && FeatureOn(v, channel.FeatureSync):
 		case task != "" && FeatureOn(v, channel.FeaturePushes):
 		default:
@@ -270,23 +218,13 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 		text = head + "\n\n" + answer
 	}
 	FanOut(parent, ids, func(ctx context.Context, id string) {
-		replyTo, destination := "", ""
-		if spaceTopic && id == channel.Feishu {
-			replyTo = topicReply
-			destination = topicChat + "\x00" + topicThread + "\x00" + replyTo
-		}
-		if turn == "" && replyTo == "" {
+		if turn == "" {
 			_ = p.Tell(ctx, id, "", text, channel.OutPush)
 			return
 		}
-		// An answer can grow in place after an early trigger, keeping its last item ID. A topic destination is part
-		// of the identity so an earlier DM or another topic cannot make this key suppress the explicit topic copy.
-		identity := id + "\x00" + machine + "\x00" + session + "\x00" + turn + "\x00" + answer
-		if destination != "" {
-			identity += "\x00" + destination
-		}
-		sum := sha256.Sum256([]byte(identity))
-		if err := p.Send(ctx, id, "mirror:"+hex.EncodeToString(sum[:16]), text, channel.OutPush, replyTo); err != nil {
+		// An answer can grow in place after an early trigger, keeping its last item ID.
+		sum := sha256.Sum256([]byte(id + "\x00" + machine + "\x00" + session + "\x00" + turn + "\x00" + answer))
+		if err := p.Send(ctx, id, "mirror:"+hex.EncodeToString(sum[:16]), text, channel.OutPush, ""); err != nil {
 			p.Logf("channels: %s: send: %v", id, err)
 		}
 	})
