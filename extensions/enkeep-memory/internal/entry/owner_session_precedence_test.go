@@ -144,3 +144,23 @@ func TestDispatchedCodingAndInvalidOwnerRowsStayManaged(t *testing.T) {
 		}
 	}
 }
+
+func TestExplicitSessionOverrideBlocksDispatchOverride(t *testing.T) {
+	ev := Evidence{
+		Source: SrcAgent, Ref: "agents/host-a/ses-override", Who: WhoSelf, Role: "user",
+		Authority: AuthDirectSelfCorrection, SessionClass: SessionDirectHuman,
+		Quote: "A verified direct owner correction.",
+	}
+	for _, class := range []SessionClass{SessionDispatchedTask, SessionMetaDev} {
+		for _, reason := range []string{"explicit_override", "explicit_override:manual"} {
+			hint := SessionQuoteHint{SessionClass: class, StickyBy: reason}
+			p := ResolveEvidenceSessionProvenance(ev, hint)
+			if !p.Managed || p.Class != class {
+				t.Fatalf("%s/%s provenance=%+v, want managed", class, reason, p)
+			}
+			if !IsAutomatedOwnerQuote(ev, hint, ProfileDefault) {
+				t.Fatalf("%s/%s must remain automated after explicit override", class, reason)
+			}
+		}
+	}
+}
