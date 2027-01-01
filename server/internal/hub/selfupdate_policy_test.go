@@ -4,17 +4,15 @@ package hub
 
 import (
 	"context"
-	"os"
-	"path/filepath"
-	"testing"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
-
 	"github.com/nwverse/persona/server/internal/update"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
 )
 
 func TestHubOnlyUpdateNeverFetchesOrInstallsNodePackages(t *testing.T) {

@@ -21,10 +21,8 @@ type Activity interface {
 	// RefusalBusy is what to show for a computer that refused, nil when refusal is not one's.
 	RefusalBusy(refusal error, shown []BusyItem) []BusyItem
 	// CheckIdle asks every computer. reserve: they take no new work once they have agreed.
-	// CheckIdle is the ordinary update switch: it shares the update's deadline.
-	CheckIdle(reserve bool, deadline time.Time) error
-	// CheckRefreshIdle is the front-process replacement: only the computers where that cuts work, with no deadline.
-	CheckRefreshIdle(reserve bool) error
+	CheckIdle(reserve bool, deadline time.Time) error // ordinary update switch, shared deadline
+	CheckRefreshIdle(reserve bool) error              // front replacement, cutting computers only
 	// CheckAssistantIdle asks the built-in assistant's own computers, right before the update stops it.
 	CheckAssistantIdle(deadline time.Time) error
 	OnlineNodes() []string

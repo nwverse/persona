@@ -3,24 +3,22 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"log"
-	"os"
-	"sync/atomic"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/update"
 	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
+	"io"
+	"log"
+	"os"
+	"sync/atomic"
+	"time"
 )
 
 // The hub updating itself to the publisher's release (docs/operations/hub-update.md"Updating"): check the manifest every hour, download and verify, allow time for interrupted work to finish, swap the binary (keeping the old
 // one), restart into the new one, and check that computers can reconnect with each connection kind in use;
 // otherwise go back to the old binary, by the new process itself or by the old one's watchdog. A build that went
 // back is not tried again automatically. Then the nodes follow, through deploy.go.
-
 const (
 	updateCheckEvery    = time.Duration(updateprogram.DefaultCheckIntervalMinutes) * time.Minute // docs/operations/hub-update.md "Checking for updates"
 	updateFirstCheck    = updateprogram.UpdateFirstCheck

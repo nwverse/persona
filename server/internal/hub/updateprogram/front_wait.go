@@ -60,8 +60,7 @@ type idleSlot interface {
 	SetRefreshCheck(check func(reserve bool) error)
 }
 
-// WatchSlot gives slot its idle checks, watched: the update switch's shared check
-// for idle and release, and the front-process replacement's refresh check.
+// WatchSlot wires the shared update check and the refresh check.
 func (w *FrontWait) WatchSlot(slot idleSlot, check func(reserve bool) error, refresh func(reserve bool) error) {
 	slot.SetIdle(w.Watch(func() error { return check(false) }))
 	slot.SetReleaseCheck(w.Watch(func() error { return check(true) }))

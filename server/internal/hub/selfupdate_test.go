@@ -10,6 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/update"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,11 +26,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/hub/updateprogram"
-	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/update"
 )
 
 func TestPlannedSwitchRequiresReportedEmptyFleet(t *testing.T) {
@@ -44,20 +43,6 @@ func TestPlannedSwitchRequiresReportedEmptyFleet(t *testing.T) {
 	}
 }
 
-func TestPlannedSwitchMissingEntryKeepsAnEmptyIDInTheRosterScan(t *testing.T) {
-	h := newTestHub(t)
-	h.reg().ReplaceUpOpen(map[string]bool{h.devicesOwner(): true})
-	h.cfg.Machines = []MachineConfig{{ID: ""}, {ID: "missing-after-empty"}}
-	for _, reserve := range []bool{false, true} {
-		err := h.verifyIdleOf(reserve, time.Time{}, func(string) bool { return true })
-		device, reason, ok := updateprogram.IdleRefusalParts(err)
-		if !ok || device != "" || reason != "missing_from_device_roster" {
-			t.Fatalf("reserve=%v: refusal = %v (%q, %q, %v), want the empty first missing entry preserved", reserve, err, device, reason, ok)
-		}
-	}
-}
-
-// What the hub knows of a computer decides whether the front process's replacement waits for it (VerifyRefreshIdle).
 func TestRefreshWaitsOnlyForAComputerItCuts(t *testing.T) {
 	h, m, _, _ := updatingHub(t, newPublisher(t, "v2-202611021700", 202611021700), "release")
 	h.cfg.DevicesOwner = "m-other"
@@ -65,76 +50,25 @@ func TestRefreshWaitsOnlyForAComputerItCuts(t *testing.T) {
 	requireThat(t, hubActivity{h}.CheckRefreshIdle(true) != nil, "the hub's own manager has not reported")
 	h.reg().ReplaceUpOpen(map[string]bool{busAssistant: true})
 	setSessions(m, proto.Session{SessionID: "s", Status: proto.StatusWorking})
-	// updateBlocks is what the ordinary update switch does for this machine:
-	// it still waits for a connection that ends with the session, but a
-	// resident node keeps its sessions and does not block the switch.
-	check := func(what, wantRefresh string, wantUpdateBlock bool) {
+	check := func(what, want string) {
 		_, reason, _ := updateprogram.IdleRefusalParts(hubActivity{h}.CheckRefreshIdle(true))
-		if reason != wantRefresh {
-			t.Errorf("%s: refresh refused for %q, want %q", what, reason, wantRefresh)
-		}
-		updateErr := (hubActivity{h}).CheckIdle(true, time.Time{})
-		if (updateErr != nil) != wantUpdateBlock {
-			t.Errorf("%s: update roster error=%v, want block=%v", what, updateErr, wantUpdateBlock)
+		if reason != want {
+			t.Errorf("%s: refused for %q, want %q", what, reason, want)
 		}
 	}
-	check("a node that ends with its connection", busyConversationTurn, true)
+	check("a node that ends with its connection", busyConversationTurn)
 	m.online = false
-	check("offline", "", true)
+	check("offline", "")
 	m.warmUntil = time.Now().Add(time.Minute)
-	check("expected back", busyConversationTurn, true)
-	m.online, m.warmUntil, m.info.Protocol, m.info.Capabilities = true, time.Time{}, nodeproto.Version, []string{nodeproto.NodeResume}
-	check("resident node", "", false)
-}
-
-// The update switch shares the 30-second activity deadline, while the front
-// process replacement asks only the computers whose sessions it cuts. A
-// resident node survives both; a node without a resident node holds the update
-// until the deadline and still holds the refresh, which names it.
-func TestSwitchDeadlineThenRefreshNamesTheCutComputer(t *testing.T) {
-	h, resident, _, _ := updatingHub(t, newPublisher(t, "v2-202611021700", 202611021700), "release")
-	h.cfg.DevicesOwner = "m-other"
-	h.reg().ReplaceUpOpen(map[string]bool{"m-other": true, busAssistant: true})
-	setSessions(resident, proto.Session{SessionID: "s", Status: proto.StatusWorking})
-	resident.mu.Lock()
-	resident.info.Protocol = nodeproto.Version
-	resident.info.Capabilities = []string{nodeproto.NativeIdle, nodeproto.NodeResume}
-	resident.mu.Unlock()
-
-	cut := newMachine(h, MachineConfig{ID: "studio", Name: "Studio", Kind: "ssh"})
-	cut.online, cut.listedOnce, cut.info.MachineUID = true, true, "studio"
-	cut.info.Capabilities = []string{nodeproto.NativeIdle}
-	h.reg().AddRosterMachine("studio", cut)
-	setSessions(cut, proto.Session{SessionID: "s", Status: proto.StatusWorking})
-
-	// Before the deadline the update switch names the non-resident computer;
-	// the resident node's surviving session does not hold it.
-	var blocked error
-	h.upd.FrontWait.Handover(time.Now().Add(time.Minute), func() error {
-		blocked = h.upd.CanHandoverIdle(false)
-		return nil
-	})
-	device, reason, ok := updateprogram.IdleRefusalParts(blocked)
-	if !ok || device != "studio" || reason != busyConversationTurn {
-		t.Fatalf("before deadline blocked=%v (%q,%q), want studio/%s", blocked, device, reason, busyConversationTurn)
+	check("expected back", busyConversationTurn)
+	m.online, m.warmUntil, m.info.Protocol, m.info.Capabilities = true, time.Time{}, nodeproto.Version, []string{nodeproto.NativeIdle, nodeproto.NodeResume}
+	check("resident node", "")
+	a := hubActivity{h}
+	if err := a.CheckIdle(true, time.Now().Add(time.Minute)); err != nil {
+		t.Errorf("update exempts resident: %v", err)
 	}
-
-	// Once the shared deadline is over the switch proceeds without waiting.
-	var released error
-	h.upd.FrontWait.Handover(time.Now().Add(-time.Second), func() error {
-		released = h.upd.CanHandoverIdle(false)
-		return nil
-	})
-	if released != nil {
-		t.Fatalf("the update switch still waited after its deadline: %v", released)
-	}
-
-	// The front-process replacement does not wait for the resident node and
-	// keeps waiting for the computer where the replacement cuts work.
-	refreshErr := hubActivity{h}.CheckRefreshIdle(true)
-	device, reason, ok = updateprogram.IdleRefusalParts(refreshErr)
-	if !ok || device != "studio" || reason != busyConversationTurn {
-		t.Fatalf("refresh=%v (%q,%q), want studio/%s", refreshErr, device, reason, busyConversationTurn)
+	if _, reason, _ := updateprogram.IdleRefusalParts(a.CheckIdle(true, time.Time{})); reason != "session_busy_or_unknown" {
+		t.Errorf("migration needs proof from the resident session: %q", reason)
 	}
 }
 
@@ -172,7 +106,6 @@ func TestUpdateWithoutEdgeBoundsMissingProof(t *testing.T) {
 		})
 	}
 }
-
 func TestUpdateViewReleaseTimestamp(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/update"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,10 +15,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/update"
 )
 
 // updatingHub is a hub of build 202611021500 that updates from p, running target (its "binary"), with one machine.
@@ -54,7 +53,6 @@ func updatingHub(t *testing.T, p *fakePublisher, channel string) (*Hub, *Machine
 	h.reg().AddRosterMachine("box", m)
 	return h, m, target, execs
 }
-
 func setSessions(m *Machine, ss ...proto.Session) {
 	m.mu.Lock()
 	m.sessions = ss

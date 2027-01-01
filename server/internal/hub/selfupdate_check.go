@@ -2,13 +2,12 @@ package hub
 
 import (
 	"context"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/updatelayers"
+	"time"
 )
 
 func upgradeRequestedBy(ctx context.Context) updateprogram.Requester {
@@ -75,20 +74,9 @@ func (h *Hub) busyFleet() updateprogram.BusyFleet {
 	pendingCards, _ := h.reported.cards.Snapshot()
 	f := updateprogram.BusyFleet{Cards: pendingCards, Lang: h.userLang()}
 	for _, m := range h.reg().MachinesNow() {
-		f.Machines = append(f.Machines, h.activity(m))
+		f.Machines = append(f.Machines, m.activity())
 	}
 	return f
-}
-
-// activity assembles one machine's restart-relevant facts. It is the single
-// mapping from machine state to MachineActivity; callers that already hold
-// m.mu use activityLocked with the session lists they read under that lock.
-func (h *Hub) activity(m *Machine) updateprogram.MachineActivity {
-	deploying := m.snapshot().Deploying
-	list, archived := m.keptWhole()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.activityLocked(deploying, list, archived)
 }
 
 func (m *Machine) activityLocked(deploying bool, list, archived []proto.Session) updateprogram.MachineActivity {
@@ -133,15 +121,10 @@ func (h *Hub) idleRefusalBusy(err error, shown []busyItem) []busyItem {
 	return updateprogram.ActivityRefusalBusy(err, shown, name, sessions, lang)
 }
 
-// verifyIdleOf runs the ordinary update switch check with its shared deadline.
 func (h *Hub) verifyIdleOf(reserve bool, until time.Time, asked func(owner string) bool) error {
-	return updateprogram.VerifyIdleOf(until, h.idleFleet(true), asked, reserve)
+	return updateprogram.VerifyIdleOf(until, h.idleFleet(!until.IsZero()), asked, reserve)
 }
 
-// idleFleet supplies the Hub's roster and connection facts to updateprogram's idle checker. hubSwitch marks the
-// ordinary update switch, whose resident nodes survive the Hub restart; the front-process refresh builds a filtered
-// fleet with hubSwitch=false. Source is called under m.mu and only constructs an IdleSource; the checker performs
-// every RPC after releasing that lock.
 func (h *Hub) idleFleet(hubSwitch bool) updateprogram.IdleFleet[*Machine] {
 	return updateprogram.IdleFleet[*Machine]{
 		Machines:     h.reg().MachinesNow,
@@ -154,15 +137,11 @@ func (h *Hub) idleFleet(hubSwitch bool) updateprogram.IdleFleet[*Machine] {
 			cards := updateprogram.UnwaitedCards(pendingCards)
 			m.mu.Lock()
 			defer m.mu.Unlock()
-			owner := m.owner
-			if owner == "" {
-				owner = h.devicesOwner() // ownerOrCarrier's body; m.mu is already held here
-			}
 			activity := m.activityLocked(false, m.sessions, nil)
-			return updateprogram.NewIdleSource(m.peer, m.connectedAt, owner, activity, cards,
+			return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.owner, activity, cards,
 				m.online, m.listedOnce && !time.Now().Before(m.warmUntil), hubSwitch)
 		},
-		Activity: h.activity, Fleet: h.busyFleet,
+		Activity: (*Machine).activity, Fleet: h.busyFleet,
 		BuiltinUp: func() bool { return !h.cfg.Assistant.StartsBuiltin() || h.devicesUpFor(busAssistant) },
 	}
 }
