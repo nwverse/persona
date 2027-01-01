@@ -11,7 +11,8 @@ import (
 func (d Directory) DirectionID(ctx context.Context, id string) (directionid.ID, error) {
 	ids, err := d.Identities(ctx, []string{id})
 	if err != nil {
-		return directionid.ID{}, err
+		var zero directionid.ID
+		return zero, err
 	}
 	return ids.Of(id), nil
 }

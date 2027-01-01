@@ -217,7 +217,7 @@ func (s *Service) taskDirectionAndProject(ctx context.Context, t *PlanTask) (dir
 		return "", ""
 	}
 	todos := make(map[string]Todo, 3)
-	return startdefaults.ResolveDirectionAndProject(
+	dirID, project = startdefaults.ResolveDirectionAndProject(
 		t.Project,
 		[]string{t.TodoID, t.ReuseTodo, t.Parent},
 		func(id string) (string, string, string, bool) {
