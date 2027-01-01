@@ -14,12 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/settingshape"
 )
 
-// How read-only tasks are kept read-only: by the runtime, or by their prompt alone.
-const (
-	ReadonlySandbox = "sandbox"
-	ReadonlyPrompt  = "prompt"
-)
-
 // ErrConfirmRequired refuses a write that would reach full access without the owner's confirmation.
 var ErrConfirmRequired = i18n.Err("assistant-profile.full_access_confirmation_required")
 
@@ -35,9 +29,7 @@ type stored = struct {
 	// DefaultPermissionMode applies to new non-guest conversations and stopped Claude Code resumes without a mode.
 	DefaultPermissionMode string `json:"default_permission_mode,omitempty"`
 	PermissionTier        string `json:"permission_tier,omitempty"`
-	// ReadonlyMode leaves runtime protection unchanged unless the owner opts into prompt-only task constraints.
-	ReadonlyMode        string `json:"readonly_mode,omitempty"`
-	OrchestrationPolicy string `json:"orchestration_policy,omitempty"`
+	OrchestrationPolicy   string `json:"orchestration_policy,omitempty"`
 	// AutoApproveReversibleSettings: nil follows the manager's configuration.
 	AutoApproveReversibleSettings *bool `json:"auto_approve_reversible_settings,omitempty"`
 }
@@ -72,25 +64,6 @@ func (s Settings) Autonomous() bool { return s.Policy() == OrchestrationAutonomo
 
 // DefaultMode is the stored permission mode of new conversations, "" when none is set.
 func (s Settings) DefaultMode() string { return s.v.DefaultPermissionMode }
-
-// Readonly is how read-only tasks are kept so, in force. Unset or unknown values keep the guard.
-func (s Settings) Readonly() string {
-	if s.v.ReadonlyMode == ReadonlyPrompt {
-		return ReadonlyPrompt
-	}
-	return ReadonlySandbox
-}
-
-// ReadReadonly reads a new assistant.readonly_mode into mode.
-func ReadReadonly(raw json.RawMessage, mode *string) error {
-	if err := json.Unmarshal(raw, mode); err != nil || *mode != ReadonlySandbox && *mode != ReadonlyPrompt {
-		return i18n.Err("assistant-profile.bad_readonly_mode")
-	}
-	return nil
-}
-
-// SetReadonly saves a mode ReadReadonly accepts.
-func (s *Settings) SetReadonly(mode string) { s.v.ReadonlyMode = mode }
 
 // ApprovesReversible reports whether low-risk reversible settings are approved unasked; configured is the manager's own
 // configuration, for a profile that says nothing.

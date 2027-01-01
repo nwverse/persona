@@ -30,7 +30,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
-	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
@@ -436,14 +435,15 @@ type PlanTask struct {
 	launchAttempted *atomic.Bool
 }
 
-// Keep the default protection unless the owner opted into instructions only. Spawned helpers keep their caller's mode.
-// Launcher fitting still applies the Claude-family and Auto Accept bypassPermissions behavior in either mode.
-func (t *PlanTask) normalizeReadonlyPermission(mode string) {
+// normalizeReadonlyPermission keeps read-only capability metadata while running under normal permissions
+// (prompt-constrained read-only without forced plan mode or hard enforcement). Spawned helpers keep their caller's mode.
+// Launcher fitting still applies the Claude-family and Auto Accept bypassPermissions behavior.
+func (t *PlanTask) normalizeReadonlyPermission() {
 	if t.Readonly {
 		t.Capability = "readonly"
 	}
 	if t.Readonly && !t.preservePermission {
-		t.Permission = taskapp.ReadonlyPermission(t.startReadonlyMode(mode) == permissions.ReadonlyPrompt, t.CallerPermission)
+		t.Permission = taskapp.ReadonlyPermission(true, t.CallerPermission)
 	}
 }
 

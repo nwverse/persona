@@ -47,7 +47,6 @@ func (id OnboardPresetID) Valid() bool {
 type OnboardPresetKey string
 
 const (
-	OnboardPresetKeyReadOnlyMode        OnboardPresetKey = "assistant.readonly_mode"
 	OnboardPresetKeyWorkspacePreference OnboardPresetKey = "assistant.task_workspace_preference"
 	OnboardPresetKeySupervisionMode     OnboardPresetKey = "assistant.auto_supervision_mode"
 	OnboardPresetKeyAutopullIdle        OnboardPresetKey = "assistant.autopull_idle_directions"
@@ -56,7 +55,7 @@ const (
 // Valid reports whether key is in the preset write whitelist.
 func (key OnboardPresetKey) Valid() bool {
 	switch key {
-	case OnboardPresetKeyReadOnlyMode, OnboardPresetKeyWorkspacePreference,
+	case OnboardPresetKeyWorkspacePreference,
 		OnboardPresetKeySupervisionMode, OnboardPresetKeyAutopullIdle:
 		return true
 	default:

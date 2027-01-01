@@ -1473,19 +1473,6 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 			wire.Host = "companion"
 		}
 	}
-	if wire.Runtime == "agy" && wire.Capability == "readonly" && !hostRuntime && !caller.PromptReadonly {
-		effLauncher := cmp.Or(wire.LegacyLauncher, wire.Runtime)
-		managed := c.managedAgy(ctx, string(wire.Machine), effLauncher)
-		enforcedRow := !liveKnown || slices.ContainsFunc(list, func(l proto.Launcher) bool {
-			return l.Name == effLauncher && launcherEnforcesReadonly(l)
-		})
-		companionCapable := enforcedRow && (!liveKnown || companionRuns(nodeLaunchers, effLauncher, managed))
-		if wire.Host != "companion" || !companionCapable {
-			return assistantwire.ResolvedLaunchWire{}, pick, agyReadonlyRefusal(
-				lang, req.EntryPoint, targetName, effLauncher, wire.Host, rolesEnabled, companionCapable && wire.Host != "", list,
-			)
-		}
-	}
 	if req.OutAgent != nil {
 		fit := c.resolvedStartAgent(ctx, targetMachine, list, liveKnown, wire)
 		*req.OutAgent = fit

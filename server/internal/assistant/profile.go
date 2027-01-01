@@ -1223,7 +1223,6 @@ type assistantView struct {
 	HerdrTerminalGraceMinutes int    `json:"herdr_terminal_grace_minutes"`
 	TaskWorkspacePreference   string `json:"task_workspace_preference"`
 	AgentReplyWakeDefault     string `json:"agent_reply_wake_default"`
-	ReadonlyMode              string `json:"readonly_mode"`
 	ExtensionInstructionsMode string `json:"extension_instructions_mode"`
 	PermissionTier            string `json:"permission_tier"`
 	assistantwire.PermissionStateView
@@ -1497,7 +1496,6 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		WorkspaceCleanupRetention:       retention,
 		WorkspaceReclaimOnPRMerged:      reclaimOnPRMerged,
 		WorkspaceReclaimOnArchive:       reclaimOnArchive,
-		ReadonlyMode:                    v.Permissions.Readonly(),
 		ExtensionInstructionsMode:       v.Instructions.Mode(),
 		PermissionTier:                  v.Permissions.Tier(),
 		PermissionStateView:             v.Permissions.StateView(s.lang(ctx), v.ParkWatchAutoApprove),

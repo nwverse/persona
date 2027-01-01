@@ -225,7 +225,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			task.Readonly = task.Readonly || strings.TrimSpace(task.Permission) == "plan"
 			task.preservePermission = task.preservePermission || task.Readonly || strings.TrimSpace(task.Permission) != ""
 		}
-		p.Tasks[i].normalizeReadonlyPermission(s.settings(ctx).Permissions.Readonly())
+		p.Tasks[i].normalizeReadonlyPermission()
 		p.Tasks[i].Machine = strings.TrimSpace(p.Tasks[i].Machine)
 		if err := validatePlacementForceReason(&p.Tasks[i]); err != nil {
 			return nil, planInvalid{err}
@@ -2124,7 +2124,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	if p.Tasks[i].PermissionConfirmation != nil {
 		p.Tasks[i].preservePermission = true
 	}
-	p.Tasks[i].normalizeReadonlyPermission(s.settings(ctx).Permissions.Readonly())
+	p.Tasks[i].normalizeReadonlyPermission()
 	t := p.Tasks[i]
 	if t.RequestGate != "" || s.planRequestGate(t) != "" {
 		return nil, false, retryRefused{i18n.Err("assistant-tasks.request_new_plan")}

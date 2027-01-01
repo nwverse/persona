@@ -128,11 +128,11 @@ func TestDraftTranslatorsAndWireResolvedRoundTrip(t *testing.T) {
 				t.Fatalf("SameExplicitChoices(self) = false")
 			}
 			if tc.name == "a2a_send" || tc.name == "session_review" || tc.name == "auto_review" {
-				if wire.Runtime != "claude" || wire.Channel != "gw-alpha" || wire.Model != "gemini-4-neon" {
-					t.Fatalf("readonly reroute got %+v", wire)
+				if wire.Runtime != "agy" || wire.Channel != "native:agy" || wire.Model != "gemini-4-neon" {
+					t.Fatalf("readonly native route got %+v", wire)
 				}
-				if len(wire.Notices) == 0 || wire.Notices[0].Kind != "pair_switched_readonly" || wire.Notices[0].SkippedRuntime != "agy" {
-					t.Fatalf("notices = %+v, want pair_switched_readonly(agy)", wire.Notices)
+				if len(wire.Notices) != 0 {
+					t.Fatalf("unexpected notices = %+v", wire.Notices)
 				}
 			}
 			if tc.name == "dispatch_start" && wire.Speed != "ultrafast" {
@@ -167,7 +167,7 @@ func TestEveryEngineHostStartsAndRoundTrips(t *testing.T) {
 }
 
 func TestUnhealthyPairNoticeInWireResolved(t *testing.T) {
-	facts := buildAdapterFacts(t, [][2]string{{"claude", "gw-alpha"}})
+	facts := buildAdapterFacts(t, [][2]string{{"claude", "gw-alpha"}, {"agy", "native:agy"}, {"agy", "gw-alpha"}})
 	draft := domaintest.Ok(t, launchadapt.DraftFromA2ASend(assistantwire.LaunchDraftInput{
 		Machine:    "alpha",
 		Model:      "gemini-4-neon",

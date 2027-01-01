@@ -10,9 +10,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// WorkerParams are the start parameters every stage Agent and review seat shares. A read-only stage on instructions
-// alone names its mode. An enforced one names none, so the resolved launch supplies the legacy plan value beside
-// enforce_readonly.
+// WorkerParams are the start parameters every stage Agent and review seat shares.
+// Read-only stages rely on prompt instructions and run with the launcher's normal permission mode.
 func WorkerParams(resolved assistantwire.ResolvedLaunchWire, readonlyRole bool, fit func() dispatchcap.TaskLauncher, key proto.StartIdempotencyKey) map[string]any {
 	params := map[string]any{"cwd": resolved.Workdir}
 	if key != "" {
@@ -20,8 +19,6 @@ func WorkerParams(resolved assistantwire.ResolvedLaunchWire, readonlyRole bool, 
 	}
 	if resolved.Capability == "readonly" {
 		params["readonly"] = true
-	}
-	if resolved.PromptOnlyReadonly() {
 		params["permission_mode"] = dispatchcap.PromptOnlyReadonlyMode(fit(), readonlyRole)
 	}
 	return params
@@ -80,7 +77,8 @@ func RunOnStarted(sid string, err error, enabled bool, fn func()) {
 }
 
 // WorkerPrompt assembles a newly started role worker's initial prompt in canonical order:
-// role instruction, optional non-review task context, and owner working rules (<persona-agent-notes>).
+// role instruction, optional non-review task context, read-only prompt constraint (when applicable),
+// and owner working rules (<persona-agent-notes>).
 func WorkerPrompt(prompt string, stage assistantwire.RolePipelineStage, resolved assistantwire.ResolvedLaunchWire, readonlyRole bool,
 	withRole func(agent, prompt string) string,
 	background func(prompt string) string,
@@ -101,8 +99,7 @@ func WorkerPrompt(prompt string, stage assistantwire.RolePipelineStage, resolved
 	return prompt
 }
 
-// losesReadonlyGuard reports whether prior runs on instructions alone while next must be enforced: the owner turned
-// the protection back on between two read-only stages, and a running Agent cannot gain the guard.
-func losesReadonlyGuard(prior, next assistantwire.ResolvedLaunchWire) bool {
-	return prior.PromptOnlyReadonly() && next.EnforcesReadonly()
+// losesReadonlyGuard is always false now that hard read-only dispatch enforcement is retired.
+func losesReadonlyGuard(_, _ assistantwire.ResolvedLaunchWire) bool {
+	return false
 }

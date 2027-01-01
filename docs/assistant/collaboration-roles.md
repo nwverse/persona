@@ -129,24 +129,11 @@ Pass as successful. Structured checks preserve the full multiline note and each 
 omitting `revision` or the `blocked` state still renders through the documented fallback without ever showing
 "Needs you" for a non-decision block.
 
-A read-only stage never runs on an Agent that cannot enforce read-only. When none of the role's own choices can on that
-computer, the stage runs on another Agent there that can, is within quota and can start. Hidden launchers and desktop
-apps are left alone, and a stage whose Agent or model somebody picked is not switched. The stage session records both
-(`instead_of`, `used`) and the task's reason line says who stands in for whom. Parallel verification seats are not
-switched: they are there to differ. With no such Agent the stage does not start: its attempt has `not_started:
-"no_readonly_agent"`, and the reason line says that instead of asking for a decision the owner cannot see
-(`server/internal/assistant/models/readonly_elsewhere.go`).
-
-`assistant.readonly_mode` applies to read-only stages as it does to read-only tasks ([to-dos](todos.md), "Read-only planned
-tasks"): the first stage, one restored from the queue, later ones and parallel seats read it when they start (#46122). By
-default (`sandbox`) every one is enforced. With `prompt`, Claude Code and Codex start without `enforce_readonly`, and the
-stage message is what tells them not to edit or commit. Claude Code then runs in `bypassPermissions`; Codex runs in its
-read-only `plan` sandbox for a read-only role and in `default` for a writable role on a review or verify stage. Once the
-setting is back to `sandbox`, a later stage starts a new Agent instead of reusing a session that runs on instructions alone.
-The setting never loosens a stage whose role is only limited to `permission_mode: plan`: its Agent is not told that the work
-is read-only. Nor does it loosen a pipeline the owner started from its card: the card names one mode, that of the first
-stage, and no read-only stage may run in a wider one. Only the first stage of a pipeline that is read-only as a whole still
-follows the setting, and runs in the `plan` its card named. The `task_plan` receipt of a read-only pipeline names no mode: each stage settles its own.
+Read-only stages run on the role's configured launcher and runtime with `capability=readonly` and the read-only stage
+instruction, without hard `enforce_readonly` hooks or rerouting to another Agent for hard read-only support
+([to-dos](todos.md), "Read-only planned tasks"). Allow-all launchers (such as Claude Code) run in `bypassPermissions`,
+and other launchers run in `default` (or the role's explicit permission mode when set). Pass explicit
+`boundary_constraints` when hard runtime write or command restrictions are required.
 
 **A stage that did not start goes to the task's supervisor**, within half a minute and also after a restart
 (`server/internal/assistant/rolepipeline/auto_hand_over.go`). It is the owner's own hand-over, made by the manager: the
@@ -258,11 +245,8 @@ The stage persists one strongly typed `verify_seats` entry per seat:
 When the pipeline advances to the stage it locks the commit the preceding commit-producing stage accepted
 (`last_produced_head`) on every seat, releases the previous stage's Agent, and starts one independent session per
 seat concurrently through the unified `/model-roles` resolution: each seat uses its role's real launcher, runtime,
-channel, model and effort, is forced into `capability=readonly` and, unless `assistant.readonly_mode` is `prompt` (above),
-starts with `enforce_readonly=true` (wire `permission_mode=plan`
-for older-node compatibility; on Claude the node launches in `default` (ask) mode under its fail-closed default-deny
-`PreToolUse` `readonlyguard` while keeping `PermissionRequest` / hub capability rules as a second gate, and Codex keeps
-its read-only sandbox). Local read-only Codex threads on macOS and Linux receive a scoped `persona_reports` MCP
+channel, model and effort, receives `capability=readonly` and the read-only stage instruction, and starts under its
+normal permission mode without `enforce_readonly`. Local read-only Codex threads on macOS and Linux receive a scoped `persona_reports` MCP
 channel with a session-lifetime reusable grant token, for both direct terminal starts (process-scoped: the token
 reaches only the launched Codex process and its reporting helper, never argv or the shared daemon environment) and
 prepared shared-daemon threads (thread-scoped: the token rides in that thread's `thread/start` config, not the TUI

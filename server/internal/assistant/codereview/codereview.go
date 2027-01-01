@@ -159,41 +159,17 @@ func ResolveTarget(req assistantwire.SessionReviewRequest, reviewCode assistantw
 	}
 }
 
-// ValidateReadonlyReviewer verifies before worktree.snapshot that the resolved launch enforces read-only execution.
-// Desktop apps, no-mode agents (traex, omp), work-only agents (pi, cursor), non-companion Antigravity, unknown/other
-// runtimes, and launchers whose advertised permission modes omit plan are refused with rpc.Error code
-// "readonly_unsupported".
+// ValidateReadonlyReviewer verifies before worktree.snapshot that the resolved launch can start a code review session.
+// Desktop apps are refused because code reviews run non-interactively in disposable worktrees; every CLI/engine runtime
+// is permitted and constrained via the review prompt without hard read-only hooks.
 func ValidateReadonlyReviewer(resolved assistantwire.ResolvedLaunchWire, startAgent models.StartAgent) error {
 	launcher := cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
 	src := compat.Source(startAgent.Source)
 	if src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp ||
 		launcher == models.ClaudeDesktopLauncher || launcher == "codex-app" {
-		return &rpc.Error{Code: "readonly_unsupported", Message: "desktop apps do not support enforced read-only reviews"}
+		return &rpc.Error{Code: "readonly_unsupported", Message: "desktop apps do not support automated code reviews"}
 	}
-	agent := cmp.Or(startAgent.Agent, resolved.Runtime)
-	if proto.IsNoModeAgentType(agent) {
-		return &rpc.Error{Code: "readonly_unsupported", Message: agent + " does not support enforced read-only reviews"}
-	}
-	switch agent {
-	case "claude", "codex":
-		if models.RuntimeSource(startAgent.Source) {
-			return &rpc.Error{Code: "readonly_unsupported", Message: launcher + " runtime does not support enforced read-only reviews"}
-		}
-		if startAgent.PermissionModes != 0 && !startAgent.SupportsPermissionMode(proto.ModePlan) {
-			return &rpc.Error{Code: "readonly_unsupported", Message: launcher + " does not support read-only plan mode"}
-		}
-		return nil
-	case "agy":
-		if resolved.Host != "companion" {
-			return &rpc.Error{Code: "readonly_unsupported", Message: "Antigravity read-only reviews require the Antigravity companion"}
-		}
-		if startAgent.PermissionModes != 0 && !startAgent.SupportsPermissionMode(proto.ModePlan) {
-			return &rpc.Error{Code: "readonly_unsupported", Message: launcher + " does not support read-only plan mode"}
-		}
-		return nil
-	default:
-		return &rpc.Error{Code: "readonly_unsupported", Message: cmp.Or(agent, launcher, "launcher") + " does not support enforced read-only reviews"}
-	}
+	return nil
 }
 
 // ReviewerDisplayName formats the reviewer name shown in error messages (never the source session's title).
@@ -243,30 +219,11 @@ func ListReadonlyReviewers(
 				}
 			}
 		}
-		if proto.IsNoModeAgentType(agent) {
+		if agent == "" {
 			continue
 		}
-		if l.PermissionModes != 0 && !models.PermissionModeSupported(agent, l.PermissionModes, proto.ModePlan) {
-			continue
-		}
-		switch agent {
-		case "claude":
-			if models.RuntimeSource(l.Source) {
-				continue
-			}
-			if src != "persona" {
-				hasClaude = true
-			}
-		case "codex":
-			if models.RuntimeSource(l.Source) {
-				continue
-			}
-		case "agy":
-			if !models.LauncherReadonlyCompatible(l) {
-				continue
-			}
-		default:
-			continue
+		if agent == "claude" && !models.RuntimeSource(l.Source) && src != "persona" {
+			hasClaude = true
 		}
 		seen[name] = true
 		out = append(out, assistantwire.SessionReviewOption{

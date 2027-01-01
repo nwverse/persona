@@ -514,8 +514,8 @@ func TestAgentModesTargetAndSafetyRefusals(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if readonly, err := ft.s.isReadonlyTaskSession(context.Background(), "mac", "s1abcdef01"); err != nil || readonly {
-			t.Errorf("prompt-only Claude: readonly=%v err=%v, want false", readonly, err)
+		if readonly, err := ft.s.isReadonlyTaskSession(context.Background(), "mac", "s1abcdef01"); err != nil || !readonly {
+			t.Errorf("read-only task must stay read-only to agent_modes: readonly=%v err=%v", readonly, err)
 		}
 	})
 

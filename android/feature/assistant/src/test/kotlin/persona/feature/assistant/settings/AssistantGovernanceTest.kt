@@ -267,16 +267,6 @@ class AssistantGovernanceTest {
         val hub = FakeGovernanceManagement()
         val state = AssistantSettingsState(hub.settingsApi(), FakeZone())
         state.load()
-        assertEquals("sandbox", state.state.value.config?.readonlyMode)
-
-        // Verified-echo guard rolls back readonly_mode if hub returns mismatched value.
-        hub.echoOverride = { _, cfg -> cfg.copy(readonlyMode = "sandbox") }
-        assertFalse(state.setReadonlyMode("prompt"))
-        assertEquals("sandbox", state.state.value.config?.readonlyMode)
-        hub.echoOverride = null
-
-        assertTrue(state.setReadonlyMode("prompt"))
-        assertEquals("prompt", state.state.value.config?.readonlyMode)
 
         // Legacy done_needs_delivery fallback stays read-only via effectiveDeliveryGate; setDeliveryGate rejects legacy hubs without delivery_gate.
         val legacy = AssistantConfig(doneNeedsDelivery = true)
